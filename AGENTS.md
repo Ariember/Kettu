@@ -12,7 +12,8 @@ Kettu is a desktop GUI for terminal coding agents. The Electron client and web c
 
 - Work on the local `rust` branch for the migration. Check the current branch and `git status --short` before editing. Preserve existing work, keep `main` unchanged and review the diff before handing it back.
 - Draw the desktop UI in GPUI. Use the running Electron client, its theme tokens, translations and the workbench images as references. Keep the Electron launch path available for comparison and recovery.
-- The current phase covers the frontend. Leave the TypeScript hosts and side browser intact. Use isolated data for development. Make unavailable operations explicit and keep local previews separate from saved sessions and sign-ins.
+- The [next milestone](./docs/gpui-desktop.md#next-milestone-for-local-services) is a usable local agent session in GPUI. Reuse the existing TypeScript services and their host contract. Keep the backend implementation and the side browser untouched. Defer visual polish until sending, approvals, cancellation and session recovery work with a real agent.
+- Keep the demo and `--test-host` isolated. Real service access must be explicit. Let the host own credentials and persisted sessions, surface connection failures and never substitute a simulated answer for a failed request.
 - Keep I/O and expensive parsing off the UI thread. Virtualize long lists, preserve scroll anchors across updates and respect native input methods, keyboard focus and accessibility preferences.
 - Scope the React, DOM, CSS and IPC implementation rules below to the clients that use them. Match their visible behavior in GPUI.
 

@@ -1,6 +1,8 @@
 # Kettu desktop in GPUI
 
-This is the native workbench on the local `rust` branch. The window and its contents are drawn in Rust, including the editor input, conversation, menus, panels and settings. See the [migration plan](../../docs/gpui-desktop.md) for the replacement criteria. Keep using `pnpm dev` for the shipping Electron client.
+This is the native workbench on the local `rust` branch. GPUI draws the window, editor input, conversation, menus, panels and settings.
+
+**For real agent work today, use `pnpm dev` to start Electron.** The GPUI preview uses in-memory samples or a temporary test host. Neither mode opens saved sessions or sends prompts to a configured agent. [Connecting local services](../../docs/gpui-desktop.md#next-milestone-for-local-services) comes next, ahead of visual refinements and the side browser.
 
 ## Run
 

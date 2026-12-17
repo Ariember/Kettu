@@ -38,11 +38,12 @@ Asked for and being weighed. A thumbs-up on the issue helps:
 
 ### Native desktop interface on the `rust` branch
 
-The [Rust and GPUI proposal](./docs/gpui-desktop.md) aims to keep typing and scrolling smooth while agents stream replies. The desktop app would keep its current appearance, shortcuts and built-in browser. Electron stays available while we compare the two clients.
+The [GPUI preview](./native/desktop/README.md) runs alongside Electron with sample sessions or an isolated test agent. The [next milestone](./docs/gpui-desktop.md#next-milestone-for-local-services) is to use a real local agent from the native workbench. Electron remains the shipping desktop client and the web client keeps React.
 
-- [ ] Recreate one workspace in GPUI, including the sidebar, conversation, composer and resizable right pane. Compare both themes, Chinese and English text, and input method behavior against the current app.
-- [ ] Embed Chromium in the right pane. Try off-screen rendering with CEF first, then check live previews, docked DevTools, agent control and user takeover while dragging the divider and switching tabs.
-- [ ] Connect the existing TypeScript hosts, replay the same long sessions in both clients and measure input latency and scrolling. Expand the native client only after checking visual and interaction parity on Windows, macOS and Linux. Keep the web client in React.
+- [x] Build the native sidebar, conversation, composer, split panes, settings and resizable tool panel. Exercise streaming, approvals, side chat and history with the test host.
+- [ ] Connect the existing TypeScript services. Choose a local project, agent and model, send a prompt, see live tool results, approve or deny actions and cancel a turn. Reopen the saved session after a restart and continue working.
+- [ ] Refine typography, spacing and motion against Electron. Compare typing, scrolling, input methods and accessibility on Windows, macOS and Linux.
+- [ ] Integrate the side browser separately. Check live previews, docked DevTools, agent control and user takeover while resizing and switching tabs.
 
 ## Later
 

@@ -1,16 +1,48 @@
 # A native desktop interface for Kettu
 
-Proposal for the `rust` branch · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md)
+Migration plan for the `rust` branch · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md)
 
-The goal is to keep typing, scrolling and switching sessions responsive while agents stream replies. Rebuild the desktop interface in Rust with [GPUI](https://github.com/zed-industries/gpui). Keep the current layout, appearance and interactions, including a live browser beside the conversation. Keep Electron as the reference and the shipping client until the replacement passes the checks below.
+The [GPUI](https://github.com/zed-industries/gpui) workbench is ready for service integration. The next goal is to complete a real task in a local project, restart the native app and continue the same conversation. Keep Electron available for daily work and visual comparison. Visual refinements and the side browser can follow the service work.
 
-## Run the current preview
+## Current preview
 
-The [native workbench](../native/desktop/README.md) runs alongside Electron on the local `rust` branch. After installing the repository dependencies, run `pnpm dev:gpui --empty --zh` for a new session or `pnpm dev:gpui --test-host` for the isolated fake agent. Use `pnpm test:gpui:visual --matrix` on an interactive desktop to capture both themes, languages, sizes, splits and test-host interactions.
+The [native workbench](../native/desktop/README.md) includes the sidebar, composer, Markdown conversation, tool and permission cards, split panes, side chat, settings and right-hand panels. Choose the entry point according to the data you need.
 
-This phase covers the GPUI frontend. It preserves the existing hosts and leaves the embedded browser for a separate phase. The browser sections below describe the eventual integration. The preview uses temporary data and does not migrate a live profile.
+| Command                          | What it runs                                                   | Session data                 |
+| -------------------------------- | -------------------------------------------------------------- | ---------------------------- |
+| `pnpm dev:gpui --empty --zh`     | Native new-session screen                                      | In-memory preview            |
+| `pnpm dev:gpui --test-host --zh` | Native client and the TypeScript test host with the fake agent | Temporary test directory     |
+| `pnpm dev`                       | Electron development client with the existing services         | Electron development profile |
 
-## What stays where
+The [Rust transport](../native/desktop/src/host/transport.rs) starts a [Node adapter](../native/desktop/preview/test-host.ts) over standard input and output. The adapter calls [`startTestHost`](../src/agent-host/testing/harness.ts). Its streaming replies, tool events, permissions, queues and history exercise the host protocol. The agent and project are fixtures. There is no GPUI launch option for live services yet.
+
+The Windows preview passed `pnpm test:gpui` and the ten scenarios in `pnpm test:gpui:visual --matrix`. The visual checks cover both themes and languages, wide and narrow windows, a 120 KiB reply and 1,002 messages across 16 history pages. Those checks establish a regression baseline. They do not establish live account access or pixel parity.
+
+## Next milestone for local services
+
+Connect the native client to the existing local TypeScript services. Start with one installed, authenticated agent in a user-selected project. Keep the backend and the embedded browser unchanged. Preserve the demo and `--test-host` as separate, reproducible test modes.
+
+### Connection and ownership
+
+- Add an explicit live mode to the native launcher. Report connecting, ready, disconnected and failed states. A missing executable, expired login or incompatible protocol should explain what to fix. Never fall back to a sample reply or send a prompt again after an ambiguous disconnect.
+- Reuse the [host contract](../src/shared/agent-host.ts) behind a versioned local adapter. Validate requests at the host boundary and expose only the methods the client needs. The [Electron host](../src/main/agent-host.ts) shows how the app starts and supervises the agent service. The [daemon](../src/daemon/hosts.ts) shows how to run hosts under Node, but also starts remote access. Keep the desktop connection local.
+- Keep one writer for each profile. Use a separate, persistent development profile for restart tests. Let the existing services own sessions, agent configuration and credentials. Keep secrets out of GPUI state, logs and test captures. Surface a profile conflict before starting a second writer.
+
+### First working session
+
+1. **Select a project and agent.** Populate the sidebar from `projects.list` and `sessions.list`. Use `projects.add` for a folder chosen by the user. Read `agents.list` and `agents.check` for availability. Show the selected agent's supported model and permission options.
+2. **Open or create a session.** Use `sessions.create` for a new conversation. If the first prompt is included in that call, send it only once. Reuse the [session replica](../native/desktop/preview/replica.ts) for `sessions.watch` and `sessions.open`. Buffer early `session.patches`, apply them in order, recover sequence gaps with `sessions.snapshot` and load older messages with `sessions.page`.
+3. **Run a turn.** Send follow-ups through `sessions.prompt`. Render streamed text, tool results and pending requests for the correct session. Route approval and denial through `permissions.respond` and cancellation through `sessions.cancel`. Reflect the host's confirmed state in the UI.
+4. **Resume safely.** Release unused subscriptions with `sessions.unwatch`. Ignore late events from previous subscriptions. On reconnect, reconcile the session with the host before enabling actions. Compare with the [Electron thread store](../src/renderer/src/stores/threads.ts).
+
+### Acceptance checks
+
+- In a disposable project, select a real agent and model. Ask about a file with known contents and verify the answer and tool output. Send a follow-up that depends on the first turn.
+- Deny a proposed edit and check that the file is unchanged. Approve a separate edit and verify its contents on disk. Cancel a running turn, then send another message.
+- Switch between two sessions while one is streaming. Restart the native app, reopen the saved conversation and continue it without lost, duplicated or misrouted messages.
+- Exercise missing authentication, a busy profile and a dropped host connection. Confirm visible errors, safe recovery and no automatic replay of an uncertain request. Rerun the isolated checks independently of live credentials.
+
+## Responsibilities in the target architecture
 
 | Owner                     | Responsibility                                                                                                                                           |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -19,9 +51,9 @@ This phase covers the GPUI frontend. It preserves the existing hosts and leaves 
 | Existing TypeScript hosts | Agent protocols, session state, persistence, search, terminal processes, plugins and remote connections                                                  |
 | React                     | The web client and the existing Electron client during migration                                                                                         |
 
-## First prototype
+## Later interface work
 
-Build one native window with a project list, a streaming conversation, an editable composer and a resizable browser pane. Use synthetic sessions and a separate browser profile so the prototype cannot change a user's sessions or sign-ins. Start on Windows to test composition and input early. Repeat the same checks on macOS and Linux, including X11 and Wayland, before expanding the rewrite.
+Use Windows for the first live session checks. Before replacing Electron, repeat the input and layout checks on macOS and Linux, including X11 and Wayland. Test embedded browsing in a separate browser profile.
 
 ### Match the current workbench
 
@@ -45,13 +77,7 @@ Try the Chromium Embedded Framework (CEF) in windowless mode first. This lets th
 
 If texture integration is too costly, test windowed CEF in the same pane. A native child view can cover GPUI menus. A still image can cover a short transition, but agent control needs a live page and an overlay that intercepts input. Keep Electron available if either approach loses that behavior. A Windows-only WebView2 experiment can test basic previewing, but [platform and overlay support varies](https://github.com/longbridge/gpui-kit/blob/main/crates/webview/README.md).
 
-## Connect the existing hosts
-
-Add a versioned local adapter for the [host contract](../src/shared/agent-host.ts). Start with `sessions.watch` and `sessions.open`, buffer incoming `session.patches` until the snapshot arrives, then apply batches in sequence. Use `sessions.page` for history and `sessions.snapshot` to recover a gap. Discard replies from a previous session subscription. Compare with the [current thread store](../src/renderer/src/stores/threads.ts).
-
-Keep a single writer for session data. Validate requests at the host boundary, expose only the methods each client needs and keep permissions and cancellation responsive during a flood of tool events. The [daemon](../src/daemon/hosts.ts) provides a starting point for running the hosts under Node. The native desktop client still needs its own window, browser, notifications and lifecycle handling.
-
-## Decide whether to expand
+## Checks before replacing Electron
 
 Compare release builds on the same machine with the same display settings. Run each [fake agent scenario](../tools/fake-agent/options.ts) with the browser closed and with a live page visible. Repeat each run and keep the inputs and traces with the results.
 
@@ -62,6 +88,6 @@ Compare release builds on the same machine with the same display settings. Run e
 | `tool-storm` and `parallel-permissions` in split panes           | Time to display a prompt, answer it and cancel a turn, with no lost or reordered updates                                   |
 | A moving page during resize and takeover                         | Flicker, clipping, stale frames, lost pointer capture, input reaching the wrong tab and clicks passing through the overlay |
 
-Proceed only if typing and scrolling improve consistently over Electron and the visual, accessibility, input and browser checks pass. Record cold start, total process memory and package size separately. Bundling Chromium and a Node host may offset savings elsewhere.
+Before switching the default client, verify that typing and scrolling improve consistently over Electron and the visual, accessibility, input and browser checks pass. Record cold start, total process memory and package size separately. Bundling Chromium and a Node host may offset savings elsewhere.
 
-Then migrate the remaining desktop views, including the editor, terminal, settings and auxiliary windows. Check packaging, updates and recovery on all three platforms. Keep the existing data format and an Electron launch path until users can switch back without losing work.
+Check the editor, terminal processes, persisted settings, auxiliary windows, notifications, packaging, updates and recovery on all three platforms. Keep the existing data format and an Electron launch path until users can switch back without losing work.
