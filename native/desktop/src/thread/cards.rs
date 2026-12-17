@@ -1,0 +1,3571 @@
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc, time::Duration};
+
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, BoxShadow, ClipboardItem, Context, Div, FontWeight,
+    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, WhiteSpace, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::{shimmer::ShimmerText, tooltip::Tooltip};
+
+use crate::{
+    Message, Pane, Workbench,
+    ui::{Theme, col, icon, row},
+};
+
+use super::{
+    CopiedTarget,
+    markdown::highlight_code_tokens,
+    selection::{SelectableId, SelectableText, SelectionState, SourceSegment},
+};
+
+mod edit;
+mod permissions;
+use crate::host::review::{Outcome, Risk};
+pub(super) use edit::UserEdits;
+
+const TOOL_PREVIEW_LINES: usize = 28;
+const THOUGHT_PREVIEW_LINES: usize = 12;
+#[derive(Clone, Copy)]
+pub(super) struct CardContext<'a> {
+    pub review: Option<crate::host::review::Card<'a>>,
+    pub session_ix: usize,
+    pub focused: bool,
+    pub msg_ix: usize,
+    pub width: f32,
+    pub t: Theme,
+    pub copied: Option<CopiedTarget>,
+    pub selection: &'a Rc<RefCell<SelectionState>>,
+    pub settings: &'a crate::settings::Settings,
+}
+
+pub(super) fn with_shadows<E: gpui::Styled>(mut el: E, shadows: Vec<BoxShadow>) -> E {
+    el.style().box_shadow = Some(shadows);
+    el
+}
+
+pub(super) fn float_shadows(t: Theme) -> Vec<BoxShadow> {
+    if t.dark {
+        vec![
+            BoxShadow::new(px(0.0), px(6.0), gpui::hsla(0.0, 0.0, 0.0, 0.52))
+                .blur_radius(px(16.0))
+                .spread_radius(px(-4.0)),
+        ]
+    } else {
+        vec![
+            BoxShadow::new(px(0.0), px(6.0), gpui::hsla(0.0, 0.0, 0.0, 0.16))
+                .blur_radius(px(16.0))
+                .spread_radius(px(-4.0)),
+        ]
+    }
+}
+
+fn blend_hsla(fg: Hsla, bg: Hsla, weight: f32) -> Hsla {
+    crate::pages::kit::mix(bg, fg, weight)
+}
+
+// ---------- User Message ----------
+
+enum UserSegment {
+    Text(String),
+    Quote(String),
+    Code { lang: String, code: String },
+}
+
+fn split_user_segments(text: &str) -> Vec<UserSegment> {
+    let mut out = Vec::new();
+    let mut text_buf = String::new();
+    let mut quote_buf = String::new();
+    let mut in_fence: Option<(String, String)> = None;
+
+    let flush_text = |buf: &mut String, out: &mut Vec<UserSegment>| {
+        let trimmed = buf.trim_matches('\n');
+        if !trimmed.is_empty() {
+            out.push(UserSegment::Text(trimmed.to_string()));
+        }
+        buf.clear();
+    };
+    let flush_quote = |buf: &mut String, out: &mut Vec<UserSegment>| {
+        let trimmed = buf.trim_matches('\n');
+        if !trimmed.is_empty() {
+            out.push(UserSegment::Quote(trimmed.to_string()));
+        }
+        buf.clear();
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some((lang, code_buf)) = &mut in_fence {
+            if trimmed.starts_with("```") && trimmed[3..].trim().is_empty() {
+                let finished_lang = std::mem::take(lang);
+                let finished_code = code_buf.trim_end_matches('\n').to_string();
+                in_fence = None;
+                out.push(UserSegment::Code {
+                    lang: finished_lang,
+                    code: finished_code,
+                });
+            } else {
+                if !code_buf.is_empty() {
+                    code_buf.push('\n');
+                }
+                code_buf.push_str(line);
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            flush_quote(&mut quote_buf, &mut out);
+            flush_text(&mut text_buf, &mut out);
+            in_fence = Some((rest.trim().to_string(), String::new()));
+            continue;
+        }
+
+        if let Some(q) = line
+            .strip_prefix("> ")
+            .or_else(|| (line == ">").then_some(""))
+        {
+            flush_text(&mut text_buf, &mut out);
+            if !quote_buf.is_empty() {
+                quote_buf.push('\n');
+            }
+            quote_buf.push_str(q);
+            continue;
+        }
+
+        flush_quote(&mut quote_buf, &mut out);
+        if !text_buf.is_empty() {
+            text_buf.push('\n');
+        }
+        text_buf.push_str(line);
+    }
+
+    if let Some((lang, code)) = in_fence {
+        out.push(UserSegment::Code { lang, code });
+    }
+    flush_quote(&mut quote_buf, &mut out);
+    flush_text(&mut text_buf, &mut out);
+
+    if out.is_empty() && !text.is_empty() {
+        out.push(UserSegment::Text(text.to_string()));
+    }
+    out
+}
+
+pub(super) fn collect_user_segments(text: &str, msg_ix: usize, out: &mut Vec<SourceSegment>) {
+    for (seg_ix, seg) in split_user_segments(text).into_iter().enumerate() {
+        let raw = match seg {
+            UserSegment::Text(s) | UserSegment::Quote(s) => s,
+            UserSegment::Code { code, .. } => code,
+        };
+        out.push(SourceSegment {
+            node: SelectableId { msg_ix, seg_ix },
+            raw_text: raw.into(),
+            pad_bytes: Arc::from([]),
+        });
+    }
+}
+
+fn leading_command(text: &str) -> Option<&str> {
+    let name = text.strip_prefix('/')?.split(char::is_whitespace).next()?;
+    (name.as_bytes().first()?.is_ascii_alphabetic()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')))
+    .then_some(&text[..name.len() + 1])
+}
+
+fn draft_with_command(command: &str, draft: &str) -> String {
+    if leading_command(draft) == Some(command) {
+        draft.to_owned()
+    } else {
+        format!("{command} {}", draft.trim_start())
+    }
+}
+
+fn user_chip_highlights(
+    text: &str,
+    command: Option<&str>,
+    t: Theme,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut highlights = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    if let Some(command) = command {
+        let accent = t.c("control-on");
+        i = command.len();
+        for (range, color) in [(0..1, accent.opacity(0.55)), (1..i, accent)] {
+            highlights.push((
+                range,
+                HighlightStyle {
+                    color: Some(color),
+                    font_weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+
+    while i < len {
+        if bytes[i] == b'@'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && i + 1 < len
+            && !bytes[i + 1].is_ascii_whitespace()
+        {
+            let start = i;
+            i += 1;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            highlights.push((
+                start..i,
+                HighlightStyle {
+                    color: Some(t.c("control-on")),
+                    font_weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                },
+            ));
+            continue;
+        }
+        let step = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+    highlights
+}
+
+fn command_button(
+    command: SharedString,
+    source: SharedString,
+    card: CardContext<'_>,
+    cx: &mut Context<Workbench>,
+) -> gpui::Stateful<Div> {
+    let CardContext {
+        session_ix,
+        msg_ix,
+        t,
+        ..
+    } = card;
+    let selection = card.selection.clone();
+    // Size the hit target in the same font as the command. The visible text
+    // stays in its original selectable node, including the arguments.
+    crate::ui::test_target(row(), "user-command")
+        .id(("usr-command", msg_ix))
+        .role(gpui::Role::Button)
+        .aria_label(command.clone())
+        .focusable()
+        .tab_stop(true)
+        .absolute()
+        .left_0()
+        .top_0()
+        .max_w_full()
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .border_b_1()
+        .border_color(gpui::transparent_black())
+        .hover(|s| s.border_color(t.c("control-on")))
+        .focus_visible(|s| {
+            s.rounded(px(4.))
+                .shadow(crate::ui::elevated_card_shadow(t, t.c("focus-ring-color")))
+        })
+        .child(div().invisible().child(command.clone()))
+        .on_click(
+            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                if !event.standard_click()
+                    || event.click_count() != 1
+                    || this.page != crate::Page::Chat
+                    || this.overlay.is_some()
+                    || this.active != session_ix
+                    || !this.sessions.get(session_ix).is_some_and(|s| {
+                        !s.archived
+                            && matches!(
+                                s.messages.get(msg_ix),
+                                Some(Message::User(latest)) if latest == source.as_ref()
+                            )
+                    })
+                {
+                    return;
+                }
+                if !event.is_keyboard() {
+                    let state = selection.borrow();
+                    let node = SelectableId { msg_ix, seg_ix: 0 };
+                    if state.has_selection()
+                        || !state.hit_point(event.position(), false).is_some_and(|point| {
+                            point.node == node && point.byte_ix < command.len()
+                        })
+                    {
+                        return;
+                    }
+                }
+                if this.composer.is_composing(cx) {
+                    this.notice(t.tr("Finish composing first.", "请先完成输入法组字。"), cx);
+                    return;
+                }
+                // Reinsert just the command, never execute a slash action here.
+                let draft = draft_with_command(&command, &this.composer.value(cx));
+                if this.host.is_some()
+                    && draft.encode_utf16().count() > crate::host::MAX_PROMPT_UNITS
+                {
+                    let message = t.tr(
+                        "The combined message exceeds the test host limit. Your draft is unchanged.",
+                        "合并后超过测试主机的消息长度限制，原草稿已保留。",
+                    );
+                    this.notice(message, cx);
+                    return;
+                }
+                this.composer.focus(window, cx);
+                this.composer.set_value(draft, window, cx);
+            }),
+        )
+}
+
+pub(super) fn render_user_message(
+    text: &str,
+    card: CardContext<'_>,
+    edits: &UserEdits,
+    hosted: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    if let Some(editor) = edits.render(card, cx) {
+        return editor;
+    }
+    let CardContext {
+        session_ix,
+        msg_ix,
+        width,
+        t,
+        copied,
+        selection,
+        settings,
+        ..
+    } = card;
+    let bubble_max = (width * 0.80).max(0.);
+    let full_copy: SharedString = text.to_string().into();
+    let segments = split_user_segments(text);
+    let msg_copied = copied == Some(CopiedTarget::Message(session_ix, msg_ix));
+
+    let mut bubble_body = col()
+        .min_w_0()
+        .max_w_full()
+        .gap(px(6.0))
+        .font_family(settings.prose_family())
+        .text_size(px(t.prose))
+        .line_height(px(t.prose * 1.55))
+        .text_color(t.c("message-user-fg"));
+
+    for (seg_ix, seg) in segments.into_iter().enumerate() {
+        let node = SelectableId { msg_ix, seg_ix };
+        match seg {
+            UserSegment::Text(s) => {
+                let command = if seg_ix == 0 {
+                    leading_command(&s)
+                } else {
+                    None
+                };
+                let hl = user_chip_highlights(&s, command, t);
+                let button = command.filter(|_| card.focused).map(|command| {
+                    command_button(command.to_owned().into(), full_copy.clone(), card, cx)
+                });
+                let el = SelectableText::new(
+                    ("usr-txt", ((msg_ix as u64) << 16) | (seg_ix as u64)),
+                    node,
+                    s.into(),
+                    hl,
+                    Vec::new(),
+                    t.c("selection"),
+                    selection.clone(),
+                );
+                bubble_body =
+                    bubble_body.child(div().relative().min_w_0().child(el).children(button));
+            }
+            UserSegment::Quote(q) => {
+                let el = SelectableText::new(
+                    ("usr-qt", ((msg_ix as u64) << 16) | (seg_ix as u64)),
+                    node,
+                    q.into(),
+                    Vec::new(),
+                    Vec::new(),
+                    t.c("selection"),
+                    selection.clone(),
+                );
+                bubble_body = bubble_body.child(
+                    div()
+                        .min_w_0()
+                        .pl(px(10.0))
+                        .py(px(1.0))
+                        .border_l_2()
+                        .border_color(t.c("border-strong"))
+                        .text_size(px((t.prose - 1.5).max(11.5)))
+                        .line_height(px(19.0))
+                        .text_color(t.c("text-secondary"))
+                        .child(el),
+                );
+            }
+            UserSegment::Code { lang, code } => {
+                let spans: Vec<(Range<usize>, HighlightStyle)> =
+                    highlight_code_tokens(&lang, &code)
+                        .into_iter()
+                        .map(|(r, k)| (r.clone(), k.style(t)))
+                        .collect();
+                let code_shared: SharedString = code.into();
+                let copy_code = code_shared.clone();
+                let code_key = (session_ix, msg_ix, 10_000 + seg_ix);
+                let code_copied = copied == Some(CopiedTarget::CodeBlock(code_key));
+                let el = SelectableText::new(
+                    ("usr-code", ((msg_ix as u64) << 16) | (seg_ix as u64)),
+                    node,
+                    code_shared,
+                    spans,
+                    Vec::new(),
+                    t.c("selection"),
+                    selection.clone(),
+                );
+
+                let mut code_card = col()
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(8.0))
+                    .bg(t.c("bg-app"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .overflow_hidden();
+
+                code_card = code_card
+                    .child(
+                        row()
+                            .w_full()
+                            .h(px(28.0))
+                            .pl(px(10.0))
+                            .pr(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-secondary"))
+                            .child(if lang.is_empty() {
+                                SharedString::from("code")
+                            } else {
+                                SharedString::from(lang)
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                row()
+                                    .id(("usr-code-cp", ((msg_ix as u64) << 16) | (seg_ix as u64)))
+                                    .gap(px(4.0))
+                                    .h(px(22.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.c("bg-hover")))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_code.to_string(),
+                                        ));
+                                        this.thread
+                                            .mark_copied(CopiedTarget::CodeBlock(code_key), cx);
+                                    }))
+                                    .child(icon(
+                                        if code_copied {
+                                            "Tick02Icon"
+                                        } else {
+                                            "Copy01Icon"
+                                        },
+                                        12.5,
+                                        if code_copied {
+                                            t.c("success")
+                                        } else {
+                                            t.c("text-secondary")
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("usr-code-sc", ((msg_ix as u64) << 16) | (seg_ix as u64)))
+                            .w_full()
+                            .min_w_0()
+                            .px(px(10.0))
+                            .pt(px(2.0))
+                            .pb(px(9.0))
+                            .overflow_x_scroll()
+                            .font_family(settings.code_family())
+                            .text_size(px(settings.code_px()))
+                            .line_height(px(19.5))
+                            .text_color(t.c("text-primary"))
+                            .map(|mut d| {
+                                d.style().text.white_space = Some(WhiteSpace::Nowrap);
+                                d
+                            })
+                            .child(el),
+                    );
+
+                bubble_body = bubble_body.child(code_card);
+            }
+        }
+    }
+
+    let copy_label = if msg_copied {
+        t.tr("Copied", "已复制")
+    } else {
+        t.tr("Copy", "复制")
+    };
+
+    col()
+        .w_full()
+        .min_w_0()
+        .relative()
+        .items_end()
+        .group("user-row")
+        .child(
+            div()
+                .max_w(px(bubble_max))
+                .min_w_0()
+                .px(px(14.0))
+                .py(px(8.))
+                .rounded(px(12.))
+                .bg(t.c("message-user-bg"))
+                .child(bubble_body),
+        )
+        .child(
+            row()
+                // Keep the action strip in the layout even before hover.
+                .h(px(28.0))
+                .gap(px(4.0))
+                .child(
+                    edit::action(card, hosted, full_copy.clone(), cx)
+                        .opacity(if msg_copied { 1.0 } else { 0.0 })
+                        .group_hover("user-row", |s| s.opacity(1.0)),
+                )
+                .child(
+                    row()
+                        .id(("usr-copy", msg_ix as u64))
+                        .role(gpui::Role::Button)
+                        .aria_label(copy_label)
+                        .opacity(if msg_copied { 1.0 } else { 0.0 })
+                        .group_hover("user-row", |s| s.opacity(1.0))
+                        .when(card.focused, |d| {
+                            d.focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.opacity(1.).bg(t.c("bg-hover")))
+                        })
+                        .tooltip(move |window, cx| Tooltip::new(copy_label).build(window, cx))
+                        .gap(px(3.0))
+                        .h(px(20.0))
+                        .px(px(5.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(if msg_copied {
+                            t.c("success")
+                        } else {
+                            t.c("thread-muted")
+                        })
+                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("thread-ink")))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(full_copy.to_string()));
+                            this.thread
+                                .mark_copied(CopiedTarget::Message(session_ix, msg_ix), cx);
+                        }))
+                        .child(icon(
+                            if msg_copied {
+                                "Tick02Icon"
+                            } else {
+                                "Copy01Icon"
+                            },
+                            12.5,
+                            if msg_copied {
+                                t.c("success")
+                            } else {
+                                t.c("thread-muted")
+                            },
+                        ))
+                        .when(msg_copied, |d| d.child(copy_label)),
+                ),
+        )
+}
+
+// ---------- Assistant Reply Footer ----------
+
+pub(super) fn render_assistant_footer(
+    raw_markdown: &str,
+    session_ix: usize,
+    msg_ix: usize,
+    t: Theme,
+    copied: Option<CopiedTarget>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let is_copied = copied == Some(CopiedTarget::Message(session_ix, msg_ix));
+    let copy_str: SharedString = raw_markdown.trim().to_string().into();
+
+    row()
+        .w_full()
+        .h(px(28.0))
+        .gap(px(4.0))
+        .opacity(if is_copied { 1.0 } else { 0.0 })
+        .group_hover("assistant-row", |s| s.opacity(1.0))
+        .child(
+            row()
+                .id(("ast-copy", msg_ix as u64))
+                .gap(px(4.0))
+                .h(px(22.0))
+                .px(px(6.0))
+                .ml(px(-6.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .text_color(if is_copied {
+                    t.c("success")
+                } else {
+                    t.c("thread-faint")
+                })
+                .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("thread-ink")))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_str.to_string()));
+                    this.thread
+                        .mark_copied(CopiedTarget::Message(session_ix, msg_ix), cx);
+                }))
+                .child(icon(
+                    if is_copied {
+                        "Tick02Icon"
+                    } else {
+                        "Copy01Icon"
+                    },
+                    13.0,
+                    if is_copied {
+                        t.c("success")
+                    } else {
+                        t.c("thread-muted")
+                    },
+                ))
+                .when(is_copied, |d| d.child(t.tr("Copied", "已复制"))),
+        )
+}
+
+// ---------- Tool Call Card ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToolKind {
+    Regular,
+    Thought,
+    Plan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToolStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Empty,
+}
+
+pub(super) struct ToolMeta {
+    pub kind: ToolKind,
+    pub status: ToolStatus,
+    pub has_real_body: bool,
+    pub glyph: &'static str,
+    pub verb: SharedString,
+    pub target: Option<SharedString>,
+    pub diff_counts: Option<(usize, usize)>,
+}
+
+fn clean_thought_preview(body: &str) -> Option<SharedString> {
+    let line = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !matches!(*l, "Running..." | "Running…"))?;
+    let stripped = line.trim_start_matches(['#', '>', '-', '*', ' ']).trim();
+    (!stripped.is_empty()).then(|| stripped.to_string().into())
+}
+
+pub(super) fn is_thought_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "thinking"
+        || lower == "thought"
+        || lower == "reasoning"
+        || lower.starts_with("thinking ")
+        || lower.starts_with("thinking…")
+        || lower.starts_with("thinking...")
+        || lower.starts_with("thought ")
+        || lower.starts_with("thought:")
+        || trimmed.starts_with("思考")
+        || trimmed.starts_with("推理")
+}
+
+pub(super) fn tool_has_real_body(body: &str) -> bool {
+    let t = body.trim();
+    !t.is_empty()
+        && !matches!(
+            t,
+            "Running..." | "Running…" | "Failed" | "Cancelled" | "Canceled"
+        )
+}
+
+pub(super) fn inspect_tool(title: &str, body: &str, is_running_step: bool, t: Theme) -> ToolMeta {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let trimmed_body = body.trim();
+
+    let kind = if is_thought_title(trimmed) {
+        ToolKind::Thought
+    } else if lower == "plan" || trimmed == "计划" {
+        ToolKind::Plan
+    } else {
+        ToolKind::Regular
+    };
+
+    let has_real_body = tool_has_real_body(trimmed_body);
+    let status = if (is_running_step
+        && (trimmed_body.is_empty() || matches!(trimmed_body, "Running..." | "Running…")))
+        || lower.contains("(in_progress)")
+    {
+        ToolStatus::Running
+    } else if trimmed_body == "Failed"
+        || lower.contains("(failed)")
+        || trimmed_body.starts_with("Error:")
+        || trimmed_body.starts_with("error:")
+    {
+        ToolStatus::Failed
+    } else if matches!(trimmed_body, "Cancelled" | "Canceled") || lower.contains("(cancelled)") {
+        ToolStatus::Cancelled
+    } else if !has_real_body {
+        ToolStatus::Empty
+    } else {
+        ToolStatus::Completed
+    };
+
+    let glyph = match kind {
+        ToolKind::Thought => "AiBrain01Icon",
+        ToolKind::Plan => "FileEditIcon",
+        ToolKind::Regular => {
+            if lower.starts_with("read")
+                || lower.contains("read_file")
+                || trimmed.starts_with("读取")
+            {
+                "File01Icon"
+            } else if lower.starts_with("edit")
+                || lower.starts_with("write")
+                || lower.starts_with("apply")
+                || lower.starts_with("patch")
+                || lower.contains("edit_file")
+                || trimmed.starts_with("编辑")
+                || trimmed.starts_with("写入")
+                || trimmed.starts_with("修改")
+            {
+                "FileEditIcon"
+            } else if lower.starts_with("delete")
+                || lower.starts_with("remove")
+                || trimmed.starts_with("删除")
+            {
+                "Delete02Icon"
+            } else if lower.starts_with("search")
+                || lower.starts_with("grep")
+                || lower.starts_with("glob")
+                || lower.starts_with("find")
+                || lower.contains("batch_search")
+                || trimmed.starts_with("搜索")
+                || trimmed.starts_with("查找")
+            {
+                "Search01Icon"
+            } else if lower.starts_with("run")
+                || lower.starts_with("bash")
+                || lower.starts_with("shell")
+                || lower.starts_with("exec")
+                || lower.starts_with("cargo")
+                || lower.starts_with("pnpm")
+                || lower.starts_with("git ")
+                || lower.starts_with('$')
+                || trimmed.starts_with("运行")
+                || trimmed.starts_with("执行")
+            {
+                "ComputerTerminal01Icon"
+            } else if lower.starts_with("fetch")
+                || lower.starts_with("web")
+                || lower.starts_with("browser")
+                || lower.contains("http")
+                || trimmed.starts_with("浏览")
+            {
+                "Globe02Icon"
+            } else {
+                "Wrench01Icon"
+            }
+        }
+    };
+
+    let (verb, target) = if kind == ToolKind::Thought {
+        let label = if is_running_step {
+            t.tr("Thinking…", "思考中…")
+        } else {
+            t.tr("Thought", "已思考")
+        };
+        (label.into(), clean_thought_preview(trimmed_body))
+    } else if let Some((v, rest)) = trimmed.split_once(" · ") {
+        (
+            v.trim().to_string().into(),
+            Some(rest.trim().to_string().into()),
+        )
+    } else if let Some((v, rest)) = trimmed.split_once(": ") {
+        (
+            v.trim().to_string().into(),
+            Some(rest.trim().to_string().into()),
+        )
+    } else if let Some((v, rest)) = trimmed.split_once(' ')
+        && !rest.trim().is_empty()
+        && (rest.contains('/')
+            || rest.contains('\\')
+            || rest.contains('.')
+            || rest.starts_with('`')
+            || rest.starts_with('"')
+            || rest.starts_with('-'))
+    {
+        (
+            v.trim().to_string().into(),
+            Some(rest.trim().trim_matches('`').to_string().into()),
+        )
+    } else {
+        (trimmed.to_string().into(), None)
+    };
+
+    let diff_counts = if kind == ToolKind::Thought || !has_real_body {
+        None
+    } else {
+        count_diff_lines(body)
+    };
+
+    ToolMeta {
+        kind,
+        status,
+        has_real_body,
+        glyph,
+        verb,
+        target,
+        diff_counts,
+    }
+}
+
+fn count_diff_lines(body: &str) -> Option<(usize, usize)> {
+    if body.is_empty() {
+        return None;
+    }
+    let mut adds = 0usize;
+    let mut dels = 0usize;
+    let mut has_hunk = false;
+    for line in body.lines() {
+        if line.starts_with("@@") || line.starts_with("diff --git") {
+            has_hunk = true;
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            adds += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            dels += 1;
+        }
+    }
+    if (has_hunk || (adds > 0 && dels > 0)) && (adds + dels > 0) {
+        Some((adds, dels))
+    } else {
+        None
+    }
+}
+
+pub(super) fn format_tool_body(body: &str) -> (String, &'static str) {
+    let trimmed = body.trim();
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Ok(pretty) = serde_json::to_string_pretty(&val)
+    {
+        return (pretty, "json");
+    }
+    if count_diff_lines(trimmed).is_some() {
+        return (trimmed.to_string(), "diff");
+    }
+    (body.trim_end_matches('\n').to_string(), "rust")
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ToolViewOpts<'a> {
+    pub info: Option<&'a crate::session::ToolInfo>,
+    pub expanded: bool,
+    pub is_running_step: bool,
+    pub on_rail: bool,
+    pub rail_end: bool,
+    pub show_all: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ToolPart {
+    Read,
+    Create,
+    Edit,
+    Delete,
+    Move,
+    Execute,
+    Search,
+    Fetch,
+    Thought,
+    Other,
+}
+
+impl ToolPart {
+    fn of(kind: &str) -> Self {
+        match kind {
+            "read" => Self::Read,
+            "edit" => Self::Edit,
+            "delete" => Self::Delete,
+            "move" => Self::Move,
+            "execute" => Self::Execute,
+            "search" => Self::Search,
+            "fetch" => Self::Fetch,
+            // A tool of kind "think" is a call, distinct from a thought entry.
+            _ => Self::Other,
+        }
+    }
+
+    fn verb(self, done: bool, t: Theme) -> &'static str {
+        match (self, done) {
+            (Self::Read, false) => t.tr("Read", "读取"),
+            (Self::Read, true) => t.tr("Read", "读取了"),
+            (Self::Create, false) => t.tr("Create", "创建"),
+            (Self::Create, true) => t.tr("Created", "创建了"),
+            (Self::Edit, false) => t.tr("Edit", "编辑"),
+            (Self::Edit, true) => t.tr("Edited", "编辑了"),
+            (Self::Delete, false) => t.tr("Delete", "删除"),
+            (Self::Delete, true) => t.tr("Deleted", "删除了"),
+            (Self::Move, false) => t.tr("Move", "移动"),
+            (Self::Move, true) => t.tr("Moved", "移动了"),
+            (Self::Execute, false) => t.tr("Run", "运行"),
+            (Self::Execute, true) => t.tr("Ran", "运行了"),
+            _ => "",
+        }
+    }
+}
+
+fn tool_glyph(kind: &str) -> &'static str {
+    match kind {
+        "read" => "File01Icon",
+        "edit" => "FileEditIcon",
+        "delete" => "Delete02Icon",
+        "move" => "ArrowDataTransferHorizontalIcon",
+        "search" => "Search01Icon",
+        "execute" => "ComputerTerminal01Icon",
+        "think" => "AiBrain01Icon",
+        "fetch" => "Globe02Icon",
+        "switch_mode" => "RepeatIcon",
+        _ => "Wrench01Icon",
+    }
+}
+
+fn tool_status(status: &str) -> ToolStatus {
+    match status {
+        "completed" => ToolStatus::Completed,
+        "failed" => ToolStatus::Failed,
+        "cancelled" => ToolStatus::Cancelled,
+        _ => ToolStatus::Running,
+    }
+}
+
+struct ToolPartCount {
+    kind: ToolPart,
+    count: usize,
+    paths: Vec<String>,
+}
+
+impl ToolPartCount {
+    fn label(&self, t: Theme) -> String {
+        let n = self.count;
+        match self.kind {
+            ToolPart::Thought => t.tr("Thought", "思考").to_owned(),
+            ToolPart::Execute if t.zh => format!("运行了 {n} 条命令"),
+            ToolPart::Execute if n == 1 => "Ran a command".into(),
+            ToolPart::Execute => format!("Ran {n} commands"),
+            ToolPart::Search if t.zh => format!("搜索了 {n} 次"),
+            ToolPart::Search if n == 1 => "Searched once".into(),
+            ToolPart::Search => format!("Searched {n} times"),
+            ToolPart::Fetch if t.zh => format!("获取了 {n} 个网页"),
+            ToolPart::Fetch if n == 1 => "Fetched a page".into(),
+            ToolPart::Fetch => format!("Fetched {n} pages"),
+            ToolPart::Other if t.zh => format!("使用了 {n} 个工具"),
+            ToolPart::Other if n == 1 => "Used a tool".into(),
+            ToolPart::Other => format!("Used {n} tools"),
+            kind => {
+                let verb = kind.verb(true, t);
+                if self.paths.is_empty() {
+                    return if t.zh {
+                        format!("{verb} {n} 个文件")
+                    } else {
+                        format!("{verb} {n} {}", if n == 1 { "file" } else { "files" })
+                    };
+                }
+                let names = file_summary_names(&self.paths, t);
+                let more = n - self.paths.len();
+                if more == 0 {
+                    format!("{verb} {names}")
+                } else if t.zh {
+                    format!("{verb} {names} 及另外 {more} 个文件")
+                } else {
+                    format!("{verb} {names} and {more} more")
+                }
+            }
+        }
+    }
+}
+
+// The first two names get just enough trailing folders to tell them apart.
+fn file_summary_names(paths: &[String], t: Theme) -> String {
+    let parts: Vec<Vec<_>> = paths
+        .iter()
+        .map(|path| path.split(['/', '\\']).filter(|p| !p.is_empty()).collect())
+        .collect();
+    let mut depth = 1;
+    if let [a, b] = parts.as_slice() {
+        while depth < a.len().max(b.len())
+            && a[a.len().saturating_sub(depth)..] == b[b.len().saturating_sub(depth)..]
+        {
+            depth += 1;
+        }
+    }
+    parts
+        .iter()
+        .map(|path| path[path.len().saturating_sub(depth)..].join("/"))
+        .collect::<Vec<_>>()
+        .join(t.tr(", ", "、"))
+}
+
+pub(super) struct ToolGroupSummary {
+    parts: Vec<ToolPartCount>,
+    running: bool,
+    pub glyphs: Vec<&'static str>,
+    pub thought_count: usize,
+    pub tool_count: usize,
+    pub failed_count: usize,
+    pub adds: usize,
+    pub dels: usize,
+}
+
+impl ToolGroupSummary {
+    pub fn label(&self, t: Theme) -> String {
+        if !self.parts.is_empty() {
+            return self
+                .parts
+                .iter()
+                .filter(|p| p.kind != ToolPart::Thought || self.parts.len() == 1)
+                .map(|p| p.label(t))
+                .collect::<Vec<_>>()
+                .join(" · ");
+        }
+        if self.thought_count > 0 && self.tool_count > 0 {
+            if t.zh {
+                format!("已思考 · 执行 {} 个工具", self.tool_count)
+            } else if self.tool_count == 1 {
+                "Thought · Used 1 tool".to_string()
+            } else {
+                format!("Thought · Used {} tools", self.tool_count)
+            }
+        } else if self.thought_count > 0 {
+            if t.zh {
+                format!("已思考 {} 步", self.thought_count)
+            } else {
+                format!("Thought ({} steps)", self.thought_count)
+            }
+        } else if t.zh {
+            format!("已执行 {} 个工具", self.tool_count)
+        } else {
+            format!("Used {} tools", self.tool_count)
+        }
+    }
+}
+
+pub(super) fn summarize_tool_group<'a>(
+    messages: &'a [Message],
+    run_start: usize,
+    run_end: usize,
+    t: Theme,
+) -> ToolGroupSummary {
+    use std::collections::HashSet;
+
+    let mut summary = ToolGroupSummary {
+        parts: Vec::new(),
+        running: false,
+        glyphs: Vec::with_capacity(3),
+        thought_count: 0,
+        tool_count: 0,
+        failed_count: 0,
+        adds: 0,
+        dels: 0,
+    };
+    let end = run_end.saturating_add(1).min(messages.len());
+    let run = messages.get(run_start..end).unwrap_or_default();
+    let structured = run
+        .iter()
+        .any(|m| matches!(m, Message::Tool { info: Some(_), .. }));
+    // A file created in this run is still "Created" if a later call edits it.
+    let created: HashSet<_> = run
+        .iter()
+        .filter_map(|m| match m {
+            Message::Tool {
+                info: Some(info), ..
+            } if info.kind == "edit" => Some(&info.changes),
+            _ => None,
+        })
+        .flatten()
+        .filter(|c| c.created)
+        .map(|c| c.path.as_str())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut add = |kind: ToolPart, path: Option<&'a str>| {
+        let path = path.filter(|p| !p.is_empty());
+        if let Some(path) = path
+            && !seen.insert((kind, path))
+        {
+            return;
+        }
+        let part = match summary.parts.iter_mut().find(|p| p.kind == kind) {
+            Some(part) => part,
+            None => {
+                summary.parts.push(ToolPartCount {
+                    kind,
+                    count: 0,
+                    paths: Vec::new(),
+                });
+                summary.parts.last_mut().unwrap()
+            }
+        };
+        part.count += 1;
+        if let Some(path) = path
+            && part.paths.len() < 2
+        {
+            part.paths.push(path.to_owned());
+        }
+    };
+    for msg in run {
+        let Message::Tool {
+            title, body, info, ..
+        } = msg
+        else {
+            continue;
+        };
+        let (glyph, status) = if let Some(info) = info {
+            summary.tool_count += 1;
+            let kind = ToolPart::of(&info.kind);
+            let file_kind = |path: &str| {
+                if kind == ToolPart::Edit && created.contains(path) {
+                    ToolPart::Create
+                } else {
+                    kind
+                }
+            };
+            if kind == ToolPart::Edit && !info.changes.is_empty() {
+                for change in &info.changes {
+                    add(file_kind(&change.path), Some(&change.path));
+                    summary.adds += change.additions;
+                    summary.dels += change.deletions;
+                }
+            } else if matches!(
+                kind,
+                ToolPart::Edit | ToolPart::Read | ToolPart::Delete | ToolPart::Move
+            ) {
+                let path = info.path.as_deref();
+                add(path.map_or(kind, file_kind), path);
+            } else {
+                add(kind, None);
+            }
+            (tool_glyph(&info.kind), tool_status(&info.status))
+        } else {
+            let meta = inspect_tool(title, body, false, t);
+            let kind = if meta.kind == ToolKind::Thought {
+                summary.thought_count += 1;
+                ToolPart::Thought
+            } else {
+                summary.tool_count += 1;
+                ToolPart::Other
+            };
+            if structured {
+                add(kind, None);
+            }
+            if let Some((a, d)) = meta.diff_counts {
+                summary.adds += a;
+                summary.dels += d;
+            }
+            (meta.glyph, meta.status)
+        };
+        if structured {
+            // stackedGlyphs keeps the three latest distinct glyphs, oldest first.
+            summary.glyphs.retain(|&g| g != glyph);
+            if summary.glyphs.len() == 3 {
+                summary.glyphs.remove(0);
+            }
+            summary.glyphs.push(glyph);
+        } else if summary.glyphs.len() < 3 && !summary.glyphs.contains(&glyph) {
+            summary.glyphs.push(glyph);
+        }
+        summary.running |= status == ToolStatus::Running;
+        summary.failed_count += usize::from(status == ToolStatus::Failed);
+    }
+    if summary.glyphs.is_empty() {
+        summary.glyphs.push("Wrench01Icon");
+    }
+    summary
+}
+
+fn render_diff_counts(
+    adds: usize,
+    dels: usize,
+    code_family: impl Into<SharedString>,
+    t: Theme,
+) -> Option<Div> {
+    (adds + dels > 0).then(|| {
+        row()
+            .flex_none()
+            .gap(px(5.0))
+            .font_family(code_family)
+            .text_size(px(11.5))
+            .when(adds > 0, |d| {
+                d.child(
+                    div()
+                        .text_color(t.c("code-success"))
+                        .child(format!("+{adds}")),
+                )
+            })
+            .when(dels > 0, |d| {
+                d.child(
+                    div()
+                        .text_color(t.c("thread-del"))
+                        .child(format!("−{dels}")),
+                )
+            })
+    })
+}
+
+fn render_tool_status_badge(status: ToolStatus, t: Theme) -> Option<Div> {
+    match status {
+        ToolStatus::Failed => Some(
+            div()
+                .flex_none()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(5.0))
+                .bg(t.c("danger-tint"))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("danger"))
+                .child(t.tr("Failed", "失败")),
+        ),
+        ToolStatus::Cancelled => Some(
+            div()
+                .flex_none()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(5.0))
+                .bg(t.c("bg-subtle"))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("thread-muted"))
+                .child(t.tr("Cancelled", "已取消")),
+        ),
+        ToolStatus::Running | ToolStatus::Completed | ToolStatus::Empty => None,
+    }
+}
+
+fn tool_tile(glyph: &'static str, stacked: bool, t: Theme) -> Div {
+    row()
+        .flex_none()
+        .size(px(if stacked { 22. } else { 18. }))
+        .rounded(px(if stacked { 6. } else { 5. }))
+        .bg(t.c("shell-card"))
+        .shadow(crate::ui::elevated_card_shadow(t, t.c("border-subtle")))
+        .justify_center()
+        .child(icon(glyph, 12., t.c("icon-default")))
+}
+
+fn cap_lines_prefix(text: &str, max_lines: usize) -> (&str, usize, bool) {
+    let total_lines = text.lines().count().max(1);
+    if total_lines <= max_lines {
+        return (text, total_lines, false);
+    }
+    let mut cut = text.len();
+    let mut seen = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            seen += 1;
+            if seen == max_lines {
+                cut = idx;
+                break;
+            }
+        }
+    }
+    (&text[..cut], total_lines, true)
+}
+
+pub(super) const TOOL_GROUP_STICKY_HEIGHT: f32 = 32.;
+pub(super) const TOOL_GROUP_CLOSE_HEIGHT: f32 = 37.;
+
+enum GroupHeader<'a> {
+    Inline { open: bool, card: CardContext<'a> },
+    Sticky { width: f32, t: Theme },
+}
+
+pub(super) fn render_tool_group_summary(
+    run_start: usize,
+    run_end: usize,
+    summary: ToolGroupSummary,
+    card: CardContext<'_>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    tool_group_header(
+        run_start,
+        run_end,
+        summary,
+        GroupHeader::Inline { open: false, card },
+        cx,
+    )
+}
+
+pub(super) fn render_tool_group_open_header(
+    run_start: usize,
+    run_end: usize,
+    summary: ToolGroupSummary,
+    card: CardContext<'_>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    tool_group_header(
+        run_start,
+        run_end,
+        summary,
+        GroupHeader::Inline { open: true, card },
+        cx,
+    )
+}
+
+pub(super) fn render_tool_group_sticky(
+    messages: &[Message],
+    start: usize,
+    end: usize,
+    width: f32,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let summary = summarize_tool_group(messages, start, end, t);
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .h(px(TOOL_GROUP_STICKY_HEIGHT))
+        .child(
+            // Cover the gutter as well as the text while the steps scroll
+            // underneath. Let wheel events reach the underlying list.
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(-10.))
+                .right(px(-10.))
+                .bg(t.c("bg-app"))
+                .border_b_1()
+                .border_color(t.c("thread-line-strong"))
+                .block_mouse_except_scroll(),
+        )
+        .child(tool_group_header(
+            start,
+            end,
+            summary,
+            GroupHeader::Sticky { width, t },
+            cx,
+        ))
+}
+
+pub(super) fn render_tool_group_close(
+    start: usize,
+    end: usize,
+    focused: bool,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let label = t.tr("Collapse", "收起");
+    let key = "tool-group-end";
+    let button = row()
+        .id((key, start))
+        .min_w_0()
+        .max_w_full()
+        .ml(px(-6.))
+        .h(px(28.))
+        .pl(px(6.))
+        .pr(px(10.))
+        .py(px(2.))
+        .gap(px(8.))
+        .rounded(px(8.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.c("text-tertiary"))
+        .when(focused, |d| {
+            d.role(gpui::Role::Button)
+                .aria_label(label)
+                .aria_expanded(true)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| {
+                    s.bg(t.c("thread-hover"))
+                        .shadow(crate::ui::elevated_card_shadow(t, t.c("focus-ring-color")))
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("text-primary")))
+                .active(|s| s.bg(t.c("bg-selected")))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_tool_group(start, end, window, cx);
+                }))
+        })
+        .child(icon("ArrowUp01Icon", 16., t.c("text-tertiary")))
+        .child(div().min_w_0().truncate().child(label));
+
+    div()
+        .w_full()
+        .min_w_0()
+        .h(px(TOOL_GROUP_CLOSE_HEIGHT))
+        .pt(px(4.))
+        .child(
+            row()
+                .w_full()
+                .min_w_0()
+                .pt(px(4.))
+                .border_t_1()
+                .border_color(t.c("border-subtle"))
+                .when(focused, |d| crate::ui::test_target(d, key))
+                .child(button),
+        )
+}
+
+fn tool_group_header(
+    run_start: usize,
+    run_end: usize,
+    summary: ToolGroupSummary,
+    header: GroupHeader<'_>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let sticky = matches!(header, GroupHeader::Sticky { .. });
+    let (open, focused, width, t) = match &header {
+        GroupHeader::Inline { open, card } => (*open, card.focused, card.width, card.t),
+        GroupHeader::Sticky { width, t } => (true, true, *width, *t),
+    };
+    let label = summary.label(t);
+    let failure = (!summary.running && summary.failed_count > 0).then(|| {
+        if t.zh {
+            format!("· {} 项失败", summary.failed_count)
+        } else {
+            format!("· {} failed", summary.failed_count)
+        }
+    });
+    let accessible = match &failure {
+        Some(failed) => format!("{label} {failed}"),
+        None => label.clone(),
+    };
+    // Structured edits have their own changes card. Old transcripts carry
+    // counts only in the body, so keep their inline badge.
+    let diff = if summary.parts.is_empty() {
+        let font = match header {
+            GroupHeader::Inline { card, .. } => card.settings.code_family().into(),
+            GroupHeader::Sticky { .. } => {
+                gpui_component::Theme::global(cx).mono_font_family.clone()
+            }
+        };
+        render_diff_counts(summary.adds, summary.dels, font, t)
+    } else {
+        None
+    };
+    let mut stack = row().flex_none().p(px(0.5));
+    for (i, glyph) in summary.glyphs.into_iter().enumerate() {
+        stack = stack.child(tool_tile(glyph, true, t).when(i > 0, |d| d.ml(px(-4.))));
+    }
+    let key = if sticky {
+        "tool-group-sticky"
+    } else if open {
+        "tool-group-open"
+    } else {
+        "tool-group-summary"
+    };
+    crate::ui::test_target(div().w_full().min_w_0(), key).child(
+        row()
+            .id((key, run_start as u64))
+            .role(gpui::Role::Button)
+            .aria_label(accessible)
+            .aria_expanded(open)
+            .when(focused, |d| d.focusable().tab_stop(true))
+            .focus_visible(|s| s.bg(t.c("thread-hover")))
+            .ml(px(-6.))
+            .when(open && !sticky, |d| d.mb(px(2.)))
+            .when(sticky, |d| d.w(px(width + 6.)))
+            // The chevron overhangs the left edge. Let the failure count
+            // still reach the column's right padding before truncating.
+            .max_w(px(width + 6.))
+            .min_w_0()
+            .min_h(px(TOOL_GROUP_STICKY_HEIGHT))
+            .pl(px(6.))
+            .pr(px(10.))
+            .py(px(4.))
+            .gap(px(8.))
+            .rounded(px(if sticky { 6. } else { 8. }))
+            .text_size(px(t.ui))
+            .line_height(px(20.))
+            .text_color(t.c("thread-quiet"))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("text-primary")))
+            .active(|s| s.bg(t.c("bg-selected")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.toggle_tool_group(run_start, run_end, window, cx);
+            }))
+            .child(icon(
+                if open {
+                    "ArrowDown01Icon"
+                } else {
+                    "ArrowRight01Icon"
+                },
+                16.,
+                t.c("thread-faint"),
+            ))
+            .when(width >= 205., |d| d.child(stack))
+            .child(
+                row()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(label),
+                    )
+                    .when_some(diff, |d, badge| d.child(badge))
+                    .when_some(failure, |d, text| {
+                        d.child(div().flex_none().text_color(t.c("danger")).child(text))
+                    }),
+            ),
+    )
+}
+
+fn described_tool(title: &str, body: &str, info: &crate::session::ToolInfo, t: Theme) -> ToolMeta {
+    let status = tool_status(&info.status);
+    let done = status == ToolStatus::Completed;
+    let part = ToolPart::of(&info.kind);
+    let target = match part {
+        ToolPart::Read | ToolPart::Edit | ToolPart::Delete | ToolPart::Move => {
+            info.path.as_deref().filter(|p| !p.is_empty())
+        }
+        ToolPart::Execute => {
+            let command = title
+                .split_once(char::is_whitespace)
+                .filter(|(verb, _)| verb.eq_ignore_ascii_case("run"))
+                .map_or(title, |(_, command)| command.trim_start());
+            Some(command.lines().next().unwrap_or_default())
+        }
+        _ => None,
+    };
+    let verb = if target.is_some() {
+        part.verb(done, t)
+    } else {
+        title
+    };
+    let diff_counts = if info.changes.is_empty() {
+        None
+    } else {
+        Some(info.changes.iter().fold((0, 0), |(adds, dels), change| {
+            (adds + change.additions, dels + change.deletions)
+        }))
+    };
+    ToolMeta {
+        kind: ToolKind::Regular,
+        status,
+        has_real_body: tool_has_real_body(body),
+        glyph: tool_glyph(&info.kind),
+        verb: verb.to_owned().into(),
+        target: target.map(|target| {
+            if cfg!(windows)
+                && part != ToolPart::Execute
+                && !target.contains("://")
+                && !target.starts_with('/')
+            {
+                target.replace('/', "\\").into()
+            } else {
+                target.to_owned().into()
+            }
+        }),
+        diff_counts,
+    }
+}
+
+pub(super) fn render_tool_message(
+    title: &str,
+    body: &str,
+    opts: ToolViewOpts<'_>,
+    card: CardContext<'_>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let CardContext {
+        session_ix,
+        msg_ix,
+        t,
+        copied,
+        selection,
+        settings,
+        ..
+    } = card;
+    let meta = match opts.info {
+        Some(info) => described_tool(title, body, info, t),
+        None => inspect_tool(title, body, opts.is_running_step, t),
+    };
+    let active_running = meta.status == ToolStatus::Running;
+    let diff_badge = meta
+        .diff_counts
+        .and_then(|(a, d)| render_diff_counts(a, d, settings.code_family(), t));
+    let status_badge = render_tool_status_badge(meta.status, t);
+
+    let wrap_rail = |el: Div| -> Div {
+        if !opts.on_rail {
+            return el;
+        }
+        let dot = match meta.status {
+            ToolStatus::Running => t.c("control-on"),
+            ToolStatus::Failed => t.c("danger"),
+            ToolStatus::Cancelled => t.c("text-disabled"),
+            _ => t.c("thread-rail"),
+        };
+        let diameter = if active_running { 10. } else { 8. };
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .pl(px(16.))
+            .when(!opts.rail_end, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(7.25))
+                        .top(px(15.))
+                        .bottom(px(-15.))
+                        .w(px(1.5))
+                        .rounded(px(1.))
+                        .bg(t.c("thread-rail")),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8. - diameter / 2.))
+                    .top(px(15. - diameter / 2.))
+                    .size(px(diameter))
+                    .rounded_full()
+                    .bg(dot)
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), t.c("bg-app")).spread_radius(px(2.)),
+                    ]),
+            )
+            .child(el)
+    };
+
+    if !opts.expanded || !meta.has_real_body {
+        let can_open = meta.has_real_body;
+        let compact = div().w_full().min_w_0().child(
+            row()
+                .id(("tool-row", msg_ix as u64))
+                .group("tool-step")
+                .when(!opts.on_rail, |d| d.ml(px(-10.)))
+                .min_w_0()
+                .min_h(px(30.))
+                .px(px(10.))
+                .gap(px(8.))
+                .rounded(px(10.))
+                .when(can_open, |d| {
+                    d.role(gpui::Role::Button)
+                        .aria_expanded(false)
+                        .aria_label(title.to_owned())
+                        .when(card.focused, |d| d.focusable().tab_stop(true))
+                        .focus_visible(|s| s.bg(t.c("thread-hover")))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("thread-hover")))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_tool_expanded(msg_ix, window, cx);
+                        }))
+                })
+                .when(!opts.on_rail, |d| {
+                    d.child(div().flex_none().mr(px(2.)).child(icon(
+                        "ArrowRight01Icon",
+                        16.,
+                        t.c("thread-faint"),
+                    )))
+                })
+                .child(tool_tile(meta.glyph, false, t))
+                .child(
+                    row()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .text_size(px(t.ui))
+                        .line_height(px(20.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.c("text-primary"))
+                                .child(meta.verb),
+                        )
+                        .when_some(meta.target, |d, target| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(opts.info.is_some(), |d| {
+                                        d.font_family(settings.code_family())
+                                            .text_size(px(t.ui - 1.))
+                                    })
+                                    .text_color(if active_running {
+                                        t.c("text-primary")
+                                    } else {
+                                        t.c("thread-muted")
+                                    })
+                                    .child(target),
+                            )
+                        }),
+                )
+                .when_some(diff_badge, |d, badge| d.child(badge))
+                .when(opts.on_rail, |d| d.child(div().flex_1()))
+                .when_some(status_badge, |d, badge| d.child(badge))
+                .when(active_running && !opts.on_rail, |d| {
+                    d.child(render_turn_dots(("tool-dots", msg_ix as u64), t, false))
+                })
+                .when(opts.on_rail && can_open, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .invisible()
+                            .group_hover("tool-step", |s| s.visible())
+                            .child(icon("ArrowDown01Icon", 12., t.c("thread-faint"))),
+                    )
+                }),
+        );
+        return wrap_rail(compact);
+    }
+
+    if meta.kind == ToolKind::Thought {
+        let raw_thought = body.trim();
+        let (slice, total_lines, over_limit) = cap_lines_prefix(raw_thought, THOUGHT_PREVIEW_LINES);
+        let is_capped = over_limit && !opts.show_all && !opts.is_running_step;
+        let display_body = if is_capped { slice } else { raw_thought };
+        let copy_val: SharedString = raw_thought.to_string().into();
+        let is_copied = copied == Some(CopiedTarget::ToolBody(session_ix, msg_ix));
+
+        let selectable = SelectableText::new(
+            ("thought-body", msg_ix as u64),
+            SelectableId { msg_ix, seg_ix: 0 },
+            display_body.to_string().into(),
+            Vec::new(),
+            Vec::new(),
+            t.c("selection"),
+            selection.clone(),
+        );
+
+        let prose_size = (t.prose - 0.5).max(12.5);
+        let prose_lh = (t.prose * 1.58).round();
+
+        let thought_view = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(4.0))
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .min_h(px(30.0))
+                    .gap(px(6.0))
+                    .child(
+                        row()
+                            .id(("thought-head", msg_ix as u64))
+                            .ml(px(-8.0))
+                            .px(px(8.0))
+                            .min_h(px(30.0))
+                            .gap(px(7.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("thread-hover")))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_tool_expanded(msg_ix, window, cx);
+                            }))
+                            .child(icon("ArrowDown01Icon", 13.0, t.c("thread-muted")))
+                            .child(tool_tile(meta.glyph, false, t))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(t.ui))
+                                    .line_height(px(20.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("thread-ink"))
+                                    .child(meta.verb),
+                            )
+                            .when(opts.is_running_step, |d| {
+                                d.child(render_turn_dots(("thought-dots", msg_ix as u64), t, false))
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        row()
+                            .id(("tool-copy", msg_ix as u64))
+                            .flex_none()
+                            .gap(px(4.0))
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(if is_copied {
+                                t.c("success")
+                            } else {
+                                t.c("thread-faint")
+                            })
+                            .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_val.to_string(),
+                                ));
+                                this.thread
+                                    .mark_copied(CopiedTarget::ToolBody(session_ix, msg_ix), cx);
+                            }))
+                            .child(icon(
+                                if is_copied {
+                                    "Tick02Icon"
+                                } else {
+                                    "Copy01Icon"
+                                },
+                                12.5,
+                                if is_copied {
+                                    t.c("success")
+                                } else {
+                                    t.c("thread-faint")
+                                },
+                            ))
+                            .when(is_copied, |d| d.child(t.tr("Copied", "已复制"))),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .ml(px(9.0))
+                    .pl(px(14.0))
+                    .py(px(2.0))
+                    .gap(px(6.0))
+                    .border_l_2()
+                    .border_color(t.c("border-default"))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .font_family(settings.prose_family())
+                            .text_size(px(prose_size))
+                            .line_height(px(prose_lh))
+                            .text_color(t.c("text-secondary"))
+                            .whitespace_normal()
+                            .child(selectable),
+                    )
+                    .when(over_limit && !opts.is_running_step, |d| {
+                        let rem = total_lines - THOUGHT_PREVIEW_LINES;
+                        let toggle_text = if is_capped {
+                            if t.zh {
+                                format!("展开其余 {rem} 行思考内容")
+                            } else {
+                                format!("Show {rem} more lines")
+                            }
+                        } else {
+                            t.tr("Show less", "收起部分内容").to_string()
+                        };
+                        d.child(
+                            row()
+                                .id(("thought-cap", msg_ix as u64))
+                                .gap(px(4.0))
+                                .h(px(22.0))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("thread-muted"))
+                                .hover(|s| s.text_color(t.c("text-primary")))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let key = (session_ix, msg_ix);
+                                    if this.thread.tool_show_all.remove(&key) {
+                                        this.anchor_before_collapse(msg_ix);
+                                    } else {
+                                        this.thread.tool_show_all.insert(key);
+                                    }
+                                    this.remeasure_thread_item(msg_ix);
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    if is_capped {
+                                        "ArrowDown01Icon"
+                                    } else {
+                                        "ArrowUp02Icon"
+                                    },
+                                    12.0,
+                                    t.c("thread-muted"),
+                                ))
+                                .child(toggle_text),
+                        )
+                    }),
+            );
+
+        return wrap_rail(thought_view);
+    }
+
+    let (formatted, lang) = format_tool_body(body);
+    let (slice, total_lines, over_limit) = cap_lines_prefix(&formatted, TOOL_PREVIEW_LINES);
+    let is_capped = over_limit && !opts.show_all;
+    let display_body = if is_capped {
+        slice.to_string()
+    } else {
+        formatted.clone()
+    };
+
+    let highlights: Vec<(Range<usize>, HighlightStyle)> = if meta.kind == ToolKind::Plan {
+        Vec::new()
+    } else {
+        highlight_code_tokens(lang, &display_body)
+            .into_iter()
+            .map(|(r, k)| (r, k.style(t)))
+            .collect()
+    };
+
+    let copy_val: SharedString = formatted.into();
+    let is_copied = copied == Some(CopiedTarget::ToolBody(session_ix, msg_ix));
+
+    let selectable = SelectableText::new(
+        ("tool-body", msg_ix as u64),
+        SelectableId { msg_ix, seg_ix: 0 },
+        display_body.into(),
+        highlights,
+        Vec::new(),
+        t.c("selection"),
+        selection.clone(),
+    );
+
+    let card = col()
+        .w_full()
+        .min_w_0()
+        .rounded(px(10.))
+        .bg(t.c("shell-card"))
+        .shadow(crate::ui::elevated_card_shadow(t, t.c("border-subtle")))
+        .overflow_hidden()
+        .child(
+            row()
+                .w_full()
+                .min_w_0()
+                .min_h(px(30.))
+                .pl(px(10.))
+                .pr(px(8.))
+                .gap(px(8.))
+                .child(
+                    row()
+                        .id(("tool-head", msg_ix as u64))
+                        .role(gpui::Role::Button)
+                        .aria_expanded(true)
+                        .aria_label(title.to_owned())
+                        .when(card.focused, |d| d.focusable().tab_stop(true))
+                        .focus_visible(|s| s.bg(t.c("thread-hover")))
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(px(30.))
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_tool_expanded(msg_ix, window, cx);
+                        }))
+                        .when(!opts.on_rail, |d| {
+                            d.child(div().flex_none().mr(px(2.)).child(icon(
+                                "ArrowDown01Icon",
+                                16.,
+                                t.c("thread-muted"),
+                            )))
+                        })
+                        .child(tool_tile(meta.glyph, false, t))
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(8.))
+                                .text_size(px(t.ui))
+                                .line_height(px(20.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(t.c("text-primary"))
+                                        .child(meta.verb),
+                                )
+                                .when_some(meta.target, |d, target| {
+                                    d.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(target),
+                                    )
+                                }),
+                        )
+                        .when_some(diff_badge, |d, badge| d.child(badge))
+                        .when_some(status_badge, |d, badge| d.child(badge))
+                        .when(active_running && !opts.on_rail, |d| {
+                            d.child(render_turn_dots(
+                                ("tool-head-dots", msg_ix as u64),
+                                t,
+                                false,
+                            ))
+                        })
+                        .when(opts.on_rail, |d| {
+                            d.child(icon("ArrowUp01Icon", 12., t.c("thread-faint")))
+                        }),
+                )
+                .child(
+                    row()
+                        .id(("tool-copy", msg_ix as u64))
+                        .flex_none()
+                        .gap(px(4.0))
+                        .h(px(24.0))
+                        .px(px(7.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(if is_copied {
+                            t.c("success")
+                        } else {
+                            t.c("text-secondary")
+                        })
+                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_val.to_string()));
+                            this.thread
+                                .mark_copied(CopiedTarget::ToolBody(session_ix, msg_ix), cx);
+                        }))
+                        .child(icon(
+                            if is_copied {
+                                "Tick02Icon"
+                            } else {
+                                "Copy01Icon"
+                            },
+                            13.0,
+                            if is_copied {
+                                t.c("success")
+                            } else {
+                                t.c("text-secondary")
+                            },
+                        ))
+                        .when(is_copied, |d| d.child(t.tr("Copied", "已复制"))),
+                ),
+        )
+        .child(
+            div()
+                .id(("tool-scroll", msg_ix as u64))
+                .w_full()
+                .min_w_0()
+                .px(px(12.0))
+                .py(px(10.0))
+                .bg(t.c("bg-code-block"))
+                .overflow_x_scroll()
+                .font_family(settings.code_family())
+                .text_size(px(settings.code_px()))
+                .line_height(px(19.5))
+                .text_color(t.c("text-primary"))
+                .child(selectable),
+        )
+        .when(over_limit, |d| {
+            let rem = total_lines - TOOL_PREVIEW_LINES;
+            let toggle_text = if is_capped {
+                if t.zh {
+                    format!("展开全部（共 {total_lines} 行，隐藏 {rem} 行）")
+                } else {
+                    format!("Show all {total_lines} lines ({rem} more)")
+                }
+            } else {
+                t.tr("Show fewer lines", "收起至预览行数").to_string()
+            };
+            d.child(
+                row()
+                    .id(("tool-cap", msg_ix as u64))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .gap(px(6.0))
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(t.c("bg-code-block"))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-secondary"))
+                    .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let key = (session_ix, msg_ix);
+                        if this.thread.tool_show_all.remove(&key) {
+                            this.anchor_before_collapse(msg_ix);
+                        } else {
+                            this.thread.tool_show_all.insert(key);
+                        }
+                        this.remeasure_thread_item(msg_ix);
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if is_capped {
+                            "ArrowDown01Icon"
+                        } else {
+                            "ArrowUp02Icon"
+                        },
+                        13.0,
+                        t.c("text-secondary"),
+                    ))
+                    .child(toggle_text),
+            )
+        });
+
+    wrap_rail(card.mb(px(6.)))
+}
+
+// ---------- Permission Request Card ----------
+
+fn agent_display_name(agent_mark: &str) -> &'static str {
+    match agent_mark {
+        crate::session::FAKE_AGENT => "Fake agent",
+        "ClaudeMark" => "Claude",
+        "CodexMark" => "Codex",
+        "OpenCodeMark" => "OpenCode",
+        _ => "Agent",
+    }
+}
+
+fn classify_permission_risk(title: &str, detail: &str) -> Option<bool> {
+    let combined = format!("{title} {detail}").to_ascii_lowercase();
+    if combined.contains("rm -rf")
+        || combined.contains("delete")
+        || combined.contains("force")
+        || combined.contains("drop ")
+        || combined.contains("reset --hard")
+        || combined.contains("删除")
+    {
+        Some(true) // Destructive
+    } else if combined.contains("run")
+        || combined.contains("bash")
+        || combined.contains("shell")
+        || combined.contains("command")
+        || combined.contains("exec")
+        || combined.contains("git push")
+        || combined.contains("install")
+        || combined.contains("命令")
+        || combined.contains("执行")
+    {
+        Some(false) // Risky
+    } else {
+        None
+    }
+}
+
+fn permission_risk(title: &str, detail: &str, host: Option<Risk>) -> Option<bool> {
+    match (host, classify_permission_risk(title, detail)) {
+        (Some(Risk::Destructive), _) | (_, Some(true)) => Some(true),
+        (Some(Risk::Risky), _) => Some(false),
+        (Some(Risk::Safe), _) => None,
+        (None, risk) => risk,
+    }
+}
+
+pub(super) fn needs_explicit_confirmation(
+    title: &str,
+    detail: &str,
+    review: Option<crate::host::review::Card<'_>>,
+) -> bool {
+    permission_risk(title, detail, review.and_then(|c| c.review.risk)) == Some(true)
+        || review
+            .and_then(|c| c.selected.and_then(|i| c.review.options.get(i)))
+            .is_some_and(|o| matches!(o.kind, Outcome::AllowAlways | Outcome::RejectAlways))
+}
+
+// Only the unambiguous three-button request can use the compact action row.
+// Questions, custom scopes and note requirements retain their named choices.
+fn inline_permission_scope(card: crate::host::review::Card<'_>) -> Option<usize> {
+    let review = card.review;
+    if card.sending || card.expanded || review.question.is_some() || review.options.len() != 3 {
+        return None;
+    }
+    let once = review.default_index(true)?;
+    let deny = review.default_index(false)?;
+    let always = review
+        .options
+        .iter()
+        .position(|o| o.kind == Outcome::AllowAlways && o.selectable())?;
+    if review.options.iter().any(|o| o.description.is_some())
+        || !matches!(
+            review.options[once].name.as_str(),
+            "Allow once" | "允许一次"
+        )
+        || !matches!(
+            review.options[deny].name.as_str(),
+            "Deny" | "Reject" | "拒绝"
+        )
+        || !matches!(
+            review.options[always].name.as_str(),
+            "Always allow" | "始终允许"
+        )
+    {
+        return None;
+    }
+    Some(always)
+}
+
+// Keep the selectable host detail verbatim. A localized action can replace
+// its redundant prefix, never the command or the case of a path argument.
+fn permission_inline_detail(title: &str, detail: &str) -> bool {
+    if detail.is_empty() || detail.contains(['\n', '\r']) {
+        return false;
+    }
+    if title == detail || title.strip_prefix("Run ") == Some(detail) {
+        return true;
+    }
+    if let Some((verb, arg)) = title.split_once(' ')
+        && let Some((command, raw_arg)) = detail.split_once(' ')
+    {
+        return (verb.eq_ignore_ascii_case(command) && arg == raw_arg)
+            || (verb == "Delete" && detail.strip_prefix("rm -rf ") == Some(arg));
+    }
+    false
+}
+
+fn permission_title(agent: &str, glyph: &str, t: Theme) -> gpui::StyledText {
+    let action = match glyph {
+        "ComputerTerminal01Icon" => t.tr("run a command", "运行命令"),
+        "FileEditIcon" => t.tr("edit a file", "编辑文件"),
+        "File01Icon" => t.tr("read a file", "读取文件"),
+        "Delete02Icon" => t.tr("delete a file", "删除文件"),
+        "Search01Icon" => t.tr("search the project", "搜索项目"),
+        "Globe02Icon" => t.tr("fetch a page", "获取网页"),
+        _ => t.tr("use a tool", "使用工具"),
+    };
+    let connector = t.tr(" wants to ", " 想要");
+    let label = format!("{agent}{connector}{action}");
+    let action_range = agent.len() + connector.len()..label.len();
+    let emphasis = HighlightStyle {
+        color: Some(t.c("text-primary")),
+        font_weight: Some(FontWeight::MEDIUM),
+        ..Default::default()
+    };
+    gpui::StyledText::new(label)
+        .with_highlights([(0..agent.len(), emphasis), (action_range, emphasis)])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermissionTone {
+    Deny,
+    Allow,
+    Confirm,
+    Scope,
+}
+
+fn permission_button(
+    id: (&'static str, u64),
+    label: &'static str,
+    glyph: &'static str,
+    shortcut: Option<&'static str>,
+    tone: PermissionTone,
+    enabled: bool,
+    t: Theme,
+) -> gpui::Stateful<Div> {
+    let fg = match tone {
+        PermissionTone::Deny | PermissionTone::Confirm => t.c("danger"),
+        PermissionTone::Allow => t.c("primary-foreground"),
+        PermissionTone::Scope => t.c("success"),
+    };
+    let hover = match tone {
+        PermissionTone::Deny | PermissionTone::Confirm => t.c("danger-tint"),
+        PermissionTone::Allow => t.c("primary-hover-from"),
+        PermissionTone::Scope => t.c("success-tint"),
+    };
+    row()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .flex_none()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(30.))
+        .pl(px(11.))
+        .pr(px(if tone == PermissionTone::Scope {
+            12.
+        } else {
+            10.
+        }))
+        .rounded(px(8.))
+        .text_size(px(t.ui))
+        .line_height(px(20.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .when(tone == PermissionTone::Allow, |d| d.bg(t.c("primary-from")))
+        .when(tone == PermissionTone::Confirm, |d| {
+            d.bg(t.c("shell-card"))
+                .shadow(crate::ui::elevated_card_shadow(t, t.c("border-subtle")))
+        })
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(|s| s.opacity(0.88))
+        })
+        .when(!enabled, |d| d.opacity(0.6))
+        .child(icon(glyph, 14., fg))
+        .child(label)
+        .when_some(shortcut, |d, key| {
+            let (key_bg, key_fg) = match tone {
+                PermissionTone::Allow => (fg.opacity(0.16), fg.opacity(0.72)),
+                PermissionTone::Confirm => (fg.opacity(0.08), fg),
+                _ => (t.c("bg-selected"), t.c("thread-quiet")),
+            };
+            d.child(
+                row()
+                    .justify_center()
+                    .min_w(px(18.))
+                    .h(px(18.))
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .bg(key_bg)
+                    .text_size(px(10.))
+                    .line_height(px(16.))
+                    .text_color(key_fg)
+                    .child(key),
+            )
+        })
+}
+
+pub(super) fn render_permission_message(
+    title: &str,
+    detail: &str,
+    approved: Option<bool>,
+    agent_mark: &'static str,
+    project: &str,
+    card: CardContext<'_>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let CardContext {
+        focused,
+        session_ix,
+        msg_ix,
+        width,
+        t,
+        selection,
+        settings,
+        ..
+    } = card;
+    let review_card = card.review;
+
+    if let Some(allowed) = approved {
+        let status_color = if allowed {
+            t.c("success")
+        } else {
+            t.c("danger")
+        };
+        let status_icon = if allowed {
+            "Tick02Icon"
+        } else {
+            "Cancel01Icon"
+        };
+        let headline = review_card
+            .and_then(|card| card.review.outcome_label(t))
+            .unwrap_or_else(|| {
+                if allowed {
+                    t.tr("Allowed once", "已允许一次")
+                } else {
+                    t.tr("Denied", "已拒绝")
+                }
+                .to_owned()
+            });
+
+        let first_line = detail.lines().next().unwrap_or("").trim();
+
+        let settled = row()
+            .w_full()
+            .min_w_0()
+            .min_h(px(56.))
+            .pl(px(16.))
+            .pr(px(10.))
+            .py(px(10.))
+            .gap(px(10.0))
+            .rounded(px(8.))
+            .bg(t.c("bg-code-block"))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(0.), t.c("code-block-border"))
+                    .spread_radius(px(0.5))
+                    .inset(),
+            ])
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(status_icon, 15.0, status_color)),
+            )
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(0.))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .gap(px(5.0))
+                            .text_size(px(t.ui))
+                            .line_height(px(20.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("thread-ink"))
+                                    .child(headline),
+                            )
+                            .child(div().flex_none().text_color(t.c("thread-faint")).child("·"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(t.c("thread-muted"))
+                                    .truncate()
+                                    .child(title.to_string()),
+                            ),
+                    )
+                    .when(!first_line.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .font_family(settings.code_family())
+                                .text_size(px(12.))
+                                .line_height(px(16.0))
+                                .text_color(t.c("thread-faint"))
+                                .truncate()
+                                .child(first_line.to_string()),
+                        )
+                    }),
+            );
+
+        return div().w_full().min_w_0().child(settled);
+    }
+
+    let agent_name = agent_display_name(agent_mark);
+    let risk = permission_risk(title, detail, review_card.and_then(|c| c.review.risk));
+    let glyph = inspect_tool(title, "", false, t).glyph;
+    let (formatted, lang) = format_tool_body(detail);
+    let inline = permission_inline_detail(title, &formatted);
+    let highlights = if inline {
+        Vec::new()
+    } else {
+        highlight_code_tokens(lang, &formatted)
+            .into_iter()
+            .map(|(range, kind)| (range, kind.style(t)))
+            .collect()
+    };
+    // Keep the same node and source text as the thread's copy catalog.
+    let has_detail = !formatted.trim().is_empty();
+    let detail_text = SelectableText::new(
+        ("perm-detail", msg_ix as u64),
+        SelectableId { msg_ix, seg_ix: 0 },
+        formatted.into(),
+        highlights,
+        Vec::new(),
+        t.c("selection"),
+        selection.clone(),
+    );
+    let mut target = row()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap(px(5.))
+        .text_color(t.c("text-primary"))
+        .child(
+            div()
+                .flex_none()
+                .pt(px(3.))
+                .child(icon(glyph, 12., t.c("text-primary"))),
+        );
+    let target_text = div()
+        .flex_1()
+        .min_w_0()
+        .font_family(settings.code_family())
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(settings.code_px()))
+        .line_height(px(18.));
+    let extra_detail = if inline {
+        target = target.child(target_text.child(detail_text));
+        None
+    } else {
+        target = target.child(target_text.child(title.to_owned()));
+        has_detail.then_some(detail_text)
+    };
+    let mut heading = col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(t.ui))
+                .line_height(px(20.))
+                .text_color(t.c("thread-prose"))
+                .child(permission_title(agent_name, glyph, t)),
+        )
+        .child(target)
+        .when(!project.is_empty(), |d| {
+            d.child(
+                row()
+                    .min_w_0()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(t.c("thread-muted"))
+                    .child(icon("FolderMark", 12., t.c("icon-default")))
+                    .child(div().min_w_0().truncate().child(project.to_owned())),
+            )
+        });
+    let mut risk_badge = risk.map(|destructive| {
+        let (fg, label) = if destructive {
+            (t.c("danger"), t.tr("Destructive", "破坏性"))
+        } else {
+            (t.c("warning"), t.tr("Risky", "有风险"))
+        };
+        row()
+            .flex_none()
+            .self_start()
+            .mt(px(1.))
+            .gap(px(3.))
+            .h(px(18.))
+            .pl(px(4.))
+            .pr(px(6.))
+            .rounded(px(4.))
+            .bg(fg.opacity(if destructive { 0.08 } else { 0.12 }))
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .child(icon(
+                if destructive {
+                    "Shield01Icon"
+                } else {
+                    "Alert02Icon"
+                },
+                12.,
+                fg,
+            ))
+            .child(label)
+    });
+    if width < 280.
+        && let Some(badge) = risk_badge.take()
+    {
+        heading = heading.child(badge);
+    }
+
+    let picked = review_card.and_then(|c| c.selected.and_then(|i| c.review.options.get(i)));
+    let selected = picked.is_some_and(|o| o.selectable());
+    let choice_index = review_card.and_then(|c| c.selected);
+    let accept = picked.is_none_or(|o| o.grants());
+    let needs_confirm = needs_explicit_confirmation(title, detail, review_card);
+    let usable = review_card.is_none_or(|c| c.review.can_answer() && !c.sending);
+    let can_accept =
+        usable && (selected || review_card.is_none_or(|c| c.review.default_index(true).is_some()));
+    let can_deny = usable && review_card.is_none_or(|c| c.review.default_index(false).is_some());
+    let painted = review_card.map(|c| c.review.clone());
+    let key_target = painted.clone();
+    let choosing = review_card.is_some_and(|c| c.expanded);
+    let direct_scope = review_card.and_then(inline_permission_scope);
+    // Numeric choices are staged immediately. A key or click can arrive
+    // before the next paint, when the old default is no longer the selection.
+    let current = move |app: &Workbench, target: Option<&Arc<crate::host::review::Review>>| {
+        if !focused || !usable || app.active != session_ix || app.overlay.is_some() {
+            return false;
+        }
+        match (app.host.as_ref(), target) {
+            (None, None) => true,
+            (Some(host), Some(target)) => host.review_card(session_ix, msg_ix).is_some_and(|now| {
+                !now.sending
+                    && now.review == target
+                    && now.selected == choice_index
+                    && now.expanded == choosing
+            }),
+            _ => false,
+        }
+    };
+    let mut card = col()
+        .id(("permission-card", msg_ix))
+        .when(focused, |card| card.focusable().tab_stop(true))
+        .aria_label(title.to_owned())
+        .focus_visible(|s| s.shadow(crate::ui::elevated_card_shadow(t, t.c("focus-ring-color"))))
+        .on_key_down(
+            cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                let mods = ev.keystroke.modifiers;
+                if !focused
+                    || ev.is_held
+                    || ev.keystroke.is_ime_in_progress()
+                    || mods.alt
+                    || mods.shift
+                {
+                    return;
+                }
+                let key = ev.keystroke.key.as_str();
+                if key == "enter" || (key == "escape" && !mods.control && !mods.platform) {
+                    // A guarded or stale card must not delegate this key to a
+                    // different request through the composer shortcut.
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+                if !current(this, key_target.as_ref()) {
+                    return;
+                }
+                if !mods.control
+                    && !mods.platform
+                    && let Some(target) = key_target.as_ref()
+                {
+                    let choice = key
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=9).contains(n))
+                        .map(|n| n - 1);
+                    if choice.is_some() || (key == "escape" && choosing) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.change_choice(session_ix, msg_ix, target, choice, cx);
+                        return;
+                    }
+                }
+                let (allow, explicit) = match key {
+                    "enter" if can_accept && (!needs_confirm || mods.secondary(cx)) => {
+                        (accept, choice_index)
+                    }
+                    "escape" if can_deny && !mods.control && !mods.platform => (false, None),
+                    _ => return,
+                };
+                this.answer_review(session_ix, msg_ix, key_target.as_ref(), allow, explicit, cx);
+                this.composer.focus(window, cx);
+            }),
+        )
+        .w_full()
+        .min_w_0()
+        .rounded(px(12.))
+        .bg(t.c("bg-surface"))
+        .shadow(crate::ui::elevated_card_shadow(t, t.c("border-default")))
+        .overflow_hidden()
+        .child(
+            row()
+                .w_full()
+                .min_w_0()
+                .min_h(px(68.))
+                .gap(px(10.))
+                .pl(px(14.))
+                .pr(px(12.))
+                .pt(px(12.))
+                .pb(px(14.))
+                .child(icon(
+                    agent_mark,
+                    16.,
+                    crate::sidebar::agent_mark_color(agent_mark, t),
+                ))
+                .child(heading)
+                .when_some(risk_badge, |d, badge| d.child(badge)),
+        )
+        .when_some(extra_detail, |d, text| {
+            d.child(
+                div().w_full().min_w_0().px(px(14.)).pb(px(14.)).child(
+                    div()
+                        .id(("perm-scroll", msg_ix as u64))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(t.c("bg-code-block"))
+                        .shadow(vec![
+                            BoxShadow::new(px(0.), px(0.), t.c("code-block-border"))
+                                .spread_radius(px(0.5))
+                                .inset(),
+                        ])
+                        .overflow_x_scroll()
+                        .font_family(settings.code_family())
+                        .text_size(px(settings.code_px()))
+                        .line_height(px(18.))
+                        .text_color(t.c("thread-ink"))
+                        .child(text),
+                ),
+            )
+        });
+
+    if let Some(review) = review_card
+        && direct_scope.is_none()
+    {
+        card = card.child(permissions::options(
+            review, session_ix, msg_ix, focused, t, cx,
+        ));
+    }
+    let compact = width < if t.zh { 380. } else { 440. };
+    let denial = painted.clone();
+    let deny = permission_button(
+        ("perm-deny", msg_ix as u64),
+        t.tr("Deny", "拒绝"),
+        "Cancel01Icon",
+        (!compact).then_some("Esc"),
+        PermissionTone::Deny,
+        can_deny,
+        t,
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(cx.listener(move |this, _, window, cx| {
+        cx.stop_propagation();
+        if !can_deny || !current(this, denial.as_ref()) {
+            return;
+        }
+        this.answer_review(session_ix, msg_ix, denial.as_ref(), false, None, cx);
+        this.composer.focus(window, cx);
+        this.remeasure_thread_item(msg_ix);
+    }));
+
+    let confirming_scope = direct_scope.is_some() && choice_index == direct_scope;
+    let label = if confirming_scope {
+        t.tr("Confirm always", "确认始终允许")
+    } else if selected && !accept {
+        t.tr("Confirm denial", "确认拒绝")
+    } else if selected && direct_scope.is_none() {
+        t.tr("Confirm", "确认")
+    } else {
+        t.tr("Allow once", "允许一次")
+    };
+    let shortcut = if needs_confirm && width >= 230. {
+        Some(if cfg!(target_os = "macos") {
+            "⌘↵"
+        } else {
+            "Ctrl ↵"
+        })
+    } else {
+        (!compact).then_some("↵")
+    };
+    let allow = permission_button(
+        ("perm-allow", msg_ix as u64),
+        label,
+        if !accept {
+            "Cancel01Icon"
+        } else if confirming_scope {
+            "TickDouble02Icon"
+        } else {
+            "Tick02Icon"
+        },
+        shortcut,
+        if needs_confirm || !accept {
+            PermissionTone::Confirm
+        } else {
+            PermissionTone::Allow
+        },
+        can_accept,
+        t,
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(
+        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+            cx.stop_propagation();
+            if !can_accept
+                || !current(this, painted.as_ref())
+                || (needs_confirm && event.click_count() > 1)
+            {
+                return;
+            }
+            this.answer_review(
+                session_ix,
+                msg_ix,
+                painted.as_ref(),
+                accept,
+                choice_index,
+                cx,
+            );
+            this.composer.focus(window, cx);
+            this.remeasure_thread_item(msg_ix);
+        }),
+    );
+
+    let mut actions = row()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(8.))
+        .pl(px(14.))
+        .pr(px(12.))
+        .pt(px(8.))
+        .pb(px(10.))
+        .border_t(px(0.5))
+        .border_color(t.c("border-subtle"))
+        .child(deny)
+        .child(allow);
+    // This button only stages a scope. An explicit Confirm click or the
+    // protected shortcut submits the exact option captured by the host.
+    if let Some(review) = review_card
+        && let Some(always) = direct_scope
+        && let Some(once) = review.review.default_index(true)
+    {
+        let (index, label, glyph) = if confirming_scope {
+            (once, t.tr("Once instead", "改为仅一次"), "Tick02Icon")
+        } else {
+            (always, t.tr("Always allow", "始终允许"), "TickDouble02Icon")
+        };
+        let target = review.review.clone();
+        actions = actions.child(
+            permission_button(
+                ("perm-scope", msg_ix as u64),
+                label,
+                glyph,
+                None,
+                PermissionTone::Scope,
+                usable,
+                t,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if current(this, Some(&target)) {
+                    this.change_choice(session_ix, msg_ix, &target, Some(index), cx);
+                }
+            })),
+        );
+    }
+    card = card.child(actions);
+    let wrapper = div().w_full().min_w_0().child(card);
+    #[cfg(feature = "visual-tests")]
+    let wrapper = wrapper.on_children_prepainted(move |bounds, _, _| {
+        if focused && let Some(&rect) = bounds.first() {
+            crate::visual_tests::record_approval(msg_ix, rect);
+        }
+    });
+    wrapper
+}
+
+// ---------- Deck Artifact Card ----------
+
+pub(super) fn render_deck_message(
+    msg_ix: usize,
+    width: f32,
+    deck_open: bool,
+    deck_hovered: bool,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    // The 6px rim and 1px border are outside the preview on each side.
+    // The panel's inset stroke does not take space from its page.
+    let preview_width = (width - 14.).max(0.);
+    let panel = div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .rounded(px(14.0))
+        .overflow_hidden()
+        .child(crate::deck::deck_message_preview(
+            preview_width,
+            deck_open,
+            t,
+        ))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(14.))
+                .border_1()
+                .border_color(t.c("border-subtle")),
+        );
+
+    let (card_bg, card_border, shadow) = if deck_open {
+        (
+            blend_hsla(t.c("shell-ink"), t.c("bg-surface"), 0.045),
+            t.c("shell-edge-active"),
+            vec![
+                BoxShadow::new(
+                    px(0.),
+                    px(1.),
+                    gpui::black().opacity(if t.dark { 0.30 } else { 0.06 }),
+                )
+                .blur_radius(px(1.))
+                .inset(),
+            ],
+        )
+    } else {
+        (
+            t.c("bg-surface"),
+            t.c("border-subtle"),
+            crate::pages::kit::artifact_card_shadow(t, false),
+        )
+    };
+    let meta_parts = if t.zh {
+        ["幻灯片", "已创建", "v1", "6 分钟前"]
+    } else {
+        ["Slides", "Created", "v1", "6 min ago"]
+    };
+    let mut meta_text = row().min_w_0().gap(px(6.)).overflow_hidden();
+    for (idx, part) in meta_parts.iter().enumerate() {
+        if idx > 0 {
+            meta_text = meta_text.child(
+                div()
+                    .flex_none()
+                    .text_color(t.c("shell-muted").opacity(0.55))
+                    .child("·"),
+            );
+        }
+        // The time stays legible while the kind and version can truncate.
+        meta_text = meta_text.child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(idx + 1 == meta_parts.len(), |d| d.flex_none())
+                .child(*part),
+        );
+    }
+
+    let card = col()
+        .id(("deck-card", msg_ix as u64))
+        .w_full()
+        .min_w_0()
+        .relative()
+        .p(px(6.0))
+        .rounded(px(20.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(card_border)
+        .shadow(shadow)
+        .cursor_pointer()
+        .when(!deck_open, |d| {
+            d.hover(|s| {
+                s.border_color(t.c("shell-line-strong"))
+                    .shadow(crate::pages::kit::artifact_card_shadow(t, true))
+            })
+        })
+        .on_hover(cx.listener(move |this, is_hovered: &bool, _, cx| {
+            let active_pointer = this.thread.selection.borrow().pointer_moved;
+            let next = (active_pointer && *is_hovered).then_some(msg_ix);
+            if this.thread.deck_hovered != next {
+                this.thread.deck_hovered = next;
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.show_pane(Some(Pane::Deck), cx);
+        }))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .pt(px(8.))
+                .pb(px(10.))
+                .pl(px(10.0))
+                .pr(px(46.))
+                .child(
+                    col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(14.0))
+                                .line_height(px(21.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("shell-strong"))
+                                .truncate()
+                                .child(t.tr("Q4 Retention Deck", "第四季度留存率演示文稿")),
+                        )
+                        .child(
+                            row()
+                                .min_w_0()
+                                .gap(px(7.))
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(t.c("shell-muted"))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.c("kind-slides-tint"))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(
+                                            "Presentation01Icon",
+                                            11.0,
+                                            t.c("shell-faint"),
+                                        )),
+                                )
+                                .child(meta_text),
+                        ),
+                ),
+        )
+        .when(deck_hovered, |d| {
+            d.child(
+                div()
+                    .id(("deck-more", msg_ix as u64))
+                    .group("deck-more")
+                    .absolute()
+                    .top(px(11.))
+                    .right(px(11.))
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(999.0))
+                    .bg(t.c("shell-chip"))
+                    .hover(|s| s.bg(t.c("shell-chip-hover")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.show_pane(Some(Pane::Deck), cx);
+                        let msg = this.theme.tr(
+                            "Opened slide deck preview. Export to PowerPoint/PDF and kettu.page publishing require the agent host.",
+                            "已打开演示文稿预览；导出 PowerPoint/PDF 与发布至 kettu.page 需接入主机服务。",
+                        );
+                        this.notice(msg, cx);
+                    }))
+                    .child(
+                        icon("MoreHorizontalIcon", 15., t.c("shell-muted"))
+                            .group_hover("deck-more", |s| s.text_color(t.c("shell-ink"))),
+                    ),
+            )
+        })
+        .child(panel);
+
+    div().w_full().min_w_0().child(card)
+}
+
+// ---------- Turn Dots, Status Bar & Jump Button ----------
+
+const RING_ORDER: [usize; 8] = [0, 1, 2, 5, 8, 7, 6, 3];
+
+pub(super) fn render_turn_dots(
+    id: impl Into<gpui::ElementId>,
+    t: Theme,
+    waiting_beat: bool,
+) -> AnyElement {
+    let fox = t.c("send");
+    let build_grid = move |step: usize, beat_scale: bool| {
+        let mut grid = col().w(px(12.0)).h(px(12.0)).justify_between();
+        for r in 0..3 {
+            let mut line = row().w_full().justify_between();
+            for c in 0..3 {
+                let cell = r * 3 + c;
+                let alpha = if waiting_beat {
+                    if cell == 4 {
+                        if beat_scale { 1.0 } else { 0.72 }
+                    } else {
+                        0.22
+                    }
+                } else if cell == 4 {
+                    0.34
+                } else {
+                    let ring_pos = RING_ORDER.iter().position(|&idx| idx == cell).unwrap_or(0);
+                    let dist = (step + 8 - ring_pos) % 8;
+                    match dist {
+                        0 => 1.0,
+                        1 => 0.72,
+                        2 => 0.44,
+                        _ => 0.20,
+                    }
+                };
+                let dot_sz = if waiting_beat && cell == 4 && beat_scale {
+                    3.2
+                } else {
+                    2.4
+                };
+                line = line.child(
+                    div()
+                        .w(px(3.4))
+                        .h(px(3.4))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(dot_sz))
+                                .h(px(dot_sz))
+                                .rounded(px(99.0))
+                                .bg(fox.opacity(alpha)),
+                        ),
+                );
+            }
+            grid = grid.child(line);
+        }
+        grid
+    };
+
+    if t.reduce_motion {
+        return build_grid(0, true).into_any_element();
+    }
+
+    if waiting_beat {
+        div()
+            .w(px(12.0))
+            .h(px(12.0))
+            .with_animation(
+                id,
+                Animation::new(Duration::from_millis(1400))
+                    .repeat_synced()
+                    .with_steps(4),
+                move |el, delta| el.child(build_grid(0, (0.25..0.75).contains(&delta))),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .w(px(12.0))
+            .h(px(12.0))
+            .with_animation(
+                id,
+                Animation::new(Duration::from_millis(960))
+                    .repeat_synced()
+                    .with_steps(8),
+                move |el, delta| {
+                    let step = ((delta * 8.0).floor() as usize).min(7);
+                    el.child(build_grid(step, false))
+                },
+            )
+            .into_any_element()
+    }
+}
+
+fn elapsed_turn_ms(start: i64) -> u64 {
+    let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    now.saturating_sub(start).max(0) as u64
+}
+
+fn turn_duration(seconds: u64, t: Theme) -> String {
+    let minutes = seconds / 60;
+    if minutes >= 60 {
+        format!(
+            "{} {} {} {}",
+            minutes / 60,
+            t.tr("h", "小时"),
+            minutes % 60,
+            t.tr("m", "分")
+        )
+    } else if minutes > 0 {
+        format!(
+            "{minutes} {} {} {}",
+            t.tr("m", "分"),
+            seconds % 60,
+            t.tr("s", "秒")
+        )
+    } else {
+        format!("{seconds} {}", t.tr("s", "秒"))
+    }
+}
+
+struct TurnClock {
+    _timer: gpui::Task<()>,
+}
+
+fn waiting_clock(start: i64, t: Theme) -> Div {
+    // Keying the timer to a painted, visible clock drops it when the request
+    // resolves or scrolls away. Resuming reads host time, never a tick counter.
+    div()
+        .relative()
+        .flex_none()
+        .child(turn_duration(elapsed_turn_ms(start) / 1000, t))
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    if !window.is_visible() || !bounds.intersects(&window.content_mask().bounds) {
+                        return;
+                    }
+                    window.use_keyed_state(
+                        ("approval-clock", start as u64),
+                        cx,
+                        |_, cx: &mut Context<TurnClock>| {
+                            let timer = cx.spawn(async move |clock, cx| {
+                                loop {
+                                    let delay = 1005 - elapsed_turn_ms(start) % 1000;
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(delay))
+                                        .await;
+                                    if clock.update(cx, |_, cx| cx.notify()).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            TurnClock { _timer: timer }
+                        },
+                    );
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+}
+
+pub(super) fn render_turn_progress(
+    last_msg: Option<&Message>,
+    running: bool,
+    waiting: bool,
+    t: Theme,
+    turn_started_at_ms: Option<i64>,
+) -> Div {
+    if waiting {
+        let phase = t.tr("Waiting for your approval", "等待你的授权");
+        return row()
+            .w_full()
+            .min_w_0()
+            .h(px(20.))
+            .mt(px(16.))
+            .gap(px(8.))
+            .text_size(px(12.5))
+            .line_height(px(20.))
+            .text_color(t.c("thread-muted"))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(8.))
+                    .m(px(2.))
+                    .rounded_full()
+                    .bg(t.c("thread-fox"))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), t.c("thread-fox-halo"))
+                            .spread_radius(px(3.)),
+                    ]),
+            )
+            .when_some(turn_started_at_ms, |d, start| {
+                d.child(waiting_clock(start, t))
+                    .child(div().flex_none().text_color(t.c("thread-faint")).child("·"))
+            })
+            .child(div().min_w_0().truncate().child(phase));
+    }
+
+    let phase_label = match last_msg {
+        Some(Message::Assistant(_)) => t.tr("Writing…", "正在撰写…"),
+        Some(Message::Tool { .. }) => t.tr("Running tool…", "正在执行工具…"),
+        Some(Message::Deck) => t.tr("Updating deck…", "正在更新演示文稿…"),
+        _ if running => t.tr("Thinking…", "正在思考…"),
+        _ => return div(),
+    };
+
+    let label_el: AnyElement = if t.reduce_motion {
+        div().child(phase_label).into_any_element()
+    } else {
+        ShimmerText::new(phase_label)
+            .id("thread-status-shimmer")
+            .duration(Duration::from_millis(1650))
+            .highlight_color(t.c("shell-strong"))
+            .into_any_element()
+    };
+
+    row()
+        .w_full()
+        .h(px(20.0))
+        .mt(px(14.0))
+        .gap(px(8.0))
+        .text_size(px(12.5))
+        .text_color(t.c("thread-muted"))
+        .child(render_turn_dots("status-turn-dots", t, false))
+        .child(label_el)
+}
+
+pub(super) fn render_jump_to_latest(
+    running: bool,
+    waiting: bool,
+    unseen_ended: bool,
+    hovered: bool,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let show_dots = !hovered && (running || waiting);
+    let arrow_color = if unseen_ended && !running && !waiting {
+        t.c("send")
+    } else {
+        t.c("thread-ink")
+    };
+
+    let pill = with_shadows(
+        div()
+            .id("thread-jump-latest")
+            .w(px(34.0))
+            .h(px(34.0))
+            .rounded(px(999.0))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("bg-app")).border_color(t.c("border-strong")))
+            .on_hover(cx.listener(|this, is_hovered, _, cx| {
+                let next = this.thread.selection.borrow().pointer_moved && *is_hovered;
+                if this.thread.jump_hovered != next {
+                    this.thread.jump_hovered = next;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.jump_thread_to_bottom(cx);
+            }))
+            .child(if show_dots {
+                render_turn_dots("jump-turn-dots", t, waiting)
+            } else {
+                icon("ArrowDown01Icon", 18.0, arrow_color).into_any_element()
+            }),
+        float_shadows(t),
+    );
+
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(px(12.0))
+        .flex()
+        .justify_center()
+        .child(pill)
+}
+
+pub(super) fn render_selection_copy_pill(
+    anchor_pt: gpui::Point<gpui::Pixels>,
+    viewport: gpui::Bounds<gpui::Pixels>,
+    t: Theme,
+    copied: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let rel_x = f32::from(anchor_pt.x - viewport.left())
+        .clamp(8.0, (f32::from(viewport.size.width) - 86.0).max(8.0));
+    let max_y = (f32::from(viewport.size.height) - 34.0).max(6.0);
+    let raw_y = f32::from(anchor_pt.y - viewport.top()) - 34.0;
+    let rel_y = if raw_y < 6.0 {
+        (raw_y + 58.0).clamp(6.0, max_y)
+    } else {
+        raw_y.clamp(6.0, max_y)
+    };
+
+    let pill = with_shadows(
+        row()
+            .id("thread-selection-copy-pill")
+            .gap(px(5.0))
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .bg(t.c("tooltip-bg"))
+            .when(t.dark, |d| d.border_1().border_color(t.c("border-strong")))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.c("tooltip-fg"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.copy_thread_selection(cx);
+            }))
+            .child(icon(
+                if copied { "Tick02Icon" } else { "Copy01Icon" },
+                13.0,
+                if copied {
+                    t.c("success")
+                } else {
+                    t.c("tooltip-fg")
+                },
+            ))
+            .child(if copied {
+                t.tr("Copied", "已复制")
+            } else {
+                t.tr("Copy", "复制")
+            }),
+        float_shadows(t),
+    );
+
+    div().absolute().left(px(rel_x)).top(px(rel_y)).child(pill)
+}
+
+#[cfg(test)]
+mod message_card_tests {
+    use super::*;
+
+    const THEME: Theme = Theme {
+        dark: false,
+        zh: false,
+        ui: 13.,
+        prose: 14.,
+        reduce_motion: false,
+        reduce_transparency: false,
+    };
+
+    #[test]
+    fn leading_commands_are_inline_and_paths_stay_plain() {
+        for text in [
+            "/",
+            "/usr/local/bin",
+            "/code.rs",
+            "/home\\项目",
+            " /tool-storm",
+            "/12",
+        ] {
+            assert_eq!(leading_command(text), None);
+        }
+        let text = "/tool-storm --count 40 @文件";
+        let command = leading_command(text);
+        assert_eq!(command, Some("/tool-storm"));
+        for theme in [
+            THEME,
+            Theme {
+                dark: true,
+                ..THEME
+            },
+        ] {
+            let spans = user_chip_highlights(text, command, theme);
+            assert_eq!(spans.len(), 3);
+            assert_eq!(&text[spans[0].0.clone()], "/");
+            assert_eq!(&text[spans[1].0.clone()], "tool-storm");
+            assert_eq!(&text[spans[2].0.clone()], "@文件");
+            let accent = theme.c("control-on");
+            assert_eq!(spans[0].1.color, Some(accent.opacity(0.55)));
+            assert_eq!(spans[1].1.color, Some(accent));
+            assert!(
+                spans
+                    .iter()
+                    .all(|(_, style)| style.background_color.is_none())
+            );
+        }
+    }
+
+    #[test]
+    fn command_reuse_preserves_the_draft_and_respects_token_boundaries() {
+        let command = "/approvals";
+        assert_eq!(draft_with_command(command, ""), "/approvals ");
+        assert_eq!(
+            draft_with_command(command, "  草稿\n🦊"),
+            "/approvals 草稿\n🦊"
+        );
+        assert_eq!(
+            draft_with_command(command, "/approvals\n草稿"),
+            "/approvals\n草稿"
+        );
+        assert_eq!(
+            draft_with_command(command, "/approvals-extra"),
+            "/approvals /approvals-extra"
+        );
+        assert_eq!(
+            draft_with_command("/clear", "still here"),
+            "/clear still here"
+        );
+    }
+
+    #[test]
+    fn approval_elapsed_time_uses_whole_seconds_and_localized_units() {
+        let zh = Theme { zh: true, ..THEME };
+        assert_eq!(turn_duration(0, zh), "0 秒");
+        assert_eq!(turn_duration(59, THEME), "59 s");
+        assert_eq!(turn_duration(60, THEME), "1 m 0 s");
+        assert_eq!(turn_duration(671, zh), "11 分 11 秒");
+        assert_eq!(turn_duration(3599, THEME), "59 m 59 s");
+        assert_eq!(turn_duration(3600, zh), "1 小时 0 分");
+        assert_eq!(turn_duration(3690, THEME), "1 h 1 m");
+    }
+}
+
+#[cfg(test)]
+mod tool_summary_tests {
+    use super::*;
+    use crate::session::{FileChange, ToolInfo};
+
+    const THEME: Theme = Theme {
+        dark: false,
+        zh: false,
+        ui: 13.,
+        prose: 14.,
+        reduce_motion: false,
+        reduce_transparency: false,
+    };
+
+    fn step(kind: &str, path: Option<&str>, status: &str, changes: Vec<FileChange>) -> Message {
+        Message::Tool {
+            title: "Agent title".into(),
+            body: "Output".into(),
+            expanded: false,
+            info: Some(Arc::new(ToolInfo {
+                kind: kind.into(),
+                status: status.into(),
+                path: path.map(str::to_owned),
+                changes,
+            })),
+        }
+    }
+
+    #[test]
+    fn grouped_tools_keep_distinct_files_last_glyphs_and_explicit_failures() {
+        let read = |path| step("read", path, "completed", vec![]);
+        let steps = [
+            read(Some("a/src/index.ts")),
+            read(Some(r"b\src\index.ts")),
+            read(None),
+            step("search", None, "completed", vec![]),
+            step("search", None, "completed", vec![]),
+            step("think", None, "failed", vec![]),
+            step("edit", Some("src/clock.ts"), "completed", vec![]),
+            step("execute", None, "completed", vec![]),
+            read(Some("a/src/index.ts")),
+        ];
+        let summary = summarize_tool_group(&steps, 0, steps.len() - 1, THEME);
+        assert_eq!(
+            summary.label(THEME),
+            "Read a/src/index.ts, b/src/index.ts and 1 more · Searched 2 times · Used a tool · Edited clock.ts · Ran a command"
+        );
+        assert_eq!(
+            summary.label(Theme { zh: true, ..THEME }),
+            "读取了 a/src/index.ts、b/src/index.ts 及另外 1 个文件 · 搜索了 2 次 · 使用了 1 个工具 · 编辑了 clock.ts · 运行了 1 条命令"
+        );
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(
+            summary.glyphs,
+            ["FileEditIcon", "ComputerTerminal01Icon", "File01Icon"]
+        );
+    }
+
+    #[test]
+    fn a_created_file_remains_created_across_subsequent_edits() {
+        let change = |path: &str, created| FileChange {
+            path: path.into(),
+            created,
+            additions: 1,
+            deletions: 0,
+            preview: String::new(),
+        };
+        let steps = [
+            step(
+                "edit",
+                None,
+                "completed",
+                vec![change("src/a.ts", true), change("src/b.ts", false)],
+            ),
+            step("edit", None, "completed", vec![change("src/a.ts", false)]),
+        ];
+        let summary = summarize_tool_group(&steps, 0, 1, THEME);
+        assert_eq!(summary.label(THEME), "Created a.ts · Edited b.ts");
+        assert_eq!(summary.glyphs, ["FileEditIcon"]);
+        assert_eq!(summary.adds, 3);
+    }
+}

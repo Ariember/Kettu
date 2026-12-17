@@ -1,0 +1,23 @@
+{
+  "extends": "../../../tsconfig.node.json",
+  "compilerOptions": {
+    "composite": false,
+    "paths": {
+      "@shared/*": ["../../../src/shared/*"]
+    }
+  },
+  "include": [
+    "./**/*.ts",
+    "./**/*.mts",
+    "../../../src/agent-host/**/*.d.ts",
+    "../../../src/main/**/*.d.ts",
+    "../../../src/remote-host/**/*.d.ts",
+    "../../../src/shared/**/*.d.ts"
+  ],
+  "exclude": [
+    "../../../src/shared/artifact-runtime/runtime.ts",
+    "../../../src/shared/artifact-runtime/runtime.test.ts",
+    "../../../src/shared/runtime.d.ts",
+    "../../../src/shared/node_modules"
+  ]
+}

@@ -1,0 +1,661 @@
+use std::{cell::Cell, ops::Range, rc::Rc};
+
+use gpui::{
+    Bounds, ClipboardItem, Context, Div, FocusHandle, Focusable, HighlightStyle, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
+    StyledText, TextLayout, Window, canvas, div, point, prelude::*, px,
+};
+
+use super::TermSide;
+use crate::{
+    Page, Pane, Workbench,
+    keys::matches_binding,
+    pages::kit::agent_display_name,
+    panes::Panes,
+    ui::{Theme, col, icon, row},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Owner {
+    window: u64,
+    session: usize,
+    project: usize,
+    tab: usize,
+}
+
+impl Owner {
+    fn current(panes: &Panes, window: u64, session: usize, key: &str) -> Option<Self> {
+        let project = panes.projects.iter().position(|p| p.key == key.trim())?;
+        let tab = panes.terminal.per_project.get(project)?.focused_tab()?;
+        Some(Self {
+            window,
+            session,
+            project,
+            tab,
+        })
+    }
+}
+
+fn selection_range(anchor: usize, head: usize) -> Range<usize> {
+    anchor.min(head)..anchor.max(head)
+}
+
+pub(super) struct OutputSelection {
+    owner: Owner,
+    focus: FocusHandle,
+    source: SharedString,
+    anchor: usize,
+    head: usize,
+    dragging: bool,
+    actions: Option<(Point<Pixels>, Pixels)>,
+}
+
+impl OutputSelection {
+    fn range(&self) -> Range<usize> {
+        selection_range(self.anchor, self.head)
+    }
+
+    fn text(&self) -> Option<&str> {
+        self.source.get(self.range()).filter(|s| !s.is_empty())
+    }
+}
+
+fn append_terminal_block(draft: &str, output: &str) -> Option<String> {
+    let text = output.trim_end();
+    if text.is_empty() {
+        return None;
+    }
+    let draft = draft.trim_end();
+    let gap = if draft.is_empty() { "" } else { "\n\n" };
+    let fence = if text.contains("```") { "````" } else { "```" };
+    Some(format!("{draft}{gap}{fence}\n{text}\n{fence}\n"))
+}
+
+impl Workbench {
+    fn terminal_owner(&self, window: &Window) -> Option<Owner> {
+        if self.page != Page::Chat || self.pane != Some(Pane::Terminal) || self.overlay.is_some() {
+            return None;
+        }
+        Owner::current(
+            &self.panes,
+            window.window_handle().window_id().as_u64(),
+            self.active,
+            &self.sessions.get(self.active)?.project,
+        )
+    }
+
+    fn active_terminal_selection(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<&OutputSelection> {
+        let selection = self.panes.terminal.selection.as_ref()?;
+        if selection.owner != self.terminal_owner(window)? {
+            return None;
+        }
+        let ui = &self.panes.terminal.per_project[selection.owner.project];
+        if ui
+            .prompt_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return None;
+        }
+        (selection.focus.is_focused(window) || selection.focus.contains_focused(window, cx))
+            .then_some(selection)
+    }
+
+    pub(super) fn sync_terminal_selection(&mut self, window: &Window, cx: &Context<Self>) {
+        if self.active_terminal_selection(window, cx).is_none() {
+            self.panes.terminal.selection = None;
+        }
+    }
+
+    pub(crate) fn copy_terminal_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(text) = self
+            .active_terminal_selection(window, cx)
+            .and_then(OutputSelection::text)
+        else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        true
+    }
+
+    pub(crate) fn ask_terminal_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composer.is_composing(cx) {
+            return false;
+        }
+        let Some(text) = self
+            .active_terminal_selection(window, cx)
+            .and_then(OutputSelection::text)
+        else {
+            return false;
+        };
+        let Some(next) = append_terminal_block(&self.composer.value(cx), text) else {
+            return false;
+        };
+        self.panes.terminal.selection = None;
+        self.layout.maximized = false;
+        self.sessions[self.active].draft = next.clone();
+        self.composer.focus(window, cx);
+        self.composer.set_value(next, window, cx);
+        cx.notify();
+        true
+    }
+}
+
+// A soft wrap changes the visual position of a glyph, never the copied bytes.
+// Each row keeps its actual GPUI layout and its byte range in the joined output.
+struct OutputLine {
+    range: Range<usize>,
+    layout: TextLayout,
+}
+
+pub(super) struct Output {
+    source: SharedString,
+    lines: Vec<OutputLine>,
+    bounds: Cell<Bounds<Pixels>>,
+}
+
+impl Output {
+    pub(super) fn new(lines: Vec<String>) -> Self {
+        let mut source = String::new();
+        let mut rows = Vec::with_capacity(lines.len());
+        for (idx, line) in lines.into_iter().enumerate() {
+            if idx > 0 {
+                source.push('\n');
+            }
+            let start = source.len();
+            source.push_str(if idx == 0 { "# " } else { "  " });
+            source.push_str(&line);
+            rows.push(OutputLine {
+                range: start..source.len(),
+                layout: TextLayout::default(),
+            });
+        }
+        Self {
+            source: source.into(),
+            lines: rows,
+            bounds: Cell::default(),
+        }
+    }
+
+    pub(super) fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub(super) fn render_line(
+        &mut self,
+        idx: usize,
+        selection: Option<&OutputSelection>,
+        t: Theme,
+    ) -> StyledText {
+        let row = &mut self.lines[idx];
+        let mut text = StyledText::new(self.source[row.range.clone()].to_owned());
+        if let Some(sel) = selection.filter(|s| s.source == self.source) {
+            let range = sel.range();
+            let start = range.start.max(row.range.start);
+            let end = range.end.min(row.range.end);
+            if start < end {
+                text = text.with_highlights([(
+                    start - row.range.start..end - row.range.start,
+                    HighlightStyle {
+                        background_color: Some(t.c("terminal-selection-tint")),
+                        ..Default::default()
+                    },
+                )]);
+            }
+        }
+        row.layout = text.layout().clone();
+        text
+    }
+
+    fn byte_at(&self, pos: Point<Pixels>) -> usize {
+        for line in &self.lines {
+            let bounds = line.layout.bounds();
+            if pos.y < bounds.top() {
+                return line.range.start;
+            }
+            if pos.y <= bounds.bottom() {
+                let local = line.layout.index_for_position(pos).unwrap_or_else(|i| i);
+                return self
+                    .source
+                    .floor_char_boundary(line.range.start + local.min(line.range.len()));
+            }
+        }
+        self.source.len()
+    }
+
+    fn actions_at(&self, end: usize) -> Option<(Point<Pixels>, Pixels)> {
+        let line = self.lines.iter().find(|line| line.range.end >= end)?;
+        let position = line
+            .layout
+            .position_for_index(end.checked_sub(line.range.start)?)?;
+        let bounds = self.bounds.get();
+        let width = (bounds.size.width - px(8.)).clamp(px(0.), px(206.));
+        let x = (position.x - bounds.left())
+            .clamp(px(4.), (bounds.size.width - width - px(4.)).max(px(4.)));
+        let y = position.y - bounds.top();
+        let below = y + line.layout.line_height() + px(6.);
+        let top = if below + px(26.) > bounds.size.height {
+            (y - px(32.)).max(px(0.))
+        } else {
+            below
+        };
+        Some((point(x, top), width))
+    }
+
+    fn initial_range(&self, index: usize, clicks: usize) -> Range<usize> {
+        let Some(line) = self.lines.iter().find(|l| l.range.end >= index) else {
+            return index..index;
+        };
+        match clicks {
+            0 | 1 => index..index,
+            2 => {
+                let text = &self.source[line.range.clone()];
+                let local = index.saturating_sub(line.range.start);
+                let Some(c) = text[local..].chars().next() else {
+                    return index..index;
+                };
+                let kind = |ch: char| (ch.is_whitespace(), ch.is_alphanumeric() || ch == '_');
+                let is_same = |ch: &char| kind(*ch) == kind(c);
+                let before: usize = text[..local]
+                    .chars()
+                    .rev()
+                    .take_while(is_same)
+                    .map(char::len_utf8)
+                    .sum();
+                let after: usize = text[local..]
+                    .chars()
+                    .take_while(is_same)
+                    .map(char::len_utf8)
+                    .sum();
+                index - before..index + after
+            }
+            _ => line.range.clone(),
+        }
+    }
+
+    fn drag(
+        &self,
+        this: &mut Workbench,
+        tab: usize,
+        point: Point<Pixels>,
+        done: bool,
+        cx: &mut Context<Workbench>,
+    ) {
+        let Some(selected) = this
+            .panes
+            .terminal
+            .selection
+            .as_mut()
+            .filter(|s| s.dragging && s.owner.tab == tab && s.source == self.source)
+        else {
+            return;
+        };
+        let next = self.byte_at(point);
+        if selected.head == next && !done {
+            return;
+        }
+        selected.head = next;
+        if done {
+            selected.dragging = false;
+            selected.actions = selected
+                .text()
+                .and_then(|_| self.actions_at(selected.range().end));
+        }
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn interactive(
+        self,
+        buffer: Div,
+        prompt: Div,
+        project: usize,
+        tab: usize,
+        side: TermSide,
+        this: &mut Workbench,
+        cx: &mut Context<Workbench>,
+    ) -> Div {
+        if this
+            .panes
+            .terminal
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.owner.tab == tab && s.source != self.source)
+        {
+            this.panes.terminal.selection = None;
+        }
+
+        let output = Rc::new(self);
+        let down = output.clone();
+        let moving = output.clone();
+        let up = output.clone();
+        let outside = output.clone();
+        let measure = output.clone();
+        let buffer = buffer
+            .id(("term-output", tab))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.panes.terminal.per_project[project].focused_side = side;
+                    let Some(owner) = this
+                        .terminal_owner(window)
+                        .filter(|o| o.project == project && o.tab == tab)
+                    else {
+                        return;
+                    };
+                    let index = down.byte_at(event.position);
+                    let range = down.initial_range(index, event.click_count);
+                    let focus = cx.focus_handle();
+                    focus.focus(window, cx);
+                    this.panes.terminal.selection = Some(OutputSelection {
+                        owner,
+                        focus,
+                        source: down.source.clone(),
+                        anchor: range.start,
+                        head: range.end,
+                        dragging: event.click_count < 2,
+                        actions: if range.is_empty() {
+                            None
+                        } else {
+                            down.actions_at(range.end)
+                        },
+                    });
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    moving.drag(this, tab, event.position, false, cx);
+                }
+            }))
+            // The buffer consumes clicks to keep the prompt from taking
+            // focus. Finish the drag before those bubble listeners run.
+            .capture_any_mouse_up(cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left {
+                    up.drag(this, tab, event.position, true, cx);
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                    outside.drag(this, tab, event.position, true, cx);
+                }),
+            )
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+
+        let selected = this
+            .panes
+            .terminal
+            .selection
+            .as_ref()
+            .filter(|s| s.owner.tab == tab);
+        let actions = selected.and_then(|s| {
+            s.actions.map(|(at, width)| {
+                selection_actions(
+                    at,
+                    width,
+                    !s.text().unwrap_or_default().trim().is_empty(),
+                    this,
+                    cx,
+                )
+            })
+        });
+
+        col()
+            .relative()
+            .w_full()
+            .when_some(selected, |d, selection| {
+                d.track_focus(&selection.focus)
+                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                        if this
+                            .panes
+                            .terminal
+                            .selection
+                            .as_ref()
+                            .is_some_and(|s| s.owner.tab == tab)
+                        {
+                            this.panes.terminal.selection = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if this.active_terminal_selection(window, cx).is_none() {
+                            return;
+                        }
+                        if matches_binding(&event.keystroke, "Esc") {
+                            this.panes.terminal.selection = None;
+                        } else if matches_binding(&event.keystroke, "Mod+A") {
+                            if let Some(sel) = this.panes.terminal.selection.as_mut() {
+                                sel.anchor = 0;
+                                sel.head = output.source.len();
+                                sel.dragging = false;
+                                sel.actions = output.actions_at(sel.head);
+                            }
+                        } else {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        cx.notify();
+                    }))
+            })
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        measure.bounds.set(bounds);
+                        #[cfg(feature = "visual-tests")]
+                        crate::visual_tests::record_terminal(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(buffer)
+            .child(prompt)
+            .when_some(actions, |d, a| d.child(a))
+    }
+}
+
+fn selection_actions(
+    at: Point<Pixels>,
+    width: Pixels,
+    can_ask: bool,
+    this: &Workbench,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let agent = this.sessions[this.active].agent;
+    let label = format!("{} {}", t.tr("Ask", "询问"), agent_display_name(agent));
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘L"
+    } else {
+        "Ctrl+L"
+    };
+    let mut actions = row()
+        .absolute()
+        .top(at.y)
+        .left(at.x)
+        .occlude()
+        .w(if can_ask { width } else { px(30.) })
+        .h(px(26.))
+        .rounded(px(8.))
+        .border(px(0.5))
+        .border_color(t.c("border-default"))
+        .bg(t.c("bg-surface"))
+        .shadow_md()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        });
+
+    if can_ask {
+        actions = actions.child(
+            row()
+                .id("term-ask-selection")
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .focusable()
+                .tab_stop(true)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px(px(8.))
+                .gap(px(6.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .text_color(t.c("text-primary"))
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .focus_visible(|s| s.border_1().border_color(t.c("focus")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.ask_terminal_selection(window, cx);
+                }))
+                .child(icon(agent, 13., t.c("text-primary")))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(label),
+                )
+                .when(width >= px(194.), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(t.c("text-disabled"))
+                            .child(shortcut),
+                    )
+                }),
+        );
+    }
+    #[cfg(feature = "visual-tests")]
+    let actions = actions.on_children_prepainted(move |bounds, _, _| {
+        if can_ask && let Some(&bounds) = bounds.first() {
+            crate::visual_tests::record_terminal_action(bounds);
+        }
+    });
+    actions.child(
+        row()
+            .id("term-copy-selection")
+            .role(gpui::Role::Button)
+            .aria_label(t.tr("Copy selection", "复制所选文本"))
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .w(px(28.))
+            .h_full()
+            .justify_center()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .focus_visible(|s| s.border_1().border_color(t.c("focus")))
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                if this.copy_terminal_selection(window, cx) {
+                    this.notice(this.theme.tr("Copied", "已复制"), cx);
+                }
+            }))
+            .child(icon("Copy01Icon", 13., t.c("text-secondary"))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{TerminalTab, close_terminal_tab, line_matches_query};
+    use super::*;
+
+    #[test]
+    fn asking_preserves_the_draft_and_indentation_and_escapes_inner_fences() {
+        assert_eq!(
+            append_terminal_block("已有草稿  \n", "  终端输出\n```\r\n"),
+            Some("已有草稿\n\n````\n  终端输出\n```\n````\n".into()),
+        );
+        assert_eq!(
+            append_terminal_block("", "output"),
+            Some("```\noutput\n```\n".into()),
+        );
+        assert_eq!(append_terminal_block("keep", " \n\t"), None);
+        assert_eq!(append_terminal_block("keep", ""), None);
+    }
+
+    #[test]
+    fn forward_and_backward_drag_keep_unicode_and_only_real_line_breaks() {
+        let output = Output::new(vec!["工作区 · ~/repo".into(), "行二 🎯 tail".into()]);
+        let left = output.source.find("区").unwrap();
+        let right = output.source.find(" tail").unwrap();
+        for range in [selection_range(left, right), selection_range(right, left)] {
+            assert_eq!(&output.source[range], "区 · ~/repo\n  行二 🎯");
+        }
+        assert!(selection_range(right, right).is_empty());
+        assert_eq!(&output.source[output.initial_range(left, 2)], "工作区");
+        assert_eq!(
+            &output.source[output.initial_range(left, 3)],
+            "# 工作区 · ~/repo"
+        );
+        assert_eq!(
+            &output.source[output.initial_range(right - '🎯'.len_utf8(), 2)],
+            "🎯"
+        );
+    }
+
+    #[test]
+    fn the_current_window_session_project_and_focused_tab_own_the_selection() {
+        let mut panes = Panes::new(true);
+        let idx = panes.ensure_project("habit-tracker");
+        panes.ensure_project("notes-api");
+        let original = Owner::current(&panes, 1, 0, "habit-tracker").unwrap();
+        assert_ne!(
+            Some(original),
+            Owner::current(&panes, 2, 0, "habit-tracker")
+        );
+        assert_ne!(
+            Some(original),
+            Owner::current(&panes, 1, 1, "habit-tracker")
+        );
+        assert_ne!(Some(original), Owner::current(&panes, 1, 0, "notes-api"));
+        assert_eq!(None, Owner::current(&panes, 1, 0, "unknown"));
+        let ui = &mut panes.terminal.per_project[idx];
+        ui.tabs.push(TerminalTab {
+            id: 2,
+            name: "right".into(),
+            cwd: "repo".into(),
+            linked_session: false,
+        });
+        ui.split_id = Some(2);
+        ui.focused_side = TermSide::Right;
+        let right = Owner::current(&panes, 1, 0, "habit-tracker").unwrap();
+        assert_eq!(right.tab, 2);
+        assert_ne!(right, original);
+        close_terminal_tab(&mut panes.terminal.per_project[idx], 2);
+        assert_eq!(
+            Some(original),
+            Owner::current(&panes, 1, 0, "habit-tracker")
+        );
+        close_terminal_tab(&mut panes.terminal.per_project[idx], original.tab);
+        assert_eq!(None, Owner::current(&panes, 1, 0, "habit-tracker"));
+    }
+
+    #[test]
+    fn whole_word_search_skips_partial_utf8_matches() {
+        assert!(!line_matches_query("终端预览", "终端", false, true));
+        assert!(line_matches_query("终端预览 终端", "终端", false, true));
+    }
+}

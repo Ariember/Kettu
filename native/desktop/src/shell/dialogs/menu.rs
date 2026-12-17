@@ -1,0 +1,843 @@
+use crate::{
+    Page, Pane, Session, Workbench,
+    actions::Overlay,
+    keys::matches_binding,
+    settings::combo_to_caps,
+    sidebar::agent_mark_color,
+    ui::{Theme, col, icon, row},
+};
+use gpui::{
+    AnyElement, ClickEvent, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke,
+    Pixels, Point, Role, ScrollHandle, Window, div, prelude::*, px,
+};
+use gpui_component::tooltip::Tooltip;
+use std::time::{Duration, Instant};
+
+const MENU_PADDING: f32 = 5.;
+const TOP_CLEARANCE: f32 = 40.;
+const SEPARATOR: f32 = 11.;
+const STOP_GUARD: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Rename,
+    Regenerate,
+    Pin,
+    Read,
+    NewSession,
+    Split,
+    Right,
+    Below,
+    Terminal,
+    CopyId,
+    Export,
+    Leave,
+    Stop,
+    Archive,
+    Delete,
+}
+
+#[derive(Clone, Copy)]
+struct Item {
+    command: Command,
+    glyph: &'static str,
+    title: &'static str,
+    binding: Option<&'static str>,
+    disabled: Option<&'static str>,
+    separator: bool,
+}
+
+impl Item {
+    fn new(
+        command: Command,
+        glyph: &'static str,
+        title: &'static str,
+        binding: Option<&'static str>,
+    ) -> Self {
+        Self {
+            command,
+            glyph,
+            title,
+            binding,
+            disabled: None,
+            separator: false,
+        }
+    }
+
+    fn disabled(mut self, reason: Option<&'static str>) -> Self {
+        self.disabled = reason;
+        self
+    }
+
+    fn separated(mut self) -> Self {
+        self.separator = true;
+        self
+    }
+
+    fn caption(self) -> Option<String> {
+        let binding = self.binding?;
+        if cfg!(target_os = "macos") && binding == "Backspace" {
+            return Some("⌫".to_string());
+        }
+        Some(combo_to_caps(binding).join(if cfg!(target_os = "macos") { "" } else { "+" }))
+    }
+
+    fn activated_by(self, stroke: &Keystroke, selected: Option<Command>) -> bool {
+        if self.disabled.is_some() {
+            return false;
+        }
+        let matches = |key| matches_binding(stroke, key);
+        self.binding.is_some_and(matches)
+            || self.command == Command::Below && matches("Shift+Mod+|")
+            || selected == Some(self.command)
+                && (matches("Enter")
+                    || matches("Space")
+                    || self.command == Command::Split && matches("Right"))
+    }
+}
+
+#[derive(Default)]
+struct Placement {
+    in_header: bool,
+    split: bool,
+    shown: bool,
+    visible: bool,
+    has_older: bool,
+    can_split: [bool; 2],
+}
+
+struct Menu {
+    in_header: bool,
+    items: Vec<Item>,
+    sides: [Item; 2],
+}
+
+impl Menu {
+    fn new(app: &Workbench, id: usize, in_header: bool, window: &Window) -> Self {
+        let shown = app.active == id || app.split.contains(id);
+        Self::for_session(
+            &app.sessions[id],
+            app.theme,
+            Placement {
+                in_header,
+                split: app.split.is_split(),
+                shown,
+                visible: app.page == Page::Chat && shown,
+                has_older: app.host.as_ref().is_some_and(|host| host.has_more(id)),
+                can_split: [false, true]
+                    .map(|below| !shown && app.can_open_session_in_split(id, below, window)),
+            },
+        )
+    }
+
+    fn for_session(session: &Session, t: Theme, place: Placement) -> Self {
+        use Command::*;
+        let in_header = place.in_header;
+        let running = session.running || session.waiting;
+        let unavailable = Some(t.tr(
+            "Unavailable in the isolated preview.",
+            "隔离预览暂不支持此操作。",
+        ));
+        let rename = Item::new(
+            Rename,
+            "PencilEdit02Icon",
+            t.tr("Rename…", "重命名…"),
+            Some("R"),
+        );
+        let regenerate = Item::new(
+            Regenerate,
+            "SparklesIcon",
+            t.tr("Regenerate title with AI", "用 AI 重新生成标题"),
+            None,
+        )
+        .disabled(unavailable);
+        let pin = if session.pinned {
+            Item::new(Pin, "PinOffIcon", t.tr("Unpin", "取消置顶"), Some("P"))
+        } else {
+            Item::new(Pin, "PinIcon", t.tr("Pin", "置顶"), Some("P"))
+        };
+        let copy = Item::new(
+            CopyId,
+            "Copy01Icon",
+            t.tr("Copy session ID", "复制会话 ID"),
+            None,
+        )
+        .disabled(Some(t.tr(
+            "This preview has no saved session ID.",
+            "预览会话没有已保存的会话 ID。",
+        )));
+        let mut items = Vec::new();
+        if in_header {
+            items.extend([
+                rename,
+                regenerate,
+                pin,
+                Item::new(
+                    Terminal,
+                    "ComputerTerminal01Icon",
+                    t.tr("Open terminal here", "在此打开终端"),
+                    Some("Ctrl+`"),
+                )
+                .separated(),
+                copy.separated(),
+            ]);
+        } else {
+            let read_label = if session.unread {
+                t.tr("Mark as read", "标为已读")
+            } else {
+                t.tr("Mark as unread", "标为未读")
+            };
+            items.extend([
+                pin,
+                Item::new(Read, "ViewIcon", read_label, Some("U")).disabled(
+                    place
+                        .visible
+                        .then_some(t.tr("This session is in view.", "此会话当前可见。")),
+                ),
+                rename,
+                regenerate,
+                Item::new(
+                    NewSession,
+                    "Add01Icon",
+                    t.tr("New session", "新建会话"),
+                    None,
+                )
+                .separated(),
+            ]);
+            if !place.shown {
+                items.push(
+                    Item::new(
+                        Split,
+                        "Layout2ColumnIcon",
+                        t.tr("Open in split view", "在分屏中打开"),
+                        None,
+                    )
+                    .separated(),
+                );
+                items.push(copy);
+            } else {
+                items.push(copy.separated());
+            }
+        }
+        items.push(
+            Item::new(
+                Export,
+                "Download04Icon",
+                t.tr("Export conversation…", "导出对话…"),
+                Some("E"),
+            )
+            .disabled(place.has_older.then_some(t.tr(
+                "Load earlier messages before exporting.",
+                "请先加载更早的消息再导出。",
+            ))),
+        );
+        let ending = items.len();
+        if in_header && !place.split {
+            items.push(Item::new(
+                Leave,
+                "Cancel01Icon",
+                t.tr("Leave session", "离开会话"),
+                Some("Mod+W"),
+            ));
+        }
+        if running {
+            items.push(Item::new(
+                Stop,
+                "StopCircleIcon",
+                t.tr("Stop", "停止"),
+                Some("Mod+."),
+            ));
+        }
+        items.push(
+            Item::new(Archive, "Archive01Icon", t.tr("Archive", "归档"), Some("A")).disabled(
+                (running || session.queue.has_messages()).then_some(t.tr(
+                    "Finish the turn and clear the queue before archiving.",
+                    "请先结束当前轮次并清空队列再归档。",
+                )),
+            ),
+        );
+        items.push(
+            Item::new(
+                Delete,
+                "Delete02Icon",
+                t.tr("Delete…", "删除…"),
+                Some("Backspace"),
+            )
+            .disabled(unavailable),
+        );
+        items[ending].separator = true;
+        let sides = [
+            Item::new(
+                Right,
+                "SidebarRightIcon",
+                t.tr("To the right", "放在右侧"),
+                Some("Mod+\\"),
+            ),
+            Item::new(
+                Below,
+                "SidebarBottomIcon",
+                t.tr("Below", "放在下方"),
+                Some("Shift+Mod+\\"),
+            ),
+        ]
+        .map(|side| {
+            let enabled = place.can_split[usize::from(side.command == Below)];
+            side.disabled((!enabled).then_some(t.tr("No room in the window", "窗口空间不足")))
+        });
+        Self {
+            in_header,
+            items,
+            sides,
+        }
+    }
+}
+
+struct MenuState {
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    selected: Option<Command>,
+    in_split: bool,
+    opened: Instant,
+}
+
+fn next_item(items: &[Item], current: Option<Command>, backwards: bool) -> Option<Command> {
+    let selected = items.iter().position(|item| Some(item.command) == current);
+    (0..items.len())
+        .map(|i| {
+            if backwards {
+                (selected.unwrap_or(items.len()) + items.len() - i - 1) % items.len()
+            } else {
+                (selected.map_or(0, |index| index + 1) + i) % items.len()
+            }
+        })
+        .find_map(|index| {
+            items[index]
+                .disabled
+                .is_none()
+                .then_some(items[index].command)
+        })
+}
+
+#[derive(Clone, Copy)]
+struct MenuRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl MenuRect {
+    fn fit(at: Point<Pixels>, w: f32, h: f32, width: f32, height: f32) -> Self {
+        let width = width.min((w - 2. * MENU_PADDING).max(0.));
+        let height = height.min((h - TOP_CLEARANCE - MENU_PADDING).max(0.));
+        Self {
+            x: at
+                .x
+                .as_f32()
+                .min(w - width - MENU_PADDING)
+                .max(MENU_PADDING),
+            y: at
+                .y
+                .as_f32()
+                .min(h - height - MENU_PADDING)
+                .max(TOP_CLEARANCE),
+            width,
+            height,
+        }
+    }
+
+    fn submenu(self, y: f32, w: f32, h: f32, row_height: f32) -> Self {
+        let width = 196.;
+        let right = self.x + self.width + 2.;
+        let x = if right + width + MENU_PADDING <= w {
+            right
+        } else {
+            self.x - 2. - width
+        };
+        Self::fit(
+            gpui::point(px(x), px(y)),
+            w,
+            h,
+            width,
+            2. * (row_height + MENU_PADDING),
+        )
+    }
+
+    fn surface(self, t: Theme) -> gpui::Div {
+        col()
+            .absolute()
+            .left(px(self.x))
+            .top(px(self.y))
+            .w(px(self.width))
+            .h(px(self.height))
+            .bg(t.c("popover"))
+            .text_color(t.c("popover-foreground"))
+            .rounded(px(10.))
+            .shadow_lg()
+            .overflow_hidden()
+            .occlude()
+    }
+}
+
+impl Workbench {
+    pub(crate) fn session_more(
+        &mut self,
+        id: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A keyboard click already reports the bottom left of the trigger.
+        let offset = if event.is_keyboard() {
+            gpui::point(px(0.), px(4.))
+        } else {
+            gpui::point(px(-11.), px(15.))
+        };
+        let at = event.position() + offset;
+        self.overlay = Some(Overlay::SessionMore(id, at));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn run_session_item(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let (id, in_header) = match self.overlay {
+            Some(Overlay::Session(id, _)) => (id, false),
+            Some(Overlay::SessionMore(id, _)) => (id, true),
+            _ => return,
+        };
+        let session = &mut self.sessions[id];
+        match command {
+            Command::Rename => self.rename_session(id, in_header, window, cx),
+            Command::Pin => {
+                session.pinned = !session.pinned;
+                if session.pinned {
+                    self.sidebar.pinned_collapsed = false;
+                }
+                self.dismiss(window, cx);
+            }
+            Command::Read => {
+                session.unread = !session.unread;
+                self.dismiss(window, cx);
+            }
+            Command::NewSession | Command::Leave => {
+                let project = session.project.clone();
+                self.new_session(Some(project), window, cx);
+            }
+            Command::Terminal => {
+                self.focus_split(id, window, cx);
+                self.dismiss(window, cx);
+                self.show_pane(Some(Pane::Terminal), cx);
+            }
+            Command::Right | Command::Below => {
+                self.open_session_in_split(id, command == Command::Below, window, cx)
+            }
+            Command::Stop => {
+                self.dismiss(window, cx);
+                self.stop_session(id, window, cx);
+            }
+            Command::Export => {
+                self.dismiss(window, cx);
+                self.export_conversation(id, window, cx);
+            }
+            Command::Archive => self.archive(id, window, cx),
+            Command::Split | Command::Regenerate | Command::CopyId | Command::Delete => {}
+        }
+    }
+
+    fn menu_key(
+        &mut self,
+        menu: &Menu,
+        state: &Entity<MenuState>,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stroke = &event.keystroke;
+        let matches = |key| matches_binding(stroke, key);
+        cx.stop_propagation();
+        window.prevent_default();
+        let split = state.read(cx).in_split;
+        let items = if split {
+            &menu.sides[..]
+        } else {
+            &menu.items[..]
+        };
+        let selected = state.read(cx).selected;
+        if matches("Esc") || (split && matches("Left")) {
+            if split {
+                state.update(cx, |s, cx| {
+                    s.in_split = false;
+                    s.selected = Some(Command::Split);
+                    cx.notify();
+                });
+            } else {
+                self.dismiss(window, cx);
+            }
+            return;
+        }
+        let backwards = matches("Up") || matches("End") || matches("Shift+Tab");
+        if backwards || matches("Down") || matches("Home") || matches("Tab") {
+            let from = if matches("Home") || matches("End") {
+                None
+            } else {
+                selected
+            };
+            let next = next_item(items, from, backwards);
+            state.update(cx, |s, cx| {
+                s.selected = next;
+                if !split
+                    && let Some(index) = items.iter().position(|item| Some(item.command) == next)
+                {
+                    s.scroll.scroll_to_item(index + usize::from(menu.in_header));
+                }
+                cx.notify();
+            });
+            return;
+        }
+        if event.is_held {
+            return;
+        }
+        let Some(item) = items
+            .iter()
+            .find(|item| item.activated_by(stroke, selected))
+        else {
+            return;
+        };
+        if item.command == Command::Split {
+            state.update(cx, |s, cx| {
+                s.in_split = true;
+                s.selected = next_item(&menu.sides, None, false);
+                cx.notify();
+            });
+        } else {
+            self.run_session_item(item.command, window, cx);
+        }
+    }
+
+    pub(super) fn render_session_menu(
+        &self,
+        id: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let in_header = matches!(self.overlay, Some(Overlay::SessionMore(..)));
+        let menu = Menu::new(self, id, in_header, window);
+        let viewport = window.viewport_size();
+        let (w, h) = (viewport.width.as_f32(), viewport.height.as_f32());
+        let state = window.use_keyed_state(("session-menu-state", id), cx, |window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            MenuState {
+                focus,
+                scroll: ScrollHandle::new(),
+                selected: None,
+                in_split: false,
+                opened: Instant::now(),
+            }
+        });
+        let row_h = menu_row_height(t);
+        let heading = if in_header { 58. + SEPARATOR } else { 0. };
+        let mut height = heading + MENU_PADDING * 2.;
+        let mut split_top = 0.;
+        for item in &menu.items {
+            if item.separator {
+                height += SEPARATOR;
+            }
+            if item.command == Command::Split {
+                split_top = height - MENU_PADDING;
+            }
+            height += row_h;
+        }
+        let rect = MenuRect::fit(at, w, h, if in_header { 272. } else { 224. }, height);
+        let scroll = state.read(cx).scroll.clone();
+        let focus = state.read(cx).focus.clone();
+        let mut panel = rect
+            .surface(t)
+            .id("session-menu-list")
+            .p(px(MENU_PADDING))
+            .overflow_y_scroll()
+            .track_scroll(&scroll);
+        if in_header {
+            let (mark, agent, model) = self.session_agent_model(id);
+            panel = panel.child(
+                col()
+                    .flex_shrink_0()
+                    .child(
+                        row()
+                            .h(px(58.))
+                            .gap(px(10.))
+                            .px(px(8.))
+                            .min_w_0()
+                            .child(icon(mark, 28., agent_mark_color(mark, t)))
+                            .child(
+                                col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(agent),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(t.ui - 1.))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(model),
+                                    ),
+                            ),
+                    )
+                    .child(separator(t)),
+            );
+        }
+        for (index, item) in menu.items.iter().copied().enumerate() {
+            panel = panel.child(menu_item(item, index, &state, t, cx));
+        }
+
+        let mut container = div()
+            .absolute()
+            .inset_0()
+            .id("session-menu-root")
+            .role(Role::Menu)
+            .aria_label(t.tr("More actions", "更多操作"))
+            .track_focus(&focus)
+            .child(panel);
+        if state.read(cx).in_split {
+            let y = rect.y + split_top + scroll.offset().y.as_f32();
+            let sub = rect.submenu(y, w, h, row_h);
+            let mut panel = sub
+                .surface(t)
+                .id("split-submenu")
+                .role(Role::Menu)
+                .aria_label(t.tr("Open in split view", "在分屏中打开"))
+                .p(px(MENU_PADDING))
+                .overflow_y_scroll();
+            for (index, item) in menu.sides.iter().copied().enumerate() {
+                panel = panel.child(menu_item(item, menu.items.len() + index, &state, t, cx));
+            }
+            container = container.child(panel);
+        }
+        container
+            .capture_key_down(cx.listener(move |this, event, window, cx| {
+                this.menu_key(&menu, &state, event, window, cx)
+            }))
+            .into_any_element()
+    }
+}
+
+fn menu_row_height(t: Theme) -> f32 {
+    (t.ui + 13.).max(32.)
+}
+
+fn separator(t: Theme) -> gpui::Div {
+    div()
+        .mx(px(3.))
+        .my(px(5.))
+        .h(px(1.))
+        .flex_shrink_0()
+        .bg(t.c("border-soft"))
+}
+
+fn menu_item(
+    item: Item,
+    index: usize,
+    state: &Entity<MenuState>,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> gpui::Div {
+    let selected = state.read(cx).selected == Some(item.command);
+    let submenu = item.command == Command::Split;
+    let expanded = submenu && state.read(cx).in_split;
+    let destructive = matches!(item.command, Command::Stop | Command::Delete);
+    let glyph_color = if destructive {
+        t.c("danger")
+    } else {
+        t.c("icon-default")
+    };
+    let side = matches!(item.command, Command::Right | Command::Below);
+    let mut button = row()
+        .id(("session-menu", index))
+        .role(Role::MenuItem)
+        .aria_label(item.title)
+        .w_full()
+        .h(px(menu_row_height(t)))
+        .px(px(8.))
+        .gap(px(10.))
+        .rounded(px(6.))
+        .line_height(px(18.))
+        .when(destructive, |r| r.text_color(t.c("danger")))
+        .when(selected || expanded, |r| r.bg(t.c("bg-hover")))
+        .when(selected, |r| r.aria_active_descendant())
+        .when(submenu, |r| r.aria_expanded(expanded))
+        .child(icon(item.glyph, 15., glyph_color))
+        .child(div().min_w_0().flex_1().truncate().child(item.title));
+    if submenu {
+        button = button.child(icon("ArrowRight01Icon", 14., t.c("icon-default")));
+    } else if let Some(caption) = item.caption() {
+        button = button.aria_keyshortcuts(caption.clone()).child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("text-tertiary"))
+                .child(caption),
+        );
+    }
+    let hover = state.clone();
+    button = button.on_mouse_move(move |_, _, cx| {
+        let next = item.disabled.is_none().then_some(item.command);
+        let split = side || submenu;
+        if hover.read(cx).selected != next || hover.read(cx).in_split != split {
+            hover.update(cx, |s, cx| {
+                s.in_split = split;
+                s.selected = next;
+                cx.notify();
+            });
+        }
+    });
+    if let Some(reason) = item.disabled {
+        button = button
+            .opacity(0.4)
+            .aria_description(reason)
+            .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx));
+    } else {
+        let state = state.clone();
+        button = button.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            if submenu {
+                state.update(cx, |s, cx| {
+                    s.in_split = true;
+                    s.selected = None;
+                    cx.notify();
+                });
+            } else if item.command != Command::Stop
+                || event.is_keyboard()
+                || state.read(cx).opened.elapsed() >= STOP_GUARD
+            {
+                this.run_session_item(item.command, window, cx);
+            }
+        }));
+    }
+    col()
+        .flex_shrink_0()
+        .when(item.separator, |group| group.child(separator(t)))
+        .child(button)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::sample_theme;
+    use super::*;
+
+    fn command(menu: &Menu, keystroke: &'static str) -> Option<Command> {
+        let key = Keystroke::parse(keystroke).unwrap();
+        menu.items
+            .iter()
+            .find(|i| i.activated_by(&key, None))
+            .map(|i| i.command)
+    }
+
+    #[test]
+    fn row_and_header_expose_only_their_own_actions() {
+        let t = sample_theme(false);
+        let session = Session::blank("example".into(), t);
+        let row = Menu::for_session(&session, t, Placement::default());
+        assert_eq!(command(&row, "u"), Some(Command::Read));
+        assert_eq!(command(&row, "p"), Some(Command::Pin));
+        assert_eq!(command(&row, "ctrl-p"), None);
+        assert!(row.items.iter().any(|i| i.command == Command::Split));
+        assert!(!row.items.iter().any(|i| i.command == Command::Terminal));
+
+        let visible = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                shown: true,
+                visible: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(command(&visible, "u"), None);
+        assert!(!visible.items.iter().any(|i| i.command == Command::Split));
+        assert_eq!(
+            next_item(&visible.items, Some(Command::Pin), false),
+            Some(Command::Rename)
+        );
+
+        for split in [true, false] {
+            let header = Menu::for_session(
+                &session,
+                t,
+                Placement {
+                    in_header: true,
+                    split,
+                    shown: true,
+                    visible: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(header.items[0].command, Command::Rename);
+            assert_eq!(command(&header, "r"), Some(Command::Rename));
+            assert_eq!(command(&header, "u"), None);
+            assert_eq!(
+                header.items.iter().any(|i| i.command == Command::Leave),
+                !split
+            );
+            assert!(header.items.iter().any(|i| i.command == Command::Terminal));
+        }
+    }
+
+    #[test]
+    fn disabled_actions_cannot_be_invoked_with_accelerators_or_enter() {
+        let t = sample_theme(true);
+        let mut session = Session::blank(String::new(), t);
+        session.waiting = true;
+        let pending = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                has_older: true,
+                can_split: [false, true],
+                ..Default::default()
+            },
+        );
+        assert_eq!(command(&pending, "a"), None);
+        assert_eq!(command(&pending, "e"), None);
+        assert_eq!(command(&pending, "backspace"), None);
+        assert_eq!(next_item(&pending.items, None, true), Some(Command::Stop));
+        assert_eq!(next_item(&pending.sides, None, false), Some(Command::Below));
+        assert!(
+            !pending.sides[0]
+                .activated_by(&Keystroke::parse("enter").unwrap(), Some(Command::Right))
+        );
+        session.waiting = false;
+        session.queue.pending.insert(0, "draft".into());
+        let queued = Menu::for_session(&session, t, Placement::default());
+        assert_eq!(command(&queued, "a"), None);
+        assert_eq!(command(&queued, "e"), Some(Command::Export));
+        session.queue.pending.clear();
+        let idle = Menu::for_session(&session, t, Placement::default());
+        assert_eq!(command(&idle, "a"), Some(Command::Archive));
+        assert_eq!(
+            next_item(&idle.items, Some(Command::Archive), false),
+            Some(Command::Pin)
+        );
+        assert_eq!(next_item(&idle.sides, None, true), None);
+    }
+
+    #[test]
+    fn tall_menus_clear_the_window_controls_and_flip_submenus_at_the_right_edge() {
+        let left = MenuRect::fit(gpui::point(px(-2.), px(0.)), 640., 600., 224., 710.);
+        assert_eq!((left.x, left.y, left.height), (5., 40., 555.));
+        let sub = left.submenu(582., 640., 600., 32.);
+        assert!(sub.x > left.x + left.width);
+        assert_eq!(sub.y + sub.height, 595.);
+        let right = MenuRect::fit(gpui::point(px(930.), px(684.)), 960., 690., 224., 355.);
+        assert_eq!(right.x + right.width, 955.);
+        assert_eq!(right.y + right.height, 685.);
+        let sub = right.submenu(right.y, 960., 690., 32.);
+        assert!(sub.x + sub.width < right.x);
+    }
+}

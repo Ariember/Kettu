@@ -1,0 +1,240 @@
+//! Capture GPUI's own rendered frame. This never reads the user's desktop.
+use gpui::{App, AsyncWindowContext, Entity, Window};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use crate::{Page, Pane, Workbench};
+
+mod completions;
+mod controls;
+pub(crate) use controls::{clear_targets, record_target};
+mod files;
+mod host;
+mod input;
+mod panel;
+mod sidechat;
+mod timing;
+pub(crate) use timing::paint_sample;
+pub(crate) mod split;
+mod views;
+mod workflows;
+
+// Bottom-aligned short lists can report a logical scroll offset at the
+// end sentinel. The actual card's prepaint bounds are the click target.
+thread_local! {
+    static TERMINAL_ACTION:std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+    static TERMINAL:std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+    static APPROVALS:std::cell::RefCell<std::collections::BTreeMap<usize,gpui::Bounds<gpui::Pixels>>>=const{std::cell::RefCell::new(std::collections::BTreeMap::new())};
+}
+
+pub(crate) fn record_terminal(bounds: gpui::Bounds<gpui::Pixels>) {
+    TERMINAL.set(Some(bounds));
+}
+
+pub(crate) fn record_terminal_action(bounds: gpui::Bounds<gpui::Pixels>) {
+    TERMINAL_ACTION.set(Some(bounds));
+}
+
+pub(crate) fn record_approval(index: usize, bounds: gpui::Bounds<gpui::Pixels>) {
+    APPROVALS.with_borrow_mut(|map| map.insert(index, bounds));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Suite {
+    Initial,
+    Full,
+    Accessibility,
+}
+
+pub(crate) fn capture(
+    path: PathBuf,
+    view: &Entity<Workbench>,
+    suite: Suite,
+    window: &mut Window,
+    cx: &mut App,
+    exit: std::rc::Rc<std::cell::Cell<std::process::ExitCode>>,
+) {
+    // Closing the window during a suite must not report a passing test.
+    exit.set(std::process::ExitCode::FAILURE);
+    let view = view.clone();
+    window
+        .spawn(cx, async move |cx| {
+            if let Err(error) = run(&path, view, suite, cx).await {
+                eprintln!("GPUI capture failed: {error:#}");
+            } else {
+                exit.set(std::process::ExitCode::SUCCESS);
+            }
+            // Return through GPUI so on_app_quit closes the preview host.
+            if cx.update(|_, cx| cx.quit()).is_err() {
+                exit.set(std::process::ExitCode::FAILURE);
+            }
+        })
+        .detach();
+}
+
+async fn frame(dir: &Path, name: &str, cx: &mut AsyncWindowContext) -> gpui::Result<()> {
+    let executor = cx.update(|_, cx| cx.background_executor().clone())?;
+    executor
+        .timer(Duration::from_millis(
+            if matches!(name, "initial" | "routines") {
+                // The sixth example starts 175 ms after the first and rises for 420 ms.
+                750
+            } else if matches!(
+                name,
+                "board"
+                    | "split-start"
+                    | "local-tree"
+                    | "chat"
+                    | "split"
+                    | "split-focused"
+                    | "choice"
+                    | "sign-in"
+                    | "agents"
+                    | "welcome-complete"
+            ) {
+                480
+            } else {
+                260
+            },
+        ))
+        .await;
+    save_current_frame(dir, name, cx)?.await
+}
+
+fn save_current_frame(
+    dir: &Path,
+    name: &str,
+    cx: &mut AsyncWindowContext,
+) -> gpui::Result<gpui::Task<gpui::Result<()>>> {
+    let target = dir.join(format!("{name}.png"));
+    let executor = cx.update(|_, cx| cx.background_executor().clone())?;
+    let image = cx.update(|window, _| window.render_to_image())??;
+    if name == "working-diff" {
+        // A hit target alone survives a blank SVG. The first child of each
+        // tab is its 16 px icon slot, separate from the title and close button.
+        let scale = cx.update(|window, _| window.scale_factor())?;
+        for id in ["tab-Requests", "tab-Diff"] {
+            let slot = controls::bounds(id)?;
+            let start = |v: gpui::Pixels| ((v.as_f32() + 1.) * scale).ceil() as u32;
+            let end = |v: gpui::Pixels| ((v.as_f32() - 1.) * scale).floor() as u32;
+            let mut low = u8::MAX;
+            let mut high = u8::MIN;
+            for y in start(slot.top())..end(slot.bottom()).min(image.height()) {
+                for x in start(slot.left())..end(slot.right()).min(image.width()) {
+                    let [r, g, b, _] = image.get_pixel(x, y).0;
+                    let light = ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8;
+                    low = low.min(light);
+                    high = high.max(light);
+                }
+            }
+            if high.saturating_sub(low) < 32 {
+                return Err(std::io::Error::other(format!("No visible icon in {id}")).into());
+            }
+        }
+    }
+    Ok(executor.spawn(async move {
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        image.save(&target)?;
+        println!("{}x{} {}", image.width(), image.height(), target.display());
+        Ok(())
+    }))
+}
+
+async fn run(
+    path: &Path,
+    view: Entity<Workbench>,
+    suite: Suite,
+    cx: &mut AsyncWindowContext,
+) -> gpui::Result<()> {
+    frame(path, "initial", cx).await?;
+    match suite {
+        Suite::Initial => return Ok(()),
+        Suite::Accessibility => return host::accessible_search(path, &view, cx).await,
+        Suite::Full => {}
+    }
+    if cx.update(|_, cx| view.read(cx).host.is_some())? {
+        return host::exercise(path, &view, cx).await;
+    }
+    if cx.update(|_, cx| view.read(cx).onboarding.is_some())? {
+        return input::welcome(path, &view, cx).await;
+    }
+    let original = cx.update(|_, cx| view.read(cx).pane)?;
+    if cx.update(|_, cx| !view.read(cx).demo)? {
+        panel::fresh(path, &view, cx).await?;
+    }
+    if cx.update(|window, cx| {
+        view.read(cx).demo && window.viewport_size().width >= gpui::px(1060.)
+    })? {
+        completions::exercise(path, &view, cx).await?;
+        split::exercise(path, &view, cx).await?;
+    }
+    for (name, pane) in [
+        ("board", Pane::Board),
+        ("files", Pane::Files),
+        ("git", Pane::Git),
+        ("terminal", Pane::Terminal),
+        ("sidechat", Pane::SideChat),
+        ("swarm", Pane::Swarm),
+    ] {
+        cx.update(|_, cx| view.update(cx, |app, cx| app.show_pane(Some(pane), cx)))?;
+        frame(path, name, cx).await?;
+        if pane == Pane::Git
+            && cx.update(|window, cx| {
+                view.read(cx).demo && window.viewport_size().width >= gpui::px(1060.)
+            })?
+        {
+            controls::commit_diff(path, &view, cx).await?;
+        }
+        if pane == Pane::Terminal
+            && cx.update(|window, cx| {
+                view.read(cx).demo && window.viewport_size().width >= gpui::px(1060.)
+            })?
+        {
+            input::terminal(path, &view, cx).await?;
+        }
+    }
+    if cx.update(|window, cx| {
+        view.read(cx).demo && window.viewport_size().width >= gpui::px(1060.)
+    })? {
+        panel::many(path, &view, cx).await?;
+    }
+    cx.update(|_, cx| view.update(cx, |app, cx| app.show_pane(original, cx)))?;
+    for (name, page) in [
+        ("overview", Page::Overview),
+        ("artifacts", Page::Artifacts),
+        ("routines", Page::Routines),
+        ("marketplace", Page::Marketplace),
+        ("usage", Page::Usage),
+        ("bots", Page::Bots),
+        ("remote-desktop", Page::RemoteDesktop),
+        ("chat", Page::Chat),
+        ("settings", Page::Settings),
+    ] {
+        cx.update(|window, cx| view.update(cx, |app, cx| app.navigate(page, window, cx)))?;
+        frame(path, name, cx).await?;
+        if page == Page::Overview
+            && cx.update(|_, cx| {
+                view.read(cx).sessions[0]
+                    .messages
+                    .iter()
+                    .filter(|m| m.pending())
+                    .count()
+                    >= 3
+            })?
+        {
+            controls::review(path, &view, cx).await?;
+        }
+    }
+    views::settings(path, &view, cx).await?;
+    input::exercise(path, &view, cx).await?;
+    views::catalog(path, &view, cx).await?;
+    files::exercise(path, &view, cx).await?;
+    if cx.update(|_, cx| view.read(cx).demo)? {
+        controls::edit(path, &view, cx).await?;
+    }
+    views::artifact_draft(path, &view, cx).await?;
+    views::external_link(path, &view, cx).await?;
+    Ok(())
+}

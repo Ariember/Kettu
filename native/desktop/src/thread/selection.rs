@@ -1,0 +1,817 @@
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
+
+use gpui::{
+    App, Bounds, Corners, CursorStyle, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, LayoutId, Pixels, Point, SharedString, StyledText,
+    TextLayout, Window, fill, point, px, size,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct SelectableId {
+    pub msg_ix: usize,
+    pub seg_ix: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct TextPoint {
+    pub node: SelectableId,
+    pub byte_ix: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct InlinePill {
+    pub range: Range<usize>,
+    pub bg: Hsla,
+}
+
+#[derive(Clone)]
+pub(super) struct LinkSpan {
+    pub range: Range<usize>,
+    pub url: SharedString,
+}
+
+#[derive(Clone)]
+pub(super) struct PaintedSegment {
+    pub node: SelectableId,
+    pub bounds: Bounds<Pixels>,
+    pub layout: TextLayout,
+    pub raw_text: SharedString,
+    pub pad_bytes: Arc<[usize]>,
+    pub links: Arc<[LinkSpan]>,
+}
+
+#[derive(Clone)]
+pub(super) struct SourceSegment {
+    pub node: SelectableId,
+    pub raw_text: SharedString,
+    pub pad_bytes: Arc<[usize]>,
+}
+
+#[derive(Default)]
+pub(super) struct SelectionState {
+    pub anchor: Option<TextPoint>,
+    pub head: Option<TextPoint>,
+    pub dragging: bool,
+    pub pointer: Point<Pixels>,
+    pub pointer_moved: bool,
+    pub viewport_bounds: Bounds<Pixels>,
+    pub painted: Vec<PaintedSegment>,
+    pub down_point: Option<Point<Pixels>>,
+    pub hovered_link: Option<(SelectableId, usize)>,
+}
+
+impl SelectionState {
+    pub fn begin_frame(&mut self) {
+        self.painted.clear();
+    }
+
+    pub fn clear(&mut self) {
+        self.anchor = None;
+        self.head = None;
+        self.dragging = false;
+        self.down_point = None;
+    }
+
+    pub fn shift_from(&mut self, from: usize, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(a) = &mut self.anchor
+            && a.node.msg_ix >= from
+        {
+            a.node.msg_ix += delta;
+        }
+        if let Some(h) = &mut self.head
+            && h.node.msg_ix >= from
+        {
+            h.node.msg_ix += delta;
+        }
+        if let Some((node, _)) = &mut self.hovered_link
+            && node.msg_ix >= from
+        {
+            node.msg_ix += delta;
+        }
+        for seg in &mut self.painted {
+            if seg.node.msg_ix >= from {
+                seg.node.msg_ix += delta;
+            }
+        }
+    }
+
+    pub fn clamp_len(&mut self, msg_count: usize) {
+        let out_of_bounds = self.anchor.is_some_and(|p| p.node.msg_ix >= msg_count)
+            || self.head.is_some_and(|p| p.node.msg_ix >= msg_count);
+        if msg_count == 0 || out_of_bounds {
+            self.clear();
+        }
+        if self
+            .hovered_link
+            .is_some_and(|(node, _)| node.msg_ix >= msg_count)
+        {
+            self.hovered_link = None;
+        }
+    }
+
+    pub fn update_hovered_link(&mut self, pos: Point<Pixels>) -> bool {
+        let mut next = None;
+        if !self.dragging {
+            'outer: for seg in self.painted.iter().rev() {
+                if !seg.bounds.contains(&pos) || seg.links.is_empty() {
+                    continue;
+                }
+                if let Ok(ix) = seg.layout.index_for_position(pos) {
+                    for (link_ix, link) in seg.links.iter().enumerate() {
+                        if link.range.contains(&ix) {
+                            next = Some((seg.node, link_ix));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if self.hovered_link != next {
+            self.hovered_link = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn ordered_range(&self) -> Option<(TextPoint, TextPoint)> {
+        let a = self.anchor?;
+        let b = self.head?;
+        if a == b {
+            return None;
+        }
+        if a <= b { Some((a, b)) } else { Some((b, a)) }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.ordered_range().is_some()
+    }
+
+    pub fn range_for_node(&self, node: SelectableId, text_len: usize) -> Option<Range<usize>> {
+        let (start, end) = self.ordered_range()?;
+        if node < start.node || node > end.node {
+            return None;
+        }
+        let from = if node == start.node {
+            start.byte_ix.min(text_len)
+        } else {
+            0
+        };
+        let to = if node == end.node {
+            end.byte_ix.min(text_len)
+        } else {
+            text_len
+        };
+        (from < to).then_some(from..to)
+    }
+
+    pub fn hit_link_at(&self, pos: Point<Pixels>) -> Option<SharedString> {
+        for seg in self.painted.iter().rev() {
+            if !seg.bounds.contains(&pos) || seg.links.is_empty() {
+                continue;
+            }
+            if let Ok(ix) = seg.layout.index_for_position(pos) {
+                for link in seg.links.iter() {
+                    if link.range.contains(&ix) {
+                        return Some(link.url.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn hit_point(&self, pos: Point<Pixels>, snap_nearest: bool) -> Option<TextPoint> {
+        for seg in self.painted.iter().rev() {
+            if seg.bounds.contains(&pos) {
+                let ix = byte_at_layout(&seg.layout, &seg.raw_text, pos);
+                return Some(TextPoint {
+                    node: seg.node,
+                    byte_ix: ix,
+                });
+            }
+        }
+        if !snap_nearest || self.painted.is_empty() {
+            return None;
+        }
+
+        let mut best: Option<(&PaintedSegment, f32)> = None;
+        for seg in &self.painted {
+            let dy = if pos.y < seg.bounds.top() {
+                f32::from(seg.bounds.top() - pos.y)
+            } else if pos.y > seg.bounds.bottom() {
+                f32::from(pos.y - seg.bounds.bottom())
+            } else {
+                0.0
+            };
+            let dx = if pos.x < seg.bounds.left() {
+                f32::from(seg.bounds.left() - pos.x)
+            } else if pos.x > seg.bounds.right() {
+                f32::from(pos.x - seg.bounds.right())
+            } else {
+                0.0
+            };
+            let score = dy * 4.0 + dx * 0.25;
+            if best.is_none_or(|(_, b)| score < b) {
+                best = Some((seg, score));
+            }
+        }
+
+        let (seg, _) = best?;
+        let ix = if pos.y < seg.bounds.top() {
+            0
+        } else if pos.y > seg.bounds.bottom() {
+            seg.raw_text.len()
+        } else {
+            byte_at_layout(&seg.layout, &seg.raw_text, pos)
+        };
+        Some(TextPoint {
+            node: seg.node,
+            byte_ix: ix,
+        })
+    }
+
+    pub fn select_word_at(&mut self, pt: TextPoint) {
+        let Some(seg) = self.painted.iter().find(|s| s.node == pt.node) else {
+            self.anchor = Some(pt);
+            self.head = Some(pt);
+            return;
+        };
+        let (from, to) = word_bounds(&seg.raw_text, pt.byte_ix, &seg.pad_bytes);
+        self.anchor = Some(TextPoint {
+            node: pt.node,
+            byte_ix: from,
+        });
+        self.head = Some(TextPoint {
+            node: pt.node,
+            byte_ix: to,
+        });
+    }
+
+    pub fn select_segment_at(&mut self, pt: TextPoint) {
+        let len = self
+            .painted
+            .iter()
+            .find(|s| s.node == pt.node)
+            .map_or(pt.byte_ix, |s| s.raw_text.len());
+        self.anchor = Some(TextPoint {
+            node: pt.node,
+            byte_ix: 0,
+        });
+        self.head = Some(TextPoint {
+            node: pt.node,
+            byte_ix: len,
+        });
+    }
+
+    pub fn pill_anchor(&self) -> Option<Point<Pixels>> {
+        if self.dragging {
+            return None;
+        }
+        let (start, end) = self.ordered_range()?;
+        let vp = self.viewport_bounds;
+        let has_vp = vp.size.width > px(1.0) && vp.size.height > px(1.0);
+        let in_vp = |p: Point<Pixels>| !has_vp || (p.y >= vp.top() && p.y <= vp.bottom());
+
+        for seg in &self.painted {
+            if seg.node == start.node {
+                let ix = clamp_char_boundary(&seg.raw_text, start.byte_ix);
+                let pt = seg
+                    .layout
+                    .position_for_index(ix)
+                    .unwrap_or(seg.bounds.origin);
+                if in_vp(pt) {
+                    return Some(pt);
+                }
+            }
+        }
+        for seg in self.painted.iter().rev() {
+            if seg.node == end.node {
+                let ix = clamp_char_boundary(&seg.raw_text, end.byte_ix);
+                let pt = seg
+                    .layout
+                    .position_for_index(ix)
+                    .unwrap_or(seg.bounds.origin);
+                if in_vp(pt) {
+                    return Some(pt);
+                }
+            }
+        }
+        for seg in &self.painted {
+            if seg.node >= start.node && seg.node <= end.node {
+                if !has_vp {
+                    return Some(seg.bounds.origin);
+                }
+                if seg.bounds.bottom() > vp.top() && seg.bounds.top() < vp.bottom() {
+                    let y = seg
+                        .bounds
+                        .top()
+                        .clamp(vp.top() + px(8.0), vp.bottom() - px(8.0));
+                    return Some(point(seg.bounds.left(), y));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn extract_selected_text(&self, catalog: &[SourceSegment]) -> String {
+        let Some((start, end)) = self.ordered_range() else {
+            return String::new();
+        };
+
+        let mut out = String::new();
+        let mut prev_msg: Option<usize> = None;
+
+        for seg in catalog {
+            if seg.node < start.node || seg.node > end.node {
+                continue;
+            }
+            let text = seg.raw_text.as_ref();
+            let from = if seg.node == start.node {
+                clamp_char_boundary(text, start.byte_ix)
+            } else {
+                0
+            };
+            let to = if seg.node == end.node {
+                clamp_char_boundary(text, end.byte_ix)
+            } else {
+                text.len()
+            };
+            if from >= to {
+                continue;
+            }
+
+            if !out.is_empty() {
+                if prev_msg.is_some_and(|m| m != seg.node.msg_ix) {
+                    out.push_str("\n\n");
+                } else {
+                    out.push('\n');
+                }
+            }
+            prev_msg = Some(seg.node.msg_ix);
+            append_stripped(&mut out, text, from..to, &seg.pad_bytes);
+        }
+
+        if out.is_empty() {
+            for seg in &self.painted {
+                if seg.node < start.node || seg.node > end.node {
+                    continue;
+                }
+                let text = seg.raw_text.as_ref();
+                let from = if seg.node == start.node {
+                    clamp_char_boundary(text, start.byte_ix)
+                } else {
+                    0
+                };
+                let to = if seg.node == end.node {
+                    clamp_char_boundary(text, end.byte_ix)
+                } else {
+                    text.len()
+                };
+                if from >= to {
+                    continue;
+                }
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                append_stripped(&mut out, text, from..to, &seg.pad_bytes);
+            }
+        }
+
+        out
+    }
+}
+
+fn byte_at_layout(layout: &TextLayout, text: &str, pos: Point<Pixels>) -> usize {
+    let raw = match layout.index_for_position(pos) {
+        Ok(ix) | Err(ix) => ix,
+    };
+    clamp_char_boundary(text, raw)
+}
+
+pub(super) fn clamp_char_boundary(text: &str, mut ix: usize) -> usize {
+    ix = ix.min(text.len());
+    while ix > 0 && !text.is_char_boundary(ix) {
+        ix -= 1;
+    }
+    ix
+}
+
+fn append_stripped(out: &mut String, text: &str, range: Range<usize>, pad_bytes: &[usize]) {
+    if pad_bytes.is_empty() {
+        out.push_str(&text[range]);
+        return;
+    }
+    for (rel, ch) in text[range.clone()].char_indices() {
+        let abs = range.start + rel;
+        if pad_bytes.binary_search(&abs).is_err() {
+            out.push(ch);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    Word,
+    Cjk,
+    Punct,
+}
+
+fn classify_char(ch: char) -> CharClass {
+    if ch.is_whitespace() || ch == '\u{202F}' {
+        CharClass::Space
+    } else if is_cjk(ch) {
+        CharClass::Cjk
+    } else if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2EBFF
+    )
+}
+
+pub(super) fn word_bounds(text: &str, byte_ix: usize, pad_bytes: &[usize]) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut chars: Vec<(usize, usize, char)> = Vec::new();
+    for (ix, ch) in text.char_indices() {
+        if pad_bytes.binary_search(&ix).is_ok() {
+            continue;
+        }
+        chars.push((ix, ix + ch.len_utf8(), ch));
+    }
+    if chars.is_empty() {
+        return (0, text.len());
+    }
+    let target_pos = chars
+        .iter()
+        .position(|(start, end, _)| byte_ix >= *start && byte_ix < *end)
+        .unwrap_or_else(|| {
+            if byte_ix >= text.len() {
+                chars.len() - 1
+            } else {
+                0
+            }
+        });
+    let cls = classify_char(chars[target_pos].2);
+    let mut lo = target_pos;
+    while lo > 0 && classify_char(chars[lo - 1].2) == cls {
+        lo -= 1;
+    }
+    let mut hi = target_pos;
+    while hi + 1 < chars.len() && classify_char(chars[hi + 1].2) == cls {
+        hi += 1;
+    }
+    (chars[lo].0, chars[hi].1)
+}
+
+pub(super) struct SelectableText {
+    id: ElementId,
+    node: SelectableId,
+    raw_text: SharedString,
+    styled_text: StyledText,
+    pad_bytes: Arc<[usize]>,
+    pills: Arc<[InlinePill]>,
+    links: Arc<[LinkSpan]>,
+    link_line_color: Hsla,
+    link_hover_line_color: Hsla,
+    selection_color: Hsla,
+    selection: Rc<RefCell<SelectionState>>,
+}
+
+impl SelectableText {
+    pub fn new(
+        id: impl Into<ElementId>,
+        node: SelectableId,
+        raw_text: SharedString,
+        highlights: Vec<(Range<usize>, HighlightStyle)>,
+        mono_ranges: Vec<(Range<usize>, SharedString)>,
+        selection_color: Hsla,
+        selection: Rc<RefCell<SelectionState>>,
+    ) -> Self {
+        let mut styled_text = StyledText::new(raw_text.clone());
+        if !highlights.is_empty() {
+            styled_text = styled_text.with_highlights(highlights);
+        }
+        if !mono_ranges.is_empty() {
+            styled_text = styled_text.with_font_family_overrides(mono_ranges);
+        }
+        Self {
+            id: id.into(),
+            node,
+            raw_text,
+            styled_text,
+            pad_bytes: Arc::from([]),
+            pills: Arc::from([]),
+            links: Arc::from([]),
+            link_line_color: gpui::transparent_black(),
+            link_hover_line_color: gpui::transparent_black(),
+            selection_color,
+            selection,
+        }
+    }
+
+    pub fn with_inline_meta(
+        mut self,
+        pad_bytes: Arc<[usize]>,
+        pills: Arc<[InlinePill]>,
+        links: Arc<[LinkSpan]>,
+        link_line_color: Hsla,
+        link_hover_line_color: Hsla,
+    ) -> Self {
+        self.pad_bytes = pad_bytes;
+        self.pills = pills;
+        self.links = links;
+        self.link_line_color = link_line_color;
+        self.link_hover_line_color = link_hover_line_color;
+        self
+    }
+}
+
+impl Element for SelectableText {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.styled_text
+            .request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.styled_text
+            .prepaint(id, inspector_id, bounds, state, window, cx);
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        self.selection.borrow_mut().painted.push(PaintedSegment {
+            node: self.node,
+            bounds,
+            layout: self.styled_text.layout().clone(),
+            raw_text: self.raw_text.clone(),
+            pad_bytes: self.pad_bytes.clone(),
+            links: self.links.clone(),
+        });
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let layout = self.styled_text.layout();
+
+        let (sel_range, hovered_link_ix) = {
+            let sel = self.selection.borrow();
+            let range = sel.range_for_node(self.node, self.raw_text.len());
+            let hovered_ix =
+                if !sel.dragging && bounds.contains(&sel.pointer) && !self.links.is_empty() {
+                    layout
+                        .index_for_position(sel.pointer)
+                        .ok()
+                        .and_then(|ix| self.links.iter().position(|l| l.range.contains(&ix)))
+                } else {
+                    None
+                };
+            (range, hovered_ix)
+        };
+
+        window.set_cursor_style(
+            if hovered_link_ix.is_some() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            },
+            hitbox,
+        );
+
+        for pill in self.pills.iter() {
+            paint_span_quads(
+                layout,
+                &self.raw_text,
+                bounds,
+                pill.range.clone(),
+                SpanPaint {
+                    color: pill.bg,
+                    radius: px(4.),
+                    inset_y: px(2.5),
+                },
+                window,
+            );
+        }
+
+        for (link_ix, link) in self.links.iter().enumerate() {
+            let line_color = if hovered_link_ix == Some(link_ix) {
+                self.link_hover_line_color
+            } else {
+                self.link_line_color
+            };
+            paint_underline_quads(
+                layout,
+                &self.raw_text,
+                bounds,
+                link.range.clone(),
+                line_color,
+                window,
+            );
+        }
+
+        let _ = layout.paint_background(window, cx);
+
+        if let Some(range) = sel_range {
+            paint_span_quads(
+                layout,
+                &self.raw_text,
+                bounds,
+                range,
+                SpanPaint {
+                    color: self.selection_color,
+                    radius: px(2.5),
+                    inset_y: px(0.5),
+                },
+                window,
+            );
+        }
+
+        let _ = layout.paint_foreground(window, cx);
+    }
+}
+
+struct SpanPaint {
+    color: Hsla,
+    radius: Pixels,
+    inset_y: Pixels,
+}
+
+fn paint_span_quads(
+    layout: &TextLayout,
+    text: &str,
+    bounds: Bounds<Pixels>,
+    range: Range<usize>,
+    SpanPaint {
+        color,
+        radius,
+        inset_y,
+    }: SpanPaint,
+    window: &mut Window,
+) {
+    let start = clamp_char_boundary(text, range.start);
+    let end = clamp_char_boundary(text, range.end);
+    if start >= end {
+        return;
+    }
+
+    let line_h = layout.line_height();
+    if line_h <= px(0.0) {
+        return;
+    }
+
+    let Some(start_pos) = layout.position_for_index(start) else {
+        return;
+    };
+    let end_pos = layout
+        .position_for_index(end)
+        .unwrap_or_else(|| point(bounds.right(), start_pos.y));
+
+    let same_line = (end_pos.y - start_pos.y).abs() < line_h * 0.5;
+    if same_line {
+        let left = start_pos.x.min(end_pos.x).max(bounds.left());
+        let right = start_pos.x.max(end_pos.x).min(bounds.right());
+        let w = (right - left).max(px(3.0));
+        let top = start_pos.y + inset_y;
+        let h = (line_h - inset_y * 2.0).max(px(2.0));
+        let rect = Bounds::new(point(left, top), size(w, h));
+        window.paint_quad(fill(rect, color).corner_radii(Corners::all(radius)));
+        return;
+    }
+
+    // First wrapped/multi-line row
+    let first_w = (bounds.right() - start_pos.x).max(px(3.0));
+    let h = (line_h - inset_y * 2.0).max(px(2.0));
+    if first_w > px(0.0) {
+        let rect = Bounds::new(point(start_pos.x, start_pos.y + inset_y), size(first_w, h));
+        window.paint_quad(fill(rect, color).corner_radii(Corners::all(radius)));
+    }
+
+    // Middle full-width rows
+    let mut y = start_pos.y + line_h;
+    while y + line_h * 0.5 < end_pos.y {
+        let full_w = bounds.size.width.max(px(3.0));
+        let rect = Bounds::new(point(bounds.left(), y + inset_y), size(full_w, h));
+        window.paint_quad(fill(rect, color).corner_radii(Corners::all(px(1.5))));
+        y += line_h;
+    }
+
+    // Last partial row
+    let last_w = (end_pos.x - bounds.left()).max(px(0.0));
+    if last_w > px(1.0) {
+        let rect = Bounds::new(point(bounds.left(), end_pos.y + inset_y), size(last_w, h));
+        window.paint_quad(fill(rect, color).corner_radii(Corners::all(radius)));
+    }
+}
+
+fn paint_underline_quads(
+    layout: &TextLayout,
+    text: &str,
+    bounds: Bounds<Pixels>,
+    range: Range<usize>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let start = clamp_char_boundary(text, range.start);
+    let end = clamp_char_boundary(text, range.end);
+    if start >= end {
+        return;
+    }
+
+    let line_h = layout.line_height();
+    if line_h <= px(0.0) {
+        return;
+    }
+
+    let Some(start_pos) = layout.position_for_index(start) else {
+        return;
+    };
+    let end_pos = layout
+        .position_for_index(end)
+        .unwrap_or_else(|| point(bounds.right(), start_pos.y));
+
+    let thickness = px(1.0);
+    let offset_y = (line_h - px(2.5)).max(px(1.0));
+    let same_line = (end_pos.y - start_pos.y).abs() < line_h * 0.5;
+    if same_line {
+        let left = start_pos.x.min(end_pos.x).max(bounds.left());
+        let right = start_pos.x.max(end_pos.x).min(bounds.right());
+        let w = (right - left).max(px(2.0));
+        let rect = Bounds::new(point(left, start_pos.y + offset_y), size(w, thickness));
+        window.paint_quad(fill(rect, color));
+        return;
+    }
+
+    let first_w = (bounds.right() - start_pos.x).max(px(0.0));
+    if first_w > px(1.0) {
+        let rect = Bounds::new(
+            point(start_pos.x, start_pos.y + offset_y),
+            size(first_w, thickness),
+        );
+        window.paint_quad(fill(rect, color));
+    }
+
+    let mut y = start_pos.y + line_h;
+    while y + line_h * 0.5 < end_pos.y {
+        let full_w = bounds.size.width.max(px(2.0));
+        let rect = Bounds::new(point(bounds.left(), y + offset_y), size(full_w, thickness));
+        window.paint_quad(fill(rect, color));
+        y += line_h;
+    }
+
+    let last_w = (end_pos.x - bounds.left()).max(px(0.0));
+    if last_w > px(1.0) {
+        let rect = Bounds::new(
+            point(bounds.left(), end_pos.y + offset_y),
+            size(last_w, thickness),
+        );
+        window.paint_quad(fill(rect, color));
+    }
+}

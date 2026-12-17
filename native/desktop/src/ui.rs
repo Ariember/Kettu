@@ -1,0 +1,263 @@
+use gpui::{
+    App, AssetSource, Div, Hsla, SharedString, Svg, WindowAppearance, div, prelude::*, px, rgba,
+    svg,
+};
+use gpui_component::{Theme as Components, ThemeMode};
+use std::{borrow::Cow, time::Duration};
+
+pub(crate) const SCROLLBAR_WIDTH: f32 = 10.;
+
+pub(crate) fn scrollbar(id: &'static str, handle: &gpui::ScrollHandle, t: Theme) -> Div {
+    styled_scrollbar(id, gpui_component::scroll::Scrollbar::vertical(handle), t)
+}
+
+pub(crate) fn horizontal_scrollbar(id: &'static str, handle: &gpui::ScrollHandle, t: Theme) -> Div {
+    styled_scrollbar(id, gpui_component::scroll::Scrollbar::horizontal(handle), t)
+}
+
+fn styled_scrollbar(id: &'static str, bar: gpui_component::scroll::Scrollbar, t: Theme) -> Div {
+    div().absolute().inset_0().child(
+        bar.id(id)
+            .mode(gpui_component::scroll::ScrollbarMode::Always)
+            .viewport_from_layout()
+            .styles(move |styles| {
+                styles
+                    .track(|s| s.width(px(SCROLLBAR_WIDTH)).bg(gpui::transparent_black()))
+                    .thumb(|s| s.width(px(4.)).inset(px(3.)).bg(t.c("scrollbar-thumb")))
+                    .thumb_hover(|s| {
+                        s.width(px(6.))
+                            .inset(px(2.))
+                            .bg(t.c("scrollbar-thumb-hover"))
+                    })
+                    .thumb_active(|s| s.width(px(6.)).inset(px(2.)).bg(t.c("text-secondary")))
+            }),
+    )
+}
+
+/// Locate a control through its visible content for the interactive test
+/// suite. Regular builds have no observer, lookup table or extra elements.
+#[inline]
+pub(crate) fn test_target(node: gpui::Div, id: &str) -> gpui::Div {
+    #[cfg(feature = "visual-tests")]
+    {
+        let id = id.to_owned();
+        node.on_children_prepainted(move |bounds, _, _| {
+            if let Some(rect) = bounds
+                .iter()
+                .find(|r| r.size.width > gpui::px(0.) && r.size.height > gpui::px(0.))
+            {
+                crate::visual_tests::record_target(&id, *rect);
+            }
+        })
+    }
+    #[cfg(not(feature = "visual-tests"))]
+    {
+        let _ = id;
+        node
+    }
+}
+
+pub(crate) struct Assets;
+
+fn mark(name: &str) -> Option<&'static [u8]> {
+    include!(concat!(env!("OUT_DIR"), "/icons.rs"))
+}
+
+macro_rules! artwork {
+    ($name:literal) => {
+        include_bytes!(concat!("../../../src/renderer/src/assets/", $name))
+    };
+}
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        let data: &'static [u8] = match path {
+            "kettu-apple-touch-icon.png" => artwork!("kettu-apple-touch-icon.png"),
+            "onboarding/fox-waving.webp" => artwork!("onboarding/fox-waving.webp"),
+            "onboarding/fox-looking-up.webp" => artwork!("onboarding/fox-looking-up.webp"),
+            "onboarding/snow-drift-day.webp" => artwork!("onboarding/snow-drift-day.webp"),
+            "onboarding/snow-drift-night.webp" => artwork!("onboarding/snow-drift-night.webp"),
+            "onboarding/scene-account-day.webp" => artwork!("onboarding/scene-account-day.webp"),
+            "onboarding/scene-account-night.webp" => {
+                artwork!("onboarding/scene-account-night.webp")
+            }
+            "onboarding/scene-self-hosted-day.webp" => {
+                artwork!("onboarding/scene-self-hosted-day.webp")
+            }
+            "onboarding/scene-self-hosted-night.webp" => {
+                artwork!("onboarding/scene-self-hosted-night.webp")
+            }
+            _ => match mark(path) {
+                Some(icon) => icon,
+                None => return gpui_kit_assets::Assets.load(path),
+            },
+        };
+        Ok(Some(Cow::Borrowed(data)))
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        gpui_kit_assets::Assets.list(path)
+    }
+}
+
+pub(crate) fn register_fonts(cx: &App) -> gpui::Result<()> {
+    cx.text_system().add_fonts(vec![
+        Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/inter.ttf"))),
+        Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/manrope.ttf"))),
+        Cow::Borrowed(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/jetbrains-mono.ttf"
+        ))),
+        Cow::Borrowed(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/source-serif-4.ttf"
+        ))),
+    ])
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Theme {
+    pub dark: bool,
+    pub zh: bool,
+    pub ui: f32,
+    pub prose: f32,
+    pub reduce_motion: bool,
+    pub reduce_transparency: bool,
+}
+
+impl Theme {
+    pub(crate) fn system(cx: &App) -> Self {
+        Self {
+            dark: matches!(
+                cx.window_appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+            zh: sys_locale::get_locale().is_some_and(|s| s.to_ascii_lowercase().starts_with("zh")),
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: cx.reduce_motion(),
+            reduce_transparency: false,
+        }
+    }
+
+    pub(crate) fn c(self, name: &str) -> Hsla {
+        let pair: [u32; 2] = include!(concat!(env!("OUT_DIR"), "/colors.rs"));
+        let mut color = rgba(pair[usize::from(self.dark)]);
+        if self.reduce_transparency
+            && matches!(
+                name,
+                "bg-sidebar" | "bg-surface" | "popover" | "shell-card" | "composer-bg"
+            )
+        {
+            color.a = 1.;
+        }
+        color.into()
+    }
+
+    pub(crate) fn tr<'a>(self, en: &'a str, zh: &'a str) -> &'a str {
+        if self.zh { zh } else { en }
+    }
+
+    pub(crate) fn install(self, settings: &crate::settings::Settings, cx: &mut App) {
+        let mode = if self.dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        gpui_component::set_locale(self.tr("en", "zh-CN"));
+        cx.set_reduce_motion(self.reduce_motion);
+        Components::change(mode, None, cx);
+        Components::update(cx, |theme| {
+            theme.font_family = settings.ui_family().into();
+            theme.font_size = px(self.ui);
+            theme.mono_font_family = settings.code_family().into();
+            theme.mono_font_size = px(settings.code_px());
+            theme.radius = px(6.);
+            theme.radius_lg = px(12.);
+            theme.background = self.c("bg-app");
+            theme.foreground = self.c("shell-row");
+            theme.muted = self.c("bg-subtle");
+            theme.muted_foreground = self.c("shell-faint");
+            theme.border = self.c("border-default");
+            theme.popover = self.c("bg-surface");
+            theme.popover_foreground = self.c("shell-ink");
+            theme.primary = self.c("control-on");
+            theme.ring = self.c("focus-ring-color");
+            theme.caret = self.c("send");
+            theme.selection = self.c("shell-accent").opacity(0.23);
+            theme.motion.duration_fast = Duration::from_millis(120);
+        });
+    }
+}
+
+pub(crate) fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+
+pub(crate) fn col() -> Div {
+    div().flex().flex_col()
+}
+
+pub(crate) fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {
+    svg()
+        .path(name)
+        .size(px(size))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+pub(crate) fn sheet(t: Theme) -> Div {
+    col()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(t.c("border-subtle"))
+        .bg(t.c("bg-app"))
+}
+
+/// GPUI expects a Gaussian sigma. CSS supplies twice that value for blur.
+pub(crate) fn dialog_shadow(t: Theme) -> Vec<gpui::BoxShadow> {
+    let ink = t.c("canvas-ink");
+    vec![
+        gpui::BoxShadow::new(
+            px(0.),
+            px(24.),
+            ink.opacity(if t.dark { 0.60 } else { 0.28 }),
+        )
+        .blur_radius(px(32.))
+        .spread_radius(px(-16.)),
+        gpui::BoxShadow::new(
+            px(0.),
+            px(4.),
+            ink.opacity(if t.dark { 0.30 } else { 0.06 }),
+        )
+        .blur_radius(px(6.)),
+        gpui::BoxShadow::new(px(0.), px(0.), t.c("border-default"))
+            .spread_radius(px(0.5))
+            .inset(),
+    ]
+}
+
+/// A half-pixel perimeter over the theme's `--elevation-card` shadows.
+pub(crate) fn elevated_card_shadow(t: Theme, edge: Hsla) -> Vec<gpui::BoxShadow> {
+    let mut shadows = vec![
+        gpui::BoxShadow::new(
+            px(0.),
+            px(1.),
+            gpui::black().opacity(if t.dark { 0.40 } else { 0.05 }),
+        )
+        .blur_radius(px(1.)),
+    ];
+    if !t.dark {
+        shadows.push(
+            gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.10))
+                .spread_radius(px(-1.))
+                .blur_radius(px(0.5)),
+        );
+    }
+    shadows.push(gpui::BoxShadow::new(px(0.), px(0.), edge).spread_radius(px(0.5)));
+    shadows
+}

@@ -1,0 +1,293 @@
+//! A streaming reply is a single variable-height list item. Keep the measured
+//! height and the exact selection/code counters of its offscreen prefix.
+use std::{cell::Cell, rc::Rc};
+
+use gpui::{Bounds, Div, Pixels};
+
+use super::MarkdownRenderCtx;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(super) struct Prefix {
+    pub blocks: usize,
+    pub segments: usize,
+    pub code: usize,
+    pub height: Pixels,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    width: Pixels,
+    viewport: Pixels,
+    fonts: [&'static str; 3],
+    sizes: [f32; 3],
+    wrap: bool,
+    zh: bool,
+}
+
+impl Layout {
+    fn for_tail(ctx: &MarkdownRenderCtx<'_>) -> Option<Self> {
+        let (width, viewport) = ctx.tail_layout?;
+        let selection = ctx.selection.borrow();
+        if !ctx.is_streaming_tail
+            || selection.dragging
+            || selection.has_selection()
+            || ctx
+                .code_wrap
+                .iter()
+                .chain(ctx.code_unfolded)
+                .any(|&(s, m, _)| (s, m) == (ctx.session_ix, ctx.msg_ix))
+        {
+            return None;
+        }
+        let settings = ctx.settings;
+        Some(Self {
+            width,
+            viewport,
+            fonts: [
+                settings.prose_family(),
+                settings.code_family(),
+                settings.ui_family(),
+            ],
+            sizes: [ctx.theme.prose, settings.code_px(), ctx.theme.ui],
+            wrap: settings.wrap_code_blocks,
+            zh: ctx.theme.zh,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Measurements(Rc<Cell<Option<(Layout, Prefix)>>>);
+
+impl Measurements {
+    #[cfg(feature = "visual-tests")]
+    pub fn skipped(&self) -> usize {
+        self.0.get().map_or(0, |(_, prefix)| prefix.blocks)
+    }
+
+    pub fn retain_prefix(&self, kept: usize) {
+        if self.0.get().is_some_and(|(_, prefix)| prefix.blocks > kept) {
+            self.0.set(None);
+        }
+    }
+
+    pub fn prepare(&self, ctx: &MarkdownRenderCtx<'_>, blocks: usize) -> Pass {
+        let layout = Layout::for_tail(ctx).filter(|_| blocks > 2);
+        let prefix = self
+            .0
+            .get()
+            .filter(|(old, prefix)| {
+                Some(*old) == layout && prefix.blocks <= blocks.saturating_sub(2)
+            })
+            .map(|(_, prefix)| prefix)
+            .unwrap_or_default();
+        if prefix.blocks == 0 {
+            self.0.set(None);
+        }
+        Pass {
+            prefix,
+            layout,
+            measured: self.clone(),
+            counters: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct Pass {
+    pub prefix: Prefix,
+    layout: Option<Layout>,
+    measured: Measurements,
+    counters: Vec<(usize, usize)>,
+}
+
+impl Pass {
+    pub fn rendered(&mut self, segments: usize, code: usize) {
+        if self.layout.is_some() {
+            self.counters.push((segments, code));
+        }
+    }
+
+    pub fn measure(self, container: Div) -> Div {
+        let Some(layout) = self.layout else {
+            return container;
+        };
+        container.on_children_prepainted(move |children, _, _| {
+            if let Some(next) = advance(self.prefix, &children, &self.counters, layout.viewport) {
+                self.measured.0.set(Some((layout, next)));
+            }
+        })
+    }
+}
+
+fn advance(
+    previous: Prefix,
+    children: &[Bounds<Pixels>],
+    counters: &[(usize, usize)],
+    viewport: Pixels,
+) -> Option<Prefix> {
+    let spacer = usize::from(previous.blocks != 0);
+    if children.len() != counters.len() + spacer || counters.len() < 3 {
+        return None;
+    }
+    let rows = &children[spacer..];
+    // The last two blocks can be reparsed, shrink or disappear. Keep two
+    // screens of stable content above them, including all intervening gaps.
+    let stable = &rows[..rows.len() - 2];
+    let limit = stable.last()?.bottom() - viewport * 2.;
+    let cut = stable.partition_point(|row| row.bottom() <= limit);
+    let index = cut.checked_sub(1)?;
+    let (segments, code) = counters[index];
+    Some(Prefix {
+        blocks: previous.blocks + cut,
+        segments,
+        code,
+        height: stable[index].bottom() - children.first()?.top(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thread::selection::{SelectableId, TextPoint};
+    use crate::{settings::Settings, ui::Theme};
+    use gpui::{point, px, size};
+
+    fn row(y: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(y)), size(px(470.), px(height)))
+    }
+
+    #[test]
+    fn preserve_heights_gaps_and_original_indices_across_multiple_chunks() {
+        let first = advance(
+            Prefix::default(),
+            &[
+                row(-230., 40.),
+                row(-180., 60.),
+                row(-110., 60.),
+                row(-40., 40.),
+                row(10., 50.),
+                row(70., 70.),
+            ],
+            &[(3, 0), (4, 1), (7, 1), (10, 1), (11, 1), (12, 1)],
+            px(50.),
+        )
+        .unwrap();
+        assert_eq!(
+            first,
+            Prefix {
+                blocks: 2,
+                segments: 4,
+                code: 1,
+                height: px(110.)
+            }
+        );
+        let second = advance(
+            first,
+            &[
+                row(-300., 110.),
+                row(-180., 60.),
+                row(-110., 40.),
+                row(-60., 50.),
+                row(0., 70.),
+                row(80., 10.),
+                row(100., 15.),
+            ],
+            &[(7, 1), (10, 1), (11, 1), (12, 1), (13, 2), (14, 2)],
+            px(50.),
+        )
+        .unwrap();
+        assert_eq!(
+            second,
+            Prefix {
+                blocks: 4,
+                segments: 10,
+                code: 1,
+                height: px(230.)
+            }
+        );
+    }
+
+    #[test]
+    fn never_count_unstable_tail_height_as_overscan() {
+        let rows = [
+            row(0., 10.),
+            row(20., 10.),
+            row(40., 3500.),
+            row(3550., 4000.),
+        ];
+        assert_eq!(
+            advance(
+                Prefix::default(),
+                &rows,
+                &[(1, 0), (2, 0), (3, 1), (4, 2)],
+                px(50.)
+            ),
+            None
+        );
+        assert_eq!(advance(Prefix::default(), &rows, &[(1, 0)], px(50.)), None);
+    }
+
+    #[test]
+    fn actual_selection_resizes_and_changed_prefixes_restore_the_whole_reply() {
+        let settings = Settings::default();
+        let overrides = std::collections::HashSet::new();
+        let mut ctx = MarkdownRenderCtx {
+            session_ix: 0,
+            msg_ix: 1,
+            settings: &settings,
+            theme: Theme {
+                dark: true,
+                zh: false,
+                ui: 13.,
+                prose: 14.,
+                reduce_motion: true,
+                reduce_transparency: false,
+            },
+            is_streaming_tail: true,
+            tail_layout: Some((px(470.), px(50.))),
+            code_wrap: &overrides,
+            code_unfolded: &overrides,
+            unclosed_fence: false,
+            selection: Default::default(),
+            copied: None,
+        };
+        let cache = Measurements::default();
+        let prefix = Prefix {
+            blocks: 3,
+            segments: 5,
+            code: 1,
+            height: px(300.),
+        };
+        let seed = (Layout::for_tail(&ctx).unwrap(), prefix);
+        cache.0.set(Some(seed));
+        cache.retain_prefix(3);
+        let anchor = TextPoint {
+            node: SelectableId {
+                msg_ix: 1,
+                seg_ix: 6,
+            },
+            byte_ix: 0,
+        };
+        ctx.selection.borrow_mut().anchor = Some(anchor);
+        ctx.selection.borrow_mut().head = Some(anchor);
+        assert_eq!(cache.prepare(&ctx, 8).prefix, prefix);
+        ctx.selection.borrow_mut().head = Some(TextPoint {
+            byte_ix: 1,
+            ..anchor
+        });
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        ctx.selection.borrow_mut().clear();
+        cache.0.set(Some(seed));
+        cache.retain_prefix(2);
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        cache.0.set(Some(seed));
+        ctx.theme.prose += 2.;
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        ctx.theme.prose -= 2.;
+        cache.0.set(Some(seed));
+        ctx.tail_layout = Some((px(460.), px(50.)));
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        cache.0.set(Some(seed));
+        ctx.tail_layout = None;
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+    }
+}

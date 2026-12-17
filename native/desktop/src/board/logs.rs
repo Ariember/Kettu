@@ -1,0 +1,795 @@
+use super::{
+    model::{
+        AnsiTone, Command, Entry, LogLineLevel, RunState, ansi_runs, classify_log_line,
+        format_byte_size, title_for_command,
+    },
+    widgets::*,
+};
+use crate::{
+    Workbench,
+    ui::{Theme, col, icon, row},
+};
+use gpui::{
+    AnyElement, ClipboardItem, Context, Div, Entity, FollowMode, FontWeight, HighlightStyle,
+    KeyDownEvent, ListAlignment, ListState, StyledText, Subscription, Task, Window, div, list,
+    prelude::*, px, uniform_list,
+};
+use gpui_component::{
+    input::{Input, InputEvent, InputState},
+    scroll::Scrollbar,
+};
+use std::{ops::Range, rc::Rc, sync::Arc};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    All,
+    Live,
+    Failed,
+}
+
+impl Filter {
+    fn includes(self, state: RunState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Live => state.live(),
+            Self::Failed => state.failed(),
+        }
+    }
+}
+
+struct LogLine {
+    number: usize,
+    text: String,
+    level: LogLineLevel,
+    ansi: Vec<(Range<usize>, AnsiTone)>,
+    hits: Vec<Range<usize>>,
+}
+
+#[derive(Default)]
+struct Output {
+    plain: String,
+    lines: Vec<LogLine>,
+    hits: Vec<(usize, usize)>,
+}
+
+impl Output {
+    fn parse(text: &str, query: &str, issues: bool) -> Self {
+        let mut out = Self::default();
+        let needle = query.trim().to_ascii_lowercase();
+        for (number, raw) in text.lines().enumerate() {
+            let mut line = String::new();
+            let mut ansi = Vec::new();
+            for run in ansi_runs(raw) {
+                let start = line.len();
+                line.push_str(&run.text);
+                if let Some(tone) = run.tone {
+                    ansi.push((start..line.len(), tone));
+                }
+            }
+            out.plain.push_str(&line);
+            out.plain.push('\n');
+            let level = classify_log_line(&line);
+            if issues && level == LogLineLevel::Normal {
+                continue;
+            }
+            let mut hits = Vec::new();
+            if !needle.is_empty() {
+                for (start, _) in line.to_ascii_lowercase().match_indices(&needle) {
+                    out.hits.push((out.lines.len(), hits.len()));
+                    hits.push(start..start + needle.len());
+                }
+            }
+            out.lines.push(LogLine {
+                number: number + 1,
+                text: line,
+                ansi,
+                level,
+                hits,
+            });
+        }
+        if !text.ends_with('\n') {
+            out.plain.pop();
+        }
+        out
+    }
+}
+
+pub(super) struct LogView {
+    selected: usize,
+    filter: Filter,
+    runs: Option<Rc<Vec<(usize, Command)>>>,
+    list_open: bool,
+    command_open: bool,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+    issues: bool,
+    wrap: bool,
+    list: ListState,
+    source: Option<(Arc<str>, String, bool)>,
+    pending: Option<Task<()>>,
+    output: Output,
+    hit: usize,
+}
+
+impl LogView {
+    pub(super) fn invalidate_runs(&mut self) {
+        self.runs = None;
+    }
+
+    fn select(&mut self, index: usize) {
+        if self.selected != index {
+            self.selected = index;
+            self.command_open = false;
+            self.source = None;
+            self.hit = 0;
+        }
+    }
+
+    fn refresh(&mut self, output: Arc<str>, cx: &mut Context<Workbench>) {
+        let query = self.input.read(cx).value().to_string();
+        let issues = self.issues;
+        if self.source.as_ref().is_some_and(|(old, q, mode)| {
+            Arc::ptr_eq(old, &output) && *q == query && *mode == issues
+        }) {
+            return;
+        }
+        let keep_anchor = self
+            .source
+            .as_ref()
+            .is_some_and(|(_, q, mode)| *q == query && *mode == issues);
+        self.source = Some((output.clone(), query.clone(), issues));
+        let compute = cx
+            .background_executor()
+            .spawn(async move { Output::parse(&output, &query, issues) });
+        self.pending = Some(cx.spawn(async move |weak, cx| {
+            let parsed = compute.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(log) = this.board.logs.as_mut() {
+                    log.pending = None;
+                    log.hit = 0;
+                    if keep_anchor {
+                        let count = log.list.item_count();
+                        let next = parsed.lines.len();
+                        log.list
+                            .splice(count.min(next)..count, next.saturating_sub(count));
+                        log.list.remeasure_items(0..count.min(next));
+                    } else {
+                        log.list.reset(parsed.lines.len());
+                    }
+                    log.output = parsed;
+                    log.reveal_hit();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn reveal_hit(&self) {
+        if let Some(&(index, _)) = self.output.hits.get(self.hit) {
+            self.list.pause_following_tail();
+            self.list.scroll_to_reveal_item(index);
+        }
+    }
+
+    fn step(&mut self, forward: bool) {
+        let count = self.output.hits.len();
+        if count == 0 {
+            return;
+        }
+        self.hit = if forward {
+            (self.hit + 1) % count
+        } else {
+            (self.hit + count - 1) % count
+        };
+        self.reveal_hit();
+    }
+
+    fn line(&self, ix: usize, t: Theme, font: &'static str, size: f32) -> AnyElement {
+        let Some(line) = self.output.lines.get(ix) else {
+            return div().into_any_element();
+        };
+        let fg = match line.level {
+            LogLineLevel::Normal => t.c("text-secondary"),
+            LogLineLevel::Warn => t.c("warning"),
+            LogLineLevel::Error => t.c("code-danger"),
+        };
+        let mut spans = Vec::new();
+        if line.hits.is_empty() {
+            spans.extend(line.ansi.iter().map(|(range, tone)| {
+                let color = match tone {
+                    AnsiTone::Red => t.c("code-danger"),
+                    AnsiTone::Green => t.c("code-success"),
+                    AnsiTone::Yellow => t.c("warning"),
+                    AnsiTone::Blue => t.c("info"),
+                    AnsiTone::Dim => t.c("text-tertiary"),
+                    AnsiTone::Bold => fg,
+                };
+                (
+                    range.clone(),
+                    HighlightStyle {
+                        color: Some(color),
+                        font_weight: (*tone == AnsiTone::Bold).then_some(FontWeight::BOLD),
+                        ..Default::default()
+                    },
+                )
+            }));
+        } else {
+            spans.extend(line.hits.iter().enumerate().map(|(n, range)| {
+                let active = self.output.hits.get(self.hit) == Some(&(ix, n));
+                let color = if active {
+                    t.c("attention-dot").opacity(0.35)
+                } else {
+                    t.c("match")
+                };
+                (
+                    range.clone(),
+                    HighlightStyle {
+                        background_color: Some(color),
+                        ..Default::default()
+                    },
+                )
+            }));
+        }
+        let text = StyledText::new(line.text.clone()).with_highlights(spans);
+        let body = div().min_w_0().flex_1().text_color(fg).child(text);
+        let body = if self.wrap {
+            body.into_any_element()
+        } else {
+            body.id(("board-log-line", ix))
+                .whitespace_nowrap()
+                .overflow_x_scroll()
+                .into_any_element()
+        };
+        row()
+            .w_full()
+            .min_h(px(size + 6.))
+            .items_start()
+            .px(px(7.))
+            .gap(px(10.))
+            .font_family(font)
+            .text_size(px(size))
+            .line_height(px(size + 6.))
+            .child(
+                div()
+                    .w(px(34.))
+                    .flex_none()
+                    .text_right()
+                    .text_color(t.c("text-tertiary"))
+                    .child(line.number.to_string()),
+            )
+            .child(body)
+            .into_any_element()
+    }
+}
+
+impl Workbench {
+    pub(super) fn open_board_logs(
+        &mut self,
+        item: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selected) = self.board.items.get(item).map(|e| e.msg_ix) else {
+            return;
+        };
+        let t = self.theme;
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t.tr("Search log…", "搜索日志…")));
+        let sub =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, state, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { shift, .. } if !state.read(cx).is_composing() => {
+                        if let Some(log) = &mut this.board.logs {
+                            log.step(!shift);
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                },
+            );
+        let list = ListState::new(0, ListAlignment::Top, px(100.));
+        self.board.logs = Some(LogView {
+            selected,
+            filter: Filter::All,
+            runs: None,
+            list_open: true,
+            command_open: false,
+            input: input.clone(),
+            _subscription: sub,
+            issues: false,
+            wrap: true,
+            list,
+            source: None,
+            pending: None,
+            output: Output::default(),
+            hit: 0,
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_board_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.board.logs = None;
+        self.composer.focus(window, cx);
+        cx.notify();
+    }
+
+    fn board_log_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(log) = &mut self.board.logs else {
+            return;
+        };
+        if log.input.read(cx).is_composing() || event.keystroke.is_ime_in_progress() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => self.close_board_logs(window, cx),
+            "f" if event.keystroke.modifiers.secondary(cx) => {
+                log.input.update(cx, |s, cx| s.focus(window, cx))
+            }
+            _ => return,
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    pub(super) fn render_board_logs(
+        &mut self,
+        width: f32,
+        height: f32,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let log = self.board.logs.as_mut().expect("log view");
+        let filter = log.filter;
+        // The input, focus and hover state can change without modifying a single run.
+        // Keep the run list shared with GPUI's virtual rows until the model or filter changes.
+        let runs = log
+            .runs
+            .get_or_insert_with(|| {
+                let mut runs = self
+                    .board
+                    .items
+                    .iter()
+                    .rev()
+                    .filter_map(|entry| match &entry.item {
+                        Entry::Command(cmd) if filter.includes(cmd.state) => {
+                            Some((entry.msg_ix, cmd.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                runs.sort_by_key(|(_, cmd)| !cmd.state.live());
+                Rc::new(runs)
+            })
+            .clone();
+        let selected = runs
+            .iter()
+            .find(|(index, _)| *index == log.selected)
+            .or_else(|| runs.first())
+            .cloned();
+        if let Some((index, cmd)) = &selected {
+            log.select(*index);
+            log.refresh(cmd.output.clone(), cx);
+        }
+        let list_open = log.list_open;
+        let selected_id = log.selected;
+        let mut root =
+            col()
+                .id("board-log-view")
+                .w(px(width.max(0.)))
+                .h(px(height.max(0.)))
+                .min_w_0()
+                .overflow_hidden()
+                .on_key_down(cx.listener(Self::board_log_key))
+                .child(
+                    row()
+                        .w_full()
+                        .px(px(10.))
+                        .h(px(38.))
+                        .flex_none()
+                        .gap(px(6.))
+                        .child(
+                            icon_button("log-close", "ArrowLeft01Icon", t.tr("Close", "关闭"), t)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_board_logs(window, cx)
+                                })),
+                        )
+                        .child(title(t.tr("Command Runs", "命令运行记录"), t))
+                        .child(
+                            icon_button(
+                                "log-toggle-list",
+                                if list_open {
+                                    "ArrowUp01Icon"
+                                } else {
+                                    "ArrowDown01Icon"
+                                },
+                                if list_open {
+                                    t.tr("Collapse list", "收起列表")
+                                } else {
+                                    t.tr("Show run list", "展开记录列表")
+                                },
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(log) = &mut this.board.logs {
+                                    log.list_open = !log.list_open;
+                                    cx.notify();
+                                }
+                            })),
+                        ),
+                );
+        if list_open {
+            let mut filters = row()
+                .w_full()
+                .flex_none()
+                .px(px(10.))
+                .pb(px(5.))
+                .gap(px(4.));
+            for (i, (choice, label)) in [
+                (Filter::All, t.tr("All", "全部")),
+                (Filter::Live, t.tr("Live", "运行中")),
+                (Filter::Failed, t.tr("Failed", "失败")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                filters = filters.child(
+                    trigger(("log-filter", i), label, t)
+                        .px(px(9.))
+                        .py(px(4.))
+                        .when(filter == choice, |d| d.bg(t.c("bg-selected")))
+                        .child(hint(label, t).text_color(if filter == choice {
+                            t.c("text-primary")
+                        } else {
+                            t.c("text-tertiary")
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(log) = &mut this.board.logs {
+                                log.filter = choice;
+                                log.invalidate_runs();
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            root = root.child(filters);
+            if !runs.is_empty() {
+                let h = (runs.len() as f32 * (t.ui + 17.)).min(height * 0.22);
+                let weak = cx.weak_entity();
+                let run_list = uniform_list("board-log-runs", runs.len(), move |range, _, _| {
+                    range
+                        .map(|index| {
+                            let (msg, cmd) = &runs[index];
+                            let msg = *msg;
+                            let weak = weak.clone();
+                            let label = title_for_command(&cmd.command);
+                            trigger(("board-run", msg), label.clone(), t)
+                                .h(px(t.ui + 17.))
+                                .w_full()
+                                .px(px(9.))
+                                .gap(px(6.))
+                                .when(selected_id == msg, |d| d.bg(t.c("bg-selected")))
+                                .child(icon(command_icon(cmd.kind), 13., t.c("text-tertiary")))
+                                .child(title(label, t))
+                                .child(state_pill(cmd.state, t))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        if let Some(log) = &mut this.board.logs {
+                                            log.select(msg);
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                root = root.child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .px(px(6.))
+                        .pb(px(5.))
+                        .child(run_list.h(px(h)).w_full()),
+                );
+            }
+        }
+        let Some((msg, command)) = selected else {
+            return root
+                .child(
+                    hint(
+                        t.tr("No matching command runs.", "没有匹配的命令运行记录。"),
+                        t,
+                    )
+                    .p(px(14.)),
+                )
+                .into_any_element();
+        };
+        root.child(self.board_log_details(msg, &command, cx))
+            .into_any_element()
+    }
+
+    fn board_log_details(&self, msg: usize, command: &Command, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let code = self.settings.code_family();
+        let code_px = self.settings.code_px();
+        let log = self.board.logs.as_ref().expect("log details");
+        let expanded = log.command_open;
+        let mut heading = col()
+            .w_full()
+            .flex_none()
+            .gap(px(6.))
+            .p(px(10.))
+            .border_t_1()
+            .border_color(t.c("border-subtle"))
+            .child(
+                row()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(title(t.tr("Command", "命令"), t))
+                    .child(state_pill(command.state, t))
+                    .child(self.locate_button(msg, cx)),
+            )
+            .child(
+                trigger(
+                    "log-expand-command",
+                    t.tr("Full command", "展开完整命令"),
+                    t,
+                )
+                .w_full()
+                .min_w_0()
+                .gap(px(6.))
+                .aria_expanded(expanded)
+                .child(
+                    div()
+                        .id("log-command-text")
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(code)
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("text-secondary"))
+                        .when(!expanded, |d| d.truncate())
+                        .when(expanded, |d| d.max_h(px(92.)).overflow_y_scroll())
+                        .child(command.command.clone()),
+                )
+                .child(icon(
+                    if expanded {
+                        "ArrowUp01Icon"
+                    } else {
+                        "ArrowDown01Icon"
+                    },
+                    12.,
+                    t.c("text-tertiary"),
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(log) = &mut this.board.logs {
+                        log.command_open = !log.command_open;
+                        cx.notify();
+                    }
+                })),
+            );
+        let mut tools = detail_actions().child(copy_button(
+            "log-copy-command",
+            t.tr("Copy command", "复制命令"),
+            command.command.clone(),
+            t,
+            cx,
+        ));
+        if !log.output.plain.is_empty() && log.pending.is_none() {
+            tools = tools.child(
+                action(
+                    "log-copy",
+                    Some("Copy01Icon"),
+                    t.tr("Copy log", "复制日志"),
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(log) = &this.board.logs {
+                        cx.write_to_clipboard(ClipboardItem::new_string(log.output.plain.clone()));
+                        this.notice(this.theme.tr("Copied", "已复制"), cx);
+                    }
+                })),
+            );
+        }
+        heading = heading.child(tools);
+        let mut body = col().flex_1().min_h_0().w_full().child(heading);
+        if command.output.is_empty() {
+            return body.child(
+                hint(
+                    t.tr(
+                        "This command has not produced any captured output yet.",
+                        "该命令尚未产生可捕获的标准输出。",
+                    ),
+                    t,
+                )
+                .p(px(14.)),
+            );
+        }
+        let n = if log.pending.is_some() {
+            0
+        } else {
+            log.output.hits.len()
+        };
+        let mut search = row()
+            .w_full()
+            .min_w_0()
+            .px(px(10.))
+            .gap(px(5.))
+            .flex_none()
+            .child(icon("Search01Icon", 13., t.c("text-tertiary")))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&log.input)
+                        .appearance(false)
+                        .aria_label(t.tr("Search log", "搜索日志")),
+                ),
+            );
+        if !log.input.read(cx).value().is_empty() {
+            let current = if n == 0 { 0 } else { log.hit + 1 };
+            search = search.child(hint(format!("{current}/{n}"), t));
+            for (forward, glyph, label) in [
+                (false, "ArrowUp01Icon", t.tr("Previous match", "上一处匹配")),
+                (true, "ArrowDown01Icon", t.tr("Next match", "下一处匹配")),
+            ] {
+                search = search.child(
+                    icon_button(("log-hit", usize::from(forward)), glyph, label, t).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(log) = &mut this.board.logs {
+                                log.step(forward);
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                );
+            }
+            search = search.child(
+                icon_button(
+                    "log-clear",
+                    "Cancel01Icon",
+                    t.tr("Clear search", "清除搜索"),
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(log) = &this.board.logs {
+                        log.input.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                            state.focus(window, cx);
+                        });
+                    }
+                })),
+            );
+        }
+        let mut tools = detail_actions()
+            .flex_none()
+            .px(px(10.))
+            .py(px(6.))
+            .child(
+                trigger("log-issues", t.tr("Warnings & Errors", "警告与错误"), t)
+                    .py(px(4.))
+                    .px(px(6.))
+                    .when(log.issues, |d| d.bg(t.c("warning-tint")))
+                    .child(
+                        hint(t.tr("Warnings & Errors", "警告与错误"), t)
+                            .when(log.issues, |d| d.text_color(t.c("warning"))),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(log) = &mut this.board.logs {
+                            log.issues = !log.issues;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                trigger("log-wrap", t.tr("Wrap", "自动换行"), t)
+                    .py(px(4.))
+                    .px(px(6.))
+                    .when(log.wrap, |d| d.bg(t.c("bg-selected")))
+                    .child(hint(t.tr("Wrap", "自动换行"), t))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(log) = &mut this.board.logs {
+                            log.wrap = !log.wrap;
+                            log.list.remeasure();
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(hint(format_byte_size(command.output.len()), t).ml_auto());
+        if command.state.live() {
+            tools = tools.child(
+                icon_button(
+                    "log-tail",
+                    "ArrowDown02Icon",
+                    t.tr("Jump to live", "回到底部实时输出"),
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(log) = &mut this.board.logs {
+                        log.list.set_follow_mode(FollowMode::Tail);
+                        log.list.scroll_to_end();
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        body = body.child(search).child(tools);
+        if log.pending.is_some() {
+            return body.child(hint(t.tr("Loading log…", "正在加载日志…"), t).p(px(14.)));
+        }
+        if log.output.lines.is_empty() {
+            return body
+                .child(hint(t.tr("No warnings or errors.", "没有警告或错误。"), t).p(px(14.)));
+        }
+        let state = log.list.clone();
+        let lines = list(
+            state.clone(),
+            cx.processor(move |this, ix: usize, _, _| {
+                this.board.logs.as_ref().map_or_else(
+                    || div().into_any_element(),
+                    |log| log.line(ix, t, code, code_px),
+                )
+            }),
+        );
+        body.child(
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .py(px(6.))
+                .bg(t.c("bg-code-block"))
+                .child(lines.size_full())
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&state)
+                            .id("board-log-scrollbar")
+                            .viewport_from_layout(),
+                    ),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_search_uses_visible_line_numbers_and_byte_ranges() {
+        let text = "all good\r\n\x1b[31merror: 失败 错误\x1b[0m\r\n[warn] 错误 错误\r\nend";
+        let out = Output::parse(text, "错误", true);
+        assert_eq!(out.hits, [(0, 0), (1, 0), (1, 1)]);
+        assert_eq!(out.lines[0].number, 2);
+        assert_eq!(out.lines[1].number, 3);
+        assert_eq!(out.lines[0].level, LogLineLevel::Error);
+        assert_eq!(out.lines[1].level, LogLineLevel::Warn);
+        assert_eq!(out.lines[0].ansi[0].1, AnsiTone::Red);
+        for &(line, hit) in &out.hits {
+            let l = &out.lines[line];
+            assert_eq!(&l.text[l.hits[hit].clone()], "错误");
+        }
+        assert_eq!(
+            out.plain,
+            "all good\nerror: 失败 错误\n[warn] 错误 错误\nend"
+        );
+    }
+
+    #[test]
+    fn copied_log_retains_empty_lines_and_trailing_newlines() {
+        for text in ["", "test", "test\n", "test\n\n", "\n\nend", "\n"] {
+            assert_eq!(Output::parse(text, "", false).plain, text);
+        }
+    }
+
+    #[test]
+    fn live_and_failed_filters_do_not_treat_unknown_as_success_or_failure() {
+        assert!(Filter::Live.includes(RunState::Running));
+        assert!(Filter::Failed.includes(RunState::Exit(-1)));
+        assert!(Filter::Failed.includes(RunState::Failed));
+        assert!(!Filter::Failed.includes(RunState::Stopped));
+        assert!(!Filter::Failed.includes(RunState::Recorded));
+        assert!(!Filter::Live.includes(RunState::Recorded));
+    }
+}

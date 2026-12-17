@@ -1,0 +1,474 @@
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(feature = "visual-tests")),
+    windows_subsystem = "windows"
+)]
+
+mod actions;
+mod board;
+mod catalog;
+mod channels;
+mod composer;
+mod deck;
+mod export;
+mod host;
+mod keys;
+mod layout;
+mod links;
+mod onboarding;
+mod pages;
+mod panes;
+mod queue;
+mod requests;
+mod search;
+mod session;
+mod settings;
+mod shell;
+mod sidebar;
+mod sidechat;
+mod split;
+mod surfaces;
+mod thread;
+mod ui;
+#[cfg(feature = "visual-tests")]
+mod visual_tests;
+
+use gpui::{
+    App, Bounds, Context, Entity, FocusHandle, Task, TitlebarOptions, Window, WindowBounds,
+    WindowDecorations, WindowOptions, point, prelude::*, px, size,
+};
+use gpui_component::{
+    Root,
+    input::{InputEvent, InputState},
+};
+use session::{Message, Session};
+use std::{cell::Cell, process::ExitCode, rc::Rc};
+use ui::Theme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Chat,
+    Overview,
+    Artifacts,
+    Routines,
+    Marketplace,
+    Usage,
+    Settings,
+    RemoteDesktop,
+    Bots,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pane {
+    Board,
+    Deck,
+    Files,
+    Git,
+    Diff,
+    Terminal,
+    SideChat,
+    Swarm,
+    Requests,
+    Surfaces,
+    Artifacts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scene {
+    Workbench,
+    Empty,
+    Welcome,
+    History,
+    Permissions,
+    Host,
+}
+
+struct Options {
+    width: f32,
+    height: f32,
+    dark: Option<bool>,
+    zh: Option<bool>,
+    scene: Scene,
+    reduced: bool,
+    #[cfg(feature = "visual-tests")]
+    capture: Option<std::path::PathBuf>,
+    #[cfg(feature = "visual-tests")]
+    suite: visual_tests::Suite,
+}
+
+impl Options {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut result = Self {
+            width: 1280.,
+            height: 820.,
+            dark: None,
+            zh: None,
+            scene: Scene::Workbench,
+            reduced: false,
+            #[cfg(feature = "visual-tests")]
+            capture: None,
+            #[cfg(feature = "visual-tests")]
+            suite: visual_tests::Suite::Initial,
+        };
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--dark" => result.dark = Some(true),
+                "--light" => result.dark = Some(false),
+                "--zh" => result.zh = Some(true),
+                "--en" => result.zh = Some(false),
+                "--demo" => result.scene = Scene::Workbench,
+                "--empty" => result.scene = Scene::Empty,
+                "--welcome" => result.scene = Scene::Welcome,
+                "--history" => result.scene = Scene::History,
+                "--permissions" => result.scene = Scene::Permissions,
+                "--test-host" => result.scene = Scene::Host,
+                "--reduce-motion" => result.reduced = true,
+                "--size" => {
+                    let invalid = || "Expected --size WIDTHxHEIGHT (at least 640x600)".to_string();
+                    let value = args.next().ok_or_else(invalid)?;
+                    let (w, h) = value.split_once('x').ok_or_else(invalid)?;
+                    let w = w.parse::<u16>().map_err(|_| invalid())?;
+                    let h = h.parse::<u16>().map_err(|_| invalid())?;
+                    if w < 640 || h < 600 {
+                        return Err(invalid());
+                    }
+                    result.width = w as f32;
+                    result.height = h as f32;
+                }
+                #[cfg(feature = "visual-tests")]
+                "--capture" | "--capture-suite" | "--capture-uia" => {
+                    result.capture = Some(args.next().ok_or("Missing capture directory")?.into());
+                    result.suite = match arg.as_str() {
+                        "--capture-uia" => visual_tests::Suite::Accessibility,
+                        "--capture-suite" => visual_tests::Suite::Full,
+                        _ => visual_tests::Suite::Initial,
+                    };
+                }
+                _ => return Err("Unknown option. Use --help to see supported options.".into()),
+            }
+        }
+        #[cfg(feature = "visual-tests")]
+        if result.suite == visual_tests::Suite::Accessibility && result.scene != Scene::Host {
+            return Err("--capture-uia needs --test-host".into());
+        }
+        Ok(result)
+    }
+}
+
+struct Workbench {
+    theme: Theme,
+    demo: bool,
+    page: Page,
+    pane: Option<Pane>,
+    active: usize,
+    sessions: Vec<Session>,
+    composer: composer::Composer,
+    thread: thread::ThreadState,
+    links: links::Links,
+    requests: requests::Requests,
+    surfaces: surfaces::Surfaces,
+    tab_strip: shell::tabs::TabStrip,
+    artifact_panel: panes::artifacts::ArtifactPanel,
+    sidebar: sidebar::SidebarState,
+    split: split::Split,
+    board: board::BoardState,
+    deck: deck::DeckState,
+    panes: panes::Panes,
+    channels: channels::Channels,
+    finder: search::Search,
+    pages: pages::Pages,
+    catalog: catalog::Catalog,
+    settings: settings::Settings,
+    onboarding: Option<onboarding::Onboarding>,
+    layout: layout::Layout,
+    glide: shell::glide::Glide,
+    greetings: shell::greeting::Greetings,
+    history: actions::History,
+    overlay: Option<actions::Overlay>,
+    query: Entity<InputState>,
+    focus: FocusHandle,
+    toast: Option<String>,
+    toast_timer: Option<Task<()>>,
+    host: Option<host::Host>,
+    next_queue_token: u32,
+}
+
+impl Workbench {
+    fn new(options: &Options, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (mut sessions, active) = match options.scene {
+            Scene::Empty | Scene::Welcome | Scene::Host => {
+                (vec![Session::blank(String::new(), theme)], 0)
+            }
+            Scene::Workbench => (session::examples(theme), 2),
+            Scene::History | Scene::Permissions => (session::examples(theme), 0),
+        };
+        if options.scene == Scene::History {
+            sessions[0] = session::large_history(theme);
+        }
+        if options.scene == Scene::Permissions {
+            sessions[0].append(["src/streaks.ts", "src/streaks.test.ts"].map(|file| {
+                Message::Permission {
+                    title: theme.tr("Allow this edit?", "允许此次编辑？").into(),
+                    detail: file.into(),
+                    approved: None,
+                }
+            }));
+        }
+
+        let pane = sessions[active].panel.current;
+        let focus = cx.focus_handle();
+        let query = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(
+            &query,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if this.overlay == Some(actions::Overlay::History) {
+                        this.history.reset_cursor();
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
+                    this.accept_input(window, cx)
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        let composer = composer::Composer::new(window, cx);
+        let onboarding = (options.scene == Scene::Welcome).then(onboarding::Onboarding::default);
+        if onboarding.is_some() {
+            focus.focus(window, cx);
+        } else {
+            composer.focus(window, cx);
+        }
+        let demo = matches!(
+            options.scene,
+            Scene::Workbench | Scene::History | Scene::Permissions
+        );
+        let mut settings = settings::Settings::default();
+        if let Some(zh) = options.zh {
+            settings.language = if zh {
+                settings::LanguagePref::Chinese
+            } else {
+                settings::LanguagePref::English
+            };
+        }
+        if let Some(dark) = options.dark {
+            settings.color_mode = if dark {
+                settings::ColorMode::Dark
+            } else {
+                settings::ColorMode::Light
+            };
+        }
+        let mut app = Self {
+            theme,
+            demo,
+            page: Page::Chat,
+            pane,
+            active,
+            sessions,
+            composer,
+            thread: Default::default(),
+            links: Default::default(),
+            requests: Default::default(),
+            surfaces: Default::default(),
+            tab_strip: Default::default(),
+            artifact_panel: Default::default(),
+            sidebar: Default::default(),
+            board: Default::default(),
+            split: Default::default(),
+            deck: Default::default(),
+            panes: panes::Panes::new(demo),
+            pages: Default::default(),
+            catalog: Default::default(),
+            settings,
+            channels: Default::default(),
+            finder: Default::default(),
+            onboarding,
+            layout: Default::default(),
+            glide: Default::default(),
+            greetings: Default::default(),
+            history: Default::default(),
+            overlay: None,
+            query,
+            focus,
+            toast: None,
+            toast_timer: None,
+            host: None,
+            next_queue_token: 0,
+        };
+        if app.onboarding.is_some() {
+            app.scan_commands(cx);
+        }
+        if options.scene == Scene::Host {
+            app.connect_host(window, cx);
+        }
+        app
+    }
+
+    fn apply_theme(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.theme.install(&self.settings, cx);
+        for session in &mut self.sessions {
+            session.list.remeasure();
+            if session.messages.is_empty() {
+                session.title = self.theme.tr("New session", "新建会话").into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.onboarding = None;
+        self.composer.focus(window, cx);
+        cx.notify();
+    }
+}
+
+fn main() -> ExitCode {
+    #[cfg(all(windows, not(debug_assertions), not(feature = "visual-tests")))]
+    {
+        use windows_sys::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
+        // Keep redirected output and use a launcher console when one exists.
+        // Starting the app from Explorer must not create a console window.
+        unsafe {
+            if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!(
+            "Kettu GPUI desktop\n\n  --demo (default) | --empty | --welcome | --history | --permissions | --test-host\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n\nSessions and drafts are isolated. --test-host requires the local Node development environment."
+        );
+        #[cfg(feature = "visual-tests")]
+        println!(
+            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-uia DIR   Test accessible tool search with --test-host."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let options = match Options::parse(args.into_iter()) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = Rc::new(Cell::new(ExitCode::SUCCESS));
+    let exit = result.clone();
+    gpui_platform::application()
+        .with_assets(ui::Assets)
+        .run(move |cx: &mut App| {
+            if let Err(error) = ui::register_fonts(cx) {
+                eprintln!("Could not load Kettu fonts: {error}");
+                exit.set(ExitCode::FAILURE);
+                cx.quit();
+                return;
+            }
+            gpui_component::init(cx);
+            // While a review owns an empty composer, let raw key events
+            // (including the OS repeat flag) reach the workbench first.
+            let confirm = if cx.platform_info().is_mac() {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            };
+            cx.bind_keys(["enter", confirm, "escape"].map(|key| {
+                gpui::KeyBinding::new(key, gpui::NoAction {}, Some("WaitingComposer > Input"))
+            }));
+            // The window owns focus for the lifetime of the confirmation.
+            // Keep Tab out of the workbench's normal focus traversal.
+            cx.bind_keys(["tab", "shift-tab", "enter", "space", "escape"].map(|key| {
+                gpui::KeyBinding::new(key, gpui::NoAction {}, Some("LinkConfirmation"))
+            }));
+            let mut theme = Theme::system(cx);
+            theme.dark = options.dark.unwrap_or(theme.dark);
+            theme.zh = options.zh.unwrap_or(theme.zh);
+            theme.reduce_motion |= options.reduced;
+            theme.install(&settings::Settings::default(), cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(options.width), px(options.height)), cx);
+            let window_options = WindowOptions {
+                // Ordinary captures dispatch their own input. Avoid a foreground change
+                // and blur during shortcut recording. Host benchmarks need live presents.
+                #[cfg(all(windows, feature = "visual-tests"))]
+                focus: options.capture.is_none() || options.scene == Scene::Host,
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(640.), px(600.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Kettu · GPUI".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(18.), px(27.))),
+                }),
+                app_owns_titlebar_drag: true,
+                window_decorations: Some(WindowDecorations::Client),
+                app_id: Some("sh.kettu.gpui".into()),
+                ..Default::default()
+            };
+            #[cfg(feature = "visual-tests")]
+            let test_exit = exit.clone();
+            let opening = cx.open_window(window_options, move |window, cx| {
+                let view = cx.new(|cx| Workbench::new(&options, theme, window, cx));
+                #[cfg(feature = "visual-tests")]
+                if let Some(path) = options.capture {
+                    visual_tests::capture(path, &view, options.suite, window, cx, test_exit);
+                }
+                cx.new(|cx| Root::new(view, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(err) = opening.await {
+                    eprintln!("Kettu could not open a GPUI window: {err:#}");
+                    exit.set(ExitCode::FAILURE);
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
+        });
+    result.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_validates_size_and_keeps_local_data_isolated() {
+        let parse = |values: &str| Options::parse(values.split_whitespace().map(str::to_owned));
+        assert_eq!(parse("").unwrap().scene, Scene::Workbench);
+        assert_eq!(
+            parse("--empty --zh --size 640x600").unwrap().scene,
+            Scene::Empty
+        );
+        assert_eq!(parse("--test-host").unwrap().scene, Scene::Host);
+        assert!(parse("--capture-uia frames").is_err());
+        #[cfg(feature = "visual-tests")]
+        assert_eq!(
+            parse("--test-host --capture-uia frames").unwrap().suite,
+            visual_tests::Suite::Accessibility
+        );
+        #[cfg(not(feature = "visual-tests"))]
+        assert!(parse("--test-host --capture-uia frames").is_err());
+        for line in [
+            "--size",
+            "--size 639x600",
+            "--size 1024x0",
+            "--size 9999999x9999999",
+            "unknown",
+        ] {
+            assert!(parse(line).is_err());
+        }
+    }
+}

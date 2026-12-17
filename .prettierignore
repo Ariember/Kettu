@@ -5,4 +5,5 @@ pnpm-lock.yaml
 src/renderer/src/lib/cn-tables.ts
 native/ios-device/target
 native/mcp-bridge/target
+native/desktop/target
 src/renderer/src/components/affect

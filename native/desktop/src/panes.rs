@@ -1,0 +1,256 @@
+pub(crate) mod artifacts;
+mod data;
+mod files;
+mod git;
+mod local_fs;
+mod terminal;
+mod widgets;
+
+pub(crate) use widgets::render_markdown_document as side_markdown;
+
+use crate::{Page, Pane, Workbench};
+use gpui::{AnyElement, Context, Window, prelude::*};
+
+/// Isolated synthetic and read-only local state for the right-hand Files, Git, and Terminal panes.
+#[derive(Default)]
+pub(crate) struct Panes {
+    demo: bool,
+    projects: Vec<data::ProjectData>,
+    files: files::FilesPaneState,
+    git: git::GitPaneState,
+    terminal: terminal::TerminalPaneState,
+}
+
+#[derive(Clone)]
+pub(super) struct SessionCtx {
+    pub(super) title: String,
+    pub(super) agent: &'static str,
+    pub(super) on_chat_page: bool,
+}
+
+impl Panes {
+    pub(crate) fn new(demo: bool) -> Self {
+        Self {
+            demo,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn board_project(&self, name: &str) -> Option<crate::board::ProjectInfo> {
+        let p = self.projects.iter().find(|p| p.key == name.trim())?;
+        let branch = p.branches.get(p.active_branch);
+        let path = p
+            .local_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .or_else(|| branch.and_then(|_| p.folder_choices.first().cloned()));
+        let (changed, insertions, deletions) = p
+            .files
+            .iter()
+            .filter(|f| f.change.is_some())
+            .fold((0, 0, 0), |(n, ins, del), f| {
+                (n + 1, ins + f.insertions, del + f.deletions)
+            });
+        Some(crate::board::ProjectInfo {
+            path,
+            branch: branch.map(|b| b.name.clone()),
+            ahead: branch.map_or(0, |b| b.ahead),
+            behind: branch.map_or(0, |b| b.behind),
+            changed,
+            insertions,
+            deletions,
+        })
+    }
+
+    pub(super) fn ensure_project(&mut self, project: &str) -> usize {
+        let key = project.trim();
+        if let Some(idx) = self.projects.iter().position(|p| p.key == key) {
+            return idx;
+        }
+        let seeded = data::ProjectData::seed(key, self.demo);
+        let idx = self.projects.len();
+        self.files.push_project(&seeded);
+        self.git.push_project(&seeded);
+        self.terminal.push_project(&seeded);
+        self.projects.push(seeded);
+        idx
+    }
+
+    pub(super) fn bind_local_project(
+        &mut self,
+        name: &str,
+        folder: std::path::PathBuf,
+    ) -> Option<(String, u64)> {
+        let key = name.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let idx = self.ensure_project(key);
+        let seeded = data::ProjectData::seed_local(key, folder);
+        let generation = self.files.reset_for_local(idx);
+        self.git.reset_project(idx, &seeded);
+        self.terminal.reset_project(idx, &seeded);
+        self.projects[idx] = seeded;
+        Some((key.to_string(), generation))
+    }
+
+    /// Opens a project file in the Files workspace, optionally pinning the tab
+    /// and switching directly into the inline diff comparison mode for synthetic files.
+    pub(crate) fn open_project_file(
+        &mut self,
+        project: &str,
+        path: &str,
+        pin: bool,
+        show_diff: bool,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        let proj_idx = self.ensure_project(project);
+        files::open_file_at(self, proj_idx, path, pin, show_diff, window, cx);
+    }
+}
+
+impl Workbench {
+    /// Registers an explicitly user-selected local project folder for read-only native file browsing.
+    /// Scans directory entries asynchronously on `background_executor` without auto-reading file contents.
+    pub(crate) fn register_local_project(
+        &mut self,
+        name: String,
+        folder: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((project_key, generation)) = self.panes.bind_local_project(&name, folder.clone())
+        else {
+            return;
+        };
+        files::spawn_local_root_scan(project_key, folder, generation, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn render_pane_content(
+        &mut self,
+        pane: Pane,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if pane == Pane::Diff {
+            return self.render_working_diff(cx);
+        }
+        // A reply preview has no project binding. Never seed a demo workspace
+        // or open a local file to render adapter-provided diffs.
+        if pane == Pane::Git
+            && let Some(review) = self.render_turn_review(width, cx)
+        {
+            return review;
+        }
+        let session = &self.sessions[self.active];
+        let project = session.project.trim();
+        let has_project = !project.is_empty();
+        let has_messages = !session.messages.is_empty();
+        let session_ctx = SessionCtx {
+            title: session.title.clone(),
+            agent: session.agent,
+            on_chat_page: self.page == Page::Chat,
+        };
+        let proj_idx = self.panes.ensure_project(project);
+        let safe_w = width.max(240.0);
+        let safe_h = height.max(180.0);
+
+        match pane {
+            Pane::Diff => unreachable!("working file previews have no demo project"),
+            Pane::Surfaces => self.render_surfaces(width, height, window, cx),
+            Pane::Artifacts => artifacts::content(self, width, height, window, cx),
+            Pane::Requests => self.render_requests(width, height, cx),
+            Pane::Board => self.render_board(width, height, window, cx),
+            Pane::Files => {
+                files::render_files_pane(self, proj_idx, has_messages, safe_w, safe_h, window, cx)
+            }
+            Pane::Git => git::render_git_pane(
+                self,
+                proj_idx,
+                has_project,
+                &session_ctx,
+                safe_w,
+                safe_h,
+                window,
+                cx,
+            ),
+            Pane::Terminal => terminal::render_terminal_pane(
+                self,
+                proj_idx,
+                &session_ctx,
+                safe_w,
+                safe_h,
+                window,
+                cx,
+            ),
+            Pane::Deck => self.render_deck(width, height, cx).into_any_element(),
+            Pane::SideChat | Pane::Swarm => self.render_channel(pane, width, height, window, cx),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn isolates_local_projects_and_preserves_synthetic_demo_workspaces() {
+        let mut panes = Panes::new(true);
+        let demo_idx = panes.ensure_project("habit-tracker");
+        assert!(panes.projects[demo_idx].local_root.is_none());
+        assert!(!panes.projects[demo_idx].files.is_empty());
+        assert!(!panes.projects[demo_idx].branches.is_empty());
+        assert!(!panes.files.per_project[demo_idx].tabs.is_empty());
+
+        // Blank names are ignored safely.
+        assert!(
+            panes
+                .bind_local_project("   ", PathBuf::from("ignored"))
+                .is_none()
+        );
+
+        // Registering two distinct local projects keeps them isolated and starts with 0 auto-opened tabs.
+        let (key_a, gen_a1) = panes
+            .bind_local_project("alpha-repo", PathBuf::from("alpha"))
+            .expect("bind alpha");
+        let (key_b, gen_b1) = panes
+            .bind_local_project("beta-repo", PathBuf::from("beta"))
+            .expect("bind beta");
+        assert_eq!(key_a, "alpha-repo");
+        assert_eq!(key_b, "beta-repo");
+        assert_ne!(gen_a1, gen_b1);
+
+        let idx_a = panes.ensure_project("alpha-repo");
+        let idx_b = panes.ensure_project("beta-repo");
+        assert_ne!(idx_a, idx_b);
+        assert_ne!(idx_a, demo_idx);
+
+        assert_eq!(
+            panes.projects[idx_a].local_root.as_deref(),
+            Some(std::path::Path::new("alpha"))
+        );
+        assert!(panes.projects[idx_a].branches.is_empty());
+        assert!(panes.projects[idx_a].commits.is_empty());
+        assert!(panes.files.per_project[idx_a].tabs.is_empty());
+        assert!(panes.files.per_project[idx_a].is_local());
+
+        // Re-binding the same project name advances its generation to invalidate in-flight tasks.
+        let (_, gen_a2) = panes
+            .bind_local_project("alpha-repo", PathBuf::from("alpha-v2"))
+            .expect("rebind alpha");
+        assert!(gen_a2 > gen_a1);
+        assert_eq!(
+            panes.projects[idx_a].local_root.as_deref(),
+            Some(std::path::Path::new("alpha-v2"))
+        );
+
+        // Sibling demo workspace remains completely untouched.
+        assert!(panes.projects[demo_idx].local_root.is_none());
+        assert!(!panes.projects[demo_idx].files.is_empty());
+        assert!(!panes.projects[demo_idx].branches.is_empty());
+    }
+}

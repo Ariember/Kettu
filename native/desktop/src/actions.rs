@@ -1,0 +1,443 @@
+use crate::{Page, Session, Workbench, host::Request};
+use gpui::{Context, Pixels, Point, Window};
+use std::time::Duration;
+
+mod history;
+pub(crate) use history::History;
+use history::Place;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Overlay {
+    Settings,
+    Find(crate::search::Mode),
+    Session(usize, Point<Pixels>),
+    SessionMore(usize, Point<Pixels>),
+    Rename(usize, bool),
+    History,
+    HistoryMenu(bool, Point<Pixels>),
+    Shortcuts,
+}
+
+impl Workbench {
+    fn place(&self) -> Place {
+        Place {
+            page: self.page,
+            session: self.active,
+            settings: (self.overlay == Some(Overlay::Settings)).then_some(self.settings.section),
+        }
+    }
+
+    fn visit(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.place();
+        if old != place {
+            self.history.push(old);
+        }
+        self.restore(place, window, cx);
+    }
+
+    fn restore(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.close_popups();
+        self.sidebar.peek.clear();
+        self.thread.clear_selection();
+        self.overlay = None;
+        self.layout.drawer = false;
+        self.layout.tabs_menu = false;
+        self.layout.maximized = false;
+        self.page = place.page;
+        self.split.navigate(place.session);
+        if place.session != self.active {
+            let previous = self.active;
+            self.sessions[previous].draft = self.composer.value(cx);
+            self.composer.switch_session(previous, place.session);
+            self.active = place.session;
+            self.flush_returned_draft(previous, window, cx);
+            let draft = self.sessions[self.active].draft.clone();
+            self.composer.set_value(draft, window, cx);
+        }
+        self.pane = self.sessions[self.active].panel.current;
+        self.tab_strip.dismiss();
+        self.tab_strip.used = false;
+        self.sync_request_panel(cx);
+        self.sync_working_diff(cx);
+        if self.page == Page::Chat {
+            self.sessions[self.active].unread = false;
+            if self.host.is_some() && !self.sessions[self.active].messages.is_empty() {
+                self.send_host(Request::Watch, cx);
+            }
+        }
+        if let Some(section) = place.settings {
+            self.settings.open_section(section);
+            self.overlay = Some(Overlay::Settings);
+            self.focus.focus(window, cx);
+        } else {
+            self.focus_page(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page == Page::Settings {
+            if self.overlay != Some(Overlay::Settings) {
+                self.history.push(self.place());
+            }
+            self.overlay = Some(Overlay::Settings);
+            self.layout.drawer = false;
+            self.layout.tabs_menu = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.visit(
+                Place {
+                    page,
+                    session: self.active,
+                    settings: None,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(window, cx);
+    }
+
+    pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == Some(Overlay::Settings) {
+            self.history.push(self.place());
+        }
+        self.overlay = None;
+        self.sidebar.peek.clear();
+        self.layout.drawer = false;
+        self.layout.tabs_menu = false;
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Chat && self.panel_covers_chat(window) {
+            self.focus_panel(window, cx);
+        } else if self.page == Page::Chat {
+            self.composer.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn open_session(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions.get(index).is_some_and(|s| !s.archived) {
+            self.visit(
+                Place {
+                    page: Page::Chat,
+                    session: index,
+                    settings: None,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn new_session(
+        &mut self,
+        project: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = project.unwrap_or_default();
+        let id = self
+            .sessions
+            .iter()
+            .enumerate()
+            .position(|(index, s)| {
+                (index == self.active || !self.split.contains(index))
+                    && !s.archived
+                    && !s.running
+                    && s.messages.is_empty()
+                    && s.project == project
+            })
+            .unwrap_or_else(|| {
+                let mut session = Session::blank(project, self.theme);
+                if self.host.is_some() {
+                    session.agent = crate::session::FAKE_AGENT;
+                }
+                self.sessions.push(session);
+                self.sessions.len() - 1
+            });
+        self.open_session(id, window, cx);
+    }
+
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_history(-1, window, cx);
+    }
+
+    pub(crate) fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_history(1, window, cx);
+    }
+
+    pub(crate) fn session_menu(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_menu_at(index, window.mouse_position(), window, cx)
+    }
+
+    pub(crate) fn session_menu_at(
+        &mut self,
+        index: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay = Some(Overlay::Session(index, at));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_search(crate::search::Mode::Global, window, cx);
+    }
+
+    pub(crate) fn open_query(
+        &mut self,
+        overlay: Overlay,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay = Some(overlay);
+        if matches!(overlay, Overlay::Shortcuts | Overlay::History) {
+            self.layout.drawer = false;
+        }
+        let t = self.theme;
+        self.query.update(cx, |input, cx| {
+            input.set_placeholder(
+                match overlay {
+                    Overlay::Shortcuts => t.tr("Search shortcuts", "搜索快捷键"),
+                    Overlay::History => t.tr("Search history", "搜索历史记录"),
+                    _ => t.tr("Session title", "会话标题"),
+                },
+                window,
+                cx,
+            );
+            input.set_value(value, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_query(Overlay::Shortcuts, String::new(), window, cx);
+    }
+
+    pub(crate) fn jump_to_message(
+        &mut self,
+        id: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        if index >= session.messages.len() {
+            return;
+        }
+        if session.archived {
+            self.notice(
+                self.theme.tr(
+                    "Restore this session before opening it.",
+                    "请先恢复此归档会话。",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.open_session(id, window, cx);
+        self.thread.request_reveal(id, index);
+        cx.notify();
+    }
+
+    pub(crate) fn archive(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sessions[index].running
+            || self.sessions[index].waiting
+            || self.sessions[index].queue.has_messages()
+        {
+            self.notice(
+                self.theme.tr(
+                    "Finish the turn and clear the queue before archiving.",
+                    "请先结束当前轮次并清空队列再归档。",
+                ),
+                cx,
+            );
+            return;
+        }
+        if self.split.contains(index) {
+            self.close_split(index, window, cx);
+        }
+        self.sessions[index].archived = true;
+        if self.active == index {
+            if let Some(id) = self.sessions.iter().position(|s| !s.archived) {
+                self.open_session(id, window, cx);
+            } else {
+                self.new_session(None, window, cx);
+            }
+        }
+        self.history.remove_session(index);
+        self.dismiss(window, cx);
+    }
+
+    pub(crate) fn notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some(text.into());
+        self.toast_timer = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |view, cx| {
+                    view.toast = None;
+                    cx.notify();
+                });
+            }
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        text: String,
+        now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = self.active;
+        if text.trim().is_empty() {
+            return false;
+        }
+        // A pending review can hold a follow-up for later. It cannot be
+        // interrupted by a send-now request or start a second local turn.
+        if self.sessions[id].waiting && (now || !self.sessions[id].running) {
+            self.notice(
+                self.theme.tr(
+                    "Answer the pending request first.",
+                    "请先处理待审批的请求。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        if self.sessions[id].running || self.sessions[id].queue.has_messages() {
+            if !self.enqueue(text, now, cx) {
+                return false;
+            }
+        } else if self.host.is_some() {
+            if !self.send_host(Request::Prompt { text }, cx) {
+                return false;
+            }
+            self.sessions[id].running = true;
+        } else {
+            self.start_preview(id, text, cx);
+        }
+        self.sessions[id].draft.clear();
+        self.composer.set_value(String::new(), window, cx);
+        self.composer.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn start_preview(&mut self, id: usize, text: String, cx: &mut Context<Self>) {
+        let generation = self.sessions[id].start(text);
+        self.sessions[id]
+            .list
+            .set_follow_mode(self.settings.follow_mode());
+        let reply=self.theme.tr(
+                "**Local preview**\n\nThis conversation runs in memory. No request was sent to a model and no project files were changed.\n\nUse the test host to exercise streaming, tools and approvals with Kettu’s Fake agent.",
+                "**本地预览**\n\n这段对话保存在内存中，没有发送给模型，也没有改动项目文件。\n\n切换到测试主机后，可以用 Kettu 的模拟智能体验证流式输出、工具调用和审批。"
+            );
+        cx.spawn(async move |view, cx| {
+            let mut chars = reply.chars().peekable();
+            while chars.peek().is_some() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
+                let chunk: String = chars.by_ref().take(3).collect();
+                let done = chars.peek().is_none();
+                let Some(view) = view.upgrade() else { break };
+                let alive = view.update(cx, |this, cx| {
+                    let session = &mut this.sessions[id];
+                    let changed = session.stream(generation, &chunk, done);
+                    if changed {
+                        if done && (this.active != id || this.page != Page::Chat) {
+                            session.unread = true;
+                        }
+                        if done {
+                            this.advance_preview_queue(id, cx);
+                        }
+                        if done || this.active == id || this.split.contains(id) {
+                            cx.notify();
+                        }
+                    }
+                    changed
+                });
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_session(self.active, window, cx)
+    }
+
+    pub(crate) fn stop_session(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .sessions
+            .get(id)
+            .is_none_or(|s| !s.running && !s.waiting)
+        {
+            return;
+        }
+        if let Some(host) = &self.host {
+            let pending = host.pending_prompt(id);
+            if self.send_host_for(id, Request::Cancel, cx) {
+                self.mark_interrupted(id, pending);
+            }
+        } else {
+            self.mark_interrupted(id, None);
+            self.sessions[id].cancel();
+            self.sessions[id].queue.pause();
+            self.finish_interruption(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn answer_in_session(
+        &mut self,
+        id: usize,
+        index: usize,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host.is_none()
+            && self
+                .sessions
+                .get_mut(id)
+                .is_some_and(|session| session.answer(index, allow))
+        {
+            self.notice(
+                self.theme.tr(
+                    "Preview only. No command was run.",
+                    "仅用于预览，未执行命令。",
+                ),
+                cx,
+            );
+        }
+    }
+}

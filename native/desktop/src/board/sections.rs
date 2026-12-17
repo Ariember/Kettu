@@ -1,0 +1,371 @@
+use super::{
+    model::{BoardSectionId as Section, PlanStepState},
+    widgets::*,
+};
+use crate::{
+    Workbench,
+    ui::{col, icon, row},
+};
+use gpui::{
+    Context, CursorStyle, Div, Empty, FontWeight, KeyDownEvent, div, prelude::*, px, relative,
+};
+use gpui_component::tooltip::Tooltip;
+
+impl Workbench {
+    fn rollup(&self, id: Section) -> String {
+        let t = self.theme;
+        let group = &self.board.groups[id.index()];
+        let count = group.shown.len() + group.history.len();
+        match id {
+            Section::Git => format!(
+                "{} · {}",
+                self.board.project.branch.as_deref().unwrap_or(""),
+                self.board.project.changes(t)
+            ),
+            Section::Artifacts => {
+                let n = count + self.board.demo.len();
+                format!(
+                    "{n} {}",
+                    t.tr(if n == 1 { "artifact" } else { "artifacts" }, "个产物")
+                )
+            }
+            Section::Status => format!(
+                "{count} {}",
+                t.tr(
+                    if count == 1 {
+                        "reference"
+                    } else {
+                        "references"
+                    },
+                    "条引用"
+                )
+            ),
+            _ if group.history_only() => format!("{count} {}", t.tr("ended", "条历史")),
+            _ => {
+                let mut parts = Vec::new();
+                let waiting = group.waiting;
+                let running = group.shown.len() - waiting;
+                if waiting > 0 {
+                    parts.push(format!("{waiting} {}", t.tr("waiting", "待答")));
+                }
+                if running > 0 {
+                    parts.push(format!("{running} {}", t.tr("running", "运行中")));
+                }
+                parts.join(" · ")
+            }
+        }
+    }
+
+    pub(super) fn board_header(&self, id: Section, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let group = &self.board.groups[id.index()];
+        let open = self.board.open(id);
+        let first = self.board.visible.first() == Some(&id) && self.board.plan.is_none();
+        let multi = self.board.visible.len() > 1;
+        let dot = if group.waiting > 0 || (id == Section::Git && self.board.project.behind > 0) {
+            Some(t.c("attention-dot"))
+        } else if (matches!(id, Section::Agents | Section::Terminals) && !group.shown.is_empty())
+            || (id == Section::Git
+                && (self.board.project.changed > 0 || self.board.project.ahead > 0))
+        {
+            Some(t.c("code-success"))
+        } else if group.failed {
+            Some(t.c("danger"))
+        } else {
+            None
+        };
+        let label = id.title(t);
+        let prompt = if t.zh {
+            format!("折叠或展开{label}")
+        } else {
+            format!("Toggle {label}")
+        };
+        let drag_tip = t.tr(
+            "Drag to reorder section · Alt + ↑/↓",
+            "按住拖拽调整分区顺序 · Alt + ↑/↓",
+        );
+        let title = trigger(("board-section", id.index()), prompt, t)
+            .aria_expanded(open)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.board.toggle(id, false);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.alt || event.keystroke.is_ime_in_progress() {
+                    return;
+                }
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => -1,
+                    "down" => 1,
+                    _ => return,
+                };
+                if let Some(i) = this.board.visible.iter().position(|&s| s == id)
+                    && let Some(&target) = this.board.visible.get(i.saturating_add_signed(delta))
+                {
+                    this.board.reorder(id, target);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    cx.notify();
+                }
+            }))
+            .flex_1()
+            .min_w_0()
+            .min_h(px(t.ui + 13.))
+            .px(px(5.))
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(t.ui - 1.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if open {
+                        t.c("text-secondary")
+                    } else {
+                        t.c("text-tertiary")
+                    })
+                    .child(label),
+            )
+            .child(icon(
+                if open {
+                    "ArrowDown01Icon"
+                } else {
+                    "ArrowRight01Icon"
+                },
+                12.,
+                t.c("text-tertiary"),
+            ))
+            .when(!open, |d| {
+                d.child(
+                    row()
+                        .ml_auto()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .pl(px(6.))
+                        .when_some(dot, |d, c| {
+                            d.child(div().size(px(6.)).flex_none().rounded_full().bg(c))
+                        })
+                        .child(
+                            hint(self.rollup(id), t)
+                                .truncate()
+                                .when(group.waiting > 0, |d| d.text_color(t.c("attention"))),
+                        ),
+                )
+            });
+        let mut top = row()
+            .group("board-header")
+            .relative()
+            .w_full()
+            .min_w_0()
+            .pl(px(16.))
+            .pr(px(10.))
+            .gap(px(4.));
+        if multi {
+            top = top.child(
+                row()
+                    .id(("board-grip", id.index()))
+                    .absolute()
+                    .left(px(2.))
+                    .top(px(2.))
+                    .w(px(14.))
+                    .h(px(22.))
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor(CursorStyle::OpenHand)
+                    .opacity(0.)
+                    .group_hover("board-header", |s| s.opacity(1.))
+                    .tooltip(move |window, cx| Tooltip::new(drag_tip).build(window, cx))
+                    .on_drag(id, |_, _, _, cx| cx.new(|_| Empty))
+                    .child(icon("DragDropVerticalIcon", 12., t.c("text-tertiary"))),
+            );
+        }
+        top = top.child(title);
+        if id == Section::Terminals
+            && let Some(&entry) = group.shown.first().or(group.history.first())
+        {
+            let tip = t.tr(
+                "Inspect all command run logs in this session",
+                "查看当前会话全部命令运行记录与完整日志",
+            );
+            top = top.child(
+                trigger("board-logs", tip, t)
+                    .px(px(5.))
+                    .h(px(22.))
+                    .gap(px(4.))
+                    .flex_none()
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .child(icon("ArrowExpand01Icon", 11., t.c("text-tertiary")))
+                    .child(hint(t.tr("Logs", "运行记录"), t))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_board_logs(entry, window, cx)
+                    })),
+            );
+        }
+        col()
+            .w_full()
+            .drag_over::<Section>(move |s, source, _, _| {
+                if *source != id {
+                    s.bg(t.c("control-on-tint"))
+                } else {
+                    s
+                }
+            })
+            .on_drop(cx.listener(move |this, from: &Section, _, cx| {
+                this.board.reorder(*from, id);
+                cx.notify();
+            }))
+            .pt(px(if first { 0. } else { 8. }))
+            .when(!first, |d| {
+                d.child(div().mx(px(14.)).h(px(1.)).bg(t.c("border-subtle")))
+            })
+            .child(top.mt(px(9.)).mb(px(if open { 3. } else { 1. })))
+    }
+
+    pub(super) fn board_drawer(&self, id: Section, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let group = &self.board.groups[id.index()];
+        let open = self.board.drawer_open(id);
+        let label = match id {
+            Section::Artifacts => t.tr("More artifacts", "展开其余产物"),
+            Section::Status => t.tr("More references", "展开其余引用"),
+            _ => t.tr("Ended", "已结束"),
+        };
+        let label = format!("{label} · {}", group.history.len());
+        col()
+            .mx(px(14.))
+            .mt(px(4.))
+            .pt(px(4.))
+            .border_t_1()
+            .border_color(t.c("border-subtle"))
+            .child(
+                trigger(("board-history", id.index()), label.clone(), t)
+                    .h(px(t.ui + 13.))
+                    .aria_expanded(open)
+                    .gap(px(6.))
+                    .px(px(6.))
+                    .when(group.failed, |d| {
+                        d.child(div().size(px(5.)).rounded_full().bg(t.c("danger")))
+                    })
+                    .child(hint(label, t).flex_1().truncate())
+                    .child(icon(
+                        if open {
+                            "ArrowUp01Icon"
+                        } else {
+                            "ArrowDown01Icon"
+                        },
+                        11.,
+                        t.c("text-tertiary"),
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.board.toggle(id, true);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(super) fn board_plan(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let Some(plan) = &self.board.plan else {
+            return div();
+        };
+        let label = t.tr("Task progress", "任务进度");
+        let progress = format!("{} / {}", plan.done, plan.total);
+        let open = self.board.plan_open();
+        let heading = row()
+            .min_w_0()
+            .w_full()
+            .h(px(t.ui + 13.))
+            .gap(px(6.))
+            .child(title(label, t))
+            .child(hint(progress.clone(), t))
+            .when(!plan.steps.is_empty(), |d| {
+                d.child(icon(
+                    if open {
+                        "ArrowUp01Icon"
+                    } else {
+                        "ArrowDown01Icon"
+                    },
+                    12.,
+                    t.c("text-tertiary"),
+                ))
+            });
+        let bar = div()
+            .h(px(4.))
+            .w_full()
+            .bg(t.c("bg-selected"))
+            .rounded_full()
+            .child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .bg(t.c("success"))
+                    .w(relative(plan.done as f32 / plan.total as f32)),
+            );
+        let body = col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(3.))
+            .child(heading)
+            .child(bar);
+        let mut plan_row = row()
+            .w_full()
+            .min_w_0()
+            .px(px(14.))
+            .pt(px(8.))
+            .pb(px(6.))
+            .gap(px(4.));
+        plan_row = if plan.steps.is_empty() {
+            plan_row.child(body)
+        } else {
+            plan_row.child(
+                trigger("board-plan", format!("{label} {progress}"), t)
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(4.))
+                    .aria_expanded(open)
+                    .child(body)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.board.toggle_plan();
+                        cx.notify();
+                    })),
+            )
+        };
+        plan_row.when_some(plan.msg_ix, |d, index| {
+            d.child(self.locate_button(index, cx))
+        })
+    }
+
+    pub(super) fn board_step(&self, index: usize) -> Div {
+        let t = self.theme;
+        let Some(step) = self.board.plan.as_ref().and_then(|p| p.steps.get(index)) else {
+            return div();
+        };
+        let mut line = row().w_full().gap(px(8.)).px(px(18.)).py(px(4.));
+        line = match step.state {
+            PlanStepState::Completed => {
+                line.child(icon("CheckmarkCircle02Icon", 14., t.c("success")))
+            }
+            PlanStepState::Pending => line.child(
+                div()
+                    .size(px(12.))
+                    .mx(px(1.))
+                    .flex_none()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(t.c("text-disabled")),
+            ),
+            PlanStepState::InProgress => line.child(
+                row()
+                    .size(px(14.))
+                    .justify_center()
+                    .child(working_dots(t.c("attention"), t)),
+            ),
+        };
+        line.child(
+            hint(step.text.clone(), t)
+                .flex_1()
+                .when(step.state == PlanStepState::InProgress, |d| {
+                    d.text_color(t.c("text-primary"))
+                }),
+        )
+    }
+}

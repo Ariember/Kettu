@@ -1,0 +1,209 @@
+import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import type { AgentStatus, PlanLimit } from '@shared/agent-host'
+import type { ContextList } from '@shared/context'
+import { limitsForModel, windowParts, type WindowParts } from '@shared/plan-limits'
+import type { SessionView } from '@shared/thread'
+import { joinPlanTier } from '../../../src/renderer/src/lib/plan-tier'
+
+function count(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+function quantity(value: number | null): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function displayLabel(value: string): boolean {
+  return !!value.trim() && value.length <= 160 && !/[@\r\n]|:\/\//.test(value)
+}
+
+// Preserve cache reads and writes separately. The renderer includes both in its input totals.
+// A missing output means a request is in flight, whereas zero is a completed measurement.
+export function displayUsage(session: SessionView) {
+  const tokens = session.usage?.tokens
+  const cost = session.usage?.cost
+  const last = session.lastRequest
+  const totals =
+    tokens &&
+    count(tokens.total) !== null &&
+    count(tokens.input) !== null &&
+    count(tokens.output) !== null
+      ? {
+          total: tokens.total,
+          input: tokens.input,
+          output: tokens.output,
+          thought: count(tokens.thought),
+          cacheRead: count(tokens.cacheRead),
+          cacheWrite: count(tokens.cacheWrite),
+        }
+      : null
+  const price =
+    cost &&
+    quantity(cost.amount) &&
+    typeof cost.currency === 'string' &&
+    /^[A-Z]{3}$/.test(cost.currency)
+      ? {
+          amount: cost.amount,
+          currency: cost.currency,
+          estimated: cost.source === 'estimated',
+          partial: cost.source === 'estimated' && cost.partial === true,
+        }
+      : null
+  const lastRequest =
+    last && count(last.at) !== null
+      ? {
+          at: last.at,
+          input: count(last.input),
+          output: count(last.output),
+          cacheRead: count(last.cacheRead),
+          cacheWrite: count(last.cacheWrite),
+          ms: count(last.ms),
+        }
+      : null
+  return totals || price || lastRequest ? { tokens: totals, cost: price, lastRequest } : null
+}
+
+// The fake agent's /context fixture has two public example tools and one project memory
+// file. Keep only those exact examples and their short counts. A changed or extra item,
+// a path outside the current project, or an arbitrary tool description stays in the host.
+function contextItems(session: SessionView, category: string): ContextList['items'] {
+  if (session.agentId !== 'fake-agent') return []
+  const memory = category === 'Memory files'
+  if (!memory && category !== 'MCP tools') return []
+  const heading = memory ? 'Memory Files' : 'MCP Tools'
+  const list = session.context?.breakdown?.lists?.find((item) => item.name === heading)
+  if (!list) return []
+  const items: ContextList['items'] = []
+  for (const { name, detail, tokens } of list.items.slice(0, memory ? 1 : 2)) {
+    if (typeof tokens !== 'string' || !/^\d{1,9}$/.test(tokens)) continue
+    if (memory) {
+      if (
+        name === 'Project' &&
+        session.projectPath &&
+        path.isAbsolute(session.projectPath) &&
+        detail === path.join(session.projectPath, 'CLAUDE.md')
+      ) {
+        items.push({ name, detail: path.basename(detail), tokens })
+      }
+    } else if ((name === 'mcp__fake__search' || name === 'mcp__fake__fetch') && detail === 'fake') {
+      items.push({ name, detail, tokens })
+    }
+  }
+  return items
+}
+
+export function displayContext(session: SessionView) {
+  const { context, usage } = session
+  if (!context) return null
+  // The host may keep the previous breakdown while a newer usage event
+  // is already visible. Only the comparison result belongs on the wire.
+  const stale =
+    context.breakdown &&
+    typeof context.key === 'string' &&
+    usage &&
+    !usage.pending &&
+    count(usage.used) !== null &&
+    count(usage.size) !== null &&
+    usage.used > 0 &&
+    usage.size > 0 &&
+    context.key !== `${usage.used}/${usage.size}`
+  return {
+    ...(stale ? { stale: true } : {}),
+    loading: context.loading === true,
+    error: !!context.error,
+    categories: (context.breakdown?.categories ?? [])
+      .filter((item) => displayLabel(item.name) && count(item.tokens) !== null)
+      .map(({ name, tokens, share }) => ({
+        name,
+        tokens,
+        share: quantity(share) ? share : null,
+        items: contextItems(session, name),
+      })),
+  }
+}
+
+type DisplayLimit = WindowParts &
+  Pick<PlanLimit, 'window' | 'label' | 'state' | 'usedPercent' | 'resetsAt'> & {
+    amount: PlanLimit['amount'] | null
+    models: string[]
+    holding: boolean
+  }
+
+export interface DisplayPlan {
+  label: string | null
+  limits: DisplayLimit[]
+}
+
+function planLimit(limit: PlanLimit): PlanLimit | null {
+  const { window, label, state, usedPercent, resetsAt, amount, models, observedAt } = limit
+  if (!displayLabel(window) || !displayLabel(label)) return null
+  if (state !== 'ok' && state !== 'warning' && state !== 'reached') return null
+  if (models?.some((model) => !displayLabel(model))) return null
+  return {
+    window,
+    label,
+    state,
+    usedPercent: quantity(usedPercent) ? usedPercent : null,
+    resetsAt: count(resetsAt),
+    observedAt,
+    models: models ? [...models] : [],
+    amount:
+      amount && quantity(amount.used) && quantity(amount.total) && displayLabel(amount.unit)
+        ? { used: amount.used, total: amount.total, unit: amount.unit }
+        : undefined,
+  }
+}
+
+// The preview opens only fake-agent sessions. Never retain account identity, authentication
+// records or raw AgentStatus objects. Re-evaluate model scopes when config or limits change.
+export class PreviewPlan {
+  private label: string | null = null
+  private limits: PlanLimit[] = []
+  private configurations = new WeakMap<SessionView['config'], DisplayPlan>()
+  private received = false
+
+  update(status: AgentStatus, initial = false): boolean {
+    if (status.id !== 'fake-agent' || (initial && this.received)) return false
+    this.received = true
+    const { account } = status
+    const subscribed = account ? account.kind === 'account' : status.limits.length > 0
+    const limits = subscribed ? status.limits.map(planLimit).filter((item) => item !== null) : []
+    const label = account?.label && limits.length ? joinPlanTier(account.label, account.tier) : null
+    const nextLabel = label && displayLabel(label) ? label : null
+    if (nextLabel === this.label && isDeepStrictEqual(limits, this.limits)) return false
+    this.label = nextLabel
+    this.limits = limits
+    this.configurations = new WeakMap()
+    return true
+  }
+
+  forSession({ agentId, config }: SessionView): DisplayPlan | null {
+    if (agentId !== 'fake-agent' || !this.limits.length) return null
+    const cached = this.configurations.get(config)
+    if (cached) return cached
+    const model = config.find((option) => option.category === 'model' && option.type === 'select')
+    const holding = new Set(limitsForModel(this.limits, model))
+    const plan = {
+      label: this.label,
+      limits: this.limits.map((limit) => {
+        const { window, label, state, usedPercent, resetsAt, amount, models } = limit
+        const parts = windowParts(limit)
+        return {
+          window,
+          label,
+          state,
+          usedPercent,
+          resetsAt,
+          amount: amount ?? null,
+          models: models ?? [],
+          ...parts,
+          count: count(parts.count),
+          holding: holding.has(limit),
+        }
+      }),
+    }
+    this.configurations.set(config, plan)
+    return plan
+  }
+}

@@ -1,0 +1,696 @@
+use crate::{Pane, layout::Panel, ui::Theme};
+use gpui::{ListAlignment, ListState, px};
+
+pub(crate) const FAKE_AGENT: &str = "FakeAgentMark";
+
+/// Only display metadata and usage summaries cross the preview boundary.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostInfo {
+    title: Option<String>,
+    created_at: Option<i64>,
+    pub(crate) updated_at: Option<i64>,
+    pub(crate) turn_started_at: Option<i64>,
+    pub(crate) suggestion: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) mode: Option<String>,
+    context_percent: Option<u8>,
+    pub(crate) context_used: Option<u64>,
+    pub(crate) context_size: Option<u64>,
+    pub(crate) context: Option<ContextReport>,
+    pub(crate) usage: Option<SessionUsage>,
+    pub(crate) plan: Option<UsagePlan>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub(crate) struct ContextReport {
+    #[serde(default)]
+    pub(crate) stale: bool,
+    pub(crate) loading: bool,
+    pub(crate) error: bool,
+    pub(crate) categories: Vec<ContextCategory>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub(crate) struct ContextCategory {
+    pub(crate) name: String,
+    pub(crate) tokens: u64,
+    pub(crate) share: Option<f64>,
+    #[serde(default)]
+    pub(crate) items: Vec<ContextItem>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct ContextItem {
+    pub(crate) name: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) tokens: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionUsage {
+    pub(crate) tokens: Option<TokenTotals>,
+    pub(crate) cost: Option<UsageCost>,
+    pub(crate) last_request: Option<LastRequest>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TokenTotals {
+    pub(crate) total: u64,
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) thought: Option<u64>,
+    pub(crate) cache_read: Option<u64>,
+    pub(crate) cache_write: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub(crate) struct UsageCost {
+    pub(crate) amount: f64,
+    pub(crate) currency: String,
+    pub(crate) estimated: bool,
+    pub(crate) partial: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LastRequest {
+    pub(crate) at: i64,
+    pub(crate) input: Option<u64>,
+    pub(crate) output: Option<u64>,
+    pub(crate) cache_read: Option<u64>,
+    pub(crate) cache_write: Option<u64>,
+    pub(crate) ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub(crate) struct UsagePlan {
+    pub(crate) label: Option<String>,
+    pub(crate) limits: Vec<PlanLimit>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlanLimit {
+    pub(crate) window: String,
+    pub(crate) label: String,
+    pub(crate) used_percent: Option<f64>,
+    pub(crate) resets_at: Option<i64>,
+    pub(crate) state: String,
+    pub(crate) amount: Option<LimitAmount>,
+    pub(crate) models: Vec<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) count: Option<u64>,
+    pub(crate) scope: Option<String>,
+    pub(crate) provider: Option<String>,
+    pub(crate) holding: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub(crate) struct LimitAmount {
+    pub(crate) used: f64,
+    pub(crate) total: f64,
+    pub(crate) unit: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct FileChange {
+    pub path: String,
+    pub created: bool,
+    pub additions: usize,
+    pub deletions: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct ToolInfo {
+    pub kind: String,
+    pub status: String,
+    pub path: Option<String>,
+    pub changes: Vec<FileChange>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Message {
+    User(String),
+    Assistant(String),
+    Tool {
+        title: String,
+        body: String,
+        info: Option<std::sync::Arc<ToolInfo>>,
+        expanded: bool,
+    },
+    Permission {
+        title: String,
+        detail: String,
+        approved: Option<bool>,
+    },
+    Deck,
+}
+
+/// Only the original sample sessions own these artifacts. User titles and
+/// copies of the conversation history cannot establish ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExampleArtifact {
+    RetentionDeck,
+    WeeklyReport,
+    ExportMatrix,
+    DaylightCases,
+}
+
+pub(crate) struct Session {
+    pub title: String,
+    pub(crate) started_at: Option<time::OffsetDateTime>,
+    pub(crate) host_info: HostInfo,
+    pub(crate) side_chat: crate::sidechat::State,
+    pub(crate) reading_context: bool,
+    pub(crate) generated_title: Option<String>,
+    pub project: String,
+    pub agent: &'static str,
+    pub pinned: bool,
+    pub running: bool,
+    pub unread: bool,
+    pub waiting: bool,
+    pub progress: Option<(usize, usize)>,
+    pub branch: bool,
+    pub context_percent: Option<u8>,
+    pub suggestion: Option<(&'static str, &'static str)>,
+    pub messages: Vec<Message>,
+    example_artifact: Option<ExampleArtifact>,
+    pub list: ListState,
+    pub draft: String,
+    pub queue: crate::queue::Queue,
+    pub stash: crate::composer::stash::Stash,
+    pub panel: Panel,
+    pub archived: bool,
+    generation: u64,
+    pub history_revision: u64,
+    pub tail_revision: u64,
+}
+
+impl Session {
+    pub(crate) fn new(
+        project: String,
+        title: impl Into<String>,
+        agent: &'static str,
+        messages: Vec<Message>,
+    ) -> Self {
+        // Short conversations start below the header. Tail following takes
+        // over only when measured content is taller than the viewport.
+        let list = ListState::new(messages.len(), ListAlignment::Top, px(540.));
+        list.set_follow_mode(gpui::FollowMode::Tail);
+        let waiting = messages.iter().any(Message::pending);
+        Self {
+            title: title.into(),
+            started_at: (!messages.is_empty()).then(time::OffsetDateTime::now_utc),
+            generated_title: None,
+            host_info: HostInfo::default(),
+            side_chat: crate::sidechat::State::default(),
+            reading_context: false,
+            project,
+            agent,
+            pinned: false,
+            running: false,
+            unread: false,
+            waiting,
+            progress: None,
+            branch: false,
+            context_percent: None,
+            suggestion: None,
+            list,
+            messages,
+            example_artifact: None,
+            draft: String::new(),
+            queue: Default::default(),
+            stash: Default::default(),
+            panel: Panel::default(),
+            archived: false,
+            generation: 0,
+            history_revision: 0,
+            tail_revision: 0,
+        }
+    }
+
+    fn with_example_artifact(mut self, artifact: ExampleArtifact) -> Self {
+        self.example_artifact = Some(artifact);
+        self
+    }
+
+    pub(crate) fn example_artifact(&self) -> Option<ExampleArtifact> {
+        let artifact = self.example_artifact?;
+        if self.archived
+            || self.messages.is_empty()
+            || (artifact == ExampleArtifact::RetentionDeck
+                && !self.messages.contains(&Message::Deck))
+        {
+            return None;
+        }
+        Some(artifact)
+    }
+
+    pub(crate) fn begin_context_read(&mut self) {
+        self.reading_context = true;
+        self.host_info.context.get_or_insert_default().loading = true;
+    }
+
+    pub(crate) fn finish_context_read(&mut self, failed: bool) {
+        if self.reading_context {
+            self.reading_context = false;
+            let report = self.host_info.context.get_or_insert_default();
+            report.loading = false;
+            report.error = failed;
+        }
+    }
+
+    pub(crate) fn apply_host_info(&mut self, mut info: HostInfo) {
+        if self.reading_context && info.context.is_none() {
+            info.context = self.host_info.context.take();
+        }
+        if let Some(title) = info
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+        {
+            // A local rename wins, but clearing it restores the latest host title.
+            if let Some(original) = self.generated_title.as_mut() {
+                title.clone_into(original);
+            } else {
+                title.clone_into(&mut self.title);
+            }
+        }
+        if !self.messages.is_empty()
+            && let Some(created) = info.created_at
+        {
+            match time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(created) * 1_000_000) {
+                Ok(start) => self.started_at = Some(start),
+                Err(error) => eprintln!("Ignoring invalid test host creation time: {error}"),
+            }
+        }
+        self.context_percent = info.context_percent;
+        self.host_info = info;
+    }
+
+    pub(crate) fn blank(project: String, t: Theme) -> Self {
+        Self::new(
+            project,
+            t.tr("New session", "新建会话"),
+            "ClaudeMark",
+            Vec::new(),
+        )
+    }
+
+    /// Call before replacing a suffix. Appends are tracked by length, while
+    /// a rewrite before the tail invalidates the cached prefix of a search.
+    pub(crate) fn invalidate_messages(&mut self, from: usize) {
+        if from < self.messages.len().saturating_sub(1) {
+            self.history_revision = self.history_revision.wrapping_add(1);
+        } else if from < self.messages.len() {
+            self.tail_revision = self.tail_revision.wrapping_add(1);
+        }
+    }
+
+    /// A reveal from a following list must first release the tail anchor.
+    pub(crate) fn reveal(&self, index: usize) {
+        if index < self.messages.len() {
+            self.list.pause_following_tail();
+            if self.messages[index].pending() {
+                // A review can be taller than a stacked pane's viewport.
+                // Always reveal its heading and the operation being approved.
+                self.list.scroll_to(gpui::ListOffset {
+                    item_ix: index,
+                    offset_in_item: px(0.),
+                });
+            } else {
+                self.list.scroll_to_reveal_item(index);
+            }
+        }
+    }
+
+    pub(crate) fn append(&mut self, messages: impl IntoIterator<Item = Message>) {
+        let before = self.messages.len();
+        self.messages.extend(messages);
+        self.waiting |= self.messages[before..].iter().any(Message::pending);
+        self.list
+            .splice(before..before, self.messages.len() - before);
+    }
+
+    pub(crate) fn start(&mut self, text: String) -> u64 {
+        if self.messages.is_empty() {
+            self.started_at = Some(time::OffsetDateTime::now_utc());
+            self.title = text
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(64)
+                .collect();
+        }
+        self.generation += 1;
+        self.suggestion = None;
+        self.context_percent = None;
+        self.progress = None;
+        self.running = true;
+        self.append([Message::User(text)]);
+        self.generation
+    }
+
+    pub(crate) fn stream(&mut self, generation: u64, text: &str, finished: bool) -> bool {
+        if generation != self.generation || !self.running {
+            return false;
+        }
+        if let Some(Message::Assistant(body)) = self.messages.last_mut() {
+            body.push_str(text);
+            let end = self.messages.len();
+            self.invalidate_messages(end - 1);
+            self.list.remeasure_items(end - 1..end);
+        } else {
+            self.append([Message::Assistant(text.to_owned())]);
+        }
+        self.running = !finished;
+        true
+    }
+
+    pub(crate) fn answer(&mut self, index: usize, allow: bool) -> bool {
+        let Some(Message::Permission {
+            approved: choice @ None,
+            ..
+        }) = self.messages.get_mut(index)
+        else {
+            return false;
+        };
+        *choice = Some(allow);
+        self.invalidate_messages(index);
+        self.waiting = self.messages.iter().any(Message::pending);
+        self.list.remeasure_items(index..index + 1);
+        true
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.generation += 1;
+        self.running = false;
+        for message in &mut self.messages {
+            if let Message::Permission {
+                approved: choice @ None,
+                ..
+            } = message
+            {
+                *choice = Some(false);
+            }
+        }
+        if self.waiting {
+            self.invalidate_messages(0);
+            self.list.remeasure();
+        }
+        self.waiting = false;
+    }
+}
+
+impl Message {
+    pub(crate) fn pending(&self) -> bool {
+        matches!(self, Self::Permission { approved: None, .. })
+    }
+}
+
+// A deterministic workbench for comparing the two clients without opening a user's projects.
+pub(crate) fn examples(t: Theme) -> Vec<Session> {
+    use Message::*;
+    let claude = "ClaudeMark";
+    let codex = "CodexMark";
+    let habit = "habit-tracker";
+    let notes = "notes-api";
+    let tool = |title: &str, body: &str| Tool {
+        title: title.into(),
+        body: body.into(),
+        info: None,
+        expanded: false,
+    };
+    let ask = |title: &str, detail: &str| Permission {
+        title: title.into(),
+        detail: detail.into(),
+        approved: None,
+    };
+    let mut sessions = vec![
+        Session::new(habit.into(), t.tr("Streak calendar day count","连续打卡日历天数"), claude, vec![
+            User(t.tr("Review the streak calendar across month boundaries.","检查跨月时连续打卡天数的计算方式。").into()),
+            tool("Read  src/calendar.ts","export const dayKey = (d: Date) => d.toISOString().slice(0, 10)"),
+            Assistant(t.tr("The calendar uses a **UTC date**. A late check-in can land on tomorrow's local day. Convert the timestamp before comparing calendar dates.","日历使用 **UTC 日期**，晚间打卡可能会算到次日。比较日历日期之前，应先把时间戳换算为当地时间。").into()),
+            ask(t.tr("Allow this edit?","允许此次编辑？"),"src/calendar.ts"),
+        ]),
+        Session::new(habit.into(), t.tr("Audit timezone edge cases","检查时区边界情况"),codex,vec![
+            User(t.tr("What should we test around daylight saving time?","夏令时切换前后需要测试哪些情况？").into()),
+            Assistant(t.tr("### Calendar cases\n\n- Two events on the same local day count once.\n- A 23-hour day still counts.\n- A repeated hour never creates another day.\n\nUse the local date as the key.","### 日历边界\n\n- 同一当地日期的两次打卡只计一次。\n- 只有 23 小时的一天也要计入。\n- 重复的小时不会产生新的一天。\n\n以当地日期作为键。").into()),
+        ]).with_example_artifact(ExampleArtifact::DaylightCases),
+        Session::new(habit.into(),t.tr("Q4 retention review deck","第四季度留存率复盘演示文稿"),claude,vec![
+            User(t.tr("Turn the Q4 habit report into a short review deck.","把第四季度的习惯报告整理成一份简短的复盘演示文稿。").into()),
+            tool("Read  src/report.ts","const retention = checkIns / opportunities"),
+            Deck,
+            Assistant(t.tr("I drafted **Q4 Retention Deck** right beside the session. You can step through every slide, leave inline comments, export to **PowerPoint** or **PDF**, or publish a link on \x60kettu.page\x60.","我在会话旁边起草了**第四季度留存率演示文稿**。你可以逐页浏览幻灯片、添加行内评论，导出为 **PowerPoint** 或 **PDF**，也可以在 \x60kettu.page\x60 上发布链接。").into()),
+        ]).with_example_artifact(ExampleArtifact::RetentionDeck),
+        Session::new(habit.into(),t.tr("Weekly habit report","每周习惯报告"),claude,vec![
+            User(t.tr("How was this week?","本周的打卡情况如何？").into()),
+            Assistant(t.tr("## Weekly habit report\n\n**28 of 35** check-ins hit · +16% vs last week\n\n| Habit | Completion |\n| --- | ---: |\n| Read 20 pages | 100% |\n| Deep work | 100% |\n\nLongest streak: **24 days**.","## 每周习惯报告\n\n已完成 **28 / 35** 次打卡，较上周增长 16%。\n\n| 习惯 | 完成率 |\n| --- | ---: |\n| 阅读 20 页 | 100% |\n| 深度工作 | 100% |\n\n最长连续打卡 **24 天**。").into())]).with_example_artifact(ExampleArtifact::WeeklyReport),
+        Session::new(notes.into(),t.tr("POST /notes validation & errors","POST /notes 校验和错误处理"),codex,vec![
+            User(t.tr("Check the validation tests.","检查校验测试。").into()),
+            tool("Read  tests/notes.test.ts","expect(response.status).toBe(400)"),
+            ask(t.tr("Allow this command?","允许运行此命令？"),"pnpm test notes"),
+        ]),
+        Session::new(notes.into(),t.tr("Sliding-window rate limiter","滑动窗口限流器"),"OpenCodeMark",vec![
+            User(t.tr("Show me the window filter.","展示窗口过滤逻辑。").into()),
+            Assistant("~~~ts\nconst active = requests.filter(time => time > now - interval)\n~~~".into())]),
+        Session::new(habit.into(),t.tr("CSV & JSON export for reports","将报告导出为 CSV 和 JSON"),codex,vec![
+            User(t.tr("Which formats should we support?","应该支持哪些格式？").into()),
+            Assistant(t.tr("Use **CSV** for a spreadsheet and **JSON** to preserve nested entries.","用 **CSV** 生成表格，用 **JSON** 保留嵌套条目。").into())]).with_example_artifact(ExampleArtifact::ExportMatrix),
+    ];
+    // The sample workbench already has two tools open behind the deck.
+    for tab in [Pane::Files, Pane::Git, Pane::Deck] {
+        sessions[2].panel.select(Some(tab));
+    }
+    sessions[2].branch = true;
+    sessions[2].context_percent = Some(14);
+    sessions[2].suggestion = Some((
+        "Export this report as a 5-slide team deck",
+        "将这份报告导出为 5 页团队演示文稿",
+    ));
+    sessions[1].suggestion = Some((
+        "Write a DST boundary test suite in tests/calendar.test.ts",
+        "在 tests/calendar.test.ts 中编写夏令时边界测试套件",
+    ));
+    sessions[6].suggestion = Some((
+        "Add unit tests for nested JSON and UTF-8 CSV headers",
+        "为嵌套 JSON 与 UTF-8 CSV 表头补充单元测试",
+    ));
+    sessions[5].unread = true;
+    sessions[6].pinned = true;
+    sessions[6].progress = Some((5, 6));
+    sessions
+}
+
+pub(crate) fn large_history(t: Theme) -> Session {
+    let messages = (1_usize..=5000)
+        .map(|i| {
+            if i % 2 == 1 {
+                Message::User(format!("{} {}", t.tr("Report", "报告"), i.div_ceil(2)))
+            } else {
+                Message::Assistant(format!(
+                    "**{} {}**\n\n{}",
+                    t.tr("Week", "周"),
+                    i / 2,
+                    t.tr(
+                        "28 of 35 check-ins hit. Longest streak: 24 days.",
+                        "已完成 28 / 35 次打卡。最长连续打卡 24 天。"
+                    )
+                ))
+            }
+        })
+        .collect();
+    Session::new(
+        "habit-tracker".into(),
+        t.tr("Weekly habit reports", "每周习惯报告"),
+        "ClaudeMark",
+        messages,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn empty() -> Session {
+        Session::new("example".into(), "", "ClaudeMark", vec![])
+    }
+
+    #[test]
+    fn cancel_invalidates_in_flight_chunks() {
+        let mut s = empty();
+        let first = s.start("first".into());
+        assert!(s.stream(first, "partial", false));
+        s.cancel();
+        let second = s.start("second".into());
+        assert!(!s.stream(first, "late", true));
+        assert!(s.running);
+        assert!(s.stream(second, "世界", true));
+        assert!(!s.stream(second, "duplicate", true));
+        assert_eq!(s.messages.last(), Some(&Message::Assistant("世界".into())));
+        assert_eq!(s.list.item_count(), 4);
+    }
+
+    #[test]
+    fn jumping_to_a_pending_card_anchors_the_requested_operation() {
+        let mut s = empty();
+        s.append((0..3).map(|n| Message::Permission {
+            title: format!("request {n}"),
+            detail: "line\n".repeat(120),
+            approved: None,
+        }));
+        s.reveal(1);
+        assert_eq!(s.list.logical_scroll_top().item_ix, 1);
+        assert_eq!(s.list.logical_scroll_top().offset_in_item, px(0.));
+        assert!(!s.list.is_following_tail());
+    }
+
+    #[test]
+    fn host_refresh_preserves_local_title_and_conversation_start() {
+        let mut session = empty();
+        session.start("first message".into());
+        let info: HostInfo = serde_json::from_value(serde_json::json!({
+            "title":"Host title", "createdAt": 2_300, "updatedAt": 3000, "contextPercent":34,
+            "model":"Fake Balanced", "mode":"Ask", "effort":"Medium",
+            "turnStartedAt": 2700, "suggestion":"Run tests", "contextUsed":344, "contextSize":1000
+        }))
+        .unwrap();
+        session.apply_host_info(info);
+        assert_eq!(session.title, "Host title");
+        assert_eq!(
+            session.started_at.unwrap().unix_timestamp_nanos(),
+            2_300_000_000
+        );
+        assert_eq!(session.context_percent, Some(34));
+        assert_eq!(session.host_info.updated_at, Some(3000));
+        assert_eq!(session.host_info.turn_started_at, Some(2700));
+        assert_eq!(session.host_info.context_used, Some(344));
+        assert_eq!(session.host_info.context_size, Some(1000));
+        assert_eq!(session.host_info.suggestion.as_deref(), Some("Run tests"));
+        session.generated_title = Some(session.title.clone());
+        session.title = "My label".into();
+        session.apply_host_info(HostInfo {
+            title: Some("Updated host title".into()),
+            ..Default::default()
+        });
+        assert_eq!(session.title, "My label");
+        assert_eq!(
+            session.generated_title.as_deref(),
+            Some("Updated host title")
+        );
+        assert_eq!(session.context_percent, None);
+        assert_eq!(
+            session.started_at.unwrap().unix_timestamp_nanos(),
+            2_300_000_000
+        );
+    }
+
+    #[test]
+    fn a_context_read_retains_the_last_report_until_a_new_one_arrives() {
+        let mut s = empty();
+        s.host_info.context = Some(ContextReport {
+            categories: vec![ContextCategory {
+                name: "Tools".into(),
+                tokens: 76,
+                share: None,
+                items: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        s.begin_context_read();
+        s.apply_host_info(HostInfo::default());
+        assert!(s.host_info.context.as_ref().unwrap().loading);
+        s.finish_context_read(true);
+        let report = s.host_info.context.as_ref().unwrap();
+        assert!(report.error && !report.loading);
+        assert_eq!(report.categories[0].tokens, 76);
+        s.begin_context_read();
+        s.apply_host_info(HostInfo {
+            context: Some(ContextReport::default()),
+            ..Default::default()
+        });
+        s.finish_context_read(false);
+        assert!(!s.reading_context);
+        assert_eq!(s.host_info.context, Some(ContextReport::default()));
+    }
+
+    #[test]
+    fn usage_snapshots_distinguish_missing_totals_from_zero_and_clear_stale_limits() {
+        let mut session = empty();
+        let info = serde_json::from_value(serde_json::json!({
+            "context":{"loading":false,"error":true,"categories":[
+                {"name":"Messages","tokens":76},
+                {"name":"Memory files","tokens":900,"items":[
+                    {"name":"Project","detail":"CLAUDE.md","tokens":"900"}
+                ]}
+            ]},
+            "usage":{
+                "tokens":{"total":76,"input":36,"output":0,"cacheRead":40},
+                "cost":{"amount":0.001,"currency":"USD","estimated":true,"partial":true},
+                "lastRequest":{"at":1204,"input":0,"cacheRead":40,"output":null}
+            },
+            "plan":{"label":"Example", "limits":[{
+                "window":"five_hour","label":"5h","state":"ok","models":[],
+                "usedPercent":21.5,"resetsAt":5000,"kind":"five_hour","count":null,
+                "amount":{"used":43,"total":200,"unit":"requests"},"holding":true
+            }]}
+        }))
+        .unwrap();
+        session.apply_host_info(info);
+        let usage = session.host_info.usage.as_ref().unwrap();
+        let tokens = usage.tokens.as_ref().unwrap();
+        assert_eq!(
+            (tokens.input, tokens.output, tokens.cache_read),
+            (36, 0, Some(40))
+        );
+        assert_eq!(tokens.cache_write, None);
+        assert!(usage.cost.as_ref().unwrap().partial);
+        let last = usage.last_request.as_ref().unwrap();
+        assert_eq!(
+            (last.input, last.output, last.cache_read),
+            (Some(0), None, Some(40))
+        );
+        let limit = &session.host_info.plan.as_ref().unwrap().limits[0];
+        assert_eq!(
+            (limit.used_percent, limit.resets_at),
+            (Some(21.5), Some(5000))
+        );
+        assert_eq!(limit.amount.as_ref().unwrap().total, 200.);
+        let context = session.host_info.context.as_ref().unwrap();
+        assert!(context.error);
+        assert_eq!(context.categories[0].tokens, 76);
+        assert!(context.categories[0].items.is_empty());
+        let item = &context.categories[1].items[0];
+        assert_eq!(item.name, "Project");
+        assert_eq!(item.detail.as_deref(), Some("CLAUDE.md"));
+        assert_eq!(item.tokens, "900");
+
+        session.apply_host_info(serde_json::from_str("{}").unwrap());
+        assert!(session.host_info.usage.is_none());
+        assert!(session.host_info.plan.is_none());
+        assert!(session.host_info.context.is_none());
+    }
+
+    #[test]
+    fn permission_answers_are_independent_and_final() {
+        let mut s = empty();
+        let request = Message::Permission {
+            title: "edit".into(),
+            detail: "example.rs".into(),
+            approved: None,
+        };
+        s.append([request.clone(), request]);
+        assert!(s.waiting);
+        assert!(s.answer(1, false));
+        assert!(s.waiting);
+        assert!(!s.answer(1, true));
+        assert!(s.answer(0, true));
+        assert!(!s.waiting);
+        assert!(!s.answer(2, true));
+    }
+}

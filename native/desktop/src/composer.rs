@@ -1,0 +1,3894 @@
+mod completions;
+mod panes;
+pub(crate) mod stash;
+mod usage;
+mod workflow;
+
+use std::path::{Path, PathBuf};
+
+use gpui::{
+    Anchor, App, BoxShadow, ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Entity,
+    EntityInputHandler, ExternalPaths, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    PathPromptOptions, Pixels, Point, SharedString, Stateful, Subscription, Window, anchored,
+    deferred, div, point, prelude::*, px,
+};
+use gpui_component::{
+    Sizable as _,
+    input::{
+        Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, OutdentInline, Rope,
+        Textarea, TextareaState,
+    },
+    tooltip::Tooltip,
+};
+
+use crate::{
+    Message, Page, Pane, Workbench,
+    ui::{Theme, col, icon, row},
+};
+
+const ATTACHMENT_LIMIT: usize = 20;
+const LARGE_PASTE_LINES: usize = 12;
+const LARGE_PASTE_CHARS: usize = 1200;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PermissionMode {
+    #[default]
+    AskBeforeEdits,
+    AcceptEdits,
+    PlanOnly,
+    Auto,
+    FullAccess,
+}
+
+impl PermissionMode {
+    const ALL: [Self; 5] = [
+        Self::AskBeforeEdits,
+        Self::AcceptEdits,
+        Self::PlanOnly,
+        Self::Auto,
+        Self::FullAccess,
+    ];
+
+    fn icon_name(self) -> &'static str {
+        match self {
+            Self::AskBeforeEdits => "Shield01Icon",
+            Self::AcceptEdits => "PencilEdit01Icon",
+            Self::PlanOnly => "ViewIcon",
+            Self::Auto => "SecurityCheckIcon",
+            Self::FullAccess => "Alert02Icon",
+        }
+    }
+
+    fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::AskBeforeEdits => t.tr("Ask before edits", "编辑前询问"),
+            Self::AcceptEdits => t.tr("Accept edits", "接受编辑"),
+            Self::PlanOnly => t.tr("Plan only", "仅计划"),
+            Self::Auto => t.tr("Auto", "自动"),
+            Self::FullAccess => t.tr("Full access", "完全访问"),
+        }
+    }
+
+    fn description(self, t: Theme) -> &'static str {
+        match self {
+            Self::AskBeforeEdits => t.tr(
+                "Asks before it changes a file or runs a command",
+                "修改文件、运行命令前先询问",
+            ),
+            Self::AcceptEdits => t.tr(
+                "Edits files freely; still asks before commands",
+                "可直接修改文件；运行命令前仍会询问",
+            ),
+            Self::PlanOnly => t.tr(
+                "Reads and plans. Changes nothing",
+                "只读取和做计划，不做任何修改",
+            ),
+            Self::Auto => t.tr(
+                "Approves safe tools automatically; asks before risky actions",
+                "自动放行安全操作，敏感操作前询问",
+            ),
+            Self::FullAccess => t.tr(
+                "Never asks. Use it in a sandbox or a worktree",
+                "从不询问。请在沙箱或工作树里使用",
+            ),
+        }
+    }
+
+    fn is_alert(self) -> bool {
+        matches!(self, Self::FullAccess)
+    }
+
+    // Shift+Tab cycles non-destructive modes and never lands on Full access unexpectedly.
+    fn cycle_safe(self) -> Self {
+        match self {
+            Self::AskBeforeEdits => Self::AcceptEdits,
+            Self::AcceptEdits => Self::PlanOnly,
+            Self::PlanOnly => Self::Auto,
+            Self::Auto | Self::FullAccess => Self::AskBeforeEdits,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffortLevel {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl EffortLevel {
+    const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Max];
+
+    fn button_label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Max => "Max",
+        }
+    }
+
+    fn menu_label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Low => t.tr("Low", "低"),
+            Self::Medium => t.tr("Medium", "中"),
+            Self::High => t.tr("High", "高"),
+            Self::Max => t.tr("Max", "极高"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LaunchMode {
+    #[default]
+    Chat,
+    Workflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelChoice {
+    agent_mark: &'static str,
+    agent_name: &'static str,
+    name: &'static str,
+    desc_en: &'static str,
+    desc_zh: &'static str,
+}
+
+const MODELS: [ModelChoice; 7] = [
+    ModelChoice {
+        agent_mark: "ClaudeMark",
+        agent_name: "Claude Code",
+        name: "Claude Opus 5.5 · Devin",
+        desc_en: "For hard design, broad changes and careful review",
+        desc_zh: "适用于复杂架构设计、跨模块改动与严谨审阅",
+    },
+    ModelChoice {
+        agent_mark: "ClaudeMark",
+        agent_name: "Claude Code",
+        name: "Claude Opus 4.6",
+        desc_en: "Deep reasoning and multi-file edits",
+        desc_zh: "深度推理与跨文件编辑",
+    },
+    ModelChoice {
+        agent_mark: "ClaudeMark",
+        agent_name: "Claude Code",
+        name: "Claude Sonnet 4.6",
+        desc_en: "Fast everyday coding and review decks",
+        desc_zh: "快速日常编码与演示文稿",
+    },
+    ModelChoice {
+        agent_mark: "ClaudeMark",
+        agent_name: "Claude Code",
+        name: "Claude Haiku 4.5",
+        desc_en: "Instant lightweight answers",
+        desc_zh: "轻量极速问答",
+    },
+    ModelChoice {
+        agent_mark: "CodexMark",
+        agent_name: "Codex",
+        name: "GPT-5.3 Codex",
+        desc_en: "Terminal coding and test execution",
+        desc_zh: "终端代码重构与测试验证",
+    },
+    ModelChoice {
+        agent_mark: "CodexMark",
+        agent_name: "Codex",
+        name: "GPT-5.4",
+        desc_en: "Architecture analysis and edge cases",
+        desc_zh: "架构推演与边界条件分析",
+    },
+    ModelChoice {
+        agent_mark: "OpenCodeMark",
+        agent_name: "OpenCode",
+        name: "DeepSeek R1",
+        desc_en: "Open-weights reasoning model",
+        desc_zh: "开源长思维链推理模型",
+    },
+];
+
+fn default_model_index(agent: &str, is_new_session: bool) -> usize {
+    match agent {
+        "CodexMark" => 4,
+        "OpenCodeMark" => 6,
+        _ if is_new_session => 0,
+        _ => 1,
+    }
+}
+
+fn default_effort(is_new_session: bool) -> EffortLevel {
+    if is_new_session {
+        EffortLevel::Medium
+    } else {
+        EffortLevel::High
+    }
+}
+
+fn agent_mark_color(mark: &str, t: Theme) -> Hsla {
+    match mark {
+        "ClaudeMark" => t.c("brand-claude"),
+        "CodexMark" => t.c("brand-codex-2"),
+        "AntigravityMark" => t.c("brand-antigravity-blue"),
+        crate::session::FAKE_AGENT => {
+            if t.dark {
+                gpui::white()
+            } else {
+                gpui::black()
+            }
+        }
+        _ => t.c("composer-ink"),
+    }
+}
+
+fn host_attachment_notice(t: Theme, hosted: bool, items: &[Attachment]) -> Option<&'static str> {
+    // Only a long paste carries its actual content over the text-only preview protocol.
+    (hosted
+        && items
+            .iter()
+            .any(|item| !matches!(item.kind, AttachmentKind::Text { .. })))
+    .then_some(t.tr(
+        "The test host accepts text only. Remove file attachments to send. Your draft was kept.",
+        "测试主机仅接收文本。请移除非文本附件后发送，已保留草稿。",
+    ))
+}
+
+fn host_controls_notice(t: Theme) -> &'static str {
+    t.tr(
+        "The test host reports its model and permissions. Changing them is unavailable in this preview.",
+        "此预览只能查看测试主机上报的模型和权限，暂不支持修改。",
+    )
+}
+
+fn reply_placeholder(t: Theme, waiting: bool, running: bool, queue: bool) -> &'static str {
+    if waiting {
+        t.tr("Waiting for your approval", "等待你的授权")
+    } else if !running {
+        t.tr("Reply…", "回复…")
+    } else if queue {
+        t.tr("Queue a message · Esc stops", "排队一条消息 · Esc 停止")
+    } else {
+        t.tr(
+            "Send into this turn · Esc stops",
+            "立即发送一条消息 · Esc 停止",
+        )
+    }
+}
+
+fn send_immediately(waiting: bool, queue: bool, alternate: bool) -> bool {
+    // A queued reply can wait behind a review, but never interrupt it.
+    !waiting && (!queue ^ alternate)
+}
+
+fn host_os_mark() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "AppleMark"
+    } else if cfg!(target_os = "linux") {
+        "LinuxMark"
+    } else {
+        "WindowsMark"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AttachmentKind {
+    File,
+    Folder,
+    Image,
+    Text { content: String },
+    Artifact,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Attachment {
+    id: u64,
+    name: String,
+    detail: String,
+    kind: AttachmentKind,
+}
+
+#[derive(Default)]
+struct SessionComposerState {
+    permission: PermissionMode,
+    effort: Option<EffortLevel>,
+    launch_mode: LaunchMode,
+    model_override: Option<usize>,
+    attachments: Vec<Attachment>,
+    dismissed_suggestion: Option<String>,
+}
+
+impl SessionComposerState {
+    fn suggested_reply<'a>(
+        &self,
+        session: &'a crate::session::Session,
+        theme: Theme,
+        hosted: bool,
+        enabled: bool,
+        input_empty: bool,
+    ) -> Option<&'a str> {
+        if !enabled
+            || !input_empty
+            || !self.attachments.is_empty()
+            || session.messages.is_empty()
+            || session.archived
+            || session.running
+            || session.waiting
+            || session.queue.has_messages()
+        {
+            return None;
+        }
+        let dismissed = self.dismissed_suggestion.as_deref();
+        if hosted {
+            return session
+                .host_info
+                .suggestion
+                .as_deref()
+                .filter(|text| !text.trim().is_empty() && Some(*text) != dismissed);
+        }
+        let (en, zh) = session.suggestion?;
+        // A language change does not create a new demo suggestion.
+        (dismissed != Some(en) && dismissed != Some(zh)).then(|| theme.tr(en, zh))
+    }
+}
+
+fn suggestion_preview(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenedLocalProject {
+    name: String,
+    path: PathBuf,
+    files: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerMenu {
+    Add,
+    Permission,
+    Model,
+    Host,
+    Project,
+    Context,
+    Workflow,
+    Slash,
+    Mention,
+}
+
+struct SlashSpec {
+    command: &'static str,
+    source: &'static str,
+    desc_en: &'static str,
+    desc_zh: &'static str,
+}
+
+const SLASH_COMMANDS: [SlashSpec; 5] = [
+    SlashSpec {
+        command: "/compact",
+        source: "Kettu",
+        desc_en: "Summarize earlier turns to free context window",
+        desc_zh: "压缩早期对话记录以释放上下文空间",
+    },
+    SlashSpec {
+        command: "/review",
+        source: "Claude",
+        desc_en: "Review uncommitted changes and edge cases",
+        desc_zh: "审阅当前未提交改动与边界情况",
+    },
+    SlashSpec {
+        command: "/plan",
+        source: "Kettu",
+        desc_en: "Draft an implementation plan before editing",
+        desc_zh: "在修改代码前先拟定分步执行计划",
+    },
+    SlashSpec {
+        command: "/deck",
+        source: "Kettu",
+        desc_en: "Open the side slide deck panel",
+        desc_zh: "打开侧栏演示文稿面板",
+    },
+    SlashSpec {
+        command: "/clear",
+        source: "Kettu",
+        desc_en: "Clear current composer draft and attachments",
+        desc_zh: "清空当前草稿与已添加附件",
+    },
+];
+
+fn project_files(project: &str) -> &'static [&'static str] {
+    match project {
+        "notes-api" => &[
+            "tests/notes.test.ts",
+            "src/rate-limiter.ts",
+            "src/routes/notes.ts",
+            "README.md",
+        ],
+        "habit-tracker" => &[
+            "src/report.ts",
+            "src/calendar.ts",
+            "src/streaks.ts",
+            "tests/streaks.test.ts",
+            "README.md",
+        ],
+        _ => &[],
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrayFold {
+    show_host_label: bool,
+    show_project_label: bool,
+    show_branch_counts: bool,
+    show_context_percent: bool,
+    show_mode_labels: bool,
+}
+
+fn compute_tray_fold(width: f32, is_new_session: bool, context_percent: u8) -> TrayFold {
+    TrayFold {
+        show_host_label: is_new_session && width >= 580.,
+        show_project_label: width >= 300.,
+        show_branch_counts: width >= 380.,
+        show_context_percent: width >= 300. || context_percent >= 80,
+        show_mode_labels: width >= 400.,
+    }
+}
+
+fn middle_truncate(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars || max_chars < 5 {
+        return text.to_owned();
+    }
+    let keep = max_chars - 1;
+    let head_len = keep.div_ceil(2);
+    let tail_len = keep - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count - tail_len).collect();
+    format!("{head}…{tail}")
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
+    }
+}
+
+fn is_image_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn active_slash_query(text: &str) -> Option<&str> {
+    let trimmed = text.trim_start_matches(' ');
+    if !trimmed.starts_with('/') || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(&trimmed[1..])
+}
+
+fn active_mention_query(text: &str) -> Option<(usize, &str)> {
+    let at = text.rfind('@')?;
+    if at > 0 && !text[..at].chars().next_back()?.is_whitespace() {
+        return None;
+    }
+    let tail = &text[at + 1..];
+    (!tail.contains(char::is_whitespace)).then_some((at, tail))
+}
+
+// Textarea uses shell-faint (42% ink) for its placeholder. The chat composer
+// has a quieter --ui-ccc-hint (36% ink) in both themes.
+const HINT_OPACITY: f32 = 0.36 / 0.42;
+
+fn outer_composer_shadow(t: Theme) -> Vec<BoxShadow> {
+    let ink = t.c("canvas-ink");
+    // GPUI paints the card and tray hairlines on top of each other.
+    let border = t.c("composer-border");
+    let mut shadows = vec![BoxShadow::new(px(0.), px(0.), border).spread_radius(px(0.5))];
+    if !t.dark {
+        shadows.push(
+            BoxShadow::new(px(0.), px(1.), ink.opacity(0.1))
+                .blur_radius(px(0.5))
+                .spread_radius(px(-1.)),
+        );
+    }
+    shadows.push(
+        BoxShadow::new(px(0.), px(1.), ink.opacity(if t.dark { 0.4 } else { 0.05 }))
+            .blur_radius(px(1.)),
+    );
+    shadows
+}
+
+fn write_card_shadow(t: Theme) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.), px(0.), t.c("composer-border").opacity(0.5)).spread_radius(px(0.5)),
+        BoxShadow::new(px(0.), px(1.), t.c("canvas-ink").opacity(0.04)).blur_radius(px(1.)),
+    ]
+}
+
+fn popover_shadow(t: Theme) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: t.c("shell-scrim"),
+        offset: point(px(0.), px(10.)),
+        blur_radius: px(26.),
+        spread_radius: px(-8.),
+        inset: false,
+    }]
+}
+
+fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str() {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+fn resolve_local_project_name(
+    canonical: &Path,
+    base_name: &str,
+    parent_name: Option<&str>,
+    existing_locals: &[OpenedLocalProject],
+    session_projects: &[&str],
+    demo: bool,
+) -> String {
+    if let Some(existing) = existing_locals
+        .iter()
+        .find(|p| same_canonical_path(&p.path, canonical))
+    {
+        return existing.name.clone();
+    }
+
+    let is_taken = |candidate: &str| -> bool {
+        let lower = candidate.to_lowercase();
+        if demo && matches!(lower.as_str(), "habit-tracker" | "notes-api") {
+            return true;
+        }
+        if existing_locals
+            .iter()
+            .any(|p| p.name.to_lowercase() == lower)
+        {
+            return true;
+        }
+        session_projects
+            .iter()
+            .any(|p| !p.is_empty() && p.to_lowercase() == lower)
+    };
+
+    if !is_taken(base_name) {
+        return base_name.to_owned();
+    }
+
+    let seed = match parent_name.filter(|p| !p.is_empty()) {
+        Some(parent) => {
+            let qualified = format!("{parent}/{base_name}");
+            if !is_taken(&qualified) {
+                return qualified;
+            }
+            qualified
+        }
+        None => base_name.to_owned(),
+    };
+
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{seed} ({suffix})");
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn inset_ring(border: Hsla) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: border,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(1.),
+        inset: true,
+    }]
+}
+
+fn menu_item(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    enabled: bool,
+    t: Theme,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(32.))
+        .px(px(8.))
+        .gap(px(8.))
+        .rounded(px(8.))
+        .justify_between()
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(|s| s.bg(t.c("bg-hover")))
+        })
+        .when(!enabled, |d| d.opacity(0.45))
+        .child(
+            row()
+                .gap(px(8.))
+                .min_w_0()
+                .child(icon(icon_name, 15., t.c("text-secondary")))
+                .child(div().text_size(px(t.ui)).truncate().child(label)),
+        )
+        .when_some(shortcut, |d, key| {
+            d.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(key),
+            )
+        })
+}
+
+pub(crate) struct Composer {
+    // gpui-component 0.13 exposes multiline editing on TextareaState/Textarea (backed by Input).
+    input: Entity<TextareaState>,
+    // GPUI exposes the preedit in text() but emits Change only on commit.
+    // Keep a cheap rope snapshot so switching panes also restores replaced selections.
+    committed: Rope,
+    editor_rows: usize,
+    wf_search: Entity<InputState>,
+    drafts: panes::Drafts,
+    local_projects: Vec<OpenedLocalProject>,
+    wf_selections: Vec<(String, Option<workflow::WorkflowSelection>)>,
+    wf_recent_ids: Vec<String>,
+    wf_pref_review: bool,
+    wf_pref_parallel: bool,
+    next_attachment_id: u64,
+    pub(crate) open_menu: Option<ComposerMenu>,
+    usage: usage::State,
+    highlight: completions::Highlight,
+    dismissed_at: Option<(ComposerMenu, Point<Pixels>)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Composer {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 8)
+                .submit_on_enter(true)
+                .indent_with_tab(false)
+        });
+        let wf_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search workflows…"));
+
+        let input_sub = cx.subscribe_in(
+            &input,
+            window,
+            |this: &mut Workbench, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if !input.read(cx).is_composing() {
+                        this.composer.committed = input.read(cx).text().clone();
+                        let text = this.composer.committed.to_string();
+                        this.sync_inline_trigger_menu(&text);
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } => {
+                    if input.read(cx).is_composing()
+                        || !*secondary && (*shift || !this.settings.send_with_enter)
+                    {
+                        return;
+                    }
+                    let alternate = *secondary && this.settings.send_with_enter;
+                    this.composer_submit(alternate, window, cx);
+                }
+                InputEvent::Blur => {
+                    this.dismiss_inline_menu();
+                    cx.notify();
+                }
+                InputEvent::Focus => {
+                    cx.notify();
+                }
+            },
+        );
+
+        let wf_search_sub =
+            cx.subscribe_in(&wf_search, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+
+        Self {
+            input,
+            committed: Rope::default(),
+            editor_rows: 8,
+            wf_search,
+            drafts: panes::Drafts::default(),
+            local_projects: Vec::new(),
+            wf_selections: Vec::new(),
+            wf_recent_ids: Vec::new(),
+            wf_pref_review: true,
+            wf_pref_parallel: true,
+            next_attachment_id: 1,
+            open_menu: None,
+            usage: usage::State::default(),
+            highlight: completions::Highlight::default(),
+            dismissed_at: None,
+            _subscriptions: vec![input_sub, wf_search_sub],
+        }
+    }
+
+    pub(crate) fn value(&self, cx: &App) -> String {
+        let input = self.input.read(cx);
+        if input.is_composing() {
+            self.committed.to_string()
+        } else {
+            input.text().to_string()
+        }
+    }
+
+    pub(crate) fn set_submit_on_enter(&self, send: bool, cx: &mut Context<Workbench>) {
+        self.input
+            .update(cx, |state, cx| state.set_submit_on_enter(send, cx));
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn simulate_preedit(
+        &self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        self.input.update(cx, |state, cx| {
+            let end = text.encode_utf16().count();
+            EntityInputHandler::replace_and_mark_text_in_range(
+                state,
+                None,
+                text,
+                Some(end..end),
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// Review shortcuts must leave drafts, preedit and open menus alone.
+    pub(crate) fn has_pending_input(&self, cx: &App) -> bool {
+        self.is_composing(cx)
+            || self.input.read(cx).text().len() > 0
+            || !self.drafts.current.attachments.is_empty()
+            || self.open_menu.is_some()
+    }
+
+    pub(crate) fn is_composing(&self, cx: &App) -> bool {
+        self.input.read(cx).is_composing()
+    }
+
+    pub(crate) fn set_value(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        self.open_menu = None;
+        self.committed = self.input.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            // Multiline set_value resets to 0..0. Restore the caret even when
+            // search still owns focus, without focusing a background editor.
+            let end = state.text().len();
+            if end > 0 {
+                state.set_selected_range(end..end, cx);
+            }
+            state.text().clone()
+        });
+    }
+
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Workbench>) {
+        self.input.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
+    }
+
+    pub(crate) fn switch_session(&mut self, from: usize, to: usize) {
+        self.open_menu = None;
+        self.dismissed_at = None;
+        self.drafts.switch(from, to);
+    }
+
+    fn alloc_attachment_id(&mut self) -> u64 {
+        let id = self.next_attachment_id;
+        self.next_attachment_id += 1;
+        id
+    }
+}
+
+impl Workbench {
+    fn is_new_session(&self) -> bool {
+        self.sessions
+            .get(self.active)
+            .is_none_or(|session| session.messages.is_empty())
+    }
+
+    pub(crate) fn session_agent_model(&self, index: usize) -> (&'static str, &'static str, String) {
+        let model_override = self
+            .composer
+            .drafts
+            .get(self.active, index)
+            .and_then(|s| s.model_override);
+        let (_, model) = self.session_model(index, model_override);
+        let label = self.sessions[index]
+            .host_info
+            .model
+            .as_deref()
+            .filter(|label| self.host.is_some() && !label.trim().is_empty())
+            .unwrap_or(model.name);
+        (model.agent_mark, model.agent_name, label.to_owned())
+    }
+
+    fn active_model(&self) -> (usize, ModelChoice) {
+        self.session_model(self.active, self.composer.drafts.current.model_override)
+    }
+
+    fn session_model(&self, index: usize, model_override: Option<usize>) -> (usize, ModelChoice) {
+        if self.host.is_some() {
+            return (
+                0,
+                ModelChoice {
+                    agent_mark: crate::session::FAKE_AGENT,
+                    agent_name: "Fake agent",
+                    name: self.theme.tr("Fake · Test host", "Fake · 测试主机"),
+                    desc_en: "Isolated test agent",
+                    desc_zh: "隔离测试智能体",
+                },
+            );
+        }
+        if let Some(idx) = model_override {
+            let safe = idx.min(MODELS.len() - 1);
+            return (safe, MODELS[safe]);
+        }
+        let session = &self.sessions[index];
+        let idx = default_model_index(session.agent, session.messages.is_empty());
+        (idx, MODELS[idx])
+    }
+
+    fn active_effort(&self) -> EffortLevel {
+        self.composer
+            .drafts
+            .current
+            .effort
+            .unwrap_or_else(|| default_effort(self.is_new_session()))
+    }
+
+    pub(crate) fn active_suggestion(&self, cx: &App) -> Option<&str> {
+        self.composer.drafts.current.suggested_reply(
+            self.sessions.get(self.active)?,
+            self.theme,
+            self.host.is_some(),
+            self.settings.prompt_suggestions,
+            !self.composer.has_pending_input(cx),
+        )
+    }
+
+    fn take_suggestion(
+        &mut self,
+        index: usize,
+        expected: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(text) = self.active_suggestion(cx) else {
+            return false;
+        };
+        // A split focus change or host update may have replaced the clicked suggestion.
+        if self.active != index || expected.is_some_and(|preview| preview != text) {
+            return false;
+        }
+        let text = SharedString::new(text);
+        self.composer.committed = self.composer.input.update(cx, |state, cx| {
+            state.insert(text, window, cx);
+            state.focus(window, cx);
+            state.text().clone()
+        });
+        cx.notify();
+        true
+    }
+
+    fn known_projects(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for session in &self.sessions {
+            if !session.project.is_empty() && !out.contains(&session.project) {
+                out.push(session.project.clone());
+            }
+        }
+        for local in &self.composer.local_projects {
+            if !local.name.is_empty() && !out.contains(&local.name) {
+                out.push(local.name.clone());
+            }
+        }
+        out
+    }
+
+    fn mention_candidates(&self) -> Vec<(String, String)> {
+        let project = self
+            .sessions
+            .get(self.active)
+            .map_or("", |s| s.project.as_str());
+        let scope = if project.is_empty() {
+            "workspace"
+        } else {
+            project
+        };
+        if let Some(local) = self
+            .composer
+            .local_projects
+            .iter()
+            .find(|p| p.name == project)
+        {
+            return local
+                .files
+                .iter()
+                .map(|file| (file.clone(), scope.to_owned()))
+                .collect();
+        }
+        if !self.demo {
+            return Vec::new();
+        }
+        project_files(project)
+            .iter()
+            .map(|file| ((*file).to_owned(), scope.to_owned()))
+            .collect()
+    }
+
+    pub(crate) fn toggle_composer_menu(
+        &mut self,
+        kind: ComposerMenu,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host.is_some() && matches!(kind, ComposerMenu::Model | ComposerMenu::Permission) {
+            self.notice(host_controls_notice(self.theme), cx);
+            return;
+        }
+        if self.composer.dismissed_at.take() == Some((kind, pos)) {
+            return;
+        }
+        if kind == ComposerMenu::Context {
+            self.composer.usage.show_details = false;
+            if self.composer.open_menu != Some(kind) {
+                self.load_context(cx);
+            }
+        }
+        self.composer.open_menu = (self.composer.open_menu != Some(kind)).then_some(kind);
+        cx.notify();
+    }
+
+    fn apply_slash_command(
+        &mut self,
+        command: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.theme;
+        self.composer.open_menu = None;
+        match command {
+            "/clear" => {
+                self.composer.drafts.current.attachments.clear();
+                self.composer.set_value(String::new(), window, cx);
+                self.notice(t.tr("Draft cleared", "已清空当前草稿"), cx);
+            }
+            "/deck" => {
+                self.composer.set_value(String::new(), window, cx);
+                if self
+                    .sessions
+                    .get(self.active)
+                    .is_some_and(|s| s.messages.contains(&Message::Deck))
+                {
+                    self.show_pane(Some(Pane::Deck), cx);
+                } else {
+                    self.navigate(Page::Artifacts, window, cx);
+                }
+            }
+            "/compact" => {
+                self.composer.set_value(String::new(), window, cx);
+                self.notice(
+                    t.tr(
+                        "Isolated mode: context compaction requires an agent-host connection.",
+                        "隔离预览模式：上下文压缩需要接入 agent-host 主机。",
+                    ),
+                    cx,
+                );
+            }
+            other => {
+                self.composer.set_value(format!("{other} "), window, cx);
+                self.composer.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn insert_trigger_sign(&mut self, sign: char, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.open_menu = None;
+        let current = self.composer.value(cx);
+        let needs_space = !current.is_empty() && !current.ends_with(char::is_whitespace);
+        let insertion = if needs_space {
+            format!(" {sign}")
+        } else {
+            sign.to_string()
+        };
+        self.composer.input.update(cx, |state, cx| {
+            state.insert(insertion, window, cx);
+            state.focus(window, cx);
+        });
+        let updated = self.composer.value(cx);
+        self.sync_inline_trigger_menu(&updated);
+        cx.notify();
+    }
+
+    fn attach_paths(&mut self, index: usize, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let background = cx.background_executor().clone();
+        let count = paths.len();
+        cx.spawn(async move |this, cx| {
+            let resolved = background
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .filter_map(|path| {
+                            let meta = std::fs::metadata(&path).ok()?;
+                            Some((path, meta.is_dir(), meta.len()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            _ = this.update(cx, |this, cx| {
+                if this.sessions.get(index).is_none_or(|s| s.archived) {
+                    this.notice(
+                        this.theme.tr(
+                            "The session is no longer available. No files were attached.",
+                            "会话已不可用，未添加附件。",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                let unreadable = count - resolved.len();
+                this.add_resolved_paths(index, resolved, unreadable, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn prompt_attach_paths(&mut self, directories: bool, cx: &mut Context<Self>) {
+        self.composer.open_menu = None;
+        cx.notify();
+        let index = self.active;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: !directories,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => this.attach_paths(index, paths, cx),
+                Ok(Ok(None)) => {}
+                Ok(Err(_)) | Err(_) => this.notice(
+                    this.theme.tr(
+                        "Could not open the attachment picker.",
+                        "无法打开附件选择器。",
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn prompt_open_project(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let editing_empty = (self.page == Page::Chat
+            && self.overlay.is_none()
+            && self
+                .sessions
+                .get(self.active)
+                .is_some_and(|s| !s.archived && !s.running && s.messages.is_empty()))
+        .then_some(self.active);
+        self.composer.open_menu = None;
+        cx.notify();
+
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        let background = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let selected = match rx.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) => return,
+                Ok(Err(_)) | Err(_) => {
+                    _ = cx.update(|_, cx| {
+                        this.update(cx, |this, cx| {
+                            this.notice(
+                                this.theme.tr(
+                                    "Could not open the folder picker.",
+                                    "无法打开文件夹选择器。",
+                                ),
+                                cx,
+                            );
+                        })
+                    });
+                    return;
+                }
+            };
+            let Some(raw_folder) = selected else {
+                return;
+            };
+            let inspected = background
+                .spawn(async move {
+                    let canonical =
+                        normalize_canonical_path(std::fs::canonicalize(&raw_folder).ok()?);
+                    let meta = std::fs::metadata(&canonical).ok()?;
+                    if !meta.is_dir() {
+                        return None;
+                    }
+                    let read_dir = std::fs::read_dir(&canonical).ok()?;
+                    let mut entries = Vec::new();
+                    for item in read_dir {
+                        let Ok(entry) = item else {
+                            continue;
+                        };
+                        let file_name = entry.file_name().to_string_lossy().into_owned();
+                        if !file_name.starts_with('.') {
+                            entries.push(file_name);
+                        }
+                    }
+                    entries.sort_by_key(|name| name.to_lowercase());
+                    entries.dedup();
+                    entries.truncate(24);
+                    let base_name = canonical
+                        .file_name()
+                        .map(|n| n.to_string_lossy().trim().to_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| canonical.display().to_string());
+                    let parent_name = canonical
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().trim().to_owned())
+                        .filter(|n| !n.is_empty());
+                    Some((canonical, base_name, parent_name, entries))
+                })
+                .await;
+
+            _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    let Some((folder, base_name, parent_name, entries)) = inspected else {
+                        this.notice(
+                            this.theme.tr(
+                                "Could not read the selected project folder.",
+                                "无法读取所选项目文件夹。",
+                            ),
+                            cx,
+                        );
+                        return;
+                    };
+                    let name = {
+                        let session_projects: Vec<&str> =
+                            this.sessions.iter().map(|s| s.project.as_str()).collect();
+                        resolve_local_project_name(
+                            &folder,
+                            &base_name,
+                            parent_name.as_deref(),
+                            &this.composer.local_projects,
+                            &session_projects,
+                            this.demo,
+                        )
+                    };
+                    if let Some(slot) = this
+                        .composer
+                        .local_projects
+                        .iter_mut()
+                        .find(|p| same_canonical_path(&p.path, &folder))
+                    {
+                        slot.name = name.clone();
+                        slot.path = folder.clone();
+                        slot.files = entries;
+                    } else {
+                        this.composer.local_projects.push(OpenedLocalProject {
+                            name: name.clone(),
+                            path: folder.clone(),
+                            files: entries,
+                        });
+                    }
+                    this.register_local_project(name.clone(), folder, cx);
+
+                    if this.page == Page::Chat
+                        && this.overlay.is_none()
+                        && Some(this.active) == editing_empty
+                        && let Some(session) = this.sessions.get_mut(this.active)
+                        && !session.archived
+                        && !session.running
+                        && session.messages.is_empty()
+                    {
+                        session.project = name;
+                        this.composer.focus(window, cx);
+                        cx.notify();
+                    } else {
+                        this.new_session(Some(name), window, cx);
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn add_resolved_paths(
+        &mut self,
+        index: usize,
+        entries: Vec<(PathBuf, bool, u64)>,
+        unreadable: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.theme;
+        let slots = ATTACHMENT_LIMIT.saturating_sub(
+            self.composer
+                .drafts
+                .get_mut(self.active, index)
+                .attachments
+                .len(),
+        );
+        let over_limit = entries.len() > slots;
+        for (path, is_dir, size) in entries.into_iter().take(slots) {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| path.display().to_string());
+            let (kind, detail) = if is_dir {
+                (AttachmentKind::Folder, t.tr("Folder", "文件夹").to_owned())
+            } else if is_image_extension(&name) {
+                (AttachmentKind::Image, format_bytes(size))
+            } else {
+                (AttachmentKind::File, format_bytes(size))
+            };
+            let id = self.composer.alloc_attachment_id();
+            self.composer
+                .drafts
+                .get_mut(self.active, index)
+                .attachments
+                .push(Attachment {
+                    id,
+                    name,
+                    detail,
+                    kind,
+                });
+        }
+        if unreadable > 0 || over_limit {
+            let reason = match (unreadable > 0, over_limit) {
+                (true, true) => t.tr(
+                    "Some files could not be read. Only 20 attachments fit in one message.",
+                    "部分文件无法读取，每条消息最多可添加 20 个附件。",
+                ),
+                (true, false) => t.tr(
+                    "Could not read one or more selected files.",
+                    "无法读取所选的部分文件。",
+                ),
+                _ => t.tr(
+                    "Only 20 attachments fit in one message",
+                    "一条消息最多带 20 个附件",
+                ),
+            };
+            self.notice(reason, cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_clipboard_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let t = self.theme;
+        let mut external_paths = Vec::new();
+        let mut image_bytes = Vec::new();
+
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(paths) => {
+                    external_paths.extend(paths.paths().iter().cloned());
+                }
+                ClipboardEntry::Image(image) => {
+                    image_bytes.push(image.bytes.len() as u64);
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+
+        if !external_paths.is_empty() {
+            self.attach_paths(self.active, external_paths, cx);
+            return true;
+        }
+
+        if !image_bytes.is_empty() {
+            for len in image_bytes {
+                if self.composer.drafts.current.attachments.len() >= ATTACHMENT_LIMIT {
+                    self.notice(
+                        t.tr(
+                            "Only 20 attachments fit in one message",
+                            "一条消息最多带 20 个附件",
+                        ),
+                        cx,
+                    );
+                    break;
+                }
+                let id = self.composer.alloc_attachment_id();
+                let count = self
+                    .composer
+                    .drafts
+                    .current
+                    .attachments
+                    .iter()
+                    .filter(|a| matches!(a.kind, AttachmentKind::Image))
+                    .count()
+                    + 1;
+                let name = if t.zh {
+                    format!("图片 {count}.png")
+                } else {
+                    format!("Image {count}.png")
+                };
+                self.composer.drafts.current.attachments.push(Attachment {
+                    id,
+                    name,
+                    detail: format_bytes(len),
+                    kind: AttachmentKind::Image,
+                });
+            }
+            cx.notify();
+            return true;
+        }
+
+        if let Some(text) = item.text() {
+            let lines = text.lines().count();
+            if (lines >= LARGE_PASTE_LINES || text.chars().count() >= LARGE_PASTE_CHARS)
+                && self.composer.drafts.current.attachments.len() < ATTACHMENT_LIMIT
+            {
+                let id = self.composer.alloc_attachment_id();
+                let count = self
+                    .composer
+                    .drafts
+                    .current
+                    .attachments
+                    .iter()
+                    .filter(|a| matches!(a.kind, AttachmentKind::Text { .. }))
+                    .count()
+                    + 1;
+                let name = if t.zh {
+                    format!("粘贴的文本 {count}")
+                } else {
+                    format!("Pasted text {count}")
+                };
+                let detail = if t.zh {
+                    format!("{lines} 行")
+                } else {
+                    format!("{lines} lines")
+                };
+                self.composer.drafts.current.attachments.push(Attachment {
+                    id,
+                    name,
+                    detail,
+                    kind: AttachmentKind::Text { content: text },
+                });
+                cx.notify();
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn attach_session_artifact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let t = self.theme;
+        self.composer.open_menu = None;
+        let has_deck = self
+            .sessions
+            .get(self.active)
+            .is_some_and(|s| s.messages.contains(&Message::Deck));
+        if !has_deck {
+            self.navigate(Page::Artifacts, window, cx);
+            return;
+        }
+        if self
+            .composer
+            .drafts
+            .current
+            .attachments
+            .iter()
+            .any(|a| matches!(a.kind, AttachmentKind::Artifact))
+        {
+            self.show_pane(Some(Pane::Deck), cx);
+            return;
+        }
+        if self.composer.drafts.current.attachments.len() >= ATTACHMENT_LIMIT {
+            self.notice(
+                t.tr(
+                    "Only 20 attachments fit in one message",
+                    "一条消息最多带 20 个附件",
+                ),
+                cx,
+            );
+            return;
+        }
+        let id = self.composer.alloc_attachment_id();
+        self.composer.drafts.current.attachments.push(Attachment {
+            id,
+            name: t
+                .tr("Q4 Retention Deck", "第四季度留存率演示文稿")
+                .to_owned(),
+            detail: t.tr("Slides · v1", "幻灯片 · v1").to_owned(),
+            kind: AttachmentKind::Artifact,
+        });
+        cx.notify();
+    }
+
+    fn composer_submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Never submit recovered text before the user has seen the combined draft.
+        if self.composer.is_composing(cx) || self.flush_returned_draft(self.active, window, cx) {
+            return;
+        }
+        if self.is_new_session() && self.composer.drafts.current.launch_mode == LaunchMode::Workflow
+        {
+            self.submit_workflow(window, cx);
+            return;
+        }
+        let t = self.theme;
+        if self.sessions.get(self.active).is_none() {
+            return;
+        }
+        if let Some(reason) = host_attachment_notice(
+            t,
+            self.host.is_some(),
+            &self.composer.drafts.current.attachments,
+        ) {
+            self.notice(reason, cx);
+            return;
+        }
+        let raw = self.composer.value(cx);
+        let trimmed = raw.trim();
+
+        if trimmed.is_empty() && self.composer.drafts.current.attachments.is_empty() {
+            return;
+        }
+
+        let mut parts = Vec::new();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+
+        for item in &self.composer.drafts.current.attachments {
+            match &item.kind {
+                AttachmentKind::Text { content } => parts.push(content.clone()),
+                AttachmentKind::Artifact => {
+                    parts.push(format!("[{}: {}]", t.tr("Artifact", "产物"), item.name));
+                }
+                AttachmentKind::Folder => {
+                    parts.push(format!("[{}: {}]", t.tr("Folder", "文件夹"), item.name));
+                }
+                AttachmentKind::Image | AttachmentKind::File => {
+                    parts.push(format!(
+                        "[{}: {} ({})]",
+                        t.tr("Attached", "附件"),
+                        item.name,
+                        item.detail
+                    ));
+                }
+            }
+        }
+
+        let wire = parts.join("\n\n");
+        let waiting = self.sessions[self.active].waiting;
+        if self.submit(
+            wire.clone(),
+            send_immediately(waiting, self.settings.queue_while_running, alternate),
+            window,
+            cx,
+        ) {
+            self.track_composed_text(wire, raw);
+            self.composer.drafts.current.dismissed_suggestion = None;
+            self.composer.drafts.current.attachments.clear();
+            self.composer.open_menu = None;
+            self.composer.drafts.current.launch_mode = LaunchMode::Chat;
+            cx.notify();
+        }
+    }
+
+    fn render_popup_surface(
+        &self,
+        kind: ComposerMenu,
+        id: &'static str,
+        anchor: Anchor,
+        width_px: f32,
+        content: Div,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let surface = content
+            .id(id)
+            .w(px(width_px))
+            .when(kind != ComposerMenu::Context, |d| d.p(px(4.)))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(t.c("composer-line-strong"))
+            .bg(t.c(if kind == ComposerMenu::Context {
+                "composer-bg"
+            } else {
+                "bg-surface"
+            }))
+            .text_color(t.c("text-primary"))
+            .shadow(popover_shadow(t))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                if this.composer.open_menu == Some(kind) {
+                    this.composer.dismissed_at = Some((kind, ev.position));
+                    this.composer.open_menu = None;
+                    cx.notify();
+                }
+            }));
+
+        deferred(
+            anchored()
+                .anchor(anchor)
+                .offset(point(
+                    px(0.),
+                    px(if kind == ComposerMenu::Context {
+                        -8.
+                    } else {
+                        -6.
+                    }),
+                ))
+                .snap_to_window_with_margin(px(8.))
+                .child(surface),
+        )
+        .with_priority(100)
+    }
+
+    fn render_add_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let full = self.composer.drafts.current.attachments.len() >= ATTACHMENT_LIMIT;
+        let mod_u = if cfg!(target_os = "macos") {
+            "⌘U"
+        } else {
+            "Ctrl+U"
+        };
+        let has_deck = self
+            .sessions
+            .get(self.active)
+            .is_some_and(|s| s.messages.contains(&Message::Deck));
+        let artifact_label = if has_deck {
+            t.tr("Attach Q4 Retention Deck", "添加第四季度留存率演示文稿")
+        } else {
+            t.tr("Browse artifacts…", "浏览产物…")
+        };
+        let pop_w = (width - 16.).clamp(210., 268.);
+
+        let panel = col()
+            .gap(px(1.))
+            .child(
+                menu_item(
+                    "composer-add-files",
+                    "Attachment01Icon",
+                    t.tr("Add files or photos…", "添加文件或照片…"),
+                    Some(mod_u),
+                    !full,
+                    t,
+                )
+                .when(!full, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| {
+                        this.prompt_attach_paths(false, cx);
+                    }))
+                }),
+            )
+            .child(
+                menu_item(
+                    "composer-add-folder",
+                    "FolderAddIcon",
+                    t.tr("Add a folder…", "添加文件夹…"),
+                    None,
+                    !full,
+                    t,
+                )
+                .when(!full, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| {
+                        this.prompt_attach_paths(true, cx);
+                    }))
+                }),
+            )
+            .child(
+                menu_item(
+                    "composer-add-artifact",
+                    "StackStarIcon",
+                    artifact_label,
+                    None,
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.attach_session_artifact(window, cx);
+                })),
+            )
+            .child(
+                menu_item(
+                    "composer-add-screenshot",
+                    "Camera01Icon",
+                    t.tr("Screenshot of the browser", "截取浏览器画面"),
+                    None,
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.composer.open_menu = None;
+                    this.notice(
+                        this.theme.tr(
+                            "Isolated mode: live browser capture requires the browser host.",
+                            "隔离预览模式：截取实时浏览器画面需要接入浏览器主机。",
+                        ),
+                        cx,
+                    );
+                })),
+            )
+            .child(div().my(px(3.)).h(px(1.)).bg(t.c("border-subtle")))
+            .child(
+                menu_item(
+                    "composer-add-mention",
+                    "AtIcon",
+                    t.tr("Mention a file", "提及文件"),
+                    Some("@"),
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.insert_trigger_sign('@', window, cx);
+                })),
+            )
+            .child(
+                menu_item(
+                    "composer-add-commands",
+                    "CommandLineIcon",
+                    t.tr("Commands", "命令"),
+                    Some("/"),
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.insert_trigger_sign('/', window, cx);
+                })),
+            );
+
+        self.render_popup_surface(
+            ComposerMenu::Add,
+            "composer-menu-add",
+            Anchor::BottomLeft,
+            pop_w,
+            panel,
+            cx,
+        )
+    }
+
+    fn render_permission_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let index = self.active;
+        let current = self.composer.drafts.current.permission;
+        let pop_w = (width - 16.).clamp(240., 356.);
+
+        let mut panel = col().gap(px(2.)).child(
+            row()
+                .px(px(8.))
+                .py(px(5.))
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr("Permission mode", "权限模式")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr("Shift+Tab cycles modes", "Shift+Tab 切换模式")),
+                ),
+        );
+
+        for (idx, mode) in PermissionMode::ALL.into_iter().enumerate() {
+            let selected = mode == current;
+            let alert = mode.is_alert();
+            let fg = if alert {
+                t.c("danger")
+            } else {
+                t.c("text-primary")
+            };
+            let icon_fg = if alert {
+                t.c("danger")
+            } else if selected {
+                t.c("text-primary")
+            } else {
+                t.c("text-secondary")
+            };
+            let hover_bg = if alert {
+                t.c("danger").opacity(0.09)
+            } else {
+                t.c("bg-hover")
+            };
+
+            panel = panel.child(
+                row()
+                    .id(("composer-perm-item", idx))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .items_start()
+                    .cursor_pointer()
+                    .when(selected && !alert, |d| d.bg(t.c("bg-selected")))
+                    .when(selected && alert, |d| d.bg(t.c("danger").opacity(0.08)))
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.active != index {
+                            return;
+                        }
+                        this.composer.drafts.current.permission = mode;
+                        this.composer.open_menu = None;
+                        this.composer.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(div().pt(px(2.)).child(icon(mode.icon_name(), 15., icon_fg)))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(t.ui))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(mode.label(t)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(mode.description(t)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .pt(px(2.))
+                            .gap(px(6.))
+                            .when(selected, |d| d.child(icon("Tick02Icon", 14., fg)))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(format!("{}", idx + 1)),
+                            ),
+                    ),
+            );
+        }
+
+        self.render_popup_surface(
+            ComposerMenu::Permission,
+            "composer-menu-permission",
+            Anchor::BottomLeft,
+            pop_w,
+            panel,
+            cx,
+        )
+    }
+
+    fn render_model_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let index = self.active;
+        let (selected_idx, _) = self.active_model();
+        let current_effort = self.active_effort();
+        let thumb_border = t
+            .c("composer-border")
+            .opacity(if t.dark { 0.85 } else { 0.65 });
+        let pop_w = (width - 16.).clamp(240., 340.);
+
+        let mut panel = col().gap(px(2.)).child(
+            row()
+                .px(px(8.))
+                .py(px(5.))
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr("Agent & model", "智能体和模型")),
+                )
+                .child(
+                    div()
+                        .id("composer-manage-agents")
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .text_size(px(11.))
+                        .text_color(t.c("text-secondary"))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.composer.open_menu = None;
+                            this.navigate(Page::Settings, window, cx);
+                        }))
+                        .child(t.tr("Manage…", "管理…")),
+                ),
+        );
+
+        for (idx, item) in MODELS.iter().copied().enumerate() {
+            let selected = idx == selected_idx;
+            panel = panel.child(
+                row()
+                    .id(("composer-model-item", idx))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .items_start()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(t.c("bg-selected")))
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.active != index {
+                            return;
+                        }
+                        this.composer.drafts.current.model_override = Some(idx);
+                        this.sessions[index].agent = item.agent_mark;
+                        this.composer.open_menu = None;
+                        this.composer.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(div().pt(px(2.)).child(icon(
+                        item.agent_mark,
+                        14.,
+                        agent_mark_color(item.agent_mark, t),
+                    )))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(t.ui))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .truncate()
+                                            .child(item.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(item.agent_name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-tertiary"))
+                                    .truncate()
+                                    .child(t.tr(item.desc_en, item.desc_zh)),
+                            ),
+                    )
+                    .when(selected, |d| {
+                        d.child(div().pt(px(2.)).child(icon(
+                            "Tick02Icon",
+                            14.,
+                            t.c("text-primary"),
+                        )))
+                    }),
+            );
+        }
+
+        panel = panel
+            .child(div().my(px(4.)).h(px(1.)).bg(t.c("border-subtle")))
+            .child(
+                col()
+                    .px(px(6.))
+                    .pb(px(4.))
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .px(px(2.))
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-secondary"))
+                                    .child(t.tr("Effort", "思考强度")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(if current_effort == EffortLevel::Max {
+                                        t.c("composer-ultra-text")
+                                    } else {
+                                        t.c("text-tertiary")
+                                    })
+                                    .child(current_effort.menu_label(t)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .rounded(px(8.))
+                            .bg(t.c("segment-track"))
+                            .children(EffortLevel::ALL.into_iter().enumerate().map(
+                                |(i, level)| {
+                                    let active = level == current_effort;
+                                    let fg = if active && level == EffortLevel::Max {
+                                        t.c("composer-ultra-text")
+                                    } else if active {
+                                        t.c("segment-text-active")
+                                    } else {
+                                        t.c("segment-text")
+                                    };
+                                    row()
+                                        .id(("composer-effort-seg", i))
+                                        .flex_1()
+                                        .h(px(24.))
+                                        .justify_center()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .when(active, |d| {
+                                            d.bg(t.c("segment-thumb"))
+                                                .border_1()
+                                                .border_color(thumb_border)
+                                        })
+                                        .when(!active, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.active != index {
+                                                return;
+                                            }
+                                            this.composer.drafts.current.effort = Some(level);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(level.menu_label(t)),
+                                        )
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .px(px(2.))
+                            .text_size(px(11.))
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr(
+                                "Higher thinks longer and uses more of your plan",
+                                "强度越高，思考越久，消耗的套餐额度也越多",
+                            )),
+                    ),
+            );
+
+        self.render_popup_surface(
+            ComposerMenu::Model,
+            "composer-menu-model",
+            Anchor::BottomRight,
+            pop_w,
+            panel,
+            cx,
+        )
+    }
+
+    fn render_host_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let pop_w = (width - 16.).clamp(210., 264.);
+
+        let panel = col()
+            .gap(px(2.))
+            .child(
+                row()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("Computer", "电脑")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.c("success"))
+                            .child(t.tr("Local", "本地")),
+                    ),
+            )
+            .child(
+                row()
+                    .id("composer-host-local")
+                    .h(px(32.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .justify_between()
+                    .bg(t.c("bg-selected"))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.composer.open_menu = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(icon(host_os_mark(), 14., t.c("text-primary")))
+                            .child(
+                                div()
+                                    .text_size(px(t.ui))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(t.tr("This computer", "本机")),
+                            ),
+                    )
+                    .child(icon("Tick02Icon", 14., t.c("text-primary"))),
+            )
+            .child(div().my(px(3.)).h(px(1.)).bg(t.c("border-subtle")))
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr(
+                        "Isolated mode: remote SSH and paired hosts are not connected.",
+                        "隔离预览模式：未接入远端 SSH 与已配对主机。",
+                    )),
+            );
+
+        self.render_popup_surface(
+            ComposerMenu::Host,
+            "composer-menu-host",
+            Anchor::BottomLeft,
+            pop_w,
+            panel,
+            cx,
+        )
+    }
+
+    fn render_project_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let current = self
+            .sessions
+            .get(self.active)
+            .map_or("", |s| s.project.as_str())
+            .to_owned();
+        let projects = self.known_projects();
+        let pop_w = (width - 16.).clamp(210., 256.);
+
+        let mut panel = col().gap(px(2.)).child(
+            div()
+                .px(px(8.))
+                .py(px(4.))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("text-tertiary"))
+                .child(t.tr("Project", "项目")),
+        );
+
+        for (idx, project) in projects.into_iter().enumerate() {
+            let selected = project == current;
+            let chosen = project.clone();
+            panel = panel.child(
+                row()
+                    .id(("composer-proj-item", idx))
+                    .h(px(32.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(t.c("bg-selected")))
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.composer.open_menu = None;
+                        if let Some(session) = this.sessions.get_mut(this.active)
+                            && session.messages.is_empty()
+                        {
+                            session.project = chosen.clone();
+                            this.composer.focus(window, cx);
+                            cx.notify();
+                        } else {
+                            this.new_session(Some(chosen.clone()), window, cx);
+                        }
+                    }))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(icon("FolderMark", 16., t.c("project-folder-body")))
+                            .child(div().text_size(px(t.ui)).truncate().child(project)),
+                    )
+                    .when(selected, |d| {
+                        d.child(icon("Tick02Icon", 14., t.c("text-primary")))
+                    }),
+            );
+        }
+
+        let no_project_selected = current.is_empty();
+        panel = panel
+            .child(
+                row()
+                    .id("composer-proj-none")
+                    .h(px(32.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(no_project_selected, |d| d.bg(t.c("bg-selected")))
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.composer.open_menu = None;
+                        if let Some(session) = this.sessions.get_mut(this.active)
+                            && session.messages.is_empty()
+                        {
+                            session.project.clear();
+                            this.composer.drafts.current.launch_mode = LaunchMode::Chat;
+                            this.composer.focus(window, cx);
+                            cx.notify();
+                        } else {
+                            this.new_session(None, window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(t.ui))
+                            .text_color(t.c("text-secondary"))
+                            .child(t.tr("No project", "无项目")),
+                    )
+                    .when(no_project_selected, |d| {
+                        d.child(icon("Tick02Icon", 14., t.c("text-primary")))
+                    }),
+            )
+            .child(div().my(px(3.)).h(px(1.)).bg(t.c("border-subtle")))
+            .child(
+                menu_item(
+                    "composer-proj-open",
+                    "FolderOpenIcon",
+                    t.tr("Open project…", "打开项目…"),
+                    None,
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.prompt_open_project(window, cx);
+                })),
+            );
+
+        self.render_popup_surface(
+            ComposerMenu::Project,
+            "composer-menu-project",
+            Anchor::BottomLeft,
+            pop_w,
+            panel,
+            cx,
+        )
+    }
+
+    fn toolbar_menu_button(
+        &self,
+        id: &'static str,
+        kind: ComposerMenu,
+        label: impl Into<SharedString>,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let base = row().id(id).h(px(28.));
+        if !focused {
+            return base;
+        }
+        let base = base.aria_label(label);
+        if self.host.is_some() && matches!(kind, ComposerMenu::Model | ComposerMenu::Permission) {
+            let reason = host_controls_notice(t);
+            return base
+                .role(gpui::Role::Group)
+                .aria_description(reason)
+                .cursor(CursorStyle::OperationNotAllowed)
+                .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx));
+        }
+        let wash = t.c("composer-hover-fill").opacity(0.65);
+        let open = self.composer.open_menu == Some(kind);
+        base.role(gpui::Role::Button)
+            .aria_expanded(open)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+            .cursor_pointer()
+            .when(open, |s| s.bg(wash))
+            .hover(move |s| s.bg(wash))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_composer_menu(kind, ev.position, cx);
+                }),
+            )
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                if !matches!(ev, gpui::ClickEvent::Mouse(_)) {
+                    this.toggle_composer_menu(kind, ev.position(), cx);
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
+    fn render_attachment_tray(
+        &self,
+        items: &[Attachment],
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if items.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+
+        Some(
+            row()
+                .px(px(4.))
+                .mb(px(8.))
+                .gap(px(8.))
+                .flex_wrap()
+                .children(items.iter().map(|att| {
+                    let id = att.id;
+                    let tile_icon = match &att.kind {
+                        AttachmentKind::Folder => {
+                            icon("FolderMark", 16., t.c("project-folder-body"))
+                        }
+                        AttachmentKind::Image => icon("Image01Icon", 15., t.c("text-secondary")),
+                        AttachmentKind::Artifact => icon("StackStarIcon", 15., t.c("brand-claude")),
+                        AttachmentKind::File | AttachmentKind::Text { .. } => {
+                            icon("File02Icon", 15., t.c("text-secondary"))
+                        }
+                    };
+                    let is_text = matches!(att.kind, AttachmentKind::Text { .. });
+                    let is_artifact = matches!(att.kind, AttachmentKind::Artifact);
+
+                    row()
+                        .id(("composer-att-tile", id))
+                        .h(px(40.))
+                        .max_w(px(228.))
+                        .pl(px(10.))
+                        .pr(px(6.))
+                        .gap(px(8.))
+                        .rounded(px(12.))
+                        .bg(t.c("bg-subtle"))
+                        .shadow(inset_ring(t.c("border-subtle")))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .when(focused, |d| {
+                            d.on_click(cx.listener(move |this, _, window, cx| {
+                                if is_text {
+                                    let attachments = &mut this.composer.drafts.current.attachments;
+                                    let Some(i) = attachments.iter().position(|a| a.id == id)
+                                    else {
+                                        return;
+                                    };
+                                    let AttachmentKind::Text { content } =
+                                        attachments.remove(i).kind
+                                    else {
+                                        return;
+                                    };
+                                    this.composer.input.update(cx, |state, cx| {
+                                        state.insert(content, window, cx);
+                                        state.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                } else if is_artifact {
+                                    this.show_pane(Some(Pane::Deck), cx);
+                                } else {
+                                    this.show_pane(Some(Pane::Files), cx);
+                                }
+                            }))
+                        })
+                        .child(tile_icon)
+                        .child(
+                            col()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .line_height(px(15.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                        .truncate()
+                                        .child(middle_truncate(&att.name, 24)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .line_height(px(14.))
+                                        .text_color(t.c("text-tertiary"))
+                                        .truncate()
+                                        .child(att.detail.clone()),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .id(("composer-att-rm", id))
+                                .size(px(20.))
+                                .justify_center()
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-selected")))
+                                .when(focused, |d| {
+                                    d.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.composer
+                                                .drafts
+                                                .current
+                                                .attachments
+                                                .retain(|a| a.id != id);
+                                            cx.notify();
+                                        },
+                                    ))
+                                })
+                                .child(icon("Cancel01Icon", 12., t.c("text-tertiary"))),
+                        )
+                })),
+        )
+    }
+
+    fn render_host_chip(
+        &self,
+        focused: bool,
+        show_label: bool,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let open = focused && self.composer.open_menu == Some(ComposerMenu::Host);
+        let wash = t.c("composer-hover-fill").opacity(0.65);
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(
+                row()
+                    .id("composer-tray-host")
+                    .h(px(26.))
+                    .px(px(if show_label { 7. } else { 6. }))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .when(open, |d| d.bg(wash))
+                    .hover(move |s| s.bg(wash).text_color(t.c("composer-ink")))
+                    .when(focused, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_composer_menu(ComposerMenu::Host, ev.position, cx);
+                            }),
+                        )
+                    })
+                    .child(icon(host_os_mark(), 14., t.c("composer-muted")))
+                    .when(show_label, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(t.c("composer-muted"))
+                                .child(t.tr("This computer", "本机")),
+                        )
+                    }),
+            )
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .child(self.render_host_popover(width, cx)),
+                )
+            })
+    }
+
+    fn render_mode_segment(
+        &self,
+        focused: bool,
+        launch_mode: LaunchMode,
+        mode: LaunchMode,
+        show_label: bool,
+        has_project: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let (id, icon_name, label) = match mode {
+            LaunchMode::Chat => ("composer-mode-chat", "Message01Icon", t.tr("Chat", "对话")),
+            LaunchMode::Workflow => (
+                "composer-mode-workflow",
+                "FlowIcon",
+                t.tr("Workflow", "工作流"),
+            ),
+        };
+        let effective_mode = if has_project {
+            launch_mode
+        } else {
+            LaunchMode::Chat
+        };
+        let active = effective_mode == mode;
+        let requires_project = mode == LaunchMode::Workflow && !has_project;
+        let thumb_border = t
+            .c("composer-border")
+            .opacity(if t.dark { 0.85 } else { 0.65 });
+        let fg = if active {
+            t.c("segment-text-active")
+        } else {
+            t.c("segment-text")
+        };
+        let ic = if active {
+            t.c("segment-text-active")
+        } else {
+            t.c("segment-icon")
+        };
+
+        row()
+            .id(id)
+            .h(px(22.))
+            .px(px(if show_label { 10. } else { 7. }))
+            .gap(px(5.))
+            .rounded_full()
+            .when(!requires_project, |d| d.cursor_pointer())
+            .when(requires_project, |d| d.opacity(0.45))
+            .when(active, |d| {
+                d.bg(t.c("segment-thumb"))
+                    .border_1()
+                    .border_color(thumb_border)
+            })
+            .when(focused, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| match mode {
+                    LaunchMode::Workflow => this.select_workflow_mode(cx),
+                    LaunchMode::Chat => {
+                        this.composer.open_menu = None;
+                        this.composer.drafts.current.launch_mode = LaunchMode::Chat;
+                        cx.notify();
+                    }
+                }))
+            })
+            .child(icon(icon_name, 13.5, ic))
+            .when(show_label, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(label),
+                )
+            })
+    }
+
+    pub(crate) fn render_composer(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        self.render_session_composer(self.active, width, height, window, cx)
+    }
+
+    pub(crate) fn render_secondary_composer(
+        &mut self,
+        session_ix: usize,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        self.render_session_composer(session_ix, width, height, window, cx)
+    }
+
+    fn render_suggestion(
+        &self,
+        index: usize,
+        suggestion: SharedString,
+        lines: usize,
+        line_height: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let preview = suggestion_preview(&suggestion);
+        row()
+            .w_full()
+            .min_w_0()
+            .items_end()
+            .pl(px(4.))
+            .pr(px(6.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(t.prose))
+                    .line_height(px(line_height))
+                    .text_color(t.c("shell-faint").opacity(HINT_OPACITY))
+                    .whitespace_normal()
+                    .line_clamp(lines.min(4))
+                    .child(preview),
+            )
+            .child(
+                row()
+                    .when(index == self.active, |pill| {
+                        crate::ui::test_target(pill, "composer-suggestion")
+                    })
+                    .id("composer-tab-pill")
+                    .h(px(18.))
+                    .mb(px(((line_height - 18.) / 2.).max(0.)))
+                    .px(px(6.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .bg(t.c("bg-surface"))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .when(index == self.active, |d| {
+                        d.cursor_pointer()
+                            .role(gpui::Role::Button)
+                            .aria_label(t.tr("Accept suggestion", "采纳建议"))
+                            .aria_description(suggestion.clone())
+                            .aria_keyshortcuts("Tab")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.take_suggestion(index, Some(&suggestion), window, cx);
+                                cx.stop_propagation();
+                            }))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-secondary"))
+                            .child("Tab"),
+                    ),
+            )
+    }
+
+    fn render_session_composer(
+        &mut self,
+        index: usize,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = self.theme;
+        let focused = self.active == index;
+        // Cancelling a preedit need not emit InputEvent::Change.
+        self.flush_returned_draft(index, window, cx);
+        let session = &self.sessions[index];
+        let context = usage::Tray::for_session(session, self.settings.usage_composer_pills);
+        if focused && context.is_none() && self.composer.open_menu == Some(ComposerMenu::Context) {
+            self.composer.open_menu = None;
+        }
+        let default_state = SessionComposerState::default();
+        let state = self
+            .composer
+            .drafts
+            .get(self.active, index)
+            .unwrap_or(&default_state);
+        let is_new = session.messages.is_empty();
+        let running = session.running;
+        let waiting = session.waiting;
+        let project = session.project.as_str();
+        let has_project = !project.is_empty();
+        let in_workflow = is_new && has_project && state.launch_mode == LaunchMode::Workflow;
+        let composing = focused && self.composer.is_composing(cx);
+        let (input_empty, has_text) = if focused {
+            let input = self.composer.input.read(cx);
+            (input.text().len() == 0, !input.value().trim().is_empty())
+        } else {
+            (session.draft.is_empty(), !session.draft.trim().is_empty())
+        };
+        let has_content = has_text || !state.attachments.is_empty();
+        // Keep the preview visible behind a popover. Acceptance still uses
+        // active_suggestion, so Tab inside a menu cannot replace a draft.
+        let suggestion = state
+            .suggested_reply(
+                session,
+                t,
+                self.host.is_some(),
+                self.settings.prompt_suggestions,
+                input_empty && !composing,
+            )
+            .map(SharedString::new);
+
+        let target_placeholder: SharedString = if suggestion.is_some() {
+            SharedString::default()
+        } else if is_new {
+            if in_workflow {
+                self.workflow_placeholder(index)
+            } else {
+                t.tr("Describe a task…", "描述一个任务…").into()
+            }
+        } else {
+            reply_placeholder(t, waiting, running, self.settings.queue_while_running).into()
+        };
+
+        if focused
+            && self.composer.input.read(cx).presentation().placeholder() != &target_placeholder
+        {
+            self.composer.input.update(cx, |state, cx| {
+                state.set_placeholder(target_placeholder.clone(), window, cx);
+            });
+        }
+        if focused && in_workflow {
+            let wf_search_ph: SharedString = t
+                .tr(
+                    "Search my workflows or templates…",
+                    "搜索我的工作流或市场模板…",
+                )
+                .into();
+            if self
+                .composer
+                .wf_search
+                .read(cx)
+                .presentation()
+                .placeholder()
+                != &wf_search_ph
+            {
+                self.composer.wf_search.update(cx, |state, cx| {
+                    state.set_placeholder(wf_search_ph, window, cx);
+                });
+            }
+        }
+
+        let trays = [
+            in_workflow
+                .then(|| self.render_workflow_cap(index, width, cx))
+                .flatten(),
+            self.stash_tray(index, !has_content, cx),
+            self.queue_tray(index, width, cx),
+        ];
+        let has_top = trays.iter().any(Option::is_some);
+        let line_h = t.prose * 1.55;
+        let sizing = panes::ComposerLayout::fit(
+            height,
+            line_h,
+            is_new,
+            if has_top {
+                session.queue.collapsed_height().max(40.)
+            } else {
+                0.
+            },
+            !state.attachments.is_empty(),
+        );
+        let compact = sizing.compact;
+        let lines = sizing.rows;
+        let editor_min_h = line_h * lines.min(2) as f32;
+        let editor_max_h = line_h * lines as f32;
+        let weak_for_paste = cx.weak_entity();
+
+        let preview = (!focused && !input_empty).then(|| {
+            let end = session
+                .draft
+                .match_indices('\n')
+                .nth(lines - 1)
+                .map_or(session.draft.len(), |(end, _)| end);
+            SharedString::new(&session.draft[..end])
+        });
+        let textarea = if focused {
+            if self.composer.editor_rows != lines {
+                self.composer.editor_rows = lines;
+                self.composer.input.update(cx, |input, cx| {
+                    input.set_auto_grow(lines.min(2), lines, cx);
+                });
+            }
+            Textarea::new(&self.composer.input)
+                .aria_label(format!("{} · {}", t.tr("Message", "消息"), session.title))
+                .xsmall()
+                .appearance(false)
+                .bordered(false)
+                .w_full()
+                .min_h(px(editor_min_h))
+                .max_h(px(editor_max_h))
+                .text_size(px(t.prose))
+                .line_height(px(line_h))
+                .text_color(t.c("text-primary"))
+                .when(input_empty && !composing && suggestion.is_none(), |field| {
+                    field.opacity(HINT_OPACITY)
+                })
+                .on_paste(move |item, _, cx| {
+                    weak_for_paste
+                        .update(cx, |this, cx| this.handle_clipboard_paste(item, cx))
+                        .unwrap_or(false)
+                })
+                .into_any_element()
+        } else {
+            let text = preview
+                .clone()
+                .unwrap_or_else(|| target_placeholder.clone());
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(4.))
+                .min_h(px(editor_min_h))
+                .max_h(px(editor_max_h))
+                .whitespace_normal()
+                .line_clamp(lines)
+                .text_size(px(t.prose))
+                .line_height(px(line_h))
+                .text_color(if input_empty {
+                    t.c("shell-faint").opacity(HINT_OPACITY)
+                } else {
+                    t.c("text-primary")
+                })
+                .child(text)
+                .into_any_element()
+        };
+
+        let open_menu = if focused {
+            self.composer.open_menu
+        } else {
+            None
+        };
+        let perm = state.permission;
+        let show_perm_label = width > 400.;
+        let (model_mark, _, model_name) = self.session_agent_model(index);
+        let effort = state.effort.unwrap_or_else(|| default_effort(is_new));
+        let (permission_name, effort_name) = if self.host.is_some() {
+            let mode = session
+                .host_info
+                .mode
+                .as_deref()
+                .filter(|x| !x.trim().is_empty());
+            let level = session
+                .host_info
+                .effort
+                .as_deref()
+                .filter(|x| !x.trim().is_empty());
+            (mode.unwrap_or(t.tr("Host permissions", "主机权限")), level)
+        } else {
+            (perm.label(t), Some(effort.button_label()))
+        };
+        let show_effort_on_btn = width >= 320.;
+        let model_title = match effort_name {
+            Some(level) => format!("{model_name} · {level}"),
+            None => model_name.clone(),
+        };
+        let wash = t.c("composer-hover-fill").opacity(0.65);
+
+        let fold = compute_tray_fold(width, is_new, context.map_or(0, |tray| tray.percent()));
+
+        let send_slot = if in_workflow {
+            self.render_workflow_send_slot(
+                width,
+                index,
+                has_text && state.attachments.is_empty() && !waiting && !composing,
+                cx,
+            )
+        } else if running && !has_content {
+            row()
+                .id("composer-stop-btn")
+                .size(px(28.))
+                .ml(px(2.))
+                .rounded_full()
+                .justify_center()
+                .flex_shrink_0()
+                .bg(t.c("composer-ink"))
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.88))
+                .when(focused, |d| {
+                    d.role(gpui::Role::Button)
+                        .aria_label(t.tr("Stop", "停止"))
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(t.tr("Stop", "停止")).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active == index {
+                                this.stop(window, cx);
+                            }
+                        }))
+                })
+                .child(div().size(px(8.)).rounded(px(1.6)).bg(t.c("composer-bg")))
+                .into_any_element()
+        } else {
+            let blocked = host_attachment_notice(t, self.host.is_some(), &state.attachments);
+            let can_send = has_content && (!waiting || running) && !composing && blocked.is_none();
+            let send_label = if running
+                && !send_immediately(waiting, self.settings.queue_while_running, false)
+            {
+                t.tr("Queue a message", "排队一条消息")
+            } else {
+                t.tr("Send", "发送")
+            };
+            row()
+                .id("composer-send-btn")
+                .size(px(28.))
+                .ml(px(2.))
+                .rounded_full()
+                .justify_center()
+                .flex_shrink_0()
+                .when(can_send, |d| {
+                    d.bg(t.c("primary-from"))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("primary-hover-from")))
+                        .when(focused, |d| {
+                            d.role(gpui::Role::Button)
+                                .aria_label(send_label)
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(send_label).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.active == index {
+                                        this.composer_submit(false, window, cx);
+                                    }
+                                }))
+                        })
+                        .child(icon("ArrowUp02Icon", 16., t.c("primary-foreground")))
+                })
+                .when(!can_send, |d| {
+                    d.bg(t.c("composer-chip-hover"))
+                        .cursor_default()
+                        .when_some(blocked.filter(|_| focused), |d, reason| {
+                            d.cursor(CursorStyle::OperationNotAllowed)
+                                .aria_description(reason)
+                                .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.active == index {
+                                        this.notice(reason, cx);
+                                    }
+                                }))
+                        })
+                        .child(icon(
+                            "ArrowUp02Icon",
+                            16.,
+                            t.c("composer-faint").opacity(0.7),
+                        ))
+                })
+                .into_any_element()
+        };
+
+        let bottom_tray = if is_new {
+            let project_text = if has_project {
+                project
+            } else {
+                t.tr("Choose a project", "选择项目")
+            };
+            let proj_open = open_menu == Some(ComposerMenu::Project);
+
+            row()
+                .w_full()
+                .h(px(36.))
+                .px(px(6.))
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    row()
+                        .gap(px(2.))
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(self.render_host_chip(focused, fold.show_host_label, width, cx))
+                        .child(
+                            div()
+                                .relative()
+                                .min_w_0()
+                                .child(
+                                    row()
+                                        .id("composer-tray-project-new")
+                                        .h(px(26.))
+                                        .px(px(7.))
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .when(proj_open, |d| d.bg(wash))
+                                        .hover(move |s| s.bg(wash))
+                                        .when(focused, |d| {
+                                            d.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_composer_menu(
+                                                        ComposerMenu::Project,
+                                                        ev.position,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                        })
+                                        .child(icon("FolderMark", 16., t.c("project-folder-body")))
+                                        .when(fold.show_project_label, |d| {
+                                            d.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_size(px(12.))
+                                                    .line_height(px(16.))
+                                                    .text_color(t.c("composer-muted"))
+                                                    .truncate()
+                                                    .child(project_text.to_owned()),
+                                            )
+                                        }),
+                                )
+                                .when(proj_open, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .child(self.render_project_popover(width, cx)),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    row()
+                        .h(px(26.))
+                        .p(px(2.))
+                        .mr(px(2.))
+                        .gap(px(2.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(t.c("segment-track"))
+                        .shadow(inset_ring(t.c("segment-track-border").opacity(if t.dark {
+                            0.85
+                        } else {
+                            0.65
+                        })))
+                        .child(self.render_mode_segment(
+                            focused,
+                            state.launch_mode,
+                            LaunchMode::Chat,
+                            fold.show_mode_labels,
+                            has_project,
+                            cx,
+                        ))
+                        .child(self.render_mode_segment(
+                            focused,
+                            state.launch_mode,
+                            LaunchMode::Workflow,
+                            fold.show_mode_labels,
+                            has_project,
+                            cx,
+                        )),
+                )
+        } else {
+            let shown_project = if has_project {
+                project
+            } else {
+                t.tr("No project", "无项目")
+            };
+            let project_label = SharedString::new(shown_project);
+
+            row()
+                .w_full()
+                .h(px(36.))
+                .pl(px(6.))
+                .pr(px(8.))
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    row()
+                        .gap(px(2.))
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(self.render_host_chip(focused, false, width, cx))
+                        .child(
+                            row()
+                                .id("composer-tray-project-active")
+                                .h(px(26.))
+                                .pl(px(7.))
+                                .pr(px(9.))
+                                .gap(px(7.))
+                                .max_w(px(170.))
+                                .min_w_0()
+                                .rounded_full()
+                                .aria_label(project_label.clone())
+                                .tooltip({
+                                    let label = project_label.clone();
+                                    move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                                })
+                                .when(focused && has_project && self.host.is_none(), |d| {
+                                    d.role(gpui::Role::Button)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(wash))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_pane(Some(Pane::Files), cx);
+                                        }))
+                                })
+                                .child(if has_project {
+                                    icon("FolderMark", 17., t.c("project-folder-body"))
+                                } else {
+                                    icon("NoProjectMark", 14., t.c("composer-muted"))
+                                })
+                                .when(fold.show_project_label, |d| {
+                                    d.child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .text_color(t.c("composer-muted"))
+                                            .truncate()
+                                            .child(project_label),
+                                    )
+                                }),
+                        )
+                        .when(has_project, |d| {
+                            d.child(
+                                row()
+                                    .id("composer-tray-branch")
+                                    .h(px(26.))
+                                    .px(px(7.))
+                                    .gap(px(4.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(wash))
+                                    .when(focused, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_pane(Some(Pane::Git), cx);
+                                        }))
+                                    })
+                                    .child(icon("GitBranchIcon", 13.5, t.c("composer-muted")))
+                                    .when(fold.show_branch_counts && session.branch, |b| {
+                                        b.child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .line_height(px(16.))
+                                                .text_color(t.c("composer-muted"))
+                                                .child("↑1"),
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+                .when_some(context, |bar, meter| {
+                    bar.child(self.render_context_meter(
+                        meter,
+                        focused,
+                        fold.show_context_percent,
+                        width,
+                        window.viewport_size().height.as_f32(),
+                        cx,
+                    ))
+                })
+        };
+
+        let add_open = open_menu == Some(ComposerMenu::Add);
+        let perm_open = open_menu == Some(ComposerMenu::Permission);
+        let model_open = open_menu == Some(ComposerMenu::Model);
+
+        let composer_card = col()
+            .id("composer-root")
+            .w_full()
+            .max_w(px(width))
+            .min_w_0()
+            .rounded(px(16.))
+            .bg(t.c("composer-tray-bg"))
+            .shadow(outer_composer_shadow(t))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.attach_paths(index, paths.paths().to_vec(), cx);
+            }))
+            .when(!focused, |d| {
+                let mut description = vec![permission_name, model_name.as_str()];
+                if let Some(level) = effort_name {
+                    description.push(if self.host.is_some() {
+                        level
+                    } else {
+                        effort.menu_label(t)
+                    });
+                }
+                if waiting {
+                    description.push(t.tr("Waiting for your approval", "等待你的授权"));
+                } else if running {
+                    description.push(t.tr("Running", "运行中"));
+                }
+                if in_workflow {
+                    description.push(t.tr("Workflow", "工作流"));
+                }
+                description.extend(state.attachments.iter().map(|a| a.name.as_str()));
+                d.role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                    .aria_label(format!(
+                        "{} · {}",
+                        t.tr("Focus composer", "聚焦输入框"),
+                        session.title
+                    ))
+                    .aria_description(description.join(" · "))
+                    .when_some(preview, |d, value| d.aria_value(value))
+                    .when(input_empty, |d| {
+                        d.aria_placeholder(suggestion.clone().unwrap_or(target_placeholder))
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.focus_split(index, window, cx)),
+                    )
+            })
+            .when(
+                focused && waiting && !self.composer.has_pending_input(cx),
+                |d| d.key_context("WaitingComposer"),
+            )
+            .when(focused, |d| {
+                d.capture_key_down(cx.listener(
+                    move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if this.active == index
+                            && !this.settings.send_with_enter
+                            && this.composer.editor_focused(window, cx)
+                            && crate::keys::matches_binding(&event.keystroke, "Mod+Shift+Enter")
+                        {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            if !event.is_held && !this.composer.is_composing(cx) {
+                                this.composer_submit(true, window, cx);
+                            }
+                        }
+                    },
+                ))
+                // GPUI dispatches input actions before raw key events. Capture only
+                // unmodified choices here, before the textarea can move or submit.
+                .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                    this.step_inline(true, window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                    this.step_inline(false, window, cx);
+                }))
+                .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                    if this.composer.is_composing(cx) {
+                        this.composer.input.update(cx, |state, cx| {
+                            EntityInputHandler::unmark_text(state, window, cx);
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if !action.secondary
+                        && !action.shift
+                        && this.composer.editor_focused(window, cx)
+                        && this.accept_inline(None, window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                // Textarea emits PressEnter and propagates submit actions. Consume
+                // them here so the IME fallback cannot insert a newline into the
+                // draft before the PressEnter subscriber reads it.
+                .on_action(cx.listener(|this, action: &Enter, window, cx| {
+                    if this.composer.editor_focused(window, cx)
+                        && (action.secondary || !action.shift && this.settings.send_with_enter)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }))
+                .capture_action(cx.listener(move |this, _: &IndentInline, window, cx| {
+                    if this.composer.editor_focused(window, cx)
+                        && !this.composer.is_composing(cx)
+                        && (this.accept_inline(None, window, cx)
+                            || this.take_suggestion(index, None, window, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &OutdentInline, _, cx| {
+                    if this.host.is_none() && !this.composer.is_composing(cx) {
+                        this.composer.drafts.current.permission =
+                            this.composer.drafts.current.permission.cycle_safe();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                    if this.composer.is_composing(cx) {
+                        return;
+                    }
+                    if this.composer.open_menu.take().is_some() {
+                        this.composer.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this
+                        .sessions
+                        .get(this.active)
+                        .is_some_and(|session| session.running && !session.waiting)
+                    {
+                        this.stop(window, cx);
+                        cx.stop_propagation();
+                    } else if this.composer.editor_focused(window, cx)
+                        && let Some(text) = this.active_suggestion(cx).map(str::to_owned)
+                    {
+                        this.composer.drafts.current.dismissed_suggestion = Some(text);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+            })
+            .when(has_top, |d| {
+                d.child(
+                    div()
+                        .id("composer-top-trays")
+                        .w_full()
+                        .max_h(px(sizing.top_limit))
+                        .overflow_y_scroll()
+                        .child(col().w_full().children(trays.into_iter().flatten())),
+                )
+            })
+            .child(
+                col()
+                    .id("composer-write-card")
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(if compact { 6. } else { 14. }))
+                    .px(px(10.))
+                    .pb(px(if compact { 6. } else { 10. }))
+                    .rounded(px(16.))
+                    .bg(t.c("composer-bg"))
+                    .shadow(write_card_shadow(t))
+                    .cursor(CursorStyle::IBeam)
+                    .when(focused, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                if !window.default_prevented() {
+                                    this.composer.focus(window, cx);
+                                }
+                            }),
+                        )
+                    })
+                    .when_some(
+                        self.render_attachment_tray(&state.attachments, focused, cx),
+                        |d, tray| {
+                            d.child(
+                                div()
+                                    .id("composer-attachments")
+                                    .w_full()
+                                    .max_h(px(sizing.attachments_limit))
+                                    .overflow_y_scroll()
+                                    .child(tray),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .min_w_0()
+                            .when_some(
+                                open_menu.filter(|kind| {
+                                    matches!(kind, ComposerMenu::Slash | ComposerMenu::Mention)
+                                        && (composing || self.inline_open(cx))
+                                }),
+                                |d, kind| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(4.))
+                                            .child(self.render_inline_popover(kind, width, cx)),
+                                    )
+                                },
+                            )
+                            .map(|field| {
+                                let Some(suggestion) = suggestion else {
+                                    return field.child(textarea);
+                                };
+                                // Give a long suggestion room to wrap without making the
+                                // underlying empty textarea or its caret grow to four lines.
+                                field
+                                    .min_h(px(editor_min_h))
+                                    .child(div().absolute().inset_0().child(textarea))
+                                    .child(
+                                        self.render_suggestion(
+                                            index, suggestion, lines, line_h, cx,
+                                        ),
+                                    )
+                            }),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .h(px(28.))
+                            .mt(px(if compact { 6. } else { 14. }))
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .child(
+                                                self.toolbar_menu_button(
+                                                    "composer-plus-btn",
+                                                    ComposerMenu::Add,
+                                                    t.tr("Add", "添加"),
+                                                    focused,
+                                                    cx,
+                                                )
+                                                .w(px(28.))
+                                                .rounded_full()
+                                                .justify_center()
+                                                .child(icon(
+                                                    "PlusSignIcon",
+                                                    16.,
+                                                    if add_open {
+                                                        t.c("composer-ink")
+                                                    } else {
+                                                        t.c("composer-muted")
+                                                    },
+                                                )),
+                                            )
+                                            .when(add_open, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .left_0()
+                                                        .child(self.render_add_popover(width, cx)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .child({
+                                                let fg = if perm.is_alert() {
+                                                    t.c("danger")
+                                                } else if perm_open {
+                                                    t.c("composer-ink")
+                                                } else {
+                                                    t.c("composer-muted").opacity(0.86)
+                                                };
+                                                let perm_wash = t.c("danger").opacity(0.08);
+                                                self.toolbar_menu_button(
+                                                    "composer-permission-btn",
+                                                    ComposerMenu::Permission,
+                                                    SharedString::new(permission_name),
+                                                    focused,
+                                                    cx,
+                                                )
+                                                .when(show_perm_label, |d| {
+                                                    d.pl(px(8.))
+                                                        .pr(px(10.))
+                                                        .gap(px(6.))
+                                                        .max_w(px(width * 0.36))
+                                                })
+                                                .when(!show_perm_label, |d| {
+                                                    d.w(px(28.)).justify_center()
+                                                })
+                                                .rounded_full()
+                                                .when(perm.is_alert() && self.host.is_none(), |d| {
+                                                    d.when(perm_open, |d| d.bg(perm_wash))
+                                                        .hover(move |s| s.bg(perm_wash))
+                                                })
+                                                .child(icon(perm.icon_name(), 16., fg))
+                                                .when(show_perm_label, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .text_size(px(t.ui))
+                                                            .line_height(px(20.))
+                                                            .text_color(fg)
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(SharedString::new(
+                                                                permission_name,
+                                                            )),
+                                                    )
+                                                })
+                                            })
+                                            .when(perm_open, |d| {
+                                                d.child(div().absolute().top_0().left_0().child(
+                                                    self.render_permission_popover(width, cx),
+                                                ))
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .justify_end()
+                                    .when(has_content && !composing, |el| {
+                                        if focused {
+                                            el.child(self.stash_trigger(cx))
+                                        } else {
+                                            el.child(
+                                                row()
+                                                    .size(px(26.))
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .child(icon(
+                                                        "ArchiveArrowDownIcon",
+                                                        16.,
+                                                        t.c("composer-muted"),
+                                                    )),
+                                            )
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .min_w_0()
+                                            .child(
+                                                self.toolbar_menu_button(
+                                                    "composer-model-btn",
+                                                    ComposerMenu::Model,
+                                                    model_title,
+                                                    focused,
+                                                    cx,
+                                                )
+                                                .px(px(6.))
+                                                .gap(px(6.))
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .rounded(px(6.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(px(t.ui))
+                                                .line_height(px(20.))
+                                                .child(
+                                                    row()
+                                                        .size(px(18.))
+                                                        .flex_shrink_0()
+                                                        .justify_center()
+                                                        .child(icon(
+                                                            model_mark,
+                                                            14.,
+                                                            agent_mark_color(model_mark, t),
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .text_color(if model_open {
+                                                            t.c("composer-ink")
+                                                        } else {
+                                                            t.c("text-secondary")
+                                                        })
+                                                        .truncate()
+                                                        .child(model_name),
+                                                )
+                                                .when_some(
+                                                    effort_name.filter(|_| show_effort_on_btn),
+                                                    |d, level| {
+                                                        d.child(
+                                                            div()
+                                                                .ml(px(-2.))
+                                                                .max_w(px(width * 0.18))
+                                                                .font_weight(FontWeight::NORMAL)
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_color(
+                                                                    if self.host.is_none()
+                                                                        && effort
+                                                                            == EffortLevel::Max
+                                                                    {
+                                                                        t.c("composer-ultra-text")
+                                                                    } else {
+                                                                        t.c("composer-muted")
+                                                                    },
+                                                                )
+                                                                .child(SharedString::new(level)),
+                                                        )
+                                                    },
+                                                )
+                                                .child(row().ml(px(-2.)).child(
+                                                    if self.host.is_some() {
+                                                        icon(
+                                                            "SquareLock02Icon",
+                                                            14.,
+                                                            t.c("composer-faint"),
+                                                        )
+                                                    } else {
+                                                        icon(
+                                                            "ArrowDown01Icon",
+                                                            14.,
+                                                            t.c("composer-muted"),
+                                                        )
+                                                    },
+                                                )),
+                                            )
+                                            .when(model_open, |d| {
+                                                d.child(
+                                                    div().absolute().top_0().right_0().child(
+                                                        self.render_model_popover(width, cx),
+                                                    ),
+                                                )
+                                            }),
+                                    )
+                                    .child(send_slot),
+                            ),
+                    ),
+            )
+            .when(sizing.show_footer, |d| d.child(bottom_tray));
+
+        if focused && in_workflow {
+            div()
+                .id("composer-workflow-scroll")
+                .w_full()
+                .max_h(px(height))
+                .overflow_y_scroll()
+                .child(
+                    col()
+                        .w_full()
+                        .max_w(px(width))
+                        .min_w_0()
+                        .child(composer_card)
+                        .children(self.render_workflow_launch_area(width, window, cx)),
+                )
+                .into_any_element()
+        } else {
+            composer_card.into_any_element()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn theme(zh: bool) -> Theme {
+        Theme {
+            dark: true,
+            zh,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        }
+    }
+
+    fn suggested_session() -> crate::session::Session {
+        let mut session = crate::session::Session::new(
+            String::new(),
+            "session",
+            crate::session::FAKE_AGENT,
+            vec![Message::Assistant("ready".into())],
+        );
+        session.suggestion = Some(("Demo", "演示"));
+        session
+    }
+
+    #[test]
+    fn suggestion_display_collapses_whitespace_but_acceptance_preserves_host_text() {
+        let mut session = suggested_session();
+        let state = SessionComposerState::default();
+        let reply = |s: &crate::session::Session| {
+            state
+                .suggested_reply(s, theme(true), true, true, true)
+                .map(str::to_owned)
+        };
+        assert_eq!(reply(&session), None); // Never substitute the demo hint on a host.
+        session.host_info.suggestion = Some("\n \t".into());
+        assert_eq!(reply(&session), None);
+        let text = "  Check   tests.\r\n\t再试一次  ";
+        session.host_info.suggestion = Some(text.into());
+        let accepted = reply(&session).unwrap();
+        assert_eq!(accepted, text);
+        assert_eq!(suggestion_preview(&accepted), "Check tests. 再试一次");
+        assert_eq!(
+            state.suggested_reply(&session, theme(true), false, true, true),
+            Some("演示")
+        );
+    }
+
+    #[test]
+    fn suggestions_yield_to_settings_input_attachments_review_and_queue() {
+        let mut session = suggested_session();
+        session.host_info.suggestion = Some("Next".into());
+        let mut state = SessionComposerState::default();
+        let visible = |s: &crate::session::Session, d: &SessionComposerState| {
+            d.suggested_reply(s, theme(false), true, true, true)
+                .is_some()
+        };
+        assert!(visible(&session, &state));
+        assert_eq!(
+            state.suggested_reply(&session, theme(false), true, false, true),
+            None
+        );
+        assert_eq!(
+            state.suggested_reply(&session, theme(false), true, true, false),
+            None
+        );
+        state.attachments.push(Attachment {
+            id: 1,
+            name: "file".into(),
+            detail: String::new(),
+            kind: AttachmentKind::File,
+        });
+        assert!(!visible(&session, &state));
+        state.attachments.clear();
+        session.running = true;
+        assert!(!visible(&session, &state));
+        session.running = false;
+        session.waiting = true;
+        assert!(!visible(&session, &state));
+        session.waiting = false;
+        session.queue.pending.insert(1, "submitted".into());
+        assert!(!visible(&session, &state));
+        session.queue.pending.clear();
+        session.queue.items.push(crate::queue::Item {
+            entry: "1".into(),
+            text: "queued".into(),
+        });
+        assert!(!visible(&session, &state));
+        session.queue.items.clear();
+        assert!(visible(&session, &state));
+        session.archived = true;
+        assert!(!visible(&session, &state));
+        session.archived = false;
+        session.messages.clear();
+        assert!(!visible(&session, &state));
+    }
+
+    #[test]
+    fn dismissal_follows_the_split_draft_and_expires_for_different_text() {
+        let mut session = suggested_session();
+        session.host_info.suggestion = Some("First".into());
+        let mut drafts = panes::Drafts::default();
+        drafts.current.dismissed_suggestion = session.host_info.suggestion.clone();
+        drafts.switch(0, 1);
+        assert_eq!(
+            drafts
+                .current
+                .suggested_reply(&session, theme(false), true, true, true),
+            Some("First")
+        );
+        let previous = drafts.get(1, 0).unwrap();
+        assert_eq!(
+            previous.suggested_reply(&session, theme(false), true, true, true),
+            None
+        );
+        drafts.switch(1, 0);
+        assert_eq!(
+            drafts
+                .current
+                .suggested_reply(&session, theme(false), true, true, true),
+            None
+        );
+        session.host_info.suggestion = Some("Second".into());
+        assert_eq!(
+            drafts
+                .current
+                .suggested_reply(&session, theme(false), true, true, true),
+            Some("Second")
+        );
+        drafts.current.dismissed_suggestion = Some("Demo".into());
+        assert_eq!(
+            drafts
+                .current
+                .suggested_reply(&session, theme(true), false, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn approval_takes_precedence_over_a_running_turn_and_blocks_immediate_sends() {
+        for queue in [true, false] {
+            assert_eq!(
+                reply_placeholder(theme(true), true, true, queue),
+                "等待你的授权"
+            );
+            assert_eq!(
+                reply_placeholder(theme(false), true, true, queue),
+                "Waiting for your approval"
+            );
+            for alternate in [true, false] {
+                assert!(!send_immediately(true, queue, alternate));
+                assert_eq!(
+                    send_immediately(false, queue, alternate),
+                    queue == alternate
+                );
+            }
+        }
+        assert_eq!(
+            reply_placeholder(theme(true), false, true, true),
+            "排队一条消息 · Esc 停止"
+        );
+        assert_eq!(
+            reply_placeholder(theme(false), false, true, false),
+            "Send into this turn · Esc stops"
+        );
+        assert_eq!(
+            reply_placeholder(theme(false), false, false, true),
+            "Reply…"
+        );
+    }
+
+    #[test]
+    fn text_only_host_rejects_a_mixed_draft_before_submission() {
+        let item = |kind| Attachment {
+            id: 1,
+            name: "draft".into(),
+            detail: String::new(),
+            kind,
+        };
+        let pasted = item(AttachmentKind::Text {
+            content: "actual text".into(),
+        });
+        assert!(host_attachment_notice(theme(true), true, std::slice::from_ref(&pasted)).is_none());
+        for kind in [
+            AttachmentKind::File,
+            AttachmentKind::Folder,
+            AttachmentKind::Image,
+            AttachmentKind::Artifact,
+        ] {
+            let mixed = [pasted.clone(), item(kind)];
+            assert!(
+                host_attachment_notice(theme(true), true, &mixed)
+                    .unwrap()
+                    .contains("已保留草稿")
+            );
+            assert!(host_attachment_notice(theme(false), false, &mixed).is_none());
+        }
+    }
+
+    #[test]
+    fn tray_fold_adapts_across_narrow_and_wide_widths() {
+        let wide_new = compute_tray_fold(672., true, 0);
+        assert!(wide_new.show_host_label);
+        assert!(wide_new.show_project_label);
+        assert!(wide_new.show_mode_labels);
+
+        let narrow_new = compute_tray_fold(565., true, 0);
+        assert!(!narrow_new.show_host_label);
+        assert!(narrow_new.show_project_label && narrow_new.show_mode_labels);
+        assert!(!compute_tray_fold(390., true, 0).show_mode_labels);
+
+        let mid_active = compute_tray_fold(370., false, 14);
+        assert!(!mid_active.show_host_label);
+        assert!(mid_active.show_project_label);
+        assert!(!mid_active.show_branch_counts);
+        assert!(mid_active.show_context_percent);
+
+        let tight = compute_tray_fold(250., false, 14);
+        assert!(!tight.show_project_label);
+        assert!(!tight.show_context_percent);
+
+        let tight_critical = compute_tray_fold(250., false, 88);
+        assert!(tight_critical.show_context_percent);
+    }
+
+    #[test]
+    fn permission_shift_tab_cycle_skips_full_access() {
+        let mut mode = PermissionMode::AskBeforeEdits;
+        for _ in 0..8 {
+            mode = mode.cycle_safe();
+            assert_ne!(mode, PermissionMode::FullAccess);
+        }
+        assert_eq!(
+            PermissionMode::FullAccess.cycle_safe(),
+            PermissionMode::AskBeforeEdits
+        );
+    }
+
+    #[test]
+    fn slash_and_mention_queries_parse_cleanly() {
+        assert_eq!(active_slash_query("/rev"), Some("rev"));
+        assert_eq!(active_slash_query("/review now"), None);
+        assert_eq!(active_mention_query("check @src/rep"), Some((6, "src/rep")));
+        assert_eq!(active_mention_query("email@domain.com"), None);
+    }
+
+    #[test]
+    fn middle_truncate_preserves_file_extension() {
+        let shortened = middle_truncate("ci-failure-retention-report-1042.log", 18);
+        assert!(shortened.ends_with(".log"));
+        assert!(shortened.contains('…'));
+    }
+
+    #[test]
+    fn local_project_naming_reuses_same_path_and_disambiguates_collisions() {
+        let p1 = PathBuf::from(if cfg!(windows) {
+            r"E:\work\habit-tracker"
+        } else {
+            "/work/habit-tracker"
+        });
+        let name1 = resolve_local_project_name(
+            &p1,
+            "habit-tracker",
+            Some("work"),
+            &[],
+            &["habit-tracker"],
+            true,
+        );
+        assert_eq!(name1, "work/habit-tracker");
+
+        let locals = vec![OpenedLocalProject {
+            name: name1.clone(),
+            path: p1.clone(),
+            files: vec!["Cargo.toml".to_owned()],
+        }];
+        let reused = resolve_local_project_name(
+            &p1,
+            "habit-tracker",
+            Some("work"),
+            &locals,
+            &["habit-tracker", &name1],
+            true,
+        );
+        assert_eq!(reused, "work/habit-tracker");
+
+        let p2 = PathBuf::from(if cfg!(windows) {
+            r"D:\work\habit-tracker"
+        } else {
+            "/other/work/habit-tracker"
+        });
+        let name2 = resolve_local_project_name(
+            &p2,
+            "habit-tracker",
+            Some("work"),
+            &locals,
+            &["habit-tracker", &name1],
+            true,
+        );
+        assert_eq!(name2, "work/habit-tracker (2)");
+    }
+}

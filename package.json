@@ -19,6 +19,10 @@
   },
   "scripts": {
     "dev": "vite build -c vite.viewers.config.mts && electron-vite dev",
+    "dev:gpui": "cd native/desktop && cargo run --locked --",
+    "build:gpui": "cd native/desktop && cargo build --release --locked",
+    "test:gpui": "cd native/desktop && cargo test --locked && node preview/verify.mjs",
+    "test:gpui:visual": "cd native/desktop && cargo build --release --locked --features visual-tests && node preview/visual.mjs",
     "dev:web": "vite -c vite.web.config.mts",
     "dev:web:hosted": "vite build -c vite.viewers.config.mts && vite -c vite.web.config.mts --mode hosted",
     "build:web:hosted": "vite build -c vite.viewers.config.mts && vite build -c vite.web.config.mts --mode hosted",

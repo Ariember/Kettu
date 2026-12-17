@@ -1,0 +1,1896 @@
+mod cards;
+mod changes;
+pub(crate) use changes::working::WorkingDiff;
+mod markdown;
+mod selection;
+mod sticky;
+#[cfg(test)]
+mod tests;
+mod waiting;
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+use gpui::{
+    AnyElement, Bounds, ClipboardItem, Context, DispatchPhase, FocusHandle, FollowMode, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels,
+    StatefulInteractiveElement as _, Styled as _, canvas, div, fill, linear_color_stop,
+    linear_gradient, list, point, prelude::FluentBuilder as _, px, size,
+};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
+
+use crate::{Message, Pane, Workbench, settings::Settings, ui::col};
+
+use self::{
+    cards::{
+        ToolViewOpts, collect_user_segments, format_tool_body, is_thought_title,
+        render_assistant_footer, render_deck_message, render_jump_to_latest,
+        render_permission_message, render_selection_copy_pill, render_tool_group_open_header,
+        render_tool_group_summary, render_tool_message, render_turn_progress, render_user_message,
+        summarize_tool_group, tool_has_real_body,
+    },
+    markdown::{CachedMarkdown, MarkdownRenderCtx, render_markdown_doc},
+    selection::{SelectableId, SelectionState, SourceSegment, TextPoint},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopiedTarget {
+    Selection,
+    Message(usize, usize),
+    CodeBlock((usize, usize, usize)),
+    ToolBody(usize, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolRowPlan {
+    Standalone {
+        expanded: bool,
+        is_running_step: bool,
+    },
+    FoldedGroupSummary {
+        run_start: usize,
+        run_end: usize,
+    },
+    FoldedGroupHidden,
+    UnfoldedGroupItem {
+        run_start: usize,
+        run_end: usize,
+        show_header: bool,
+        expanded: bool,
+        is_running_step: bool,
+    },
+}
+
+#[derive(Default)]
+struct SessionTrack {
+    reveal: Option<usize>,
+    secondary_selection: Option<Rc<RefCell<SelectionState>>>,
+    handler_bound: bool,
+    width_q: i32,
+    prose_bits: u32,
+    ui_bits: u32,
+    last_len: usize,
+    was_running: bool,
+    was_waiting: bool,
+    unseen_ended: bool,
+    expand_prefs: Option<(usize, bool, bool)>,
+    docs: Vec<Option<CachedMarkdown>>,
+    changes_by_reply: HashMap<usize, Vec<crate::session::FileChange>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ThreadState {
+    user_edits: cards::UserEdits,
+    waiting: waiting::Painted,
+    sticky: sticky::Header,
+    changes: changes::Changes,
+    sessions: Vec<SessionTrack>,
+    selection: Rc<RefCell<SelectionState>>,
+    focus_handle: Option<FocusHandle>,
+    last_active: Option<usize>,
+    pub(crate) code_wrap: HashSet<(usize, usize, usize)>,
+    pub(super) code_unfolded: HashSet<(usize, usize, usize)>,
+    pub(super) tool_show_all: HashSet<(usize, usize)>,
+    pub(super) manual_tools: HashMap<(usize, usize), bool>,
+    pub(super) open_groups: HashSet<(usize, usize)>,
+    pub(super) jump_hovered: bool,
+    pub(super) stage_hovered: bool,
+    pub(super) deck_hovered: Option<usize>,
+    copied: Option<(CopiedTarget, u64)>,
+    copy_seq: u64,
+}
+
+pub(crate) fn turn_changes(before_reply: &[Message]) -> Vec<crate::session::FileChange> {
+    let start = before_reply
+        .iter()
+        .rposition(|m| matches!(m, Message::User(_)))
+        .map_or(0, |ix| ix + 1);
+    let mut files: Vec<crate::session::FileChange> = Vec::new();
+    let mut positions: HashMap<&str, usize> = HashMap::new();
+    for step in &before_reply[start..] {
+        let Message::Tool {
+            info: Some(info), ..
+        } = step
+        else {
+            continue;
+        };
+        if info.status != "completed" {
+            continue;
+        }
+        for file in &info.changes {
+            if let Some(&pos) = positions.get(file.path.as_str()) {
+                let current = &mut files[pos];
+                current.additions = current.additions.saturating_add(file.additions);
+                current.deletions = current.deletions.saturating_add(file.deletions);
+                if !file.preview.is_empty() {
+                    if !current.preview.is_empty() {
+                        current.preview.push('\n');
+                    }
+                    current.preview.push_str(&file.preview);
+                }
+            } else {
+                positions.insert(&file.path, files.len());
+                files.push(file.clone());
+            }
+        }
+    }
+    files
+}
+
+impl ThreadState {
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn visible_link(&self, url: &str) -> Option<gpui::Point<Pixels>> {
+        let state = self.selection.borrow();
+        state.painted.iter().find_map(|segment| {
+            let span = segment.links.iter().find(|link| link.url.as_ref() == url)?;
+            let p = segment.layout.position_for_index(span.range.start)? + point(px(2.), px(6.));
+            (state.viewport_bounds.contains(&p) && state.hit_link_at(p).as_deref() == Some(url))
+                .then_some(p)
+        })
+    }
+
+    pub(crate) fn request_reveal(&mut self, session_ix: usize, msg_ix: usize) {
+        if self.sessions.len() <= session_ix {
+            self.sessions
+                .resize_with(session_ix + 1, SessionTrack::default);
+        }
+        self.sessions[session_ix].reveal = Some(msg_ix);
+    }
+
+    pub(crate) fn changed(&mut self, session_ix: usize, from: usize, prepended: usize) {
+        if self.sessions.len() <= session_ix {
+            self.sessions
+                .resize_with(session_ix + 1, SessionTrack::default);
+        }
+        let track = &mut self.sessions[session_ix];
+
+        self.changes.changed(session_ix, from, prepended);
+        // A page can complete a turn whose first tool used to be off the loaded page.
+        track.changes_by_reply.retain(|&reply, _| reply < from);
+        if prepended > 0 {
+            if let Some(index) = &mut track.reveal
+                && *index >= from
+            {
+                *index += prepended;
+            }
+            if !track.docs.is_empty() {
+                let at = from.min(track.docs.len());
+                track
+                    .docs
+                    .splice(at..at, std::iter::repeat_with(|| None).take(prepended));
+            }
+            if track.last_len > 0 {
+                track.last_len += prepended;
+            }
+
+            if !self.code_wrap.is_empty() {
+                self.code_wrap = std::mem::take(&mut self.code_wrap)
+                    .into_iter()
+                    .map(|(s, m, c)| {
+                        if s == session_ix && m >= from {
+                            (s, m + prepended, c)
+                        } else {
+                            (s, m, c)
+                        }
+                    })
+                    .collect();
+            }
+
+            if !self.code_unfolded.is_empty() {
+                self.code_unfolded = std::mem::take(&mut self.code_unfolded)
+                    .into_iter()
+                    .map(|(s, m, c)| {
+                        if s == session_ix && m >= from {
+                            (s, m + prepended, c)
+                        } else {
+                            (s, m, c)
+                        }
+                    })
+                    .collect();
+            }
+
+            if !self.tool_show_all.is_empty() {
+                self.tool_show_all = std::mem::take(&mut self.tool_show_all)
+                    .into_iter()
+                    .map(|(s, m)| {
+                        if s == session_ix && m >= from {
+                            (s, m + prepended)
+                        } else {
+                            (s, m)
+                        }
+                    })
+                    .collect();
+            }
+
+            if !self.manual_tools.is_empty() {
+                self.manual_tools = std::mem::take(&mut self.manual_tools)
+                    .into_iter()
+                    .map(|((s, m), open)| {
+                        if s == session_ix && m >= from {
+                            ((s, m + prepended), open)
+                        } else {
+                            ((s, m), open)
+                        }
+                    })
+                    .collect();
+            }
+
+            if !self.open_groups.is_empty() {
+                self.open_groups = std::mem::take(&mut self.open_groups)
+                    .into_iter()
+                    .map(|(s, m)| {
+                        if s == session_ix && m >= from {
+                            (s, m + prepended)
+                        } else {
+                            (s, m)
+                        }
+                    })
+                    .collect();
+            }
+
+            if let Some((target, _)) = &mut self.copied {
+                match target {
+                    CopiedTarget::Message(s, m) | CopiedTarget::ToolBody(s, m)
+                        if *s == session_ix && *m >= from =>
+                    {
+                        *m += prepended;
+                    }
+                    CopiedTarget::CodeBlock((s, m, _)) if *s == session_ix && *m >= from => {
+                        *m += prepended;
+                    }
+                    _ => {}
+                }
+            }
+
+            if self.last_active == Some(session_ix) {
+                if let Some(m) = &mut self.deck_hovered
+                    && *m >= from
+                {
+                    *m += prepended;
+                }
+                self.selection.borrow_mut().shift_from(from, prepended);
+            }
+            return;
+        }
+
+        // The first changed message can reuse parsed blocks. Its next render
+        // compares the actual text, including replacements of equal length.
+        if track.docs.len() > from + 1 {
+            track.docs.truncate(from + 1);
+        }
+        self.code_wrap
+            .retain(|&(s, m, _)| s != session_ix || m <= from);
+        self.code_unfolded
+            .retain(|&(s, m, _)| s != session_ix || m <= from);
+        self.tool_show_all
+            .retain(|&(s, m)| s != session_ix || m <= from);
+        self.manual_tools
+            .retain(|&(s, m), _| s != session_ix || m <= from);
+        self.open_groups
+            .retain(|&(s, m)| s != session_ix || m <= from);
+    }
+
+    fn effective_tool_expanded(
+        &self,
+        session_ix: usize,
+        msg_ix: usize,
+        messages: &[Message],
+        running: bool,
+        settings: &Settings,
+    ) -> bool {
+        let Some(Message::Tool {
+            title,
+            body,
+            expanded,
+            ..
+        }) = messages.get(msg_ix)
+        else {
+            return false;
+        };
+        if !tool_has_real_body(body) {
+            return false;
+        }
+        if let Some(&manual) = self.manual_tools.get(&(session_ix, msg_ix)) {
+            return manual;
+        }
+        if *expanded {
+            return true;
+        }
+        let turn_start = active_turn_start(messages, running);
+        let in_active_turn = turn_start.is_some_and(|ts| msg_ix >= ts);
+        let is_live_tail = running && msg_ix + 1 == messages.len();
+
+        if is_thought_title(title) {
+            match settings.thinking_mode {
+                0 => is_live_tail,
+                1 => !settings.collapse_after_turn || in_active_turn,
+                _ => false,
+            }
+        } else if settings.auto_expand_tools {
+            !settings.collapse_after_turn || in_active_turn
+        } else {
+            false
+        }
+    }
+
+    fn resolve_tool_row(
+        &self,
+        session_ix: usize,
+        messages: &[Message],
+        msg_ix: usize,
+        running: bool,
+        settings: &Settings,
+    ) -> ToolRowPlan {
+        let is_running_step = running && msg_ix + 1 == messages.len();
+        let expanded =
+            self.effective_tool_expanded(session_ix, msg_ix, messages, running, settings);
+
+        // Adjacent finished steps share one summary even with whole-turn
+        // collapse off. Explicitly expanded tools stay visible.
+        if !matches!(messages.get(msg_ix), Some(Message::Tool { .. }))
+            || (!settings.collapse_after_turn && settings.auto_expand_tools)
+        {
+            return ToolRowPlan::Standalone {
+                expanded,
+                is_running_step,
+            };
+        }
+
+        let (run_start, run_end) = tool_run(messages, msg_ix);
+
+        if run_end - run_start + 1 < 2 {
+            return ToolRowPlan::Standalone {
+                expanded,
+                is_running_step,
+            };
+        }
+
+        let turn_start = active_turn_start(messages, running);
+        let run_in_active_turn = turn_start.is_some_and(|ts| run_end >= ts);
+        if run_in_active_turn {
+            return ToolRowPlan::Standalone {
+                expanded,
+                is_running_step,
+            };
+        }
+
+        let pinned = |ix| {
+            if let Some(&choice) = self.manual_tools.get(&(session_ix, ix)) {
+                choice
+            } else {
+                matches!(messages.get(ix), Some(Message::Tool { expanded: true, body, .. }) if tool_has_real_body(body))
+            }
+        };
+        if self.open_groups.contains(&(session_ix, run_start)) || (run_start..=run_end).any(pinned)
+        {
+            ToolRowPlan::UnfoldedGroupItem {
+                run_start,
+                run_end,
+                show_header: msg_ix == run_start,
+                expanded,
+                is_running_step,
+            }
+        } else if msg_ix == run_start {
+            ToolRowPlan::FoldedGroupSummary { run_start, run_end }
+        } else {
+            ToolRowPlan::FoldedGroupHidden
+        }
+    }
+
+    fn collect_range_segments(
+        &self,
+        session_ix: usize,
+        messages: &[Message],
+        running: bool,
+        settings: &Settings,
+        range: RangeInclusive<usize>,
+    ) -> Vec<SourceSegment> {
+        let mut catalog = Vec::new();
+        if messages.is_empty() {
+            return catalog;
+        }
+        let docs = self.sessions.get(session_ix).map(|tr| &tr.docs);
+        let start = (*range.start()).min(messages.len() - 1);
+        let end = (*range.end()).min(messages.len() - 1);
+        if start > end {
+            return catalog;
+        }
+
+        for (msg_ix, msg) in messages.iter().enumerate().take(end + 1).skip(start) {
+            match msg {
+                Message::User(text) => {
+                    collect_user_segments(text, msg_ix, &mut catalog);
+                }
+                Message::Assistant(raw) => {
+                    if let Some(Some(doc)) = docs.and_then(|d| d.get(msg_ix))
+                        && doc.source == *raw
+                    {
+                        doc.collect_segments(msg_ix, &mut catalog);
+                    } else {
+                        let mut temp = CachedMarkdown::default();
+                        temp.sync(raw);
+                        temp.collect_segments(msg_ix, &mut catalog);
+                    }
+                }
+                Message::Tool { title, body, .. } => {
+                    let plan =
+                        self.resolve_tool_row(session_ix, messages, msg_ix, running, settings);
+                    let is_open = matches!(
+                        plan,
+                        ToolRowPlan::Standalone { expanded: true, .. }
+                            | ToolRowPlan::UnfoldedGroupItem { expanded: true, .. }
+                    );
+                    if is_open && tool_has_real_body(body) {
+                        let raw_text: gpui::SharedString = if is_thought_title(title) {
+                            body.trim().to_string().into()
+                        } else {
+                            let (formatted, _) = format_tool_body(body);
+                            formatted.into()
+                        };
+                        if !raw_text.is_empty() {
+                            catalog.push(SourceSegment {
+                                node: SelectableId { msg_ix, seg_ix: 0 },
+                                raw_text,
+                                pad_bytes: Arc::from([]),
+                            });
+                        }
+                    }
+                }
+                Message::Permission {
+                    detail,
+                    approved: None,
+                    ..
+                } => {
+                    let (formatted, _) = format_tool_body(detail);
+                    if !formatted.is_empty() {
+                        catalog.push(SourceSegment {
+                            node: SelectableId { msg_ix, seg_ix: 0 },
+                            raw_text: formatted.into(),
+                            pad_bytes: Arc::from([]),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        catalog
+    }
+
+    pub(crate) fn scroll_to_bottom(&mut self, list: &ListState, mode: FollowMode) {
+        list.set_follow_mode(mode);
+        list.scroll_to_end();
+        if let Some(active) = self.last_active
+            && let Some(track) = self.sessions.get_mut(active)
+        {
+            track.unseen_ended = false;
+        }
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn painted_in_thread(&self, title: &str) -> bool {
+        let state = self.selection.borrow();
+        state.painted.iter().any(|item| {
+            item.raw_text.contains(title)
+                && item.bounds.top() < state.viewport_bounds.bottom()
+                && item.bounds.bottom() > state.viewport_bounds.top()
+        })
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn selected_text_visible(&self) -> bool {
+        self.selection.borrow().has_selection()
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selection.borrow_mut().clear();
+    }
+
+    pub(super) fn mark_copied(&mut self, target: CopiedTarget, cx: &mut Context<Workbench>) {
+        self.copy_seq = self.copy_seq.wrapping_add(1);
+        let seq = self.copy_seq;
+        self.copied = Some((target, seq));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.thread.copied.is_some_and(|(_, s)| s == seq) {
+                    this.thread.copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+fn tool_run(messages: &[Message], msg_ix: usize) -> (usize, usize) {
+    let mut run_start = msg_ix;
+    while run_start > 0 && matches!(messages[run_start - 1], Message::Tool { .. }) {
+        run_start -= 1;
+    }
+    let mut run_end = msg_ix;
+    while run_end + 1 < messages.len() && matches!(messages[run_end + 1], Message::Tool { .. }) {
+        run_end += 1;
+    }
+    (run_start, run_end)
+}
+
+fn active_turn_start(messages: &[Message], running: bool) -> Option<usize> {
+    if !running || messages.is_empty() {
+        return None;
+    }
+    let last_user = messages.iter().rposition(|m| matches!(m, Message::User(_)));
+    Some(last_user.map_or(0, |ix| ix + 1))
+}
+
+fn anchor_list_before_collapse(list: &ListState, start_ix: usize, end_ix: usize) -> bool {
+    if list.is_following_tail() {
+        return false;
+    }
+    let top = list.logical_scroll_top();
+    if top.item_ix >= start_ix
+        && top.item_ix <= end_ix
+        && (top.item_ix > start_ix || top.offset_in_item > px(0.0))
+    {
+        list.scroll_to(ListOffset {
+            item_ix: start_ix,
+            offset_in_item: px(0.0),
+        });
+        true
+    } else {
+        false
+    }
+}
+
+fn reveal_adjustment(offset: Pixels) -> Option<Pixels> {
+    // The difference between two fractional layout positions can be a
+    // fraction below zero even when both paint on the same pixel.
+    let offset = offset.round();
+    let header = px(cards::TOOL_GROUP_STICKY_HEIGHT);
+    (offset >= px(0.) && offset < header).then_some(offset - header)
+}
+
+fn sticky_offset(remaining: Option<Pixels>) -> Option<Pixels> {
+    let height = px(cards::TOOL_GROUP_STICKY_HEIGHT);
+    // Off-screen rows need not be measured just to position the header.
+    let available = remaining.unwrap_or(height);
+    (available > px(0.)).then_some((available - height).min(px(0.)))
+}
+
+fn is_list_scrolled_up(list: &ListState) -> bool {
+    let max_y = list.max_offset_for_scrollbar().y;
+    if max_y <= px(2.0) {
+        return false;
+    }
+    if list.is_following_tail() {
+        return false;
+    }
+    let count = list.item_count();
+    if list.logical_scroll_top().item_ix >= count {
+        return false;
+    }
+    let cur_y = -list.scroll_px_offset_for_scrollbar().y;
+    (max_y - cur_y) > px(12.0)
+}
+
+pub(crate) const SCROLLBAR_GUTTER: f32 = 10.;
+const THREAD_END_PADDING: f32 = 56.;
+
+fn message_gap(prev: &Message, prev_expanded: bool, cur: &Message, cur_expanded: bool) -> Pixels {
+    match (prev, cur) {
+        (_, Message::User(_)) | (Message::User(_), _) => px(22.),
+        (Message::Tool { .. }, Message::Tool { .. }) if !prev_expanded && !cur_expanded => px(4.0),
+        (Message::Tool { .. }, Message::Tool { .. }) => px(8.0),
+        (Message::Assistant(_), Message::Tool { .. }) if !cur_expanded => px(6.),
+        (Message::Tool { .. }, Message::Assistant(_)) if !prev_expanded => px(6.),
+        _ => px(14.0),
+    }
+}
+
+impl Workbench {
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn skipped_blocks(&self, id: usize) -> usize {
+        self.thread
+            .sessions
+            .get(id)
+            .and_then(|track| track.docs.last())
+            .and_then(Option::as_ref)
+            .map_or(0, CachedMarkdown::skipped_blocks)
+    }
+
+    pub(crate) fn render_thread(
+        &mut self,
+        session_ix: usize,
+        width: f32,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let content_width = width.max(160.0);
+        let t = self.theme;
+        let focused = self.active == session_ix;
+        if focused {
+            self.thread.waiting.clear();
+            self.thread.selection.borrow_mut().begin_frame();
+        }
+        if focused && self.thread.last_active != Some(session_ix) {
+            self.thread.last_active = Some(session_ix);
+            self.thread.selection.borrow_mut().clear();
+            self.thread.jump_hovered = false;
+            self.thread.deck_hovered = None;
+        }
+
+        let cur_prefs = (
+            self.settings.thinking_mode,
+            self.settings.auto_expand_tools,
+            self.settings.collapse_after_turn,
+        );
+        let prev_prefs = self
+            .thread
+            .sessions
+            .get(session_ix)
+            .and_then(|tr| tr.expand_prefs);
+        let prefs_changed = prev_prefs.is_some_and(|p| p != cur_prefs);
+        if prefs_changed {
+            self.thread
+                .manual_tools
+                .retain(|&(s, _), _| s != session_ix);
+            self.thread.open_groups.retain(|&(s, _)| s != session_ix);
+            if prev_prefs.is_some_and(|p| !p.2 && cur_prefs.2)
+                && let Some(session_mut) = self.sessions.get_mut(session_ix)
+            {
+                for m in &mut session_mut.messages {
+                    if let Message::Tool { expanded, .. } = m {
+                        *expanded = false;
+                    }
+                }
+            }
+        }
+
+        let Some(session) = self.sessions.get(session_ix) else {
+            return div().size_full().min_h_0().into_any_element();
+        };
+
+        let msg_count = session.messages.len();
+        let running = session.running;
+        let waiting = session.waiting;
+        if focused {
+            self.thread.selection.borrow_mut().clamp_len(msg_count);
+        }
+
+        if msg_count == 0 {
+            return div()
+                .size_full()
+                .min_h_0()
+                .when(running || waiting, |d| {
+                    d.flex().flex_col().justify_end().pb(px(28.0)).child(
+                        div().w(px(content_width)).max_w_full().mx_auto().child(
+                            render_turn_progress(
+                                None,
+                                running,
+                                waiting,
+                                t,
+                                session.host_info.turn_started_at,
+                            ),
+                        ),
+                    )
+                })
+                .into_any_element();
+        }
+
+        let list_state = session.list.clone();
+        let tail_is_user = matches!(session.messages.last(), Some(Message::User(_)));
+        let finished_turn_start = self
+            .thread
+            .sessions
+            .get(session_ix)
+            .filter(|tr| tr.was_running && !running)
+            .and_then(|_| {
+                session
+                    .messages
+                    .iter()
+                    .rposition(|m| matches!(m, Message::User(_)))
+                    .map(|ix| ix + 1)
+                    .or(Some(0))
+            });
+
+        // Opening a global search result already dismissed its overlay.
+        // Resolve the jump here, after preferences and before measuring rows.
+        let reveal = self
+            .thread
+            .sessions
+            .get_mut(session_ix)
+            .and_then(|track| track.reveal.take())
+            .filter(|&ix| ix < msg_count);
+        let mut reserve_header = None;
+        if let Some(ix) = reveal
+            && let Message::Tool { body, .. } = &session.messages[ix]
+        {
+            let grouped = !matches!(
+                self.thread.resolve_tool_row(
+                    session_ix,
+                    &session.messages,
+                    ix,
+                    running,
+                    &self.settings
+                ),
+                ToolRowPlan::Standalone { .. }
+            );
+            let (start, end) = if grouped {
+                tool_run(&session.messages, ix)
+            } else {
+                (ix, ix)
+            };
+            if grouped {
+                self.thread.open_groups.insert((session_ix, start));
+                if ix > start {
+                    reserve_header = Some(ix);
+                }
+            }
+            if tool_has_real_body(body) {
+                self.thread.manual_tools.insert((session_ix, ix), true);
+            }
+            if end < list_state.item_count() {
+                list_state.remeasure_items(start..end + 1);
+            }
+        }
+
+        if self.thread.sessions.len() <= session_ix {
+            self.thread
+                .sessions
+                .resize_with(session_ix + 1, SessionTrack::default);
+        }
+        let track = &mut self.thread.sessions[session_ix];
+        track.expand_prefs = Some(cur_prefs);
+        if !focused {
+            track
+                .secondary_selection
+                .get_or_insert_with(Default::default)
+                .borrow_mut()
+                .begin_frame();
+        }
+
+        if !track.handler_bound {
+            track.handler_bound = true;
+            list_state.set_follow_mode(self.settings.follow_mode());
+            let weak = cx.entity().downgrade();
+            list_state.set_scroll_handler(move |_, _, app| {
+                let weak = weak.clone();
+                app.defer(move |app| {
+                    let _ = weak.update(app, |_, cx| cx.notify());
+                });
+            });
+        }
+
+        let list_count = list_state.item_count();
+        if list_count != msg_count {
+            list_state.splice(0..list_count, msg_count);
+        }
+
+        if track.docs.len() > msg_count {
+            track.docs.truncate(msg_count);
+        }
+
+        let width_q = (content_width * 2.0).round() as i32;
+        let prose_bits = t.prose.to_bits();
+        let ui_bits = t.ui.to_bits();
+        let metrics_changed = prefs_changed
+            || (track.width_q != 0
+                && (track.width_q != width_q
+                    || track.prose_bits != prose_bits
+                    || track.ui_bits != ui_bits));
+        track.width_q = width_q;
+        track.prose_bits = prose_bits;
+        track.ui_bits = ui_bits;
+        if metrics_changed {
+            list_state.remeasure();
+        }
+
+        let old_len = track.last_len;
+        let user_sent = msg_count > old_len && old_len > 0 && tail_is_user;
+        let status_changed = track.was_running != running || track.was_waiting != waiting;
+
+        if !metrics_changed {
+            if let Some(ts) = finished_turn_start
+                && ts < msg_count
+            {
+                list_state.remeasure_items(ts..msg_count);
+            } else {
+                if old_len > 0 && old_len != msg_count {
+                    let prev_last = old_len - 1;
+                    if prev_last < msg_count {
+                        list_state.remeasure_items(prev_last..(prev_last + 1));
+                    }
+                }
+                if status_changed || old_len != msg_count {
+                    list_state.remeasure_items((msg_count - 1)..msg_count);
+                }
+            }
+        }
+        track.last_len = msg_count;
+
+        if user_sent {
+            list_state.set_follow_mode(self.settings.follow_mode());
+            list_state.scroll_to_end();
+            track.unseen_ended = false;
+        }
+
+        // Initial tail following and any newly loaded rows must be bound first.
+        if let Some(item_ix) = reveal {
+            list_state.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+            if reserve_header == Some(item_ix) {
+                // Wait until the list has measured the preceding variable-height
+                // steps. Requesting autoscroll during prepaint would prepaint
+                // the same accessible rows twice in one frame.
+                let list = list_state.clone();
+                let owner = cx.entity_id();
+                window.on_next_frame(move |_, cx| {
+                    if let Some(row) = list.bounds_for_item(item_ix)
+                        && let Some(adjustment) =
+                            reveal_adjustment(row.top() - list.viewport_bounds().top())
+                    {
+                        list.scroll_by(adjustment);
+                        cx.notify(owner);
+                    }
+                });
+            }
+        }
+        let scrolled_up = is_list_scrolled_up(&list_state);
+
+        if track.was_running && !running && scrolled_up {
+            track.unseen_ended = true;
+        }
+        if !scrolled_up {
+            track.unseen_ended = false;
+        }
+        track.was_running = running;
+        track.was_waiting = waiting;
+        let unseen_ended = track.unseen_ended;
+
+        // ListState is borrowed while it lays out each row. Take a snapshot
+        // before entering the item processor.
+        let tail_viewport = (running && list_state.is_following_tail() && !window.is_a11y_active())
+            .then(|| list_state.viewport_bounds().size.height)
+            .filter(|height| *height > px(0.));
+        let list_el = list(
+            list_state.clone(),
+            cx.processor(move |this, ix: usize, _window, cx| -> AnyElement {
+                this.render_thread_row(session_ix, ix, content_width, tail_viewport, cx)
+            }),
+        )
+        .size_full()
+        .min_h_0();
+
+        if !focused {
+            return div()
+                .relative()
+                .size_full()
+                .min_h_0()
+                .overflow_hidden()
+                .child(list_el)
+                .child(build_scroll_fade_canvas(list_state, t.c("bg-app")))
+                .into_any_element();
+        }
+        let sticky = self.thread.sticky.layer(session_ix, content_width, cx);
+        let focus_handle = self
+            .thread
+            .focus_handle
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        let interaction_layer =
+            self.build_selection_interaction_canvas(&list_state, &focus_handle, cx);
+        let fade_layer = build_scroll_fade_canvas(list_state.clone(), t.c("bg-app"));
+
+        let pointer_moved = self.thread.selection.borrow().pointer_moved;
+        let stage_hovered = pointer_moved && self.thread.stage_hovered;
+        let scrollbar = stage_hovered.then(|| {
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(&list_state)
+                    .id(("thread-scrollbar", session_ix as u64))
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout()
+                    .styles(|styles| {
+                        styles
+                            .track(|s| s.width(px(SCROLLBAR_GUTTER)).bg(gpui::transparent_black()))
+                            .thumb(|s| s.width(px(4.5)).inset(px(2.5)).bg(t.c("scrollbar-thumb")))
+                            .thumb_hover(|s| {
+                                s.width(px(5.5)).inset(px(2.0)).bg(t.c("text-tertiary"))
+                            })
+                            .thumb_active(|s| {
+                                s.width(px(5.5)).inset(px(2.0)).bg(t.c("text-secondary"))
+                            })
+                    }),
+            )
+        });
+
+        let (pill_anchor, viewport_bounds, has_selection) = {
+            let sel = self.thread.selection.borrow();
+            (sel.pill_anchor(), sel.viewport_bounds, sel.has_selection())
+        };
+        let selection_copied = self
+            .thread
+            .copied
+            .is_some_and(|(target, _)| target == CopiedTarget::Selection);
+        let jump_hovered = self.thread.jump_hovered;
+
+        // Keep the scrollbar in the reserved gutter at the pane edge. The
+        // list also receives wheel events in the margins around the text.
+        let content = div()
+            .relative()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            // Paint interaction canvas first so child buttons stop propagation before it in Bubble phase.
+            .child(interaction_layer)
+            .child(list_el)
+            .child(fade_layer)
+            .child(sticky)
+            .when_some(
+                pill_anchor.filter(|_| {
+                    has_selection
+                        && viewport_bounds.size.width > px(10.0)
+                        && viewport_bounds.size.height > px(10.0)
+                }),
+                |d, anchor_pt| {
+                    d.child(render_selection_copy_pill(
+                        anchor_pt,
+                        viewport_bounds,
+                        t,
+                        selection_copied,
+                        cx,
+                    ))
+                },
+            )
+            .when(scrolled_up, |d| {
+                d.child(render_jump_to_latest(
+                    running,
+                    waiting,
+                    unseen_ended,
+                    jump_hovered,
+                    t,
+                    cx,
+                ))
+            });
+        div()
+            .id("kettu-thread-stage")
+            .key_context("KettuThread")
+            .track_focus(&focus_handle)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .right(px(-SCROLLBAR_GUTTER))
+            .pr(px(SCROLLBAR_GUTTER))
+            .min_h_0()
+            .overflow_hidden()
+            .on_hover(cx.listener(|this, is_hovered, _, cx| {
+                let next = this.thread.selection.borrow().pointer_moved && *is_hovered;
+                if this.thread.stage_hovered != next {
+                    this.thread.stage_hovered = next;
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                this.handle_thread_key_down(event, cx);
+            }))
+            .child(content)
+            .when_some(scrollbar, |d, sb| d.child(sb))
+            .into_any_element()
+    }
+
+    fn render_thread_row(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        width: f32,
+        tail_viewport: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(session) = self.sessions.get(session_ix) else {
+            return div().into_any_element();
+        };
+        let msg_count = session.messages.len();
+        let Some(msg) = session.messages.get(msg_ix) else {
+            return div().into_any_element();
+        };
+
+        let is_first = msg_ix == 0;
+        let is_last = msg_ix + 1 == msg_count;
+        let running = session.running;
+        let waiting = session.waiting;
+        let agent_mark = session.agent;
+        let project = session.project.as_str();
+        let t = self.theme;
+        let focused = self.active == session_ix;
+        let deck_open = focused && self.pane == Some(Pane::Deck);
+
+        let tool_plan = matches!(msg, Message::Tool { .. }).then(|| {
+            self.thread.resolve_tool_row(
+                session_ix,
+                &session.messages,
+                msg_ix,
+                running,
+                &self.settings,
+            )
+        });
+
+        if matches!(tool_plan, Some(ToolRowPlan::FoldedGroupHidden)) {
+            if let Some(track) = self.thread.sessions.get_mut(session_ix)
+                && let Some(slot) = track.docs.get_mut(msg_ix)
+            {
+                *slot = None;
+            }
+            if !is_last {
+                return div().w_full().h(px(0.0)).into_any_element();
+            }
+            let mut tail_spacer = col().w(px(width)).max_w_full().min_w_0().mx_auto();
+            if running || waiting {
+                tail_spacer = tail_spacer.child(render_turn_progress(
+                    Some(msg),
+                    running,
+                    waiting,
+                    t,
+                    session.host_info.turn_started_at,
+                ));
+            }
+            return div()
+                .w_full()
+                .min_w_0()
+                .child(tail_spacer.pb(px(THREAD_END_PADDING)))
+                .into_any_element();
+        }
+
+        let cur_expanded = matches!(
+            tool_plan,
+            Some(
+                ToolRowPlan::Standalone { expanded: true, .. }
+                    | ToolRowPlan::UnfoldedGroupItem { expanded: true, .. }
+            )
+        );
+        let prev_expanded = msg_ix > 0
+            && self.thread.effective_tool_expanded(
+                session_ix,
+                msg_ix - 1,
+                &session.messages,
+                running,
+                &self.settings,
+            );
+        let on_rail = matches!(
+            tool_plan,
+            Some(ToolRowPlan::UnfoldedGroupItem {
+                show_header: false,
+                ..
+            })
+        );
+        let top_gap = if is_first || on_rail {
+            px(0.0)
+        } else {
+            message_gap(
+                &session.messages[msg_ix - 1],
+                prev_expanded,
+                msg,
+                cur_expanded,
+            )
+        };
+
+        let group_summary = match tool_plan {
+            Some(
+                ToolRowPlan::FoldedGroupSummary { run_start, run_end }
+                | ToolRowPlan::UnfoldedGroupItem {
+                    run_start,
+                    run_end,
+                    show_header: true,
+                    ..
+                },
+            ) => Some((
+                run_start,
+                run_end,
+                summarize_tool_group(&session.messages, run_start, run_end, t),
+            )),
+            _ => None,
+        };
+
+        let thread = &mut self.thread;
+        if thread.sessions.len() <= session_ix {
+            thread
+                .sessions
+                .resize_with(session_ix + 1, SessionTrack::default);
+        }
+        let copied = thread.copied.map(|(target, _)| target);
+        let deck_hovered = focused
+            && thread.selection.borrow().pointer_moved
+            && thread.deck_hovered == Some(msg_ix);
+        // Nonfocused panes still measure and draw selectable Markdown. Keep
+        // their hit rectangles out of the active selection and copy ranges.
+        let selection = if focused {
+            thread.selection.clone()
+        } else {
+            thread.sessions[session_ix]
+                .secondary_selection
+                .get_or_insert_with(Default::default)
+                .clone()
+        };
+        let code_wrap = &thread.code_wrap;
+        let code_unfolded = &thread.code_unfolded;
+        let show_all = thread.tool_show_all.contains(&(session_ix, msg_ix));
+        let track = &mut thread.sessions[session_ix];
+        let docs = &mut track.docs;
+
+        let card = cards::CardContext {
+            review: self
+                .host
+                .as_ref()
+                .and_then(|host| host.review_card(session_ix, msg_ix)),
+            focused,
+            session_ix,
+            msg_ix,
+            width,
+            t,
+            copied,
+            selection: &selection,
+            settings: &self.settings,
+        };
+        let body: AnyElement = match msg {
+            Message::User(text) => {
+                if let Some(slot) = docs.get_mut(msg_ix) {
+                    *slot = None;
+                }
+                render_user_message(text, card, &thread.user_edits, self.host.is_some(), cx)
+                    .into_any_element()
+            }
+
+            Message::Assistant(raw_md) => {
+                let is_streaming_tail = running && !waiting && is_last;
+                if docs.len() <= msg_ix {
+                    docs.resize_with(msg_ix + 1, || None);
+                }
+                let doc = docs[msg_ix].get_or_insert_with(CachedMarkdown::default);
+                doc.sync(raw_md);
+
+                let rctx = MarkdownRenderCtx {
+                    session_ix,
+                    msg_ix,
+                    theme: t,
+                    settings: &self.settings,
+                    is_streaming_tail,
+                    tail_layout: tail_viewport.map(|height| (px(width), height)),
+                    unclosed_fence: doc.unclosed_fence,
+                    selection: selection.clone(),
+                    code_wrap,
+                    code_unfolded,
+                    copied,
+                };
+
+                let md_view = render_markdown_doc(doc, &rctx, cx);
+                let mut wrapper = col()
+                    .w_full()
+                    .min_w_0()
+                    .group("assistant-row")
+                    .child(md_view);
+                let closes_turn = if is_last {
+                    !running && !waiting
+                } else {
+                    matches!(session.messages.get(msg_ix + 1), Some(Message::User(_)))
+                };
+                if closes_turn && !raw_md.trim().is_empty() {
+                    let files = track
+                        .changes_by_reply
+                        .entry(msg_ix)
+                        .or_insert_with(|| turn_changes(&session.messages[..msg_ix]));
+                    let mut footer = col().w_full().min_w_0().pt(px(6.));
+                    if !files.is_empty() {
+                        footer = footer.child(
+                            thread
+                                .changes
+                                .render(session_ix, msg_ix, files, width, t, cx),
+                        );
+                    }
+                    wrapper = wrapper.child(footer.child(render_assistant_footer(
+                        raw_md, session_ix, msg_ix, t, copied, cx,
+                    )));
+                }
+                wrapper.into_any_element()
+            }
+
+            Message::Tool {
+                title, body, info, ..
+            } => {
+                if let Some(slot) = docs.get_mut(msg_ix) {
+                    *slot = None;
+                }
+                match tool_plan.unwrap_or(ToolRowPlan::Standalone {
+                    expanded: false,
+                    is_running_step: running && is_last,
+                }) {
+                    ToolRowPlan::FoldedGroupSummary { .. } => {
+                        let (rs, re, summary) = group_summary.expect("summary computed");
+                        render_tool_group_summary(rs, re, summary, card, cx).into_any_element()
+                    }
+                    ToolRowPlan::UnfoldedGroupItem {
+                        run_start,
+                        run_end,
+                        show_header,
+                        expanded,
+                        is_running_step,
+                        ..
+                    } => {
+                        let item = render_tool_message(
+                            title,
+                            body,
+                            ToolViewOpts {
+                                expanded,
+                                is_running_step,
+                                info: info.as_deref(),
+                                rail_end: msg_ix == run_end,
+                                on_rail: true,
+                                show_all,
+                            },
+                            card,
+                            cx,
+                        );
+                        if show_header {
+                            let (rs, re, summary) = group_summary.expect("summary computed");
+                            col()
+                                .w_full()
+                                .min_w_0()
+                                .child(render_tool_group_open_header(rs, re, summary, card, cx))
+                                .child(item)
+                                .into_any_element()
+                        } else if msg_ix == run_end {
+                            col()
+                                .w_full()
+                                .min_w_0()
+                                .child(item)
+                                .child(cards::render_tool_group_close(
+                                    run_start, run_end, focused, t, cx,
+                                ))
+                                .into_any_element()
+                        } else {
+                            item.into_any_element()
+                        }
+                    }
+                    ToolRowPlan::Standalone {
+                        expanded,
+                        is_running_step,
+                    } => render_tool_message(
+                        title,
+                        body,
+                        ToolViewOpts {
+                            expanded,
+                            is_running_step,
+                            info: info.as_deref(),
+                            rail_end: false,
+                            on_rail: false,
+                            show_all,
+                        },
+                        card,
+                        cx,
+                    )
+                    .into_any_element(),
+                    ToolRowPlan::FoldedGroupHidden => div().into_any_element(),
+                }
+            }
+
+            Message::Permission {
+                title,
+                detail,
+                approved,
+            } => {
+                if let Some(slot) = docs.get_mut(msg_ix) {
+                    *slot = None;
+                }
+                let row = render_permission_message(
+                    title, detail, *approved, agent_mark, project, card, cx,
+                );
+                if focused && approved.is_none() {
+                    thread.waiting.observe(row, session_ix, msg_ix, card.review)
+                } else {
+                    row.into_any_element()
+                }
+            }
+
+            Message::Deck => {
+                if let Some(slot) = docs.get_mut(msg_ix) {
+                    *slot = None;
+                }
+                render_deck_message(msg_ix, width, deck_open, deck_hovered, t, cx)
+                    .into_any_element()
+            }
+        };
+
+        let mut row_box = col()
+            .w(px(width))
+            .max_w_full()
+            .min_w_0()
+            .mx_auto()
+            .when(is_first, |d| d.pt(px(32.0)))
+            .when(!is_first, |d| d.pt(top_gap))
+            .child(body);
+
+        if is_last {
+            if running || waiting {
+                row_box = row_box.child(render_turn_progress(
+                    Some(msg),
+                    running,
+                    waiting,
+                    t,
+                    session.host_info.turn_started_at,
+                ));
+            }
+            row_box = row_box.pb(px(THREAD_END_PADDING));
+        }
+
+        let row = div().w_full().min_w_0().child(row_box);
+        if focused
+            && let Some(ToolRowPlan::UnfoldedGroupItem {
+                run_start, run_end, ..
+            }) = tool_plan
+        {
+            return thread
+                .sticky
+                .observe(
+                    row,
+                    run_start..=run_end,
+                    msg_ix,
+                    if is_first { px(32.) } else { top_gap },
+                    if is_last {
+                        px(THREAD_END_PADDING)
+                    } else {
+                        px(0.)
+                    },
+                )
+                .into_any_element();
+        }
+        row.into_any_element()
+    }
+
+    fn build_selection_interaction_canvas(
+        &self,
+        list_state: &ListState,
+        focus_handle: &FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let sel_prepaint = self.thread.selection.clone();
+        let sel_paint = self.thread.selection.clone();
+        let list_for_drag = list_state.clone();
+        let focus = focus_handle.clone();
+        let entity = cx.entity();
+
+        canvas(
+            move |bounds, _, _| {
+                sel_prepaint.borrow_mut().viewport_bounds = bounds;
+            },
+            move |bounds: Bounds<Pixels>, _, window, _app| {
+                // Mouse down (Bubble phase: runs only if no child button stopped propagation)
+                {
+                    let sel = sel_paint.clone();
+                    let list = list_for_drag.clone();
+                    let focus = focus.clone();
+                    let entity = entity.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, app| {
+                        if phase != DispatchPhase::Bubble
+                            || event.button != MouseButton::Left
+                            || entity.read(app).links.showing()
+                        {
+                            return;
+                        }
+                        if !bounds.contains(&event.position) {
+                            let had = sel.borrow().has_selection();
+                            if had {
+                                sel.borrow_mut().clear();
+                                entity.update(app, |_, cx| cx.notify());
+                            }
+                            return;
+                        }
+
+                        // A focusable descendant (for example a permission card)
+                        // has already claimed the click during the bubble phase.
+                        if !window.default_prevented() {
+                            window.focus(&focus, app);
+                        }
+
+                        let mut state = sel.borrow_mut();
+                        state.pointer = event.position;
+                        state.down_point = Some(event.position);
+
+                        if let Some(hit) = state.hit_point(event.position, false) {
+                            match event.click_count {
+                                2 => {
+                                    state.select_word_at(hit);
+                                    state.dragging = false;
+                                }
+                                c if c >= 3 => {
+                                    state.select_segment_at(hit);
+                                    state.dragging = false;
+                                }
+                                _ => {
+                                    if event.modifiers.shift && state.anchor.is_some() {
+                                        state.head = Some(hit);
+                                    } else {
+                                        state.anchor = Some(hit);
+                                        state.head = Some(hit);
+                                    }
+                                    state.dragging = true;
+                                }
+                            }
+                            let selected_now = state.has_selection();
+                            drop(state);
+                            if selected_now {
+                                list.pause_following_tail();
+                            }
+                            entity.update(app, |_, cx| cx.notify());
+                        } else if state.has_selection() {
+                            state.clear();
+                            drop(state);
+                            entity.update(app, |_, cx| cx.notify());
+                        }
+                    });
+                }
+
+                // Mouse move (tracks pointer for link cursor + updates live drag selection)
+                {
+                    let sel = sel_paint.clone();
+                    let list = list_for_drag.clone();
+                    let entity = entity.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, app| {
+                        if phase != DispatchPhase::Bubble || entity.read(app).links.showing() {
+                            return;
+                        }
+                        let mut state = sel.borrow_mut();
+                        let inside = bounds.contains(&event.position);
+                        let woke_pointer = inside && !state.pointer_moved;
+                        if woke_pointer {
+                            state.pointer_moved = true;
+                        }
+                        state.pointer = event.position;
+                        let hover_changed = state.update_hovered_link(event.position);
+
+                        if !state.dragging {
+                            if woke_pointer || hover_changed {
+                                drop(state);
+                                entity.update(app, |this, cx| {
+                                    if woke_pointer {
+                                        this.thread.stage_hovered = true;
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                            return;
+                        }
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            state.dragging = false;
+                            drop(state);
+                            entity.update(app, |_, cx| cx.notify());
+                            return;
+                        }
+
+                        // Auto-scroll when dragging near viewport top or bottom
+                        let edge = px(28.0);
+                        if event.position.y < bounds.top() + edge {
+                            list.scroll_by(px(-18.0));
+                        } else if event.position.y > bounds.bottom() - edge {
+                            list.scroll_by(px(18.0));
+                        }
+
+                        if let Some(hit) = state.hit_point(event.position, true)
+                            && state.head != Some(hit)
+                        {
+                            state.head = Some(hit);
+                            let selected_now = state.has_selection();
+                            drop(state);
+                            if selected_now {
+                                list.pause_following_tail();
+                            }
+                            entity.update(app, |_, cx| cx.notify());
+                        } else if woke_pointer {
+                            drop(state);
+                            entity.update(app, |this, cx| {
+                                this.thread.stage_hovered = true;
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
+
+                // Mouse up (finishes drag, or activates Markdown link on click)
+                {
+                    let sel = sel_paint.clone();
+                    let entity = entity.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
+                        if phase != DispatchPhase::Bubble
+                            || event.button != MouseButton::Left
+                            || entity.read(app).links.showing()
+                        {
+                            return;
+                        }
+                        let (was_dragging, is_click, clicked_link) = {
+                            let mut state = sel.borrow_mut();
+                            let was_dragging = state.dragging;
+                            state.dragging = false;
+                            let moved_far = state.down_point.is_some_and(|p| {
+                                f32::from((event.position.x - p.x).abs()) > 4.0
+                                    || f32::from((event.position.y - p.y).abs()) > 4.0
+                            });
+                            let start = state.down_point.take();
+                            let is_click = was_dragging && !state.has_selection() && !moved_far;
+                            // A release over a link must belong to a press on
+                            // that link, never to a control that just vanished.
+                            let link = if is_click && bounds.contains(&event.position) {
+                                start.and_then(|p| state.hit_link_at(p)).filter(|url| {
+                                    state.hit_link_at(event.position).as_ref() == Some(url)
+                                })
+                            } else {
+                                None
+                            };
+                            (was_dragging, is_click, link)
+                        };
+
+                        if let Some(url) = clicked_link {
+                            entity.update(app, |this, cx| this.request_link(&url, window, cx));
+                        } else if was_dragging || !is_click {
+                            entity.update(app, |_, cx| cx.notify());
+                        }
+                    });
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
+    fn handle_thread_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let mod_pressed = if cfg!(target_os = "macos") {
+            ks.modifiers.platform
+        } else {
+            ks.modifiers.control || ks.modifiers.platform
+        };
+
+        if mod_pressed && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("c") {
+            if self.copy_thread_selection(cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if mod_pressed && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("a") {
+            self.select_all_thread_text(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        match ks.key.as_str() {
+            "escape" => {
+                if self.thread.selection.borrow().has_selection() {
+                    self.thread.selection.borrow_mut().clear();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+            "pagedown" => {
+                if let Some(s) = self.sessions.get(self.active) {
+                    let h = s.list.viewport_bounds().size.height;
+                    s.list.scroll_by((h * 0.85).max(px(120.0)));
+                    cx.notify();
+                }
+            }
+            "pageup" => {
+                if let Some(s) = self.sessions.get(self.active) {
+                    let h = s.list.viewport_bounds().size.height;
+                    s.list.scroll_by(-(h * 0.85).max(px(120.0)));
+                    cx.notify();
+                }
+            }
+            "end" if mod_pressed => {
+                self.jump_thread_to_bottom(cx);
+            }
+            "home" if mod_pressed => {
+                if let Some(s) = self.sessions.get(self.active)
+                    && !s.messages.is_empty()
+                {
+                    s.reveal(0);
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn anchor_before_collapse(&self, msg_ix: usize) {
+        self.anchor_range_before_collapse(msg_ix, msg_ix);
+    }
+
+    pub(super) fn anchor_range_before_collapse(&self, start_ix: usize, end_ix: usize) {
+        if let Some(session) = self.sessions.get(self.active) {
+            anchor_list_before_collapse(&session.list, start_ix, end_ix);
+        }
+    }
+
+    pub(super) fn remeasure_thread_item(&mut self, msg_ix: usize) {
+        if let Some(session) = self.sessions.get(self.active)
+            && msg_ix < session.list.item_count()
+        {
+            session.list.remeasure_items(msg_ix..(msg_ix + 1));
+        }
+    }
+
+    pub(super) fn toggle_tool_expanded(
+        &mut self,
+        msg_ix: usize,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_ix = self.active;
+        let Some(cur) = self.sessions.get(session_ix).map(|s| {
+            self.thread.effective_tool_expanded(
+                session_ix,
+                msg_ix,
+                &s.messages,
+                s.running,
+                &self.settings,
+            )
+        }) else {
+            return;
+        };
+        window.focus(self.thread.focus_handle.as_ref().unwrap_or(&self.focus), cx);
+        let next = !cur;
+        if cur {
+            self.anchor_before_collapse(msg_ix);
+        }
+        if let Some(session) = self.sessions.get_mut(session_ix)
+            && let Some(Message::Tool { expanded, .. }) = session.messages.get_mut(msg_ix)
+        {
+            *expanded = next;
+            self.thread.manual_tools.insert((session_ix, msg_ix), next);
+            if msg_ix < session.list.item_count() {
+                session.list.remeasure_items(msg_ix..(msg_ix + 1));
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_tool_group(
+        &mut self,
+        run_start: usize,
+        run_end: usize,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_ix = self.active;
+        let key = (session_ix, run_start);
+        let Some(session) = self.sessions.get(session_ix) else {
+            return;
+        };
+        // Use the displayed state: an individually pinned step can open the
+        // group, and an obsolete header must not toggle an unrelated range.
+        let collapsing = match self.thread.resolve_tool_row(
+            session_ix,
+            &session.messages,
+            run_start,
+            session.running,
+            &self.settings,
+        ) {
+            ToolRowPlan::UnfoldedGroupItem {
+                run_start: a,
+                run_end: b,
+                ..
+            } if (a, b) == (run_start, run_end) => true,
+            ToolRowPlan::FoldedGroupSummary {
+                run_start: a,
+                run_end: b,
+            } if (a, b) == (run_start, run_end) => false,
+            _ => return,
+        };
+        // The button being activated disappears when its group changes.
+        // Keep keyboard events routed to the thread after either transition.
+        window.focus(self.thread.focus_handle.as_ref().unwrap_or(&self.focus), cx);
+        if collapsing {
+            self.thread.open_groups.remove(&key);
+            self.anchor_range_before_collapse(run_start, run_end);
+            for ix in run_start..=run_end {
+                self.thread.manual_tools.remove(&(session_ix, ix));
+                if let Some(session) = self.sessions.get_mut(session_ix)
+                    && let Some(Message::Tool { expanded, .. }) = session.messages.get_mut(ix)
+                {
+                    *expanded = false;
+                }
+            }
+        } else {
+            self.thread.open_groups.insert(key);
+        }
+        if let Some(session) = self.sessions.get(session_ix) {
+            let count = session.list.item_count();
+            if run_start < count {
+                let top = session.list.logical_scroll_top();
+                session
+                    .list
+                    .remeasure_items(run_start..(run_end + 1).min(count));
+                if !collapsing {
+                    // Expanding a long run while following the tail would scroll
+                    // the header offscreen and jump straight to the last step.
+                    session.list.scroll_to(if top.item_ix < run_start {
+                        top
+                    } else {
+                        ListOffset {
+                            item_ix: run_start,
+                            offset_in_item: px(0.),
+                        }
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn jump_thread_to_bottom(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get(self.active) {
+            self.thread
+                .scroll_to_bottom(&session.list, self.settings.follow_mode());
+            self.thread.jump_hovered = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn copy_thread_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((start, end)) = self.thread.selection.borrow().ordered_range() else {
+            return false;
+        };
+        let catalog = self.build_range_catalog(self.active, start.node.msg_ix..=end.node.msg_ix);
+        let selected = self
+            .thread
+            .selection
+            .borrow()
+            .extract_selected_text(&catalog);
+        if selected.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+        self.thread.mark_copied(CopiedTarget::Selection, cx);
+        true
+    }
+
+    fn select_all_thread_text(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(self.active) else {
+            return;
+        };
+        let msg_count = session.messages.len();
+        if msg_count == 0 {
+            return;
+        }
+
+        let mut first_seg = None;
+        for ix in 0..msg_count {
+            let segs = self.build_range_catalog(self.active, ix..=ix);
+            if let Some(first) = segs.first().cloned() {
+                first_seg = Some(first);
+                break;
+            }
+        }
+
+        let mut last_seg = None;
+        for ix in (0..msg_count).rev() {
+            let segs = self.build_range_catalog(self.active, ix..=ix);
+            if let Some(last) = segs.last().cloned() {
+                last_seg = Some(last);
+                break;
+            }
+        }
+
+        let (Some(first), Some(last)) = (first_seg, last_seg) else {
+            return;
+        };
+        let mut sel = self.thread.selection.borrow_mut();
+        sel.anchor = Some(TextPoint {
+            node: first.node,
+            byte_ix: 0,
+        });
+        sel.head = Some(TextPoint {
+            node: last.node,
+            byte_ix: last.raw_text.len(),
+        });
+        sel.dragging = false;
+        drop(sel);
+        if let Some(session) = self.sessions.get(self.active) {
+            session.list.pause_following_tail();
+        }
+        cx.notify();
+    }
+
+    fn build_range_catalog(
+        &self,
+        session_ix: usize,
+        range: RangeInclusive<usize>,
+    ) -> Vec<SourceSegment> {
+        let Some(session) = self.sessions.get(session_ix) else {
+            return Vec::new();
+        };
+        self.thread.collect_range_segments(
+            session_ix,
+            &session.messages,
+            session.running,
+            &self.settings,
+            range,
+        )
+    }
+}
+
+fn build_scroll_fade_canvas(list_state: ListState, bg_app: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds: Bounds<Pixels>, _, window, _app| {
+            let max_y = f32::from(list_state.max_offset_for_scrollbar().y);
+            if max_y <= 2.0 {
+                return;
+            }
+            let cur_y = f32::from(-list_state.scroll_px_offset_for_scrollbar().y).max(0.0);
+
+            let top_alpha = (cur_y / 32.0).clamp(0.0, 1.0);
+            if top_alpha > 0.01 {
+                let top_rect = Bounds::new(bounds.origin, size(bounds.size.width, px(28.0)));
+                window.paint_quad(fill(
+                    top_rect,
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(bg_app.opacity(top_alpha), 0.0),
+                        linear_color_stop(bg_app.opacity(0.0), 1.0),
+                    ),
+                ));
+            }
+
+            let rem_y = (max_y - cur_y).max(0.0);
+            let bot_alpha = if list_state.is_following_tail() && rem_y <= 8.0 {
+                0.0
+            } else {
+                (rem_y / 32.0).clamp(0.0, 1.0)
+            };
+            if bot_alpha > 0.01 {
+                let bot_origin = point(bounds.origin.x, bounds.bottom() - px(28.0));
+                let bot_rect = Bounds::new(bot_origin, size(bounds.size.width, px(28.0)));
+                window.paint_quad(fill(
+                    bot_rect,
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(bg_app.opacity(0.0), 0.0),
+                        linear_color_stop(bg_app.opacity(bot_alpha), 1.0),
+                    ),
+                ));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}

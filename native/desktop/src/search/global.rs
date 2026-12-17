@@ -1,0 +1,1879 @@
+use gpui::{
+    AnyElement, BoxShadow, Context, Div, Entity, FontWeight, MouseButton, ScrollHandle,
+    SharedString, Window, div, prelude::*, px,
+};
+use gpui_component::{
+    input::{Input, InputState},
+    tooltip::Tooltip,
+};
+
+use crate::{
+    Page, Pane, Workbench,
+    catalog::{MarketSubView, WorkflowEntryOrigin},
+    session::{ExampleArtifact, Session},
+    settings::SectionId,
+    sidebar::agent_mark_color,
+    ui::{Theme, col, icon, row},
+};
+
+use super::index::{
+    IndexStore, SessionStamp, fold_str, long_enough, marked_text, matches_all_words, query_words,
+    snippet_around,
+};
+
+const RECENT_LIMIT: usize = 6;
+const ALL_GROUP_LIMIT: usize = 3;
+const SCOPE_EMPTY_LIMIT: usize = 25;
+const SCOPE_QUERY_LIMIT: usize = 50;
+
+const ALL_SETTINGS_SECTIONS: &[SectionId] = &[
+    SectionId::General,
+    SectionId::Appearance,
+    SectionId::Conversation,
+    SectionId::Notifications,
+    SectionId::Shortcuts,
+    SectionId::Account,
+    SectionId::Browser,
+    SectionId::Remote,
+    SectionId::Agents,
+    SectionId::Roles,
+    SectionId::Harnesses,
+    SectionId::Providers,
+    SectionId::Memory,
+    SectionId::Workflows,
+    SectionId::Bots,
+    SectionId::Devtools,
+    SectionId::Permissions,
+    SectionId::Artifacts,
+    SectionId::Usage,
+    SectionId::Storage,
+    SectionId::Advanced,
+    SectionId::Updates,
+    SectionId::About,
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum GlobalScope {
+    #[default]
+    All,
+    Sessions,
+    Bots,
+    Tasks,
+    Workflows,
+    Conversations,
+    Artifacts,
+    Routines,
+    Projects,
+    Settings,
+}
+
+impl GlobalScope {
+    pub(super) const ALL: [Self; 10] = [
+        Self::All,
+        Self::Sessions,
+        Self::Bots,
+        Self::Tasks,
+        Self::Workflows,
+        Self::Conversations,
+        Self::Artifacts,
+        Self::Routines,
+        Self::Projects,
+        Self::Settings,
+    ];
+
+    pub(super) fn index(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
+    }
+
+    pub(super) fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let next = (self.index() as isize + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+
+    pub(super) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::All => t.tr("All", "全部"),
+            Self::Sessions => t.tr("Sessions", "会话"),
+            Self::Bots => t.tr("Bots", "Bot"),
+            Self::Tasks => t.tr("Tasks", "需求"),
+            Self::Workflows => t.tr("Workflows", "工作流"),
+            Self::Conversations => t.tr("Conversations", "对话"),
+            Self::Artifacts => t.tr("Artifacts", "产物"),
+            Self::Routines => t.tr("Routines", "定时任务"),
+            Self::Projects => t.tr("Projects", "项目"),
+            Self::Settings => t.tr("Settings", "设置"),
+        }
+    }
+
+    pub(super) fn supports_archived(self) -> bool {
+        matches!(self, Self::All | Self::Sessions | Self::Conversations)
+    }
+
+    fn latest_heading(self, t: Theme) -> &'static str {
+        match self {
+            Self::All => t.tr("Recent", "最近"),
+            Self::Sessions => t.tr("Latest sessions", "最近的会话"),
+            Self::Bots => t.tr("Bots", "全部 Bot"),
+            Self::Tasks => t.tr("Latest tasks", "最近的需求"),
+            Self::Workflows => t.tr("Workflows", "工作流"),
+            Self::Conversations => t.tr("Conversations", "对话"),
+            Self::Artifacts => t.tr("Latest artifacts", "最近的产物"),
+            Self::Routines => t.tr("Latest routines", "最近的定时任务"),
+            Self::Projects => t.tr("Latest projects", "最近的项目"),
+            Self::Settings => t.tr("All settings", "全部设置"),
+        }
+    }
+
+    fn empty_label(self, t: Theme) -> &'static str {
+        match self {
+            Self::All => t.tr("Nothing here yet.", "这里还没有内容。"),
+            Self::Sessions => t.tr("No sessions yet.", "还没有会话。"),
+            Self::Bots => t.tr("No Bots yet.", "还没有 Bot。"),
+            Self::Tasks => t.tr("No tasks yet.", "还没有需求。"),
+            Self::Workflows => t.tr("No workflows yet.", "还没有工作流。"),
+            Self::Conversations => t.tr(
+                "Search what was said in your sessions.",
+                "搜索会话里说过的话。",
+            ),
+            Self::Artifacts => t.tr("No artifacts yet.", "还没有产物。"),
+            Self::Routines => t.tr("No routines yet.", "还没有定时任务。"),
+            Self::Projects => t.tr("No projects yet.", "还没有项目。"),
+            Self::Settings => t.tr("Nothing here.", "这里没有内容。"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    Session,
+    Bot,
+    Task,
+    Workflow,
+    Conversation,
+    Artifact,
+    Routine,
+    Project,
+    Action,
+    Section,
+}
+
+impl EntryKind {
+    const GROUP_ORDER: [Self; 10] = [
+        Self::Session,
+        Self::Bot,
+        Self::Task,
+        Self::Workflow,
+        Self::Conversation,
+        Self::Artifact,
+        Self::Routine,
+        Self::Project,
+        Self::Action,
+        Self::Section,
+    ];
+
+    fn group_heading(self, t: Theme) -> &'static str {
+        match self {
+            Self::Session => t.tr("Sessions", "会话"),
+            Self::Bot => t.tr("Bots", "Bot"),
+            Self::Task => t.tr("Tasks", "需求"),
+            Self::Workflow => t.tr("Workflows", "工作流"),
+            Self::Conversation => t.tr("In conversations", "在对话中"),
+            Self::Artifact => t.tr("Artifacts", "产物"),
+            Self::Routine => t.tr("Routines", "定时任务"),
+            Self::Project => t.tr("Projects", "项目"),
+            Self::Action => t.tr("Actions", "操作"),
+            Self::Section => t.tr("Settings", "设置"),
+        }
+    }
+
+    fn scope(self) -> Option<GlobalScope> {
+        match self {
+            Self::Session => Some(GlobalScope::Sessions),
+            Self::Bot => Some(GlobalScope::Bots),
+            Self::Task => Some(GlobalScope::Tasks),
+            Self::Workflow => Some(GlobalScope::Workflows),
+            Self::Conversation => Some(GlobalScope::Conversations),
+            Self::Artifact => Some(GlobalScope::Artifacts),
+            Self::Routine => Some(GlobalScope::Routines),
+            Self::Project => Some(GlobalScope::Projects),
+            Self::Section => Some(GlobalScope::Settings),
+            Self::Action => None,
+        }
+    }
+
+    fn is_recent_eligible(self) -> bool {
+        matches!(
+            self,
+            Self::Session | Self::Bot | Self::Task | Self::Artifact | Self::Routine
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GlobalAction {
+    NewSession,
+    NewBot,
+    NewWorkflow,
+    ManageRoles,
+    NewRole,
+    OpenProject,
+    OpenOverview,
+    OpenUsage,
+    OpenArtifacts,
+    OpenRoutines,
+    OpenMarketplace,
+    OpenRemoteDesktop,
+    OpenSettings,
+    ShowShortcuts,
+    ToggleSidebar,
+    StarKettu,
+}
+
+impl GlobalAction {
+    const ALL: [Self; 16] = [
+        Self::NewSession,
+        Self::NewBot,
+        Self::NewWorkflow,
+        Self::ManageRoles,
+        Self::NewRole,
+        Self::OpenProject,
+        Self::OpenOverview,
+        Self::OpenUsage,
+        Self::OpenArtifacts,
+        Self::OpenRoutines,
+        Self::OpenMarketplace,
+        Self::OpenRemoteDesktop,
+        Self::OpenSettings,
+        Self::ShowShortcuts,
+        Self::ToggleSidebar,
+        Self::StarKettu,
+    ];
+
+    fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::NewSession => t.tr("New session", "新建会话"),
+            Self::NewBot => t.tr("New Bot", "新建 Bot"),
+            Self::NewWorkflow => t.tr("New workflow", "新建工作流"),
+            Self::ManageRoles => t.tr("Manage roles", "管理角色"),
+            Self::NewRole => t.tr("New role", "新建角色"),
+            Self::OpenProject => t.tr("Open project…", "打开项目…"),
+            Self::OpenOverview => t.tr("Open Overview", "打开总览"),
+            Self::OpenUsage => t.tr("Open Usage", "打开用量"),
+            Self::OpenArtifacts => t.tr("Open Artifacts", "打开产物"),
+            Self::OpenRoutines => t.tr("Open Routines", "打开定时任务"),
+            Self::OpenMarketplace => t.tr("Open Marketplace", "打开市场"),
+            Self::OpenRemoteDesktop => t.tr("Open Remote Desktop", "打开远程桌面"),
+            Self::OpenSettings => t.tr("Open Settings", "打开设置"),
+            Self::ShowShortcuts => t.tr("Show keyboard shortcuts", "显示快捷键"),
+            Self::ToggleSidebar => t.tr("Toggle sidebar", "显示或隐藏侧边栏"),
+            Self::StarKettu => t.tr("Star Kettu on GitHub", "在 GitHub 上 Star Kettu"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::NewSession => "PencilEdit02Icon",
+            Self::NewBot | Self::NewRole => "Add01Icon",
+            Self::NewWorkflow => "FlowIcon",
+            Self::ManageRoles => "UserStar01Icon",
+            Self::OpenProject => "FolderOpenIcon",
+            Self::OpenOverview => "KanbanIcon",
+            Self::OpenUsage => "PieChartIcon",
+            Self::OpenArtifacts => "StackStarIcon",
+            Self::OpenRoutines => "TimeScheduleIcon",
+            Self::OpenMarketplace => "Store01Icon",
+            Self::OpenRemoteDesktop => "ComputerIcon",
+            Self::OpenSettings => "Settings02Icon",
+            Self::ShowShortcuts => "KeyboardIcon",
+            Self::ToggleSidebar => "SidebarLeftIcon",
+            Self::StarKettu => "StarIcon",
+        }
+    }
+
+    fn keywords(self) -> &'static str {
+        match self {
+            Self::NewSession => "chat thread start create 新建对话",
+            Self::NewBot => "agent assistant automation 创建机器人",
+            Self::NewWorkflow => "pipeline flow yaml 创建流程",
+            Self::ManageRoles => "persona prompt system 角色管理",
+            Self::NewRole => "persona prompt create 创建角色",
+            Self::OpenProject => "folder directory repo workspace 打开文件夹 仓库",
+            Self::OpenOverview => "kanban review inbox board 看板 审批",
+            Self::OpenUsage => "tokens cost quota chart 额度 统计",
+            Self::OpenArtifacts => "slides deck doc canvas sheet 幻灯片 文档 画布",
+            Self::OpenRoutines => "schedule cron timer 计划 定时",
+            Self::OpenMarketplace => "plugins skills mcp themes 插件 技能 主题",
+            Self::OpenRemoteDesktop => "computer ssh screen 远程控制",
+            Self::OpenSettings => "preferences config options 偏好 配置",
+            Self::ShowShortcuts => "hotkeys keybindings 热键 按键",
+            Self::ToggleSidebar => "collapse panel 折叠 侧栏",
+            Self::StarKettu => "github open source repository 点赞",
+        }
+    }
+
+    fn shortcut_action(self) -> Option<&'static str> {
+        match self {
+            Self::NewSession => Some("newSession"),
+            Self::OpenProject => Some("openProject"),
+            Self::OpenSettings => Some("settings"),
+            Self::ShowShortcuts => Some("showShortcuts"),
+            Self::ToggleSidebar => Some("toggleSidebar"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum GlobalTarget {
+    Session {
+        index: usize,
+        archived: bool,
+    },
+    Conversation {
+        session_ix: usize,
+        msg_ix: usize,
+        archived: bool,
+    },
+    Project(String),
+    Artifact {
+        session_ix: usize,
+        open_deck: bool,
+    },
+    Workflow(String),
+    Routine(String),
+    Section(SectionId),
+    Action(GlobalAction),
+    SwitchScope(GlobalScope),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LeadingVisual {
+    Glyph(&'static str),
+    Agent(&'static str),
+    Folder,
+}
+
+#[derive(Clone, Debug)]
+struct SearchCandidate {
+    kind: EntryKind,
+    visual: LeadingVisual,
+    title: String,
+    meta: Option<String>,
+    detail: Option<String>,
+    trailing: Option<String>,
+    shortcut: Option<&'static str>,
+    folded_primary: String,
+    folded_haystack: String,
+    recency: i64,
+    target: GlobalTarget,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GlobalRow {
+    visual: LeadingVisual,
+    title: String,
+    meta: Option<String>,
+    detail: Option<String>,
+    trailing: Option<String>,
+    shortcut: Option<&'static str>,
+    target: GlobalTarget,
+    pub(super) scroll_child_ix: usize,
+}
+
+#[derive(Clone, Debug)]
+enum FlatBlock {
+    Heading(String),
+    Item(usize),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SessionMetaStamp {
+    msg_stamp: SessionStamp,
+    artifact: Option<ExampleArtifact>,
+    archived: bool,
+    pinned: bool,
+    running: bool,
+    waiting: bool,
+    title: String,
+    project: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GlobalCacheKey {
+    sessions: Vec<SessionMetaStamp>,
+    active_session: usize,
+    catalog_revision: u64,
+    query: String,
+    scope: GlobalScope,
+    include_archived: bool,
+    zh: bool,
+}
+
+#[derive(Default)]
+pub(super) struct GlobalState {
+    pub(super) scope: GlobalScope,
+    pub(super) include_archived: bool,
+    pub(super) selected: usize,
+    pub(super) scopes_scroll: ScrollHandle,
+    pub(super) list_scroll: ScrollHandle,
+    cache_key: Option<GlobalCacheKey>,
+    pub(super) words: Vec<String>,
+    pub(super) counts: [usize; 10],
+    pub(super) archived_hidden_matches: usize,
+    blocks: Vec<FlatBlock>,
+    pub(super) rows: Vec<GlobalRow>,
+}
+
+impl GlobalState {
+    pub(super) fn reset_for_open(&mut self) {
+        self.scope = GlobalScope::All;
+        self.include_archived = false;
+        self.selected = 0;
+        self.cache_key = None;
+        self.scopes_scroll.scroll_to_item(0);
+        self.list_scroll.scroll_to_item(0);
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.cache_key = None;
+    }
+
+    pub(super) fn set_scope(&mut self, scope: GlobalScope) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.selected = 0;
+            self.cache_key = None;
+            self.scopes_scroll.scroll_to_item(scope.index());
+            self.list_scroll.scroll_to_item(0);
+        }
+    }
+
+    pub(super) fn move_selection(&mut self, delta: isize) {
+        let len = self.rows.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+        self.selected = next;
+        let scroll_ix = if next == 0 {
+            0
+        } else {
+            self.rows[next].scroll_child_ix
+        };
+        self.list_scroll.scroll_to_item(scroll_ix);
+    }
+}
+
+fn match_tier(candidate: &SearchCandidate, folded_query: &str, words: &[String]) -> u8 {
+    if words.is_empty() || candidate.kind == EntryKind::Conversation {
+        return 0;
+    }
+    if !folded_query.is_empty() && candidate.folded_primary == folded_query {
+        return 3;
+    }
+    if words
+        .iter()
+        .all(|w| candidate.folded_primary.contains(w.as_str()))
+    {
+        return 2;
+    }
+    1
+}
+
+fn has_live_workspace_data(sessions: &[Session]) -> bool {
+    sessions
+        .iter()
+        .any(|s| !s.messages.is_empty() || !s.project.trim().is_empty())
+}
+
+fn section_keywords(sec: SectionId) -> &'static str {
+    match sec {
+        SectionId::General => "general language startup tray 通用 语言 启动 托盘",
+        SectionId::Appearance => "appearance theme dark light font zoom 外观 主题 字体 缩放",
+        SectionId::Conversation => "conversation composer thinking code 对话 输入框 思考 代码",
+        SectionId::Notifications => "notifications sound badge alerts 通知 提示音 角标",
+        SectionId::Shortcuts => "shortcuts hotkeys keybindings 快捷键 热键",
+        SectionId::Account => "account cloud sync login 账号 账户 同步 登录",
+        SectionId::Browser => "browser links cookies tabs 浏览器 链接 标签",
+        SectionId::Remote => "remote control access devices qr 远程控制 远程访问 设备",
+        SectionId::Agents => "agents claude codex model 智能体 模型",
+        SectionId::Roles => "roles persona system prompt 角色 提示词",
+        SectionId::Harnesses => "harnesses sdk acp cli 驱动器",
+        SectionId::Providers => "model providers api key endpoint 模型 服务商 密钥",
+        SectionId::Memory => "memory facts context 记忆 上下文",
+        SectionId::Workflows => "workflows steps yaml 工作流 流程",
+        SectionId::Bots => "bots automation handles 机器人 自动化",
+        SectionId::Devtools => "developer tools git terminal ssh 开发工具 终端",
+        SectionId::Permissions => "permissions security sandbox 权限 安全",
+        SectionId::Artifacts => "artifacts preview slides canvas 产物 作品 预览",
+        SectionId::Usage => "usage tokens quota cost 用量 额度",
+        SectionId::Storage => "storage archived cache 存储 归档 缓存",
+        SectionId::Advanced => "advanced proxy diagnostics debug 高级 代理 调试",
+        SectionId::Updates => "updates version channel 更新 版本",
+        SectionId::About => "about license kettu 关于 许可证",
+    }
+}
+
+// The command menu uses translucent text so dividers and the selected
+// row remain visible through its muted labels in both palettes.
+fn tone(t: Theme, light: f32, dark: f32) -> gpui::Hsla {
+    if t.dark {
+        gpui::white().opacity(dark)
+    } else {
+        gpui::black().opacity(light)
+    }
+}
+
+fn muted(t: Theme) -> gpui::Hsla {
+    tone(t, 0.45, 0.46)
+}
+
+fn global_shadow(t: Theme) -> Vec<BoxShadow> {
+    let mut shadows = Vec::with_capacity(3);
+    if !t.dark {
+        shadows.push(
+            BoxShadow::new(px(0.), px(12.), gpui::black().opacity(0.16))
+                .blur_radius(px(14.))
+                .spread_radius(px(-10.)),
+        );
+    }
+    shadows.push(
+        BoxShadow::new(
+            px(0.),
+            px(1.),
+            gpui::black().opacity(if t.dark { 0.4 } else { 0.05 }),
+        )
+        .blur_radius(px(1.)),
+    );
+    shadows.push(BoxShadow::new(px(0.), px(0.), tone(t, 0.08, 0.10)).spread_radius(px(0.5)));
+    shadows
+}
+
+fn kbd_chip(label: impl Into<SharedString>, t: Theme) -> Div {
+    row()
+        .justify_center()
+        .min_w(px(20.))
+        .h(px(20.))
+        .px(px(5.))
+        .rounded(px(5.))
+        .border(px(0.5))
+        .border_color(t.c("border-default"))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(muted(t))
+        .child(label.into())
+}
+
+impl Workbench {
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn workflow_search_count(&self) -> usize {
+        self.finder.global.counts[GlobalScope::Workflows.index()]
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn show_workflow_results(&mut self, cx: &mut Context<Self>) {
+        self.finder.global.set_scope(GlobalScope::Workflows);
+        cx.notify();
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn workflow_result_ids(&self) -> Vec<&str> {
+        self.finder
+            .global
+            .rows
+            .iter()
+            .filter_map(|row| {
+                if let GlobalTarget::Workflow(id) = &row.target {
+                    Some(id.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn sync_global_results(&mut self, raw_query: &str) {
+        let t = self.theme;
+        let trimmed = raw_query.trim().to_owned();
+        let session_stamps: Vec<SessionMetaStamp> = self
+            .sessions
+            .iter()
+            .map(|s| SessionMetaStamp {
+                msg_stamp: SessionStamp::of(s),
+                artifact: self.live_example_artifact(s),
+                archived: s.archived,
+                pinned: s.pinned,
+                running: s.running,
+                waiting: s.waiting,
+                title: s.title.clone(),
+                project: s.project.clone(),
+            })
+            .collect();
+
+        let key = GlobalCacheKey {
+            sessions: session_stamps,
+            active_session: self.active,
+            catalog_revision: self.catalog.search_revision(t),
+            query: trimmed.clone(),
+            scope: self.finder.global.scope,
+            include_archived: self.finder.global.include_archived,
+            zh: t.zh,
+        };
+        if self.finder.global.cache_key.as_ref() == Some(&key) {
+            return;
+        }
+        let words = query_words(&trimmed);
+        let folded_query = words.join(" ");
+        let include_archived = self.finder.global.include_archived;
+        let scope = self.finder.global.scope;
+        let workspace_populated = self.demo && has_live_workspace_data(&self.sessions);
+
+        let mut candidates: Vec<SearchCandidate> = Vec::new();
+        let mut archived_hidden_matches = 0usize;
+
+        // 1. Sessions & unique Projects
+        let mut project_counts: Vec<(String, usize, i64)> = Vec::new();
+        for (idx, s) in self.sessions.iter().enumerate() {
+            if s.messages.is_empty() {
+                continue;
+            }
+            let project_label = if s.project.trim().is_empty() {
+                t.tr("No project", "无项目").to_owned()
+            } else {
+                s.project.clone()
+            };
+            let title_folded = fold_str(&s.title);
+            let hay = fold_str(&format!("{} {}", s.title, project_label));
+
+            if s.archived && !include_archived {
+                if !words.is_empty() && matches_all_words(&hay, &words) {
+                    archived_hidden_matches += 1;
+                }
+                continue;
+            }
+
+            if !s.archived && !s.project.trim().is_empty() {
+                let rec = if idx == self.active {
+                    20_000
+                } else {
+                    10_000 - idx as i64
+                };
+                if let Some(existing) = project_counts.iter_mut().find(|p| p.0 == s.project) {
+                    existing.1 += 1;
+                    existing.2 = existing.2.max(rec);
+                } else {
+                    project_counts.push((s.project.clone(), 1, rec));
+                }
+            }
+
+            let mut trailing_parts = Vec::new();
+            if s.archived {
+                trailing_parts.push(t.tr("Archived", "已归档").to_owned());
+            } else if s.waiting {
+                trailing_parts.push(t.tr("Needs approval", "待审批").to_owned());
+            } else if s.running {
+                trailing_parts.push(t.tr("Running", "运行中").to_owned());
+            }
+            let msg_count = s.messages.len();
+            trailing_parts.push(if t.zh {
+                format!("{msg_count} 条")
+            } else if msg_count == 1 {
+                "1 msg".to_owned()
+            } else {
+                format!("{msg_count} msgs")
+            });
+
+            let recency = if idx == self.active {
+                50_000
+            } else if s.pinned {
+                40_000 - idx as i64
+            } else {
+                30_000 - idx as i64
+            };
+
+            candidates.push(SearchCandidate {
+                kind: EntryKind::Session,
+                visual: LeadingVisual::Agent(s.agent),
+                title: s.title.clone(),
+                meta: Some(project_label),
+                detail: None,
+                trailing: Some(trailing_parts.join(" · ")),
+                shortcut: None,
+                folded_primary: title_folded,
+                folded_haystack: hay,
+                recency,
+                target: GlobalTarget::Session {
+                    index: idx,
+                    archived: s.archived,
+                },
+            });
+        }
+
+        for (proj, count, rec) in project_counts {
+            let trail = if t.zh {
+                format!("{count} 个会话")
+            } else if count == 1 {
+                "1 session".to_owned()
+            } else {
+                format!("{count} sessions")
+            };
+            let folded = fold_str(&proj);
+            candidates.push(SearchCandidate {
+                kind: EntryKind::Project,
+                visual: LeadingVisual::Folder,
+                title: proj.clone(),
+                meta: None,
+                detail: None,
+                trailing: Some(trail),
+                shortcut: None,
+                folded_primary: folded.clone(),
+                folded_haystack: folded,
+                recency: rec,
+                target: GlobalTarget::Project(proj),
+            });
+        }
+
+        // Search the same live examples as the artifacts page. Session titles
+        // can be renamed or shared by unrelated chats.
+        for (idx, stamp) in key.sessions.iter().enumerate() {
+            let Some(artifact) = stamp.artifact else {
+                continue;
+            };
+            let s = &self.sessions[idx];
+            let title = artifact.title(t);
+            let meta = format!("{} · {}", s.project, artifact.label(t));
+            let hay = fold_str(&format!("{title} {meta} {}", s.title));
+            candidates.push(SearchCandidate {
+                kind: EntryKind::Artifact,
+                visual: LeadingVisual::Glyph(artifact.icon()),
+                title: title.to_owned(),
+                meta: Some(meta),
+                detail: None,
+                trailing: Some(artifact.version().to_owned()),
+                shortcut: None,
+                folded_primary: fold_str(title),
+                folded_haystack: hay,
+                recency: 35_000 - artifact as i64 * 1_000 - idx as i64,
+                target: GlobalTarget::Artifact {
+                    session_ix: idx,
+                    open_deck: artifact == ExampleArtifact::RetentionDeck,
+                },
+            });
+        }
+        self.finder.global.cache_key = Some(key);
+        // In a fresh workspace the built-in templates belong to the marketplace.
+        // User-created or edited drafts remain searchable before the first chat.
+        for (wf_ix, wf) in self.catalog.workflows.iter().enumerate() {
+            if !workspace_populated && !wf.dirty {
+                continue;
+            }
+            let name = wf.name(t).to_owned();
+            let desc = wf.desc(t).to_owned();
+            let steps = wf.steps.len();
+            let trail = if t.zh {
+                format!("{steps} 步")
+            } else if steps == 1 {
+                "1 step".to_owned()
+            } else {
+                format!("{steps} steps")
+            };
+            let hay = fold_str(&format!("{name} {desc} {} {}", wf.name_en, wf.name_zh));
+            candidates.push(SearchCandidate {
+                kind: EntryKind::Workflow,
+                visual: LeadingVisual::Glyph("FlowIcon"),
+                title: name.clone(),
+                meta: Some(desc),
+                detail: None,
+                trailing: Some(trail),
+                shortcut: None,
+                folded_primary: fold_str(&name),
+                folded_haystack: hay,
+                recency: 20_000 - wf_ix as i64,
+                target: GlobalTarget::Workflow(wf.id.clone()),
+            });
+        }
+
+        for (r_ix, routine) in self.catalog.routines.iter().enumerate() {
+            let name = routine.name(t).to_owned();
+            let sched = routine.schedule.display(t);
+            let meta = routine.project.clone();
+            let hay = fold_str(&format!(
+                "{name} {sched} {} {} {}",
+                routine.name_en,
+                routine.name_zh,
+                meta.as_deref().unwrap_or("")
+            ));
+            candidates.push(SearchCandidate {
+                kind: EntryKind::Routine,
+                visual: LeadingVisual::Glyph("Clock01Icon"),
+                title: name.clone(),
+                meta,
+                detail: None,
+                trailing: Some(sched),
+                shortcut: None,
+                folded_primary: fold_str(&name),
+                folded_haystack: hay,
+                recency: 24_000 - r_ix as i64,
+                target: GlobalTarget::Routine(routine.id.clone()),
+            });
+        }
+
+        // 3. On-demand Conversation hits (only scanned when query has >= 2 chars)
+        if long_enough(&words) {
+            let conv_hits = collect_conversation_hits(
+                &self.sessions,
+                &words,
+                include_archived,
+                t,
+                &mut self.finder.index,
+            );
+            archived_hidden_matches += conv_hits.archived_skipped;
+            candidates.extend(conv_hits.entries);
+        }
+
+        // 4. Settings sections (23 sections)
+        for (sec_ix, &sec) in ALL_SETTINGS_SECTIONS.iter().enumerate() {
+            let title = sec.title(t).to_owned();
+            let hay = fold_str(&format!("{title} {}", section_keywords(sec)));
+            candidates.push(SearchCandidate {
+                kind: EntryKind::Section,
+                visual: LeadingVisual::Glyph(sec.icon()),
+                title: title.clone(),
+                meta: Some(t.tr("Settings", "设置").to_owned()),
+                detail: None,
+                trailing: None,
+                shortcut: None,
+                folded_primary: fold_str(&title),
+                folded_haystack: hay,
+                recency: 5_000 - sec_ix as i64,
+                target: GlobalTarget::Section(sec),
+            });
+        }
+
+        // The isolated host has no installed remote desktop provider.
+        for (act_ix, act) in GlobalAction::ALL.into_iter().enumerate() {
+            if !self.demo && matches!(act, GlobalAction::OpenRemoteDesktop) {
+                continue;
+            }
+            let title = act.label(t).to_owned();
+            let hay = fold_str(&format!("{title} {}", act.keywords()));
+            candidates.push(SearchCandidate {
+                kind: EntryKind::Action,
+                visual: LeadingVisual::Glyph(act.icon()),
+                title: title.clone(),
+                meta: None,
+                detail: None,
+                trailing: None,
+                shortcut: act.shortcut_action(),
+                folded_primary: fold_str(&title),
+                folded_haystack: hay,
+                recency: 1_000 - act_ix as i64,
+                target: GlobalTarget::Action(act),
+            });
+        }
+
+        // Filter & bucket by kind
+        let filtered: Vec<SearchCandidate> = if words.is_empty() {
+            candidates
+        } else {
+            candidates
+                .into_iter()
+                .filter(|c| {
+                    c.kind == EntryKind::Conversation
+                        || matches_all_words(&c.folded_haystack, &words)
+                })
+                .collect()
+        };
+
+        let mut counts = [0usize; 10];
+        counts[GlobalScope::All.index()] = filtered.len();
+
+        let mut by_kind: [Vec<SearchCandidate>; 10] = Default::default();
+        for item in filtered {
+            if let Some(sc) = item.kind.scope() {
+                counts[sc.index()] += 1;
+            }
+            let slot = EntryKind::GROUP_ORDER
+                .iter()
+                .position(|&k| k == item.kind)
+                .unwrap_or(0);
+            by_kind[slot].push(item);
+        }
+
+        if !words.is_empty() {
+            for bucket in &mut by_kind {
+                bucket.sort_by(|a, b| {
+                    let ta = match_tier(a, &folded_query, &words);
+                    let tb = match_tier(b, &folded_query, &words);
+                    tb.cmp(&ta).then_with(|| b.recency.cmp(&a.recency))
+                });
+            }
+        }
+
+        let mut blocks = Vec::new();
+        let mut rows = Vec::new();
+        let mut child_cursor = 0usize;
+
+        let mut push_group = |heading: String,
+                              items: &[SearchCandidate],
+                              total: usize,
+                              more_scope: Option<GlobalScope>| {
+            if items.is_empty() {
+                return;
+            }
+            blocks.push(FlatBlock::Heading(heading));
+            child_cursor += 1;
+
+            for c in items {
+                let row_ix = rows.len();
+                rows.push(GlobalRow {
+                    visual: c.visual,
+                    title: c.title.clone(),
+                    meta: c.meta.clone(),
+                    detail: c.detail.clone(),
+                    trailing: c.trailing.clone(),
+                    shortcut: c.shortcut,
+                    target: c.target.clone(),
+                    scroll_child_ix: child_cursor,
+                });
+                blocks.push(FlatBlock::Item(row_ix));
+                child_cursor += 1;
+            }
+
+            if scope == GlobalScope::All
+                && total > items.len()
+                && let Some(target_scope) = more_scope
+            {
+                let show_all_label = if t.zh {
+                    format!("显示全部 {total} 条")
+                } else {
+                    format!("Show all {total}")
+                };
+                let row_ix = rows.len();
+                rows.push(GlobalRow {
+                    visual: LeadingVisual::Glyph("ArrowRight01Icon"),
+                    title: show_all_label,
+                    meta: None,
+                    detail: None,
+                    trailing: None,
+                    shortcut: None,
+                    target: GlobalTarget::SwitchScope(target_scope),
+                    scroll_child_ix: child_cursor,
+                });
+                blocks.push(FlatBlock::Item(row_ix));
+                child_cursor += 1;
+            }
+        };
+
+        if scope != GlobalScope::All {
+            let target_kind = EntryKind::GROUP_ORDER
+                .into_iter()
+                .find(|k| k.scope() == Some(scope));
+            if let Some(kind) = target_kind {
+                let slot = EntryKind::GROUP_ORDER
+                    .iter()
+                    .position(|&k| k == kind)
+                    .unwrap_or(0);
+                let list = &by_kind[slot];
+                if !list.is_empty() {
+                    let limit = if words.is_empty() {
+                        SCOPE_EMPTY_LIMIT
+                    } else {
+                        SCOPE_QUERY_LIMIT
+                    };
+                    let slice = &list[..list.len().min(limit)];
+                    let heading = if !words.is_empty() {
+                        let total = list.len();
+                        if t.zh {
+                            format!("{total} 个结果")
+                        } else if total == 1 {
+                            "1 result".to_owned()
+                        } else {
+                            format!("{total} results")
+                        }
+                    } else {
+                        scope.latest_heading(t).to_owned()
+                    };
+                    push_group(heading, slice, list.len(), None);
+                }
+            }
+        } else if words.is_empty() {
+            let mut recent: Vec<SearchCandidate> = by_kind
+                .iter()
+                .flatten()
+                .filter(|c| c.kind.is_recent_eligible())
+                .cloned()
+                .collect();
+            recent.sort_by_key(|item| std::cmp::Reverse(item.recency));
+            if !recent.is_empty() {
+                let take = recent.len().min(RECENT_LIMIT);
+                push_group(
+                    t.tr("Recent", "最近").to_owned(),
+                    &recent[..take],
+                    take,
+                    None,
+                );
+            }
+            let action_slot = EntryKind::GROUP_ORDER
+                .iter()
+                .position(|&k| k == EntryKind::Action)
+                .unwrap();
+            let actions = &by_kind[action_slot];
+            push_group(
+                t.tr("Actions", "操作").to_owned(),
+                actions,
+                actions.len(),
+                None,
+            );
+        } else {
+            for (slot, kind) in EntryKind::GROUP_ORDER.into_iter().enumerate() {
+                let list = &by_kind[slot];
+                if list.is_empty() {
+                    continue;
+                }
+                let take = list.len().min(ALL_GROUP_LIMIT);
+                push_group(
+                    kind.group_heading(t).to_owned(),
+                    &list[..take],
+                    list.len(),
+                    kind.scope(),
+                );
+            }
+        }
+
+        self.finder.global.words = words;
+        self.finder.global.counts = counts;
+        self.finder.global.archived_hidden_matches = archived_hidden_matches;
+        self.finder.global.blocks = blocks;
+        self.finder.global.rows = rows;
+        if self.finder.global.selected >= self.finder.global.rows.len() {
+            self.finder.global.selected = 0;
+        }
+    }
+
+    pub(super) fn accept_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.finder.global.selected;
+        let Some(row_item) = self.finder.global.rows.get(sel).cloned() else {
+            return;
+        };
+        self.execute_global_target(row_item.target, window, cx);
+    }
+
+    fn execute_global_target(
+        &mut self,
+        target: GlobalTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            GlobalTarget::SwitchScope(scope) => {
+                self.finder.global.set_scope(scope);
+                if let Some(inp) = self.finder.global_input.clone() {
+                    inp.update(cx, |s, cx| s.focus(window, cx));
+                }
+                cx.notify();
+            }
+            GlobalTarget::Session { index, archived } => {
+                if archived {
+                    self.dismiss(window, cx);
+                    self.notice(
+                        self.theme.tr(
+                            "Restore this session before opening it.",
+                            "请先恢复此归档会话。",
+                        ),
+                        cx,
+                    );
+                } else {
+                    self.open_session(index, window, cx);
+                }
+            }
+            GlobalTarget::Conversation {
+                session_ix,
+                msg_ix,
+                archived,
+            } => {
+                if archived {
+                    self.dismiss(window, cx);
+                    self.notice(
+                        self.theme.tr(
+                            "Restore this session before opening it.",
+                            "请先恢复此归档会话。",
+                        ),
+                        cx,
+                    );
+                } else {
+                    self.jump_to_message(session_ix, msg_ix, window, cx);
+                }
+            }
+            GlobalTarget::Project(project) => {
+                self.new_session(Some(project), window, cx);
+            }
+            GlobalTarget::Artifact {
+                session_ix,
+                open_deck,
+            } => {
+                self.open_session(session_ix, window, cx);
+                if open_deck {
+                    self.show_pane(Some(Pane::Deck), cx);
+                }
+            }
+            GlobalTarget::Workflow(wf_id) => {
+                self.navigate(Page::Marketplace, window, cx);
+                self.ensure_inputs(window, cx);
+                self.open_workflow_studio(
+                    &wf_id,
+                    WorkflowEntryOrigin::MarketplaceDirectory,
+                    window,
+                    cx,
+                );
+            }
+            GlobalTarget::Routine(routine_id) => {
+                self.navigate(Page::Routines, window, cx);
+                self.ensure_inputs(window, cx);
+                self.open_routine_detail(&routine_id, window, cx);
+            }
+            GlobalTarget::Section(section) => {
+                self.settings.open_section(section);
+                self.navigate(Page::Settings, window, cx);
+            }
+            GlobalTarget::Action(action) => self.run_global_action(action, window, cx),
+        }
+    }
+
+    fn run_global_action(
+        &mut self,
+        action: GlobalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            GlobalAction::NewSession => {
+                let proj = self
+                    .sessions
+                    .get(self.active)
+                    .map(|s| s.project.clone())
+                    .filter(|p| !p.trim().is_empty());
+                self.new_session(proj, window, cx);
+            }
+            GlobalAction::NewBot => {
+                self.navigate(Page::Bots, window, cx);
+            }
+            GlobalAction::NewWorkflow => {
+                self.new_workflow_draft("", window, cx);
+            }
+            GlobalAction::ManageRoles | GlobalAction::NewRole => {
+                self.settings.open_section(SectionId::Roles);
+                self.navigate(Page::Settings, window, cx);
+            }
+            GlobalAction::OpenProject => {
+                self.dismiss(window, cx);
+                self.prompt_open_project(window, cx);
+            }
+            GlobalAction::OpenOverview => self.navigate(Page::Overview, window, cx),
+            GlobalAction::OpenUsage => self.navigate(Page::Usage, window, cx),
+            GlobalAction::OpenArtifacts => self.navigate(Page::Artifacts, window, cx),
+            GlobalAction::OpenRoutines => self.navigate(Page::Routines, window, cx),
+            GlobalAction::OpenMarketplace => {
+                self.catalog.market_view = MarketSubView::Directory;
+                self.navigate(Page::Marketplace, window, cx);
+            }
+            GlobalAction::OpenRemoteDesktop => self.navigate(Page::RemoteDesktop, window, cx),
+            GlobalAction::OpenSettings => self.navigate(Page::Settings, window, cx),
+            GlobalAction::ShowShortcuts => self.open_shortcuts(window, cx),
+            GlobalAction::ToggleSidebar => {
+                self.dismiss(window, cx);
+                self.toggle_sidebar(cx);
+            }
+            GlobalAction::StarKettu => {
+                self.dismiss(window, cx);
+                self.notice(
+                    self.theme.tr(
+                        "External browser actions are disabled in isolated preview mode.",
+                        "隔离预览模式下未连接外部浏览器打开 GitHub。",
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub(super) fn render_global_panel(
+        &mut self,
+        w: f32,
+        h: f32,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let query_raw = input.read(cx).value().to_string();
+        let trimmed = query_raw.trim().to_owned();
+        self.sync_global_results(&query_raw);
+
+        let card_w = (w - 32.).clamp(320., 600.);
+        let compact = card_w < 480.;
+        let left = ((w - card_w) * 0.5).max(16.);
+        let top = (h * 0.12).clamp(16., 96.);
+        let max_list_h = (h - 240.).clamp(180., 420.);
+
+        let scope = self.finder.global.scope;
+        let include_archived = self.finder.global.include_archived;
+        let show_archived_toggle = scope.supports_archived();
+
+        // 1. Top search bar
+        let field = Input::new(input)
+            .appearance(false)
+            .aria_label(t.tr("Search", "搜索"));
+        let clear_input = input.clone();
+        let search_bar = row()
+            .w_full()
+            .h(px(48.))
+            .flex_shrink_0()
+            .pl(px(14.))
+            .pr(px(12.))
+            .gap(px(12.))
+            .border_b(px(0.5))
+            .border_color(t.c("border-subtle"))
+            .child(icon("Search01Icon", 16., muted(t)))
+            .child(div().flex_1().min_w_0().child(field))
+            .when(!query_raw.is_empty(), |el| {
+                let clear_tip = t.tr("Clear (Esc)", "清空（Esc）");
+                el.child(
+                    row()
+                        .id("global-search-clear")
+                        .role(gpui::Role::Button)
+                        .aria_label(clear_tip)
+                        .size(px(22.))
+                        .flex_shrink_0()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .tooltip(move |window, cx| Tooltip::new(clear_tip).build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            clear_input.update(cx, |state, cx| {
+                                state.set_value(String::new(), window, cx);
+                                state.focus(window, cx);
+                            });
+                            this.finder.global.selected = 0;
+                            this.finder.global.invalidate();
+                            cx.notify();
+                        }))
+                        .child(icon("CancelCircleIcon", 14., tone(t, 0.27, 0.30))),
+                )
+            })
+            .when(!compact, |el| {
+                el.child(
+                    row()
+                        .justify_center()
+                        .min_w(px(22.))
+                        .h(px(20.))
+                        .px(px(5.))
+                        .flex_shrink_0()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .child(icon("ArrowTurnBackwardIcon", 11., muted(t))),
+                )
+            });
+
+        // 2. Scopes tab bar + optional archived filter toggle
+        let mut scopes_strip = row()
+            .id("global-search-scopes")
+            .flex_1()
+            .min_w_0()
+            .p(px(8.))
+            .gap(px(2.))
+            .overflow_x_scroll()
+            .track_scroll(&self.finder.global.scopes_scroll);
+
+        let focus_for_scope = input.clone();
+        for (i, sc) in GlobalScope::ALL.into_iter().enumerate() {
+            let active_tab = sc == scope;
+            let count = (sc != GlobalScope::All).then(|| self.finder.global.counts[i]);
+            let focus_inp = focus_for_scope.clone();
+            scopes_strip = scopes_strip.child(
+                row()
+                    .id(("global-scope", i))
+                    .role(gpui::Role::Button)
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .gap(px(5.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(if active_tab {
+                        t.c("shell-row")
+                    } else {
+                        muted(t)
+                    })
+                    .when(active_tab, |s| s.bg(tone(t, 0.05, 0.08)))
+                    .when(!active_tab, |s| {
+                        s.hover(|h| h.text_color(t.c("shell-row")).bg(t.c("bg-hover")))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.finder.global.set_scope(sc);
+                        focus_inp.update(cx, |state, cx| state.focus(window, cx));
+                        cx.notify();
+                    }))
+                    .child(sc.label(t))
+                    .when_some(count, |el, c| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(tone(t, 0.27, 0.30))
+                                .child(SharedString::from(c.to_string())),
+                        )
+                    }),
+            );
+        }
+
+        let focus_for_arch = input.clone();
+        let scopes_bar = row()
+            .w_full()
+            .h(px(52.))
+            .flex_shrink_0()
+            .border_b(px(0.5))
+            .border_color(t.c("border-subtle"))
+            .mb(px(4.))
+            .child(
+                div()
+                    .relative()
+                    .min_w_0()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .child(scopes_strip)
+                    .child(crate::ui::horizontal_scrollbar(
+                        "scope-bar",
+                        &self.finder.global.scopes_scroll,
+                        t,
+                    )),
+            )
+            .when(show_archived_toggle, |bar| {
+                bar.child(
+                    row()
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .border_l_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(
+                            row()
+                                .id("global-archived-toggle")
+                                .role(gpui::Role::Button)
+                                .h(px(26.))
+                                .px(px(9.))
+                                .gap(px(5.))
+                                .rounded(px(7.))
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .when(include_archived, |s| {
+                                    s.bg(t.c("control-on-tint"))
+                                        .border_1()
+                                        .border_color(t.c("control-on").opacity(0.28))
+                                        .text_color(t.c("control-on"))
+                                })
+                                .when(!include_archived, |s| {
+                                    s.text_color(muted(t)).hover(|h| {
+                                        h.bg(t.c("bg-hover")).text_color(t.c("shell-row"))
+                                    })
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.finder.global.include_archived =
+                                        !this.finder.global.include_archived;
+                                    this.finder.global.selected = 0;
+                                    this.finder.global.invalidate();
+                                    focus_for_arch.update(cx, |state, cx| state.focus(window, cx));
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    "Archive01Icon",
+                                    13.,
+                                    if include_archived {
+                                        t.c("control-on")
+                                    } else {
+                                        muted(t)
+                                    },
+                                ))
+                                .child(t.tr("Include archived", "包含已归档")),
+                        ),
+                )
+            });
+
+        // 3. Results list or empty state
+        let list_body: AnyElement = if self.finder.global.rows.is_empty() {
+            self.render_global_empty(&trimmed, input, cx)
+        } else {
+            let mut list_col = col()
+                .id("global-search-list")
+                .w_full()
+                .max_h(px(max_list_h))
+                .px(px(4.))
+                .pb(px(4.))
+                .overflow_y_scroll()
+                .track_scroll(&self.finder.global.list_scroll);
+
+            let selected = self
+                .finder
+                .global
+                .selected
+                .min(self.finder.global.rows.len() - 1);
+            let words = self.finder.global.words.clone();
+            let mark_bg = t.c("comment-mark");
+            let blocks = self.finder.global.blocks.clone();
+
+            for block in blocks {
+                match block {
+                    FlatBlock::Heading(label) => {
+                        let text = if t.zh { label } else { label.to_uppercase() };
+                        list_col = list_col.child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .pt(px(10.))
+                                .pb(px(4.))
+                                .px(px(8.))
+                                .text_size(px(10.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(muted(t))
+                                .child(text),
+                        );
+                    }
+                    FlatBlock::Item(row_ix) => {
+                        let item = self.finder.global.rows[row_ix].clone();
+                        let is_selected = row_ix == selected;
+                        let has_detail = item.detail.is_some();
+
+                        let leading = match item.visual {
+                            LeadingVisual::Agent(agent) => {
+                                icon(agent, 16., agent_mark_color(agent, t)).into_any_element()
+                            }
+                            LeadingVisual::Folder => {
+                                icon("FolderMark", 17., t.c("project-folder-body"))
+                                    .into_any_element()
+                            }
+                            LeadingVisual::Glyph(glyph) => icon(
+                                glyph,
+                                16.,
+                                if is_selected {
+                                    t.c("shell-row")
+                                } else {
+                                    muted(t)
+                                },
+                            )
+                            .into_any_element(),
+                        };
+
+                        let title_el = marked_text(&item.title, &words, mark_bg, None, None);
+                        let mut first_line = row().w_full().min_w_0().gap(px(8.)).child(
+                            div()
+                                .min_w_0()
+                                .when(item.meta.is_some() && !compact, |s| {
+                                    s.max_w(px(card_w * 0.58))
+                                })
+                                .truncate()
+                                .text_color(t.c("shell-row"))
+                                .child(title_el),
+                        );
+                        if !compact && let Some(ref meta) = item.meta {
+                            let meta_el = marked_text(meta, &words, mark_bg, None, None);
+                            first_line = first_line.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(muted(t))
+                                    .child(meta_el),
+                            );
+                        }
+
+                        let middle = if let Some(ref detail) = item.detail {
+                            let detail_el = marked_text(detail, &words, mark_bg, None, None);
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(first_line)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(muted(t))
+                                        .child(detail_el),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(first_line)
+                                .into_any_element()
+                        };
+
+                        let target = item.target.clone();
+                        let mut item_el = row()
+                            .id(("global-item", row_ix))
+                            .w_full()
+                            .flex_shrink_0()
+                            .when(!has_detail, |s| s.h(px(36.)))
+                            .when(has_detail, |s| s.min_h(px(52.)).py(px(7.)))
+                            .px(px(8.))
+                            .gap(px(10.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(is_selected, |s| s.bg(t.c("bg-selected")))
+                            .when(!is_selected, |s| s.hover(|h| h.bg(t.c("bg-hover"))))
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if this.finder.global.selected != row_ix {
+                                    this.finder.global.selected = row_ix;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.finder.global.selected = row_ix;
+                                this.execute_global_target(target.clone(), window, cx);
+                            }))
+                            .child(
+                                row()
+                                    .size(px(20.))
+                                    .flex_shrink_0()
+                                    .justify_center()
+                                    .child(leading),
+                            )
+                            .child(middle);
+
+                        if let Some(ref trail) = item.trailing {
+                            item_el = item_el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .text_color(muted(t))
+                                    .child(SharedString::from(trail.clone())),
+                            );
+                        }
+
+                        if !compact && let Some(action) = item.shortcut {
+                            let caps = crate::settings::combo_to_caps(
+                                self.settings.shortcuts.binding(action),
+                            );
+                            item_el = item_el.child(row().flex_shrink_0().gap(px(2.)).children(
+                                caps.into_iter().map(|cap| {
+                                    kbd_chip(cap, t)
+                                        .when(is_selected, |s| s.text_color(tone(t, 0.61, 0.62)))
+                                }),
+                            ));
+                        }
+
+                        list_col = list_col.child(item_el);
+                    }
+                }
+            }
+
+            div()
+                .relative()
+                .max_h(px(max_list_h))
+                .child(list_col.pr(px(crate::ui::SCROLLBAR_WIDTH + 4.)))
+                .child(crate::ui::scrollbar(
+                    "global-search-bar",
+                    &self.finder.global.list_scroll,
+                    t,
+                ))
+                .into_any_element()
+        };
+
+        // 4. Footer hints bar
+        let mut card = col()
+            .id("finder-global-card")
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .w(px(card_w))
+            .rounded(px(12.))
+            .bg(t.c("bg-surface"))
+            .shadow(global_shadow(t))
+            .overflow_hidden()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(search_bar)
+            .child(scopes_bar)
+            .child(list_body);
+
+        if !compact {
+            let hints = row()
+                .gap(px(14.))
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(
+                            row()
+                                .gap(px(2.))
+                                .child(kbd_chip("↑", t))
+                                .child(kbd_chip("↓", t)),
+                        )
+                        .child(t.tr("Navigate", "选择")),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(kbd_chip("↵", t))
+                        .child(t.tr("Open", "打开")),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(kbd_chip("⇥", t))
+                        .child(t.tr("Next scope", "下一个范围")),
+                );
+
+            let footer = row()
+                .w_full()
+                .h(px(40.))
+                .flex_shrink_0()
+                .px(px(12.))
+                .justify_between()
+                .border_t_1()
+                .border_color(t.c("border-subtle"))
+                .text_size(px(12.))
+                .text_color(muted(t))
+                .child(hints)
+                .when(include_archived && show_archived_toggle, |f| {
+                    f.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("control-on"))
+                            .child(t.tr("Archived included", "已包含归档")),
+                    )
+                });
+            card = card.child(footer);
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_global_empty(
+        &self,
+        trimmed: &str,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let scope = self.finder.global.scope;
+        let short_conv = scope == GlobalScope::Conversations
+            && !trimmed.is_empty()
+            && !long_enough(&self.finder.global.words);
+
+        let headline: String = if scope == GlobalScope::Conversations && trimmed.is_empty() {
+            scope.empty_label(t).to_owned()
+        } else if short_conv {
+            t.tr(
+                "Type at least 2 characters to search conversations.",
+                "至少输入 2 个字才搜对话。",
+            )
+            .to_owned()
+        } else if !trimmed.is_empty() {
+            if scope == GlobalScope::Conversations {
+                if t.zh {
+                    format!("没有对话提到“{trimmed}”")
+                } else {
+                    format!("No conversation mentions “{trimmed}”")
+                }
+            } else if t.zh {
+                format!("没有结果匹配“{trimmed}”")
+            } else {
+                format!("No results for “{trimmed}”")
+            }
+        } else {
+            scope.empty_label(t).to_owned()
+        };
+
+        let subline: Option<String> = if !trimmed.is_empty() && !short_conv {
+            Some(if scope == GlobalScope::All {
+                t.tr(
+                    "Searched sessions, Bots, tasks, conversations, artifacts, routines, projects, settings and actions.",
+                    "搜了会话、Bot、需求、对话、产物、定时任务、项目、设置和操作。",
+                )
+                .to_owned()
+            } else if t.zh {
+                format!("只搜了{}，按 Tab 搜更多。", scope.label(t))
+            } else {
+                format!(
+                    "Searched {} only. Press Tab to search more.",
+                    scope.label(t)
+                )
+            })
+        } else {
+            None
+        };
+
+        let arch_matches = self.finder.global.archived_hidden_matches;
+        let offer_archived = !self.finder.global.include_archived
+            && scope.supports_archived()
+            && !trimmed.is_empty()
+            && !short_conv
+            && (arch_matches > 0 || matches!(scope, GlobalScope::Conversations | GlobalScope::All));
+
+        let focus_inp = input.clone();
+        col()
+            .w_full()
+            .py(px(30.))
+            .px(px(16.))
+            .items_center()
+            .gap(px(5.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("shell-row"))
+                    .text_center()
+                    .child(headline),
+            )
+            .when_some(subline, |el, sub| {
+                el.child(
+                    div()
+                        .max_w(px(460.))
+                        .text_size(px(12.5))
+                        .text_color(muted(t))
+                        .text_center()
+                        .child(sub),
+                )
+            })
+            .when(offer_archived, |el| {
+                let count_note = (arch_matches > 0).then(|| {
+                    if t.zh {
+                        format!("已归档会话中有 {arch_matches} 条匹配")
+                    } else if arch_matches == 1 {
+                        "1 match in archived sessions".to_owned()
+                    } else {
+                        format!("{arch_matches} matches in archived sessions")
+                    }
+                });
+                el.child(
+                    col()
+                        .mt(px(8.))
+                        .items_center()
+                        .gap(px(6.))
+                        .when_some(count_note, |c, txt| {
+                            c.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(txt),
+                            )
+                        })
+                        .child(
+                            row()
+                                .id("empty-try-archived")
+                                .role(gpui::Role::Button)
+                                .h(px(28.))
+                                .px(px(11.))
+                                .gap(px(6.))
+                                .rounded(px(7.))
+                                .cursor_pointer()
+                                .bg(t.c("bg-surface"))
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .hover(|s| s.bg(t.c("bg-hover")).border_color(t.c("border-strong")))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("shell-row"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.finder.global.include_archived = true;
+                                    this.finder.global.selected = 0;
+                                    this.finder.global.invalidate();
+                                    focus_inp.update(cx, |state, cx| state.focus(window, cx));
+                                    cx.notify();
+                                }))
+                                .child(icon("Archive01Icon", 13., t.c("text-secondary")))
+                                .child(t.tr("Search archived sessions", "搜索已归档会话")),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+struct ConversationHitsResult {
+    entries: Vec<SearchCandidate>,
+    archived_skipped: usize,
+}
+
+fn collect_conversation_hits(
+    sessions: &[Session],
+    words: &[String],
+    include_archived: bool,
+    t: Theme,
+    store: &mut IndexStore,
+) -> ConversationHitsResult {
+    let mut entries = Vec::new();
+    let mut archived_skipped = 0usize;
+
+    for (s_ix, session) in sessions.iter().enumerate() {
+        if session.messages.is_empty() {
+            continue;
+        }
+        let indexed = store.session(s_ix, session);
+        let mut matched_msgs = 0usize;
+        let mut newest_entry = None;
+
+        for entry in &indexed.entries {
+            if matches_all_words(&entry.folded, words) {
+                matched_msgs += 1;
+                newest_entry = Some(entry);
+            }
+        }
+
+        let Some(best) = newest_entry else {
+            continue;
+        };
+
+        if session.archived && !include_archived {
+            archived_skipped += 1;
+            continue;
+        }
+
+        let (snippet, _) = snippet_around(&best.plain, words, 0, 82);
+        let msg_badge = if t.zh {
+            format!("{matched_msgs} 条消息")
+        } else if matched_msgs == 1 {
+            "1 message".to_owned()
+        } else {
+            format!("{matched_msgs} messages")
+        };
+        let trailing = if session.archived {
+            format!("{} · {msg_badge}", t.tr("Archived", "已归档"))
+        } else {
+            msg_badge
+        };
+        let project_label = if session.project.trim().is_empty() {
+            t.tr("No project", "无项目").to_owned()
+        } else {
+            session.project.clone()
+        };
+
+        entries.push(SearchCandidate {
+            kind: EntryKind::Conversation,
+            visual: LeadingVisual::Agent(session.agent),
+            title: session.title.clone(),
+            meta: Some(project_label),
+            detail: Some(snippet),
+            trailing: Some(trailing),
+            shortcut: None,
+            folded_primary: fold_str(&session.title),
+            folded_haystack: String::new(),
+            recency: 28_000 - s_ix as i64 + (matched_msgs.min(999) as i64),
+            target: GlobalTarget::Conversation {
+                session_ix: s_ix,
+                msg_ix: best.msg_ix,
+                archived: session.archived,
+            },
+        });
+    }
+
+    ConversationHitsResult {
+        entries,
+        archived_skipped,
+    }
+}

@@ -1,0 +1,58 @@
+[package]
+name = "kettu-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-only"
+publish = false
+description = "Kettu desktop workbench in GPUI"
+
+[features]
+visual-tests = ["gpui/test-support", "gpui/profiler", "gpui_platform/test-support", "dep:tempfile"]
+
+[dependencies]
+async-channel = "2.5"
+fastrand = "2.5"
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["x11", "wayland", "font-kit"] }
+gpui-component = "=0.13.0"
+gpui-kit-assets = "=0.13.0"
+psl = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
+sys-locale = "0.3"
+time = { version = "0.3.55", features = ["local-offset"] }
+tempfile = { version = "3.27", optional = true }
+url = "2.5"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3.27"
+
+[[example]]
+name = "compare"
+test = true
+
+[target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_WindowsProgramming",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+woff2-patched = "0.4"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

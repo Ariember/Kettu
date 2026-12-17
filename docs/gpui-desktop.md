@@ -4,6 +4,12 @@ Proposal for the `rust` branch · [Roadmap](../ROADMAP.md) · [简体中文路�
 
 The goal is to keep typing, scrolling and switching sessions responsive while agents stream replies. Rebuild the desktop interface in Rust with [GPUI](https://github.com/zed-industries/gpui). Keep the current layout, appearance and interactions, including a live browser beside the conversation. Keep Electron as the reference and the shipping client until the replacement passes the checks below.
 
+## Run the current preview
+
+The [native workbench](../native/desktop/README.md) runs alongside Electron on the local `rust` branch. After installing the repository dependencies, run `pnpm dev:gpui --empty --zh` for a new session or `pnpm dev:gpui --test-host` for the isolated fake agent. Use `pnpm test:gpui:visual --matrix` on an interactive desktop to capture both themes, languages, sizes, splits and test-host interactions.
+
+This phase covers the GPUI frontend. It preserves the existing hosts and leaves the embedded browser for a separate phase. The browser sections below describe the eventual integration. The preview uses temporary data and does not migrate a live profile.
+
 ## What stays where
 
 | Owner                     | Responsibility                                                                                                                                           |

@@ -4,7 +4,17 @@ Guidance for coding agents working in this repository. `CLAUDE.md` imports this 
 
 ## Project
 
-Kettu is an Electron desktop GUI for terminal coding agents: Claude Code, Codex CLI, opencode and Pi. It is in early development; [README.md](./README.md) has the product vision and features, and [ROADMAP.md](./ROADMAP.md) the plans.
+This repository is an independently maintained fork of Kettu. The project owner sets priorities, approves changes and chooses branches here. The upstream issue, approval, CLA, release and pull request workflows in the contributing guides apply only when contributing upstream. Preserve the licenses, notices and attribution of the code, fonts and artwork.
+
+Kettu is a desktop GUI for terminal coding agents. The Electron client and web client use React. The native desktop client in [native/desktop](./native/desktop) uses Rust and GPUI. See [README.md](./README.md) and [ROADMAP.md](./ROADMAP.md) for the product and [the desktop migration](./docs/gpui-desktop.md) for the native work.
+
+### Native desktop work
+
+- Work on the local `rust` branch for the migration. Check the current branch and `git status --short` before editing. Preserve existing work, keep `main` unchanged and review the diff before handing it back.
+- Draw the desktop UI in GPUI. Use the running Electron client, its theme tokens, translations and the workbench images as references. Keep the Electron launch path available for comparison and recovery.
+- The current phase covers the frontend. Leave the TypeScript hosts and side browser intact. Use isolated data for development. Make unavailable operations explicit and keep local previews separate from saved sessions and sign-ins.
+- Keep I/O and expensive parsing off the UI thread. Virtualize long lists, preserve scroll anchors across updates and respect native input methods, keyboard focus and accessibility preferences.
+- Scope the React, DOM, CSS and IPC implementation rules below to the clients that use them. Match their visible behavior in GPUI.
 
 Kettu is only a GUI: it implements no agent. It drives Claude Code through the Claude Agent SDK, Codex through `codex app-server`, DeepSeek Harness through its SDK interface, Pi through its RPC mode, OpenCode through its own server and Cline through Cline's SDK, the last two with the Agent Client Protocol (ACP) as their fallback, and every other agent over ACP.
 
@@ -29,10 +39,12 @@ Kettu is only a GUI: it implements no agent. It drives Claude Code through the C
 ### Reusing code from other projects
 
 - Check the license first. Code under MIT, BSD, ISC or Apache-2.0 may be adapted: keep its copyright and license notice, and add a one-line comment with the source URL.
-- Kettu is licensed under AGPL-3.0 with an additional permission for affectUI ([LICENSE-EXCEPTION](./LICENSE-EXCEPTION)). Others' GPL or AGPL code cannot be reused, since its authors never granted that permission. Ask the maintainer before reusing LGPL or MPL code, or code without a license.
+- Check compatibility with this project's [license](./LICENSE) and [additional permission for affectUI](./LICENSE-EXCEPTION). Resolve any licensing questions with the local project owner. Use third-party material only when its terms permit that use.
 - When a maintained package already does the job, prefer depending on it over copying it, subject to the dependency rules below.
 
 ## Tech stack
+
+The native desktop crate pins its Rust toolchain and GPUI versions in `native/desktop`. Use `pnpm dev:gpui` to run it and see [native/desktop/README.md](./native/desktop/README.md) for isolated test scenes and visual checks.
 
 Electron 44, electron-vite 6 (Vite 8), React 19, TypeScript 6 in strict mode, Tailwind CSS v4, pnpm 10, electron-builder. TypeScript stays on 6.0 until typescript-eslint supports 7.
 
@@ -46,7 +58,7 @@ Claude Code's `@anthropic-ai/claude-agent-sdk` is never a dependency: Kettu inst
 
 Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs into its data folder brings it, and a process of Kettu's own (`src/agent-host/cline/cline-host.ts`) loads it from there, so the SDK always has its CLI's version. It is Cline's preferred interface: a version outside the range the catalog takes it on that the harness compatibility manifest does not let through, one the manifest holds back, or a start over it that fails, runs `cline --acp` instead.
 
-### UI stack: one library per concern
+### Electron and web UI stack
 
 | Concern                     | Library                                                               |
 | --------------------------- | --------------------------------------------------------------------- |
@@ -67,7 +79,7 @@ Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs
 
 affectUI items come from its registry with `pnpm shadcn add @affectui/<item> -p src/renderer/src/components/affect`, which needs `AFFECTUI_TOKEN` for Pro items. Pro files keep the license notice at their top and are not under this project's license; change them only where wiring and translated copy need it, and point their color variables at the theme's tokens in `styles/affect.css`.
 
-Never add a library that overlaps one of these. The detailed usage rules are in [CONTRIBUTING.md](./CONTRIBUTING.md); read it before UI work.
+Reuse these libraries in the Electron and web clients. Read the UI guidance in [CONTRIBUTING.md](./CONTRIBUTING.md) before UI work.
 
 ## Architecture
 
@@ -136,9 +148,9 @@ Kettu drives agents that run shell commands, so these are not negotiable:
 
 ## Definition of done
 
-- `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and `pnpm test` pass. Also run `pnpm build` when you touch config, the main process or the preload.
-- Tests cover only the core: the security boundaries (IPC and request validation, permissions, the artifact guards, command safety, the encrypted channel, pairing, the relay and push, where secrets and sign-ins may go, and what the logs and reports mask), the stored data (the thread database and the host files) and the agent protocols (the Claude Code, Codex and ACP mapping and the thread model). Add or change tests only there, where a bug fix starts with a test that fails. UI, styling, layout, copy, desktop chrome, store view-models, vendor quota scrapers, harness installers, request inspectors, wiring, tooling and feature behavior a user would notice in use get none. `pnpm lint` enforces these rules via `tools/lint/test-hygiene.mjs`: keep `src/agent-host/` root tests paired 1:1 with root modules (put host integration tests in `src/agent-host/integration/` and domain tests in their subdirectory), never use coarse directory wildcards in `INTEGRATION_TESTS`, and declare any unit test that mutates mocks, globals or `process.env` in `tools/testing/projects.mjs`.
-- CI on a pull request only type-checks, lints, checks formatting and runs those tests, on Linux; it only lints and checks formatting when just styles or docs changed, and skips them all when nothing they check did. A push to `dev` only type-checks and lints, which saves the caches every pull request into `dev` starts from. Building and packaging every platform is the gate of the release run.
+- For native desktop changes run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` and `cargo build --locked` from `native/desktop`. Exercise the changed interactions and add tests for new behavior and regressions. Compare both themes and languages at narrow and wide sizes. Report any unverified platforms or differences.
+- For Electron, web or shared code run `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and `pnpm test`. Also run `pnpm build` when you touch config, the main process or the preload.
+- The TypeScript test suite covers security boundaries, stored data and agent protocols. Follow `tools/lint/test-hygiene.mjs` for test placement and `tools/testing/projects.mjs` for isolation. Keep failures visible and fix their causes.
 - For UI changes, run the app and look at the result in light and dark themes before reporting the work as done. In development, `REMOTE_DEBUGGING_PORT=9222 pnpm dev` exposes the renderer over the Chrome DevTools Protocol for inspection and screenshots.
 
 ## Conventions
@@ -147,9 +159,9 @@ Kettu drives agents that run shell commands, so these are not negotiable:
 - **Imports**: use the `@renderer/*` and `@shared/*` aliases instead of deep relative paths.
 - **Shared code**: `src/shared` is a workspace package that clients outside the browser and Node.js run too. It uses only the globals `src/shared/runtime.d.ts` declares, and `pnpm typecheck` checks it against them; its Node.js-only and page-only files are listed in its `tsconfig.json`.
 - **Comments**: English and ASCII only, and only when they say what the code cannot, such as the reason for a workaround or an edge case. No commented-out code.
-- **Dependencies**: ask the maintainer before adding any. Renderer-only libraries go in `devDependencies` because Vite bundles them; only modules a process loads at runtime instead of from the bundle, such as `node-pty` and `electron-updater`, go in `dependencies`. `pnpm shadcn add` installs into `dependencies`, so move what it adds.
+- Choose maintained, license-compatible dependencies that serve the task. Check existing packages first and keep lockfiles in sync. Put native desktop dependencies in `native/desktop/Cargo.toml`, renderer-only packages in `devDependencies` and modules loaded at runtime outside the bundle in `dependencies`.
 - **Docs**: `README.md` and `README.zh-CN.md` are kept in sync, and so are `ROADMAP.md` and `ROADMAP.zh-CN.md`; change both of a pair together. The README is for users; setup and commands live in `CONTRIBUTING.md`, and plans in the roadmap.
-- **Git**: Conventional Commits 1.0.0 in English, with an imperative subject of at most 50 characters and a body that explains why. No tool-generated trailers or attribution lines. Branches are `<type>/<issue>-<slug>` in kebab-case, such as `fix/123-model-menu-close`. A pull request's title follows the same subject rules, because the squash merge makes it the commit on `main`; its description is a sentence or two, `Closes #N` and how it was checked, with no headings.
+- When asked to commit, stage only the requested changes and check `git diff --cached`. Use English Conventional Commits with an imperative subject of at most 50 characters. Omit tool-generated trailers and attribution lines.
 - **Language**: everything written into the repository is English (code, comments, commits, pull requests), except Chinese product copy, `README.zh-CN.md` and `ROADMAP.zh-CN.md`.
 
 ## Gotchas

@@ -1,0 +1,947 @@
+//! Narrow client for the optional isolated preview host. The host owns session
+//! state. Rust keeps view state such as tool expansion and the scroll anchor.
+pub(crate) mod review;
+mod transport;
+
+use gpui::{Context, Window};
+use review::{Review, ReviewState};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
+
+use crate::{Message, Page, Session, Workbench};
+
+const VERSION: u8 = 1;
+pub(crate) const MAX_PROMPT_UNITS: usize = 256 * 1024;
+
+#[derive(Serialize)]
+struct CommandLine {
+    v: u8,
+    id: usize,
+    #[serde(flatten)]
+    request: Request,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub(crate) enum Request {
+    Watch,
+    Context,
+    WorkingDiff {
+        token: u32,
+        path: String,
+    },
+    SideAsk {
+        token: u32,
+        question: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quote: Option<String>,
+    },
+    SideStop {
+        token: u32,
+    },
+    SideClear {
+        token: u32,
+        undo: bool,
+    },
+    SideUnqueue {
+        token: u32,
+        entry: String,
+    },
+    Records {
+        token: u32,
+        turn: String,
+    },
+    Requests {
+        token: u32,
+    },
+    Prompt {
+        text: String,
+    },
+    Queue {
+        text: String,
+        now: bool,
+        token: u32,
+    },
+    Unqueue {
+        entry: String,
+    },
+    SendNow {
+        entry: String,
+    },
+    Resume,
+    Choose {
+        entry: String,
+        request: String,
+        option: String,
+    },
+    Cancel,
+    Page,
+}
+
+#[derive(Deserialize)]
+struct Response {
+    v: u8,
+    #[serde(flatten)]
+    update: Update,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum Update {
+    Ready,
+    WorkingDiff {
+        id: usize,
+        token: u32,
+        result: crate::thread::WorkingDiff,
+    },
+    Side {
+        id: usize,
+        chat: crate::sidechat::Chat,
+    },
+    SideAck {
+        id: usize,
+        token: u32,
+        ok: bool,
+    },
+    Records {
+        id: usize,
+        token: u32,
+        text: Option<String>,
+        omitted: usize,
+    },
+    Context {
+        id: usize,
+        failed: bool,
+    },
+    Requests {
+        id: usize,
+        token: u32,
+        page: Option<crate::requests::RequestPage>,
+    },
+    Error {
+        id: Option<usize>,
+        error: String,
+        token: Option<u32>,
+        entry: Option<String>,
+    },
+    Queued {
+        id: usize,
+        token: u32,
+    },
+    Removed {
+        id: usize,
+        entry: String,
+    },
+    Thread {
+        id: usize,
+        from: usize,
+        messages: Vec<WireMessage>,
+        #[serde(default)]
+        info: Option<Box<crate::session::HostInfo>>,
+        running: bool,
+        more: bool,
+        queue: Vec<crate::queue::Item>,
+        paused: bool,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum WireMessage {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        title: String,
+        body: String,
+        info: Option<Box<crate::session::ToolInfo>>,
+    },
+    Permission {
+        title: String,
+        detail: String,
+        approved: Option<bool>,
+        #[serde(flatten)]
+        review: Box<Review>,
+    },
+}
+
+pub(crate) struct Host {
+    commands: async_channel::Sender<CommandLine>,
+    sessions: HashMap<usize, RemoteSession>,
+    pub(crate) ready: bool,
+}
+
+#[derive(Default)]
+struct RemoteSession {
+    permissions: BTreeMap<usize, String>,
+    reviews: BTreeMap<usize, Arc<Review>>,
+    selection: Option<ReviewState>,
+    answering: HashSet<String>,
+    more: bool,
+    prompt: Option<String>,
+}
+
+struct ThreadChange {
+    from: usize,
+    prepended: usize,
+}
+
+impl RemoteSession {
+    fn replace(
+        &mut self,
+        session: &mut Session,
+        from: usize,
+        messages: Vec<WireMessage>,
+        running: bool,
+        more: bool,
+    ) -> Result<ThreadChange, &'static str> {
+        let old = session.messages.len();
+        if from > old {
+            return Err("Unexpected gap in test host thread");
+        }
+        let _ = self.permissions.split_off(&from);
+        let prior_reviews = self.reviews.split_off(&from);
+        let mut next: Vec<_> = messages
+            .into_iter()
+            .enumerate()
+            .map(|(offset, message)| match message {
+                WireMessage::User { text } => Message::User(text),
+                WireMessage::Assistant { text } => Message::Assistant(text),
+                WireMessage::Tool { title, body, info } => Message::Tool {
+                    title,
+                    body,
+                    info: info.map(Arc::from),
+                    expanded: false,
+                },
+                WireMessage::Permission {
+                    review,
+                    title,
+                    detail,
+                    approved,
+                } => {
+                    if approved.is_none() {
+                        self.permissions.insert(from + offset, review.entry.clone());
+                    }
+                    self.reviews.insert(from + offset, Arc::from(review));
+                    Message::Permission {
+                        title,
+                        detail,
+                        approved,
+                    }
+                }
+            })
+            .collect();
+        // A page prepends older messages. Inserting before the old list
+        // lets GPUI shift the scroll anchor instead of jumping to the top.
+        let extra = next.len().saturating_sub(old);
+        let prepended = if self.more
+            && from == 0
+            && extra > 0
+            && old > 0
+            && session
+                .messages
+                .iter()
+                .zip(&next[extra..])
+                .all(|(a, b)| match (a, b) {
+                    (
+                        Message::Tool {
+                            title: x,
+                            body: y,
+                            info: p,
+                            ..
+                        },
+                        Message::Tool {
+                            title: u,
+                            body: v,
+                            info: q,
+                            ..
+                        },
+                    ) => x == u && y == v && p == q,
+                    _ => a == b,
+                }) {
+            extra
+        } else {
+            0
+        };
+        let changed_from;
+        if prepended > 0 {
+            changed_from = from;
+            session.invalidate_messages(from);
+            next.truncate(prepended);
+            session.messages.splice(0..0, next);
+            session.list.splice(0..0, prepended);
+        } else {
+            for (old_row, new_row) in session.messages[from..].iter().zip(&mut next) {
+                if let (
+                    Message::Tool {
+                        title: a,
+                        expanded: open,
+                        ..
+                    },
+                    Message::Tool {
+                        title: b, expanded, ..
+                    },
+                ) = (old_row, new_row)
+                    && a == b
+                {
+                    *expanded = *open;
+                }
+            }
+            if next.iter().any(|msg| matches!(msg, Message::User(_)))
+                && let Some(prompt) = self.prompt.take()
+                && old == 0
+            {
+                session.started_at = Some(time::OffsetDateTime::now_utc());
+                session.title = prompt
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(64)
+                    .collect();
+            }
+            // Watch sends a complete snapshot, including the rows that were
+            // just expanded by search. Keep the unchanged prefix and its UI
+            // state. A new review can have the same human-readable text.
+            let unchanged = session.messages[from..]
+                .iter()
+                .zip(&next)
+                .enumerate()
+                .take_while(|(offset, (before, after))| {
+                    before == after
+                        && (!matches!(before, Message::Permission { .. })
+                            || prior_reviews.get(&(from + offset))
+                                == self.reviews.get(&(from + offset)))
+                })
+                .count();
+            changed_from = from + unchanged;
+            session.invalidate_messages(changed_from);
+            let count = from + next.len();
+            session.messages.truncate(changed_from);
+            session.messages.extend(next.into_iter().skip(unchanged));
+            if old != count {
+                session
+                    .list
+                    .splice(old.min(count)..old, count.saturating_sub(old));
+            }
+            if changed_from < old.min(count) {
+                session.list.remeasure_items(changed_from..old.min(count));
+            }
+        }
+        session.running = running;
+        session.waiting = !self.permissions.is_empty();
+        if let Some(selection) = &self.selection
+            && !self.reviews.values().any(|r| selection.matches(r))
+        {
+            self.selection = None;
+        }
+        self.answering
+            .retain(|entry| self.permissions.values().any(|v| v == entry));
+        self.more = more;
+        Ok(ThreadChange {
+            from: changed_from,
+            prepended,
+        })
+    }
+}
+
+impl Host {
+    pub(crate) fn has_more(&self, id: usize) -> bool {
+        self.sessions.get(&id).is_some_and(|session| session.more)
+    }
+    pub(crate) fn pending_prompt(&self, id: usize) -> Option<String> {
+        self.sessions.get(&id)?.prompt.clone()
+    }
+
+    pub(crate) fn disconnected(&self) -> bool {
+        self.commands.is_closed()
+    }
+    pub(crate) fn permission(&self, id: usize, index: usize) -> Option<String> {
+        let session = self.sessions.get(&id)?;
+        session
+            .permissions
+            .get(&index)
+            .filter(|entry| !session.answering.contains(*entry))
+            .cloned()
+    }
+}
+
+impl Workbench {
+    pub(crate) fn has_older_page(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.has_more(self.active))
+    }
+
+    pub(crate) fn connect_host(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.sessions[self.active].agent = crate::session::FAKE_AGENT;
+        let transport::Connection {
+            commands,
+            events,
+            exited,
+        } = transport::connect();
+        let shutdown = commands.clone();
+        cx.on_app_quit(move |_, _| {
+            shutdown.close();
+            let exited = exited.clone();
+            async move {
+                let _ = exited.recv().await;
+            }
+        })
+        .detach();
+        self.host = Some(Host {
+            commands,
+            sessions: HashMap::new(),
+            ready: false,
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            while let Ok(event) = events.recv().await {
+                let Some(view) = weak.upgrade() else { break };
+                let closed = event.is_err();
+                if cx
+                    .update(|window, cx| {
+                        view.update(cx, |this, cx| {
+                            if let Err(reason) = event
+                                .and_then(|response| this.apply_update(response.update, window, cx))
+                            {
+                                if let Some(host) = &mut this.host {
+                                    host.ready = false;
+                                    host.commands.close();
+                                }
+                                this.requests.disconnected();
+                                this.working_diff_disconnected();
+                                for id in 0..this.sessions.len() {
+                                    let queue = &mut this.sessions[id].queue;
+                                    let mut recovering = std::mem::take(&mut queue.pending)
+                                        .into_values()
+                                        .collect::<Vec<_>>();
+                                    recovering
+                                        .extend(std::mem::take(&mut queue.editing).into_values());
+                                    if !recovering.is_empty() {
+                                        this.return_draft(id, recovering.join("\n"), window, cx);
+                                    }
+                                    this.sessions[id].stash.discard_interrupted();
+                                    this.restore_prompt(id, window, cx);
+                                    this.sessions[id].running = false;
+                                    this.sessions[id].finish_context_read(true);
+                                    this.sessions[id].side_chat.disconnected();
+                                }
+                                this.notice(reason, cx);
+                            }
+                        })
+                    })
+                    .is_err()
+                    || closed
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn restore_prompt(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self
+            .host
+            .as_mut()
+            .and_then(|host| host.sessions.get_mut(&id))
+            .and_then(|state| state.prompt.take())
+        else {
+            return;
+        };
+        self.sessions[id].running = false;
+        self.return_draft(id, draft, window, cx);
+    }
+
+    fn apply_update(
+        &mut self,
+        update: Update,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let Some(host) = &mut self.host else {
+            return Err("Unexpected test host response");
+        };
+        match update {
+            Update::Ready => host.ready = true,
+            Update::WorkingDiff { id, token, result } => {
+                self.receive_working_diff(id, token, result);
+            }
+            Update::Side { id, chat } => {
+                let session = self
+                    .sessions
+                    .get_mut(id)
+                    .ok_or("Unknown side chat session")?;
+                session.side_chat.chat = chat;
+            }
+            Update::SideAck { id, token, ok } => {
+                if !host.sessions.contains_key(&id) || id >= self.sessions.len() {
+                    return Err("Unknown side chat operation");
+                }
+                self.side_ack(id, token, ok, window, cx);
+            }
+            Update::Context { id, failed } => {
+                self.sessions
+                    .get_mut(id)
+                    .ok_or("Unknown test host session")?
+                    .finish_context_read(failed);
+            }
+            Update::Requests { id, token, page } => {
+                if self.requests.receive(id, token, page) {
+                    self.reload_raw(cx);
+                }
+            }
+            Update::Records {
+                id,
+                token,
+                text,
+                omitted,
+            } => self.requests.records(id, token, text, omitted),
+            Update::Error {
+                id,
+                error,
+                token,
+                entry,
+            } => {
+                if let Some(id) = id {
+                    let session = self
+                        .sessions
+                        .get_mut(id)
+                        .ok_or("Unknown test host session")?;
+                    if let Some(token) = token {
+                        if let Some(text) = session.queue.pending.remove(&token) {
+                            self.return_draft(id, text, window, cx);
+                        }
+                    } else if let Some(entry) = entry {
+                        session.queue.editing.remove(&entry);
+                        if let Some(state) = host.sessions.get_mut(&id) {
+                            state.answering.remove(&entry);
+                        }
+                    } else {
+                        session.stash.discard_interrupted();
+                        self.restore_prompt(id, window, cx);
+                    }
+                }
+                self.notice(
+                    review::error_label(&error, self.theme)
+                        .unwrap_or(&error)
+                        .to_owned(),
+                    cx,
+                );
+            }
+            Update::Queued { id, token } => {
+                let session = self
+                    .sessions
+                    .get_mut(id)
+                    .ok_or("Unknown test host session")?;
+                session.queue.pending.remove(&token);
+            }
+            Update::Removed { id, entry } => {
+                let session = self
+                    .sessions
+                    .get_mut(id)
+                    .ok_or("Unknown test host session")?;
+                if let Some(text) = session.queue.editing.remove(&entry) {
+                    self.return_draft(id, text, window, cx);
+                }
+            }
+            Update::Thread {
+                id,
+                from,
+                messages,
+                info,
+                running,
+                more,
+                queue,
+                paused,
+            } => {
+                let session = self
+                    .sessions
+                    .get_mut(id)
+                    .ok_or("Unknown test host session")?;
+                let state = host
+                    .sessions
+                    .get_mut(&id)
+                    .ok_or("Unwatched test host session")?;
+                let finished = session.running && !running;
+                let change = state.replace(session, from, messages, running, more)?;
+                if let Some(info) = info {
+                    session.apply_host_info(*info);
+                }
+                session.queue.replace(queue, paused);
+                self.thread.changed(id, change.from, change.prepended);
+                if finished && (self.active != id || self.page != Page::Chat) {
+                    session.unread = true;
+                }
+                if finished {
+                    self.finish_interruption(id, window, cx);
+                }
+                self.update_request_panel(id, cx);
+            }
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn load_context(&mut self, cx: &mut Context<Self>) {
+        // The isolated agent reads context on an idle fork. The host owns the
+        // freshness window and pushes loading, categories and errors as patches.
+        let session = &self.sessions[self.active];
+        if self.host.is_none()
+            || session.running
+            || session.reading_context
+            || session.host_info.context_size.is_none()
+            || session
+                .host_info
+                .context
+                .as_ref()
+                .is_some_and(|r| r.loading)
+        {
+            return;
+        }
+        if self.send_host(Request::Context, cx) {
+            self.sessions[self.active].begin_context_read();
+        }
+    }
+
+    pub(crate) fn send_host(&mut self, request: Request, cx: &mut Context<Self>) -> bool {
+        self.send_host_for(self.active, request, cx)
+    }
+
+    pub(crate) fn send_host_for(
+        &mut self,
+        id: usize,
+        request: Request,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(host) = &mut self.host else {
+            return false;
+        };
+        let t = self.theme;
+        if host.commands.is_closed() {
+            self.notice(
+                t.tr(
+                    "Test host disconnected. Restart the preview.",
+                    "测试主机已断开，请重新启动预览。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        if let Request::Prompt { text } | Request::Queue { text, .. } = &request
+            && text.encode_utf16().count() > MAX_PROMPT_UNITS
+        {
+            self.notice(
+                t.tr(
+                    "Prompt exceeds the test host limit.",
+                    "消息超过测试主机长度限制。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        let prompt = if let Request::Prompt { text } = &request {
+            Some(text.clone())
+        } else {
+            None
+        };
+        let answering = match &request {
+            Request::Choose { entry, .. } => Some(entry.clone()),
+            _ => None,
+        };
+        if host
+            .commands
+            .try_send(CommandLine {
+                v: VERSION,
+                id,
+                request,
+            })
+            .is_err()
+        {
+            self.notice(
+                t.tr(
+                    "Test host unavailable. Request was not sent.",
+                    "测试主机暂时不可用，请求未发送。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        let state = host.sessions.entry(id).or_default();
+        if let Some(entry) = answering {
+            state.answering.insert(entry);
+        }
+        if let Some(text) = prompt {
+            state.prompt = Some(text);
+            self.sessions[id]
+                .list
+                .set_follow_mode(self.settings.follow_mode());
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{ListOffset, px};
+
+    fn thread() -> (RemoteSession, Session) {
+        (
+            RemoteSession::default(),
+            Session::new("test".into(), "New session", "ClaudeMark", vec![]),
+        )
+    }
+
+    #[test]
+    fn working_file_comparison_round_trips_separately_from_thread_changes() {
+        let command = CommandLine {
+            v: VERSION,
+            id: 7,
+            request: Request::WorkingDiff {
+                token: 3,
+                path: "src/clock.ts".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(command).unwrap(),
+            serde_json::json!({
+                "op": "workingdiff", "v": 1, "id": 7, "token": 3, "path": "src/clock.ts"
+            })
+        );
+        let response: Response = serde_json::from_str(
+            r#"{"v":1,"op":"workingdiff","id":7,"token":3,"result":{"kind":"same"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            response.update,
+            Update::WorkingDiff {
+                id: 7,
+                token: 3,
+                result: crate::thread::WorkingDiff::Same
+            }
+        ));
+    }
+
+    #[test]
+    fn side_commands_are_distinct_from_main_turns() {
+        let wire = |request| {
+            serde_json::to_value(CommandLine {
+                v: VERSION,
+                id: 2,
+                request,
+            })
+            .unwrap()
+        };
+        let ask = wire(Request::SideAsk {
+            token: 8,
+            question: "Why?".into(),
+            quote: None,
+        });
+        assert_eq!(
+            ask,
+            serde_json::json!({"v":1, "id":2, "token":8, "op":"sideask", "question":"Why?"})
+        );
+        assert_eq!(
+            wire(Request::SideClear {
+                token: 9,
+                undo: true
+            })["op"],
+            "sideclear"
+        );
+        assert_eq!(
+            wire(Request::SideUnqueue {
+                token: 10,
+                entry: "queued".into()
+            })["op"],
+            "sideunqueue"
+        );
+        assert_eq!(wire(Request::SideStop { token: 11 })["op"], "sidestop");
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "v":1, "op":"sideack", "id":2, "token":8, "ok":false
+        }))
+        .unwrap();
+        assert!(matches!(
+            response.update,
+            Update::SideAck {
+                id: 2,
+                token: 8,
+                ok: false
+            }
+        ));
+    }
+
+    fn question(id: &str, approved: Option<bool>) -> WireMessage {
+        WireMessage::Permission {
+            review: Box::new(Review {
+                entry: id.into(),
+                ..Default::default()
+            }),
+            title: "Allow edit?".into(),
+            detail: "test.rs".into(),
+            approved,
+        }
+    }
+
+    #[test]
+    fn incremental_answers_retain_the_other_pending_entry() {
+        let (mut state, mut session) = thread();
+        state
+            .replace(
+                &mut session,
+                0,
+                vec![question("a", None), question("b", None)],
+                true,
+                false,
+            )
+            .unwrap();
+        state
+            .replace(
+                &mut session,
+                1,
+                vec![question("b", Some(false))],
+                true,
+                false,
+            )
+            .unwrap();
+        assert!(session.waiting);
+        assert_eq!(state.permissions, BTreeMap::from([(0, "a".into())]));
+        state
+            .replace(
+                &mut session,
+                0,
+                vec![question("a", Some(true)), question("b", Some(false))],
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(!session.waiting);
+        assert!(!session.running);
+        assert_eq!(session.list.item_count(), 2);
+        assert!(state.permissions.is_empty());
+    }
+
+    #[test]
+    fn history_pages_move_the_anchor_and_pending_entry_together() {
+        let (mut state, mut session) = thread();
+        let tool = || WireMessage::Tool {
+            info: None,
+            title: "Read".into(),
+            body: "test.rs".into(),
+        };
+        state
+            .replace(
+                &mut session,
+                0,
+                vec![tool(), question("a", None)],
+                true,
+                true,
+            )
+            .unwrap();
+        if let Message::Tool { expanded, .. } = &mut session.messages[0] {
+            *expanded = true;
+        }
+        session.list.scroll_to(ListOffset {
+            item_ix: 1,
+            offset_in_item: px(8.),
+        });
+        let n = state
+            .replace(
+                &mut session,
+                0,
+                vec![
+                    WireMessage::User {
+                        text: "earlier".into(),
+                    },
+                    tool(),
+                    question("a", None),
+                ],
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(n.prepended, 1);
+        assert_eq!(n.from, 0);
+        let anchor = session.list.logical_scroll_top();
+        assert_eq!(anchor.item_ix, 2);
+        assert_eq!(anchor.offset_in_item, px(8.));
+        assert_eq!(state.permissions, BTreeMap::from([(2, "a".into())]));
+        assert!(matches!(
+            session.messages[1],
+            Message::Tool { expanded: true, .. }
+        ));
+        assert!(!state.more);
+        assert!(!session.list.is_following_tail());
+    }
+
+    #[test]
+    fn watching_again_keeps_open_steps_but_replaces_a_changed_review() {
+        let (mut state, mut session) = thread();
+        let snapshot = |id| {
+            vec![
+                WireMessage::Tool {
+                    title: "Read".into(),
+                    body: "file.rs".into(),
+                    info: None,
+                },
+                WireMessage::Tool {
+                    title: "Edit".into(),
+                    body: "new contents".into(),
+                    info: None,
+                },
+                question(id, None),
+            ]
+        };
+        state
+            .replace(&mut session, 0, snapshot("first"), true, false)
+            .unwrap();
+        if let Message::Tool { expanded, .. } = &mut session.messages[1] {
+            *expanded = true;
+        }
+        let same = state
+            .replace(&mut session, 0, snapshot("first"), true, false)
+            .unwrap();
+        assert_eq!(same.from, 3);
+        assert!(matches!(
+            session.messages[1],
+            Message::Tool { expanded: true, .. }
+        ));
+        let changed = state
+            .replace(&mut session, 0, snapshot("second"), true, false)
+            .unwrap();
+        assert_eq!(changed.from, 2);
+        assert_eq!(
+            state.permissions.get(&2).map(String::as_str),
+            Some("second")
+        );
+        let mut next = snapshot("second");
+        if let WireMessage::Tool { body, .. } = &mut next[1] {
+            *body = "changed output".into();
+        }
+        let change = state.replace(&mut session, 0, next, true, false).unwrap();
+        assert_eq!(change.from, 1);
+        assert!(
+            matches!(&session.messages[1], Message::Tool { body, .. } if body == "changed output")
+        );
+    }
+
+    #[test]
+    fn invalid_suffix_cannot_replace_a_live_turn() {
+        let (mut state, mut session) = thread();
+        state
+            .replace(&mut session, 0, vec![question("a", None)], true, false)
+            .unwrap();
+        assert!(
+            state
+                .replace(&mut session, 2, vec![], false, false)
+                .is_err()
+        );
+        assert!(session.running && session.waiting);
+        assert_eq!(state.permissions, BTreeMap::from([(0, "a".into())]));
+        assert_eq!(session.messages.len(), 1);
+    }
+}

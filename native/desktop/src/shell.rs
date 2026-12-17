@@ -1,0 +1,712 @@
+use crate::{
+    Page, Pane, Workbench,
+    layout::{BAND, ColumnEdge, Divider, GAP, HEADER},
+    sidebar,
+    ui::{self, Theme, col, icon, row},
+};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, MouseButton, Render, Stateful,
+    Window, WindowControlArea, div, prelude::*, px,
+};
+use gpui_component::{Icon, IconName, Sizable, tooltip::Tooltip};
+use std::time::Duration;
+
+mod dialogs;
+pub(crate) mod glide;
+pub(crate) mod greeting;
+pub(crate) mod tabs;
+
+pub(super) fn button(
+    id: &'static str,
+    name: &'static str,
+    label: &'static str,
+    t: Theme,
+) -> Stateful<Div> {
+    icon_button(id, name, label, t, 16.)
+}
+
+fn icon_button(
+    id: &'static str,
+    name: &'static str,
+    label: &'static str,
+    t: Theme,
+    size: f32,
+) -> Stateful<Div> {
+    row()
+        .when(
+            matches!(
+                id,
+                "close-side-panel" | "add-pane" | "toggle-panel" | "expand-pane"
+            ),
+            |d| ui::test_target(d, id),
+        )
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .size(px(28.))
+        .flex_shrink_0()
+        .justify_center()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|style| style.bg(t.c("control-on-tint")))
+        .hover(|s| s.bg(t.c("shell-hover")))
+        .active(|s| s.bg(t.c("shell-select")))
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        .child(icon(name, size, t.c("shell-muted")))
+}
+
+impl Render for Workbench {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "visual-tests")]
+        crate::visual_tests::clear_targets();
+        let viewport = window.viewport_size();
+        let (w, h) = (viewport.width.as_f32(), viewport.height.as_f32());
+        let t = self.theme;
+        let mut root = div()
+            .id("workbench")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .font_family(self.settings.ui_family())
+            .text_size(px(t.ui))
+            .line_height(px(20.))
+            .bg(t.c("bg-sidebar"))
+            .text_color(t.c("shell-row"))
+            .track_focus(&self.focus)
+            .when(self.links.showing(), |d| d.key_context("LinkConfirmation"))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.tab_strip.used = false))
+            .capture_key_down(cx.listener(Self::handle_key))
+            .on_drag_move::<ColumnEdge>(cx.listener(Self::drag_column))
+            .on_drag_move::<Divider>(cx.listener(Self::drag_divider));
+
+        if self.onboarding.is_some() {
+            root = root.child(self.render_onboarding(w, h, window, cx));
+            if BAND > 0. {
+                root = root.child(self.title_bar(0., true, window, cx));
+            }
+        } else {
+            let pane = if self.page == Page::Chat {
+                self.pane
+            } else {
+                None
+            };
+            let f = self.layout.frame(w, h, pane);
+            let held = if pane.is_none() && self.glide.held().is_some() {
+                self.layout.frame(w, h, self.glide.held())
+            } else {
+                f
+            };
+            let surface = self.glide.update(
+                (self.page == Page::Chat).then_some(self.active),
+                pane,
+                held.panel,
+                held.content == 0.,
+                t.reduce_motion,
+                std::time::Instant::now(),
+            );
+            if surface.moving {
+                window.request_animation_frame();
+            }
+            if !self.can_peek() {
+                self.sidebar.peek.clear();
+            }
+            let sidebar_shown = f.left > GAP;
+            if sidebar_shown {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(f.left))
+                        .child(self.render_sidebar(window, cx)),
+                );
+            }
+            if BAND > 0. || (!sidebar_shown && !self.sidebar.peek.visible()) {
+                root = root.child(self.title_bar(
+                    if sidebar_shown { f.left } else { 0. },
+                    false,
+                    window,
+                    cx,
+                ));
+            }
+            if f.content > 0. {
+                if surface.wing > 0. {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .top(px(BAND + GAP))
+                            .left(px(f.left + f.content - 18.))
+                            .h(px(f.height))
+                            .w(px(surface.wing + 18.))
+                            .bg(t.c("bg-app"))
+                            .border_1()
+                            .border_color(t.c("border-subtle"))
+                            .rounded(px(12.)),
+                    );
+                }
+                let main = self.main_sheet(f.content, f.height, window, cx);
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(f.left))
+                        .top(px(BAND + GAP))
+                        .w(px((f.content - surface.clip).max(0.)))
+                        .h(px(f.height))
+                        .overflow_hidden()
+                        .rounded(px(12.))
+                        .child(div().w(px(f.content)).h_full().child(main)),
+                );
+            }
+            if let Some(pane) = surface.pane {
+                let panel = self.side_sheet(pane, held.panel, f.height, window, cx);
+                root = root.child(
+                    div()
+                        .absolute()
+                        .top(px(BAND + GAP))
+                        .right(px(GAP - surface.offset))
+                        .w(px(held.panel))
+                        .h(px(f.height))
+                        .opacity(surface.opacity)
+                        .child(panel)
+                        .when(surface.closing, |d| {
+                            d.child(div().absolute().inset_0().occlude())
+                        }),
+                );
+                if f.content > 0. && !surface.moving {
+                    root = root.child(self.divider(Divider::Panel, w - f.panel - GAP * 1.5, cx));
+                }
+            }
+            if sidebar_shown {
+                root = root.child(self.divider(Divider::Sidebar, f.left, cx));
+            }
+            if self.sidebar.peek.visible() {
+                root = root.child(self.floating_sidebar(window, cx));
+            }
+            if self.layout.drawer {
+                root = root
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .id("drawer-shade")
+                            .occlude()
+                            .bg(t.c("shell-scrim"))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.dismiss(window, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(self.layout.sidebar))
+                            .bg(t.c("bg-sidebar"))
+                            .shadow_lg()
+                            .child(self.render_sidebar(window, cx))
+                            .with_animation(
+                                "sidebar-enter",
+                                Animation::new(Duration::from_millis(200))
+                                    .with_easing(gpui::ease_out_quint()),
+                                move |el, delta| {
+                                    el.opacity(if t.reduce_motion { 1. } else { delta })
+                                },
+                            ),
+                    );
+            }
+            if let Some(overlay) = self.overlay {
+                root = root.child(self.render_overlay(overlay, w, h, window, cx));
+            }
+            if let Some(prompt) = self.link_dialog(cx) {
+                root = root.child(prompt);
+            }
+        }
+        if let Some(text) = self.toast.as_ref() {
+            root = root.child(
+                row()
+                    .absolute()
+                    .bottom(px(32.))
+                    .left_0()
+                    .right_0()
+                    .justify_center()
+                    .child(
+                        div()
+                            .rounded(px(12.))
+                            .bg(t.c("fill-ink"))
+                            .text_color(t.c("shell-on-ink"))
+                            .max_w(px((w - 64.).min(520.)))
+                            .px(px(14.))
+                            .py(px(9.))
+                            .shadow_md()
+                            .child(text.clone()),
+                    ),
+            );
+        }
+        #[cfg(feature = "visual-tests")]
+        if let Some(sample) = crate::visual_tests::paint_sample(self, cx) {
+            root = root.child(sample);
+        }
+        root
+    }
+}
+
+impl Workbench {
+    fn title_bar(
+        &self,
+        left: f32,
+        welcome: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let mut band = row()
+            .absolute()
+            .top_0()
+            .left(px(left))
+            .right_0()
+            .h(px(BAND.max(40.)));
+        if !welcome && left == 0. {
+            band = band.child(
+                row()
+                    .pl(px(if cfg!(target_os = "macos") { 92. } else { 8. }))
+                    .child(self.render_corner(cx)),
+            );
+        }
+        band = band.child(
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        );
+        if BAND == 0. {
+            return band;
+        }
+        if !welcome {
+            let pinned = self.sidebar.window_pinned;
+            let label = if pinned {
+                t.tr("Unpin window", "取消窗口置顶")
+            } else {
+                t.tr("Keep window on top", "窗口置顶")
+            };
+            band = band.child(
+                button("always-on-top", "PinIcon", label, t)
+                    .mr(px(6.))
+                    .when(pinned, |s| s.bg(t.c("control-on-tint")))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_pin(window, cx))),
+            );
+        }
+        for (id, area, mark, label) in [
+            (
+                "min",
+                WindowControlArea::Min,
+                IconName::WindowMinimize,
+                t.tr("Minimize", "最小化"),
+            ),
+            (
+                "max",
+                WindowControlArea::Max,
+                if window.is_maximized() {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                },
+                t.tr("Maximize or restore", "最大化或还原"),
+            ),
+            (
+                "close",
+                WindowControlArea::Close,
+                IconName::WindowClose,
+                t.tr("Close", "关闭"),
+            ),
+        ] {
+            band = band.child(
+                row()
+                    .id(id)
+                    .h_full()
+                    .w(px(46.))
+                    .justify_center()
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .hover(move |s| {
+                        if area == WindowControlArea::Close {
+                            s.bg(t.c("shell-danger")).text_color(t.c("shell-on-ink"))
+                        } else {
+                            s.bg(t.c("shell-select"))
+                        }
+                    })
+                    .when(cfg!(target_os = "windows"), |s| s.window_control_area(area))
+                    .when(!cfg!(target_os = "windows"), |s| {
+                        s.on_click(move |_, window, _| match area {
+                            WindowControlArea::Min => window.minimize_window(),
+                            WindowControlArea::Max => window.zoom_window(),
+                            WindowControlArea::Close => window.remove_window(),
+                            WindowControlArea::Drag => unreachable!(),
+                        })
+                    })
+                    .child(Icon::new(mark).with_size(px(12.))),
+            );
+        }
+        band
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn toggle_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+        let pin = !self.sidebar.window_pinned;
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            let order = if pin { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            // The window and its handle are borrowed on the owning thread for the duration of this call.
+            let ok = unsafe {
+                SetWindowPos(
+                    handle.hwnd.get() as _,
+                    order,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+            if ok != 0 {
+                self.sidebar.window_pinned = pin;
+                cx.notify();
+                return;
+            }
+        }
+        self.notice(
+            self.theme
+                .tr("Could not change window order.", "无法更改窗口置顶状态。"),
+            cx,
+        );
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn toggle_pin(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.notice(
+            self.theme.tr(
+                "Window pinning is available on Windows in this preview.",
+                "此预览版目前仅在 Windows 支持窗口置顶。",
+            ),
+            cx,
+        );
+    }
+
+    fn main_sheet(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.page == Page::Chat {
+            return self.session_area(width, height, window, cx);
+        }
+        let (width, height) = (width - 2., height - 2.);
+        let t = self.theme;
+        let content = match self.page {
+            Page::Marketplace | Page::Routines => {
+                self.render_catalog(self.page, width, height, window, cx)
+            }
+            _ => self.render_page(self.page, width, height, window, cx),
+        };
+        ui::sheet(t)
+            .child(div().relative().flex_1().min_h_0().w_full().child(content))
+            .into_any_element()
+    }
+
+    pub(crate) fn session_header(
+        &self,
+        index: usize,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let focused = index == self.active;
+        let renaming = self.overlay == Some(crate::actions::Overlay::Rename(index, true));
+        let session = &self.sessions[index];
+        let pane = focused.then_some(self.pane).flatten();
+        let mut head = row()
+            .h(px(HEADER))
+            .flex_shrink_0()
+            .gap(px(6.))
+            .pl(px(if width < 480. { 12. } else { 20. }))
+            .pr(px(12.));
+        if self.host.as_ref().is_some_and(|h| h.disconnected()) {
+            head = head.child(t.tr(
+                "Test host disconnected. Restart the preview.",
+                "测试主机已断开，请重新启动预览。",
+            ));
+        } else if self.host.as_ref().is_some_and(|h| !h.ready) {
+            head = head.child(t.tr("Waiting for the test host…", "正在等待测试主机…"));
+        } else if !session.messages.is_empty() {
+            head = head
+                .child(
+                    row()
+                        .id("session-title")
+                        .min_w_0()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .when(!renaming, |d| {
+                            d.on_drag(crate::split::SessionDrag(index), self.session_drag(index))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_split(index, window, cx)
+                        }))
+                        .child(icon(
+                            session.agent,
+                            16.,
+                            sidebar::agent_mark_color(session.agent, t),
+                        ))
+                        .child(if renaming {
+                            self.session_title_field(true, cx)
+                        } else {
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.c("thread-ink"))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(session.title.clone())
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    icon_button(
+                        "session-more",
+                        "ArrowDown01Icon",
+                        t.tr("More", "更多"),
+                        t,
+                        12.,
+                    )
+                    .size(px(22.))
+                    .on_click(cx.listener(move |this, event, window, cx| {
+                        this.session_more(index, event, window, cx)
+                    })),
+                );
+        }
+        head = head.child(
+            div()
+                .min_w(px(6.))
+                .flex_1()
+                .h_full()
+                .when(focused, |bar| {
+                    bar.window_control_area(WindowControlArea::Drag)
+                })
+                .when(!focused, |bar| {
+                    bar.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| this.focus_split(index, window, cx)),
+                    )
+                }),
+        );
+        if !session.messages.is_empty() || !session.project.is_empty() {
+            for (tab, id) in [(Pane::Board, "session-board"), (Pane::Files, "show-files")] {
+                head = head.child(
+                    button(id, tab.icon(), tab.label(t), t)
+                        .when(pane == Some(tab), |b| b.bg(t.c("shell-select")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_split(index, window, cx);
+                            this.toggle_tab(tab, window, cx);
+                        })),
+                );
+            }
+        }
+        if self.split.is_split() {
+            head = head.child(
+                button(
+                    "close-pane",
+                    "Cancel01Icon",
+                    t.tr("Close pane", "关闭窗格"),
+                    t,
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.close_split(index, window, cx)),
+                ),
+            );
+        }
+        if pane.is_none() {
+            head = head.child(
+                button(
+                    "toggle-panel",
+                    "SidebarRightIcon",
+                    t.tr("Open side panel", "打开侧面板"),
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_split(index, window, cx);
+                    if this.pane.is_none() {
+                        this.toggle_panel(window, cx);
+                    }
+                })),
+            );
+        }
+        #[cfg(feature = "visual-tests")]
+        let head = if focused && !session.messages.is_empty() {
+            head.on_children_prepainted(move |bounds, _, _| {
+                if let Some(rect) = bounds.get(1) {
+                    crate::visual_tests::split::record_more(*rect);
+                }
+            })
+        } else {
+            head
+        };
+        head.into_any_element()
+    }
+
+    pub(crate) fn chat(
+        &mut self,
+        index: usize,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let focused = self.active == index;
+        let empty = self.sessions[index].messages.is_empty();
+        // The start screen has 24px side insets. Active turns reserve 32px for width grips.
+        let insets = if empty { 48. } else { 64. };
+        let available = (width - insets - crate::thread::SCROLLBAR_GUTTER).max(1.);
+        let column = if empty {
+            available.min(672.)
+        } else {
+            self.layout
+                .column(available, t.prose, self.settings.conversation_width == 2)
+        };
+        let mut available_height = height;
+        let mut stage = col()
+            .size_full()
+            .min_h_0()
+            .items_center()
+            .pr(px(crate::thread::SCROLLBAR_GUTTER));
+        if empty {
+            let top = (window.viewport_size().height.as_f32() * 0.22 - 8.)
+                .max(56.)
+                .min((height - 238.).max(0.));
+            available_height -= top + 64.;
+            stage = stage.pt(px(top)).gap(px(30.)).child(greeting::title(
+                self.greetings.heading(index, &self.sessions, t, window, cx),
+                self.settings.ui_family(),
+                column,
+                t,
+                window,
+            ));
+        } else {
+            available_height -= 24.;
+            stage = stage.pb(px(24.));
+            if focused && self.has_older_page() {
+                available_height -= 26.;
+                stage = stage.child(
+                    row()
+                        .justify_center()
+                        .h(px(26.))
+                        .id("older")
+                        .cursor_pointer()
+                        .text_color(t.c("control-on"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.send_host(crate::host::Request::Page, cx);
+                        }))
+                        .child(t.tr("Load earlier messages", "加载更早的消息")),
+                );
+            }
+            let mut thread = div()
+                .relative()
+                .min_h_0()
+                .flex_1()
+                .w_full()
+                .child(self.render_thread(index, column, window, cx));
+            if focused && available > 480. {
+                thread = thread
+                    .child(self.column_edge(false, column, available, cx))
+                    .child(self.column_edge(true, column, available, cx));
+            }
+            stage = stage.child(thread);
+        }
+        stage
+            .child(col().w(px(column)).flex_shrink_0().child(if focused {
+                self.render_composer(column, available_height.max(1.), window, cx)
+                    .into_any_element()
+            } else {
+                self.render_secondary_composer(index, column, available_height.max(1.), window, cx)
+            }))
+            .into_any_element()
+    }
+
+    fn side_sheet(
+        &mut self,
+        pane: Pane,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let (w, h) = (width - 2., height - HEADER - 2.);
+        let content = self.render_pane_content(pane, w, h, window, cx);
+        let focus = self
+            .tab_strip
+            .focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        ui::sheet(t)
+            .relative()
+            .track_focus(&focus)
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.tab_strip.used = true))
+            .child(self.tabs(pane, w, h, window, cx))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(content),
+            )
+            .into_any_element()
+    }
+}
+
+impl Pane {
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Board => t.tr("Board", "看板"),
+            Self::Files => t.tr("Files", "文件"),
+            Self::Git => "Git",
+            Self::Diff => t.tr("Working changes", "工作区改动"),
+            Self::Deck => t.tr("Q4 Retention Deck", "第四季度留存率演示文稿"),
+            Self::Terminal => t.tr("Terminal", "终端"),
+            Self::SideChat => t.tr("Side chat", "侧聊"),
+            Self::Swarm => "Swarm",
+            Self::Requests => t.tr("Requests", "请求"),
+            Self::Surfaces => t.tr("Open in side panel", "在侧边面板里打开"),
+            Self::Artifacts => t.tr("Artifacts", "产物"),
+        }
+    }
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::Board => "DashboardSquare02Icon",
+            Self::Files => "Folder01Icon",
+            Self::Git => "GitBranchIcon",
+            Self::Diff => "GitCompareIcon",
+            Self::Deck => "Presentation01Icon",
+            Self::Terminal => "ComputerTerminal01Icon",
+            Self::SideChat => "BubbleChatQuestionIcon",
+            Self::Swarm => "Share08Icon",
+            Self::Requests => "Activity01Icon",
+            Self::Artifacts => "StackStarIcon",
+            Self::Surfaces => "SidebarRightIcon",
+        }
+    }
+}
