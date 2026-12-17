@@ -361,6 +361,15 @@ fn render_project_folder_mark(t: Theme) -> Div {
     )
 }
 
+fn account_initials(label: &str) -> String {
+    label
+        .split_whitespace()
+        .filter_map(|s| s.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase()
+}
+
 fn menu_divider(t: Theme) -> Div {
     div().w_full().h(px(1.)).my(px(4.)).bg(t.c("border-subtle"))
 }
@@ -727,6 +736,7 @@ impl Workbench {
         let (real_indices, total_stats, approvals) = rows::visible_rows(&self.sessions);
         let has_real = !real_indices.is_empty();
         let demo_signed_in = self.demo && has_real;
+        let signed_in = demo_signed_in || (self.live.is_some() && self.live_account_signed_in());
 
         let active_is_empty_chat = self.page == Page::Chat
             && self
@@ -841,8 +851,8 @@ impl Workbench {
             })
             .child(self.render_host_switcher(m, cx))
             .child(scroller)
-            .child(self.render_user_footer(demo_signed_in, m, cx))
-            .children(self.render_active_popup(demo_signed_in, real_indices.len(), cx))
+            .child(self.render_user_footer(signed_in, m, cx))
+            .children(self.render_active_popup(signed_in, real_indices.len(), cx))
     }
 
     fn set_hovered(&mut self, item: HoveredItem, hovered: bool, cx: &mut Context<Self>) {
@@ -1104,6 +1114,18 @@ impl Workbench {
                         .text_color(t.c("on-fill"))
                         .child(rows::badge_text(waiting)),
                 ),
+            );
+        }
+        if page == Page::Usage
+            && let Some(label) = self.today_label()
+        {
+            return Some(
+                div()
+                    .ml_auto()
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(t.c("shell-faint"))
+                    .child(label),
             );
         }
         if page == Page::Usage && demo_signed_in {
@@ -2282,6 +2304,18 @@ impl Workbench {
         div().ml_auto().flex_shrink_0().child(render_unread_dot(t))
     }
 
+    fn account_name(&self, signed_in: bool) -> String {
+        if self.demo && signed_in {
+            return "Alex Chen".into();
+        }
+        if self.live.is_some() {
+            return self
+                .live_account_label()
+                .unwrap_or_else(|| self.live_account_status_label().to_owned());
+        }
+        self.theme.tr("Not signed in", "未登录").into()
+    }
+
     fn render_user_footer(&self, signed_in: bool, m: Metrics, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let account_open = matches!(self.sidebar.popup, Some(SidebarPopup::Account));
@@ -2291,13 +2325,8 @@ impl Workbench {
         let hover_bg = t.c("shell-hover");
         let muted = t.c("shell-muted");
 
-        let user_label = if self.live.is_some() {
-            t.tr("Local profile", "本机配置")
-        } else if signed_in {
-            "Alex Chen"
-        } else {
-            t.tr("Not signed in", "未登录")
-        };
+        let user_label = self.account_name(signed_in);
+        let initials = account_initials(&user_label);
         let avatar = row()
             .size(m.snap(22.0))
             .rounded_full()
@@ -2308,7 +2337,7 @@ impl Workbench {
                 el.text_size(px(9.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.c("shell-accent"))
-                    .child("AC")
+                    .child(initials)
             })
             .when(!signed_in, |el| {
                 el.child(icon("UserIcon", 12., t.c("shell-accent")))
@@ -2361,7 +2390,7 @@ impl Workbench {
             t,
         )
         .relative()
-        .when(signed_in, |el| {
+        .when(signed_in && self.demo, |el| {
             el.child(
                 row()
                     .absolute()
@@ -2540,19 +2569,18 @@ impl Workbench {
                     )
             }
             SidebarPopup::Account => {
-                let name = if signed_in {
-                    "Alex Chen"
-                } else {
-                    t.tr("Not signed in", "未登录")
-                };
-                let email = if signed_in {
+                let name = self.account_name(signed_in);
+                let initials = account_initials(&name);
+                let email = if signed_in && self.demo {
                     "alex@kettu.sh"
                 } else {
                     t.tr("Kettu account", "Kettu 账号")
                 };
                 let settings_key = self.settings.shortcuts.label("settings");
                 let shortcuts_key = self.settings.shortcuts.label("showShortcuts");
-                let (auth_icon, auth_label) = if signed_in {
+                let (auth_icon, auth_label) = if self.live.is_some() && signed_in {
+                    ("UserCircleIcon", t.tr("Manage account", "管理账号"))
+                } else if signed_in {
                     ("Logout01Icon", t.tr("Sign out", "退出登录"))
                 } else {
                     ("Login01Icon", t.tr("Sign in to Kettu…", "登录 Kettu…"))
@@ -2581,7 +2609,7 @@ impl Workbench {
                                             .justify_center()
                                             .flex_shrink_0()
                                             .when(signed_in, |el| {
-                                                el.text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.c("shell-accent")).child("AC")
+                                                el.text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.c("shell-accent")).child(initials)
                                             })
                                             .when(!signed_in, |el| el.child(icon("UserIcon", 15., t.c("shell-accent")))),
                                     )
@@ -2645,8 +2673,13 @@ impl Workbench {
                                 auth_icon,
                                 auth_label,
                                 None,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     this.sidebar.close_popups();
+                                    if this.live.is_some() {
+                                        this.settings.open_section(crate::settings::SectionId::Account);
+                                        this.navigate(Page::Settings, window, cx);
+                                        return;
+                                    }
                                     this.notice(
                                         this.theme.tr(
                                             "Account sign-in is not connected in the local GPUI preview.",
@@ -2665,6 +2698,8 @@ impl Workbench {
                     .sessions
                     .iter()
                     .any(|s| !s.archived && !s.is_draft() && s.project == project && s.unread);
+                let (p_files, p_git, p_terminal) =
+                    (project.clone(), project.clone(), project.clone());
                 let (p_new, p_pin, p_sort, p_read) =
                     (project.clone(), project.clone(), project.clone(), project);
 
@@ -2726,8 +2761,8 @@ impl Workbench {
                                 "Folder01Icon",
                                 t.tr("Open Files", "打开文件面板"),
                                 None,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_project_pane(Pane::Files, window, cx)
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_project_pane(&p_files, Pane::Files, window, cx)
                                 }),
                             ))
                             .child(self.render_popup_item(
@@ -2735,8 +2770,8 @@ impl Workbench {
                                 "GitBranchIcon",
                                 t.tr("Open Git", "打开 Git 面板"),
                                 None,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_project_pane(Pane::Git, window, cx)
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_project_pane(&p_git, Pane::Git, window, cx)
                                 }),
                             ))
                             .child(self.render_popup_item(
@@ -2744,8 +2779,8 @@ impl Workbench {
                                 "ComputerTerminal01Icon",
                                 t.tr("Open in terminal", "在终端中打开"),
                                 None,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_project_pane(Pane::Terminal, window, cx)
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_project_pane(&p_terminal, Pane::Terminal, window, cx)
                                 }),
                             ))
                             .when(has_unread, |el| {
@@ -2772,10 +2807,22 @@ impl Workbench {
         Some(deferred(menu_elem).with_priority(30).into_any_element())
     }
 
-    fn open_project_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_project_pane(
+        &mut self,
+        project: &str,
+        pane: Pane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sidebar.close_popups();
-        if self.page != Page::Chat {
+        if self.live.is_some() && self.sessions[self.active].project != project {
+            // Keep the previous project's unsent draft and terminal binding intact.
+            self.new_session(Some(project.to_owned()), window, cx);
+        } else if self.page != Page::Chat {
             self.navigate(Page::Chat, window, cx);
+        }
+        if pane == Pane::Git && self.live.is_some() {
+            self.close_turn_review(cx);
         }
         self.show_pane(Some(pane), cx);
     }

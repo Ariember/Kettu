@@ -1211,11 +1211,14 @@ impl Workbench {
                         .or_insert_with(|| turn_changes(&session.messages[..msg_ix]));
                     let mut footer = col().w_full().min_w_0().pt(px(6.));
                     if !files.is_empty() {
-                        footer = footer.child(
-                            thread
-                                .changes
-                                .render(session_ix, msg_ix, files, width, t, cx),
-                        );
+                        footer = footer.child(thread.changes.render(
+                            (session_ix, msg_ix),
+                            files,
+                            width,
+                            self.live.is_some(),
+                            t,
+                            cx,
+                        ));
                     }
                     wrapper = wrapper.child(footer.child(render_assistant_footer(
                         raw_md, session_ix, msg_ix, t, copied, cx,

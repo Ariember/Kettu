@@ -5,8 +5,9 @@ import { LiveClient } from './live-client'
 import type { LiveResponse } from './live-protocol'
 import { startLiveService } from './live-service'
 
-// An escaped 256 KiB UTF-16 prompt, the selected directory and protocol fields.
-const MAX_LINE = 2 * 1024 * 1024
+// A 1 MiB editable file can expand sixfold when escaped as JSON. Leave room
+// for the selected directory, relative path and the versioned envelope.
+const MAX_LINE = 7 * 1024 * 1024
 const redact = createRedactor()
 
 function encode(frame: LiveResponse): string {
@@ -45,7 +46,7 @@ export async function startLiveHost(): Promise<void> {
     }
     service = await startLiveService((event) => client?.receive(event), locale)
     if (stopped) return
-    client = new LiveClient(service.port, write)
+    client = new LiveClient(service.port, write, service.runtime)
     await client.start()
     if (stopped) return
     process.stdin.setEncoding('utf8')

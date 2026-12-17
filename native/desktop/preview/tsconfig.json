@@ -2,6 +2,7 @@
   "extends": "../../../tsconfig.node.json",
   "compilerOptions": {
     "composite": false,
+    "types": ["node", "electron-vite/node", "electron"],
     "paths": {
       "@shared/*": ["../../../src/shared/*"]
     }

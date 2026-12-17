@@ -1,0 +1,140 @@
+//! Desktop services share the live pipe, but never require an active chat replica.
+//! A nonzero token identifies the request. Zero identifies a subscription event.
+use super::Request;
+use crate::Workbench;
+use gpui::{Context, Window};
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Service {
+    Account,
+    Files,
+    Git,
+    Settings,
+    Terminal,
+    Usage,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Frame {
+    id: usize,
+    service: Service,
+    token: u32,
+    #[serde(default)]
+    data: Value,
+    error: Option<String>,
+}
+
+impl Workbench {
+    pub(crate) fn services_ready(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| live.error.is_none())
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|h| h.ready && !h.disconnected())
+    }
+
+    pub(crate) fn send_service(
+        &mut self,
+        service: &'static str,
+        id: usize,
+        data: Value,
+        cx: &mut Context<Self>,
+    ) -> Option<u32> {
+        if id >= self.sessions.len() || !self.services_ready() {
+            return None;
+        }
+        let token = self.live.as_mut()?.token();
+        let request = Request::Service {
+            service,
+            token,
+            data,
+        };
+        self.send_host_for(id, request, cx).then_some(token)
+    }
+
+    pub(super) fn receive_service(
+        &mut self,
+        frame: Frame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.live.is_none() || !self.host.as_ref().is_some_and(|h| h.ready) {
+            return Err("unsupported_version");
+        }
+        let Frame {
+            id,
+            service,
+            token,
+            data,
+            error,
+        } = frame;
+        if id >= self.sessions.len() {
+            return Err("invalid_session_id");
+        }
+        let result = error.map_or(Ok(data), Err);
+        match service {
+            Service::Account => self.receive_account(id, token, result, window, cx),
+            Service::Files => self.receive_files(id, token, result, window, cx),
+            Service::Git => self.receive_git(id, token, result, window, cx),
+            Service::Settings => self.receive_settings(id, token, result, window, cx),
+            Service::Terminal => self.receive_terminal(id, token, result, window, cx),
+            Service::Usage => self.receive_usage(id, token, result, window, cx),
+        }
+        Ok(())
+    }
+
+    pub(super) fn disconnect_services(&mut self) {
+        self.live_settings.disconnected();
+        self.live_account = Default::default();
+        self.live_git = Default::default();
+        self.live_files.disconnect();
+        self.live_terminal = Default::default();
+        self.live_usage = Default::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{CommandLine, Response, Update, VERSION};
+    use serde_json::json;
+
+    #[test]
+    fn service_pipe_keeps_request_identity_separate_from_push_events() {
+        let request = CommandLine {
+            v: VERSION,
+            id: 7,
+            request: Request::Service {
+                service: "files",
+                token: 31,
+                data: json!({"action":"list"}),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({
+                "v":1, "op":"service", "service":"files", "id":7, "token":31, "data":{"action":"list"}
+            })
+        );
+        let mut response = json!({"v":1, "op":"service", "service":"terminal", "id":7, "token":0, "data":{"text":"ok"}});
+        let frame: Response = serde_json::from_value(response.clone()).unwrap();
+        assert!(matches!(
+            frame.update,
+            Update::Service(Frame {
+                service: Service::Terminal,
+                token: 0,
+                id: 7,
+                ..
+            })
+        ));
+        response["service"] = json!("sessions.prompt");
+        assert!(serde_json::from_value::<Response>(response).is_err());
+        let failure: Response = serde_json::from_value(json!({"v":1,"op":"service","service":"files","id":7,"token":31,"error":"invalid_path"})).unwrap();
+        assert!(
+            matches!(failure.update, Update::Service(Frame{token:31,error:Some(e),..}) if e == "invalid_path")
+        );
+    }
+}

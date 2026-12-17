@@ -1,0 +1,492 @@
+//! The host owns the PTY and scrollback. Keep only its current viewport and
+//! requests for this connection, indexed by the desktop's stable session row.
+use crate::{Pane, Workbench};
+use gpui::{Context, Entity, FocusHandle, Subscription, Window};
+use gpui_component::input::InputState;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashMap, rc::Rc};
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub panels: HashMap<usize, Panel>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    List,
+    Create { split: bool },
+    Input,
+    Resize,
+    Scroll,
+    Kill { close_panel: bool },
+    Rename,
+}
+
+impl Action {
+    fn name(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Create { .. } => "create",
+            Self::Input => "input",
+            Self::Resize => "resize",
+            Self::Scroll => "scroll",
+            Self::Kill { .. } => "kill",
+            Self::Rename => "rename",
+        }
+    }
+}
+
+struct Pending {
+    action: Action,
+    terminal: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Info {
+    pub terminal: String,
+    pub name: String,
+    pub exit_code: Option<i32>,
+    pub busy: bool,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Screen {
+    pub lines: Vec<String>,
+    pub runs: Vec<(usize, usize, usize, i32, i32, bool)>,
+    pub top: usize,
+    pub base: usize,
+    pub cursor_x: usize,
+    pub cursor_y: usize,
+    pub application_cursor: bool,
+    pub bracketed_paste: bool,
+}
+
+pub(crate) struct Tab {
+    pub id: usize,
+    pub info: Info,
+    pub screen: Rc<Screen>,
+    pub focus: Option<FocusHandle>,
+    pub input: Option<Entity<TextInput>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Panel {
+    project: String,
+    draft: bool,
+    session: Option<String>,
+    pending: HashMap<u32, Pending>,
+    next_id: usize,
+    pub loaded: bool,
+    pub error: Option<Action>,
+    pub tabs: Vec<Tab>,
+    pub selected: Option<usize>,
+    pub split: Option<usize>,
+    pub right: bool,
+    pub confirm: Option<(usize, bool)>,
+    pub rename: Option<(usize, Entity<InputState>, Subscription)>,
+    pub focus_requested: bool,
+    pub new_requested: bool,
+    pub size: Option<(u16, u16)>,
+}
+
+impl Panel {
+    fn matches(&self, project: &str, draft: bool) -> bool {
+        self.project == project && self.draft == draft
+    }
+
+    pub fn creating(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p.action, Action::Create { .. }))
+    }
+
+    pub fn focused(&self) -> Option<usize> {
+        if self.right {
+            self.split.or(self.selected)
+        } else {
+            self.selected
+        }
+    }
+
+    pub fn tab(&self, id: usize) -> Option<&Tab> {
+        self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    pub fn select(&mut self, id: usize) {
+        if self.tab(id).is_none() {
+            return;
+        }
+        if self.split == Some(id) {
+            self.right = true;
+        } else if self.selected == Some(id) {
+            self.right = false;
+        } else if self.right && self.split.is_some() {
+            self.split = Some(id);
+        } else {
+            self.selected = Some(id);
+        }
+        self.focus_requested = true;
+    }
+
+    fn add(&mut self, info: Info) -> usize {
+        self.next_id += 1;
+        self.tabs.push(Tab {
+            id: self.next_id,
+            info,
+            screen: Rc::default(),
+            input: None,
+            focus: None,
+        });
+        self.next_id
+    }
+
+    fn remove(&mut self, terminal: &str) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.info.terminal == terminal)
+        else {
+            return;
+        };
+        let tab = self.tabs.remove(index);
+        self.pending
+            .retain(|_, p| p.terminal.as_deref() != Some(terminal));
+        if self.confirm.is_some_and(|(id, _)| id == tab.id) {
+            self.confirm = None;
+        }
+        if self.rename.as_ref().is_some_and(|(id, _, _)| *id == tab.id) {
+            self.rename = None;
+        }
+        if self.split == Some(tab.id) {
+            self.split = None;
+            self.right = false;
+        } else if self.selected == Some(tab.id) {
+            self.selected = self.split.take().or_else(|| {
+                self.tabs
+                    .get(index)
+                    .or_else(|| self.tabs.last())
+                    .map(|tab| tab.id)
+            });
+            self.right = false;
+        }
+    }
+
+    // A row can change project before it becomes a host session. A new list
+    // binds the host identity. Events never create tabs or change a binding.
+    fn receive(&mut self, token: u32, result: Result<Value, String>) -> Option<Action> {
+        let Ok(value) = result else {
+            let request = self.pending.remove(&token)?;
+            self.error = Some(request.action);
+            return Some(request.action);
+        };
+        if value.get("project")?.as_str()? != self.project {
+            return None;
+        }
+        let session = match value.get("session")? {
+            Value::Null if self.draft => None,
+            Value::String(key) if !self.draft && !key.is_empty() => Some(key.as_str()),
+            _ => return None,
+        };
+        if self.loaded && self.session.as_deref() != session {
+            return None;
+        }
+        let action = value.get("action")?.as_str()?;
+        let terminal = value.get("terminal").and_then(Value::as_str);
+        if token != 0 {
+            let request = self.pending.get(&token)?;
+            if request.action.name() != action || request.terminal.as_deref() != terminal {
+                return None;
+            }
+            let request = self.pending.remove(&token)?;
+            match request.action {
+                Action::List => {
+                    let Ok(tabs) = serde_json::from_value::<Vec<Info>>(value["tabs"].clone())
+                    else {
+                        self.error = Some(Action::List);
+                        return Some(Action::List);
+                    };
+                    self.session = session.map(str::to_owned);
+                    self.loaded = true;
+                    self.tabs.clear();
+                    self.split = None;
+                    self.right = false;
+                    self.selected = None;
+                    for info in tabs {
+                        self.selected = Some(self.add(info));
+                    }
+                }
+                Action::Create { split } => {
+                    let Ok(info) = serde_json::from_value::<Info>(value["tab"].clone()) else {
+                        self.error = Some(request.action);
+                        return Some(request.action);
+                    };
+                    let id = self.add(info);
+                    if split && self.selected.is_some() {
+                        self.split = Some(id);
+                        self.right = true;
+                    } else {
+                        self.selected = Some(id);
+                        self.right = false;
+                    }
+                    self.focus_requested = true;
+                }
+                Action::Kill { .. } => {
+                    self.remove(terminal?);
+                    self.focus_requested = true;
+                }
+                Action::Resize | Action::Scroll | Action::Rename | Action::Input => return None,
+            }
+            Some(request.action)
+        } else if self.loaded {
+            let terminal = terminal?;
+            match action {
+                "screen" => {
+                    let tab = self.tabs.iter_mut().find(|t| t.info.terminal == terminal)?;
+                    #[derive(Deserialize)]
+                    struct Frame {
+                        #[serde(flatten)]
+                        info: Info,
+                        #[serde(flatten)]
+                        screen: Screen,
+                    }
+                    let frame = serde_json::from_value::<Frame>(value).ok()?;
+                    tab.info = frame.info;
+                    tab.screen = Rc::new(frame.screen);
+                    Some(Action::Input)
+                }
+                "removed" => {
+                    self.remove(terminal);
+                    Some(Action::Kill { close_panel: false })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl Workbench {
+    pub(crate) fn receive_terminal(
+        &mut self,
+        id: usize,
+        token: u32,
+        result: Result<Value, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.sessions.get(id) else {
+            return;
+        };
+        let Some(panel) = self
+            .live_terminal
+            .panels
+            .get_mut(&id)
+            .filter(|panel| panel.matches(&row.project, row.live.is_draft()))
+        else {
+            return;
+        };
+        let Some(action) = panel.receive(token, result) else {
+            return;
+        };
+        if id != self.active || self.pane != Some(Pane::Terminal) {
+            panel.focus_requested = false;
+            panel.new_requested = false;
+            return;
+        }
+        if matches!(action, Action::Kill { close_panel: true })
+            && panel.tabs.is_empty()
+            && panel.error.is_none()
+        {
+            self.close_panel_tab(Pane::Terminal, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_terminals(&mut self, cx: &mut Context<Self>) {
+        let id = self.active;
+        let row = &self.sessions[id];
+        let draft = row.live.is_draft();
+        let panel = self.live_terminal.panels.entry(id).or_default();
+        if !panel.matches(&row.project, draft) {
+            *panel = Panel {
+                project: row.project.clone(),
+                draft,
+                ..Panel::default()
+            };
+        }
+        if !panel.loaded && panel.error.is_none() && panel.pending.is_empty() {
+            self.terminal_request(Action::List, None, json!({}), cx);
+        }
+    }
+
+    pub(crate) fn terminal_request(
+        &mut self,
+        action: Action,
+        tab: Option<usize>,
+        mut data: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.active;
+        let row = &self.sessions[id];
+        let Some(panel) = self
+            .live_terminal
+            .panels
+            .get(&id)
+            .filter(|panel| panel.matches(&row.project, row.live.is_draft()))
+        else {
+            return;
+        };
+        let terminal = if let Some(tab) = tab {
+            let Some(tab) = panel.tab(tab) else { return };
+            let terminal = &tab.info.terminal;
+            if panel.pending.values().any(|p| {
+                p.terminal.as_ref() == Some(terminal)
+                    && (matches!(p.action, Action::Kill { .. })
+                        || (action == Action::Resize && p.action == action))
+            }) {
+                return;
+            }
+            data["terminal"] = json!(terminal);
+            Some(terminal.clone())
+        } else {
+            None
+        };
+        data["project"] = json!(row.project);
+        data["action"] = json!(action.name());
+        let token = self.send_service("terminal", id, data, cx);
+        if let Some(panel) = self.live_terminal.panels.get_mut(&id) {
+            if let Some(token) = token {
+                panel.pending.insert(token, Pending { action, terminal });
+            } else {
+                panel.error = Some(action);
+            }
+        }
+    }
+}
+
+pub(crate) struct TextInput {
+    pub workbench: gpui::WeakEntity<Workbench>,
+    pub row: usize,
+    pub tab: usize,
+    pub focus: FocusHandle,
+    pub marked: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(terminal: &str) -> Value {
+        json!({"terminal":terminal, "name":"sh", "exitCode":null, "busy":false, "cols":80, "rows":24})
+    }
+
+    fn panel_with_list_request() -> Panel {
+        let mut panel = Panel {
+            project: "/repo".into(),
+            ..Panel::default()
+        };
+        panel.pending.insert(
+            1,
+            Pending {
+                action: Action::List,
+                terminal: None,
+            },
+        );
+        panel
+    }
+
+    fn loaded() -> Panel {
+        let mut panel = panel_with_list_request();
+        let list = json!({"action":"list","project":"/repo","session":"s","tabs":[info("pty")]});
+        assert_eq!(panel.receive(1, Ok(list)), Some(Action::List));
+        panel
+    }
+
+    fn screen() -> Value {
+        json!({
+            "action":"screen","project":"/repo","session":"s","terminal":"pty",
+            "name":"sh","exitCode":null,"busy":false,"cols":80,"rows":24,
+            "lines":["你好"],"runs":[[0,0,6,1,-1,true]],"top":0,"base":0,
+            "cursorX":4,"cursorY":0,"applicationCursor":false,"bracketedPaste":false
+        })
+    }
+
+    #[test]
+    fn a_push_only_updates_the_known_project_session_and_pty() {
+        let mut panel = loaded();
+        assert!(!panel.matches("/other", false));
+        assert!(!panel.matches("/repo", true));
+        assert!(panel.receive(8, Ok(screen())).is_none());
+        for field in ["project", "session", "terminal"] {
+            let mut wrong = screen();
+            wrong[field] = json!("another");
+            assert!(panel.receive(0, Ok(wrong)).is_none());
+        }
+        assert!(panel.tabs[0].screen.lines.is_empty());
+        assert!(panel.receive(0, Ok(screen())).is_some());
+        assert_eq!(panel.tabs[0].screen.lines, ["你好"]);
+        assert_eq!(panel.tabs[0].screen.runs, [(0, 0, 6, 1, -1, true)]);
+    }
+
+    #[test]
+    fn removing_a_split_rejects_its_delayed_output_and_acknowledgements() {
+        let mut panel = loaded();
+        let first = panel.focused();
+        let action = Action::Create { split: true };
+        panel.pending.insert(
+            2,
+            Pending {
+                action,
+                terminal: None,
+            },
+        );
+        let created =
+            json!({"action":"create","project":"/repo","session":"s","tab":info("right")});
+        assert_eq!(panel.receive(2, Ok(created.clone())), Some(action));
+        assert!(panel.receive(2, Ok(created)).is_none());
+        assert_eq!(panel.tabs.len(), 2);
+        assert_ne!(panel.focused(), first);
+        panel.pending.insert(
+            3,
+            Pending {
+                action: Action::Input,
+                terminal: Some("right".into()),
+            },
+        );
+        let removed =
+            json!({"action":"removed","project":"/repo","session":"s","terminal":"right"});
+        panel.receive(0, Ok(removed));
+        assert_eq!(panel.focused(), first);
+        assert_eq!(panel.split, None);
+        assert!(panel.receive(3, Err("not_found".into())).is_none());
+        let mut late = screen();
+        late["terminal"] = json!("right");
+        assert!(panel.receive(0, Ok(late)).is_none());
+        assert!(panel.error.is_none());
+    }
+
+    #[test]
+    fn loading_empty_and_failure_are_distinct_and_only_the_issued_token_can_complete() {
+        let mut panel = panel_with_list_request();
+        assert!(!panel.loaded);
+        let list = json!({"action":"list","project":"/repo","session":"s","tabs":[]});
+        assert!(panel.receive(0, Ok(list.clone())).is_none());
+        assert!(panel.receive(2, Ok(list.clone())).is_none());
+        let mut stale = list.clone();
+        stale["project"] = json!("/previous");
+        assert!(panel.receive(1, Ok(stale)).is_none());
+        assert!(!panel.loaded);
+        panel.receive(1, Ok(list));
+        assert!(panel.loaded && panel.tabs.is_empty() && panel.error.is_none());
+        let mut failed = panel_with_list_request();
+        failed.receive(1, Err("request_failed".into()));
+        assert!(!failed.loaded);
+        assert_eq!(failed.error, Some(Action::List));
+    }
+}

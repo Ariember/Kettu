@@ -344,12 +344,16 @@ impl Workbench {
                     })
                     .when(cfg!(target_os = "windows"), |s| s.window_control_area(area))
                     .when(!cfg!(target_os = "windows"), |s| {
-                        s.on_click(move |_, window, _| match area {
+                        s.on_click(cx.listener(move |this, _, window, cx| match area {
                             WindowControlArea::Min => window.minimize_window(),
                             WindowControlArea::Max => window.zoom_window(),
-                            WindowControlArea::Close => window.remove_window(),
+                            WindowControlArea::Close => {
+                                if this.can_close_window(window, cx) {
+                                    window.remove_window();
+                                }
+                            }
                             WindowControlArea::Drag => unreachable!(),
-                        })
+                        }))
                     })
                     .child(Icon::new(mark).with_size(px(12.))),
             );

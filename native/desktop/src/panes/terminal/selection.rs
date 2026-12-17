@@ -76,6 +76,14 @@ impl Workbench {
         if self.page != Page::Chat || self.pane != Some(Pane::Terminal) || self.overlay.is_some() {
             return None;
         }
+        if self.live.is_some() {
+            return Some(Owner {
+                window: window.window_handle().window_id().as_u64(),
+                session: self.active,
+                project: self.terminal_project_index()?,
+                tab: self.live_terminal.panels.get(&self.active)?.focused()?,
+            });
+        }
         Owner::current(
             &self.panes,
             window.window_handle().window_id().as_u64(),
@@ -164,19 +172,30 @@ pub(super) struct Output {
     source: SharedString,
     lines: Vec<OutputLine>,
     bounds: Cell<Bounds<Pixels>>,
+    live_focus: Option<FocusHandle>,
 }
 
 impl Output {
     pub(super) fn new(lines: Vec<String>) -> Self {
+        Self::build(&lines, None)
+    }
+
+    pub(super) fn live(lines: &[String], focus: FocusHandle) -> Self {
+        Self::build(lines, Some(focus))
+    }
+
+    fn build(lines: &[String], live_focus: Option<FocusHandle>) -> Self {
         let mut source = String::new();
         let mut rows = Vec::with_capacity(lines.len());
-        for (idx, line) in lines.into_iter().enumerate() {
+        for (idx, line) in lines.iter().enumerate() {
             if idx > 0 {
                 source.push('\n');
             }
             let start = source.len();
-            source.push_str(if idx == 0 { "# " } else { "  " });
-            source.push_str(&line);
+            if live_focus.is_none() {
+                source.push_str(if idx == 0 { "# " } else { "  " });
+            }
+            source.push_str(line);
             rows.push(OutputLine {
                 range: start..source.len(),
                 layout: TextLayout::default(),
@@ -186,6 +205,7 @@ impl Output {
             source: source.into(),
             lines: rows,
             bounds: Cell::default(),
+            live_focus,
         }
     }
 
@@ -199,6 +219,16 @@ impl Output {
         selection: Option<&OutputSelection>,
         t: Theme,
     ) -> StyledText {
+        self.render_styled_line(idx, selection, t, Vec::new())
+    }
+
+    pub(super) fn render_styled_line(
+        &mut self,
+        idx: usize,
+        selection: Option<&OutputSelection>,
+        t: Theme,
+        mut styles: Vec<(Range<usize>, HighlightStyle)>,
+    ) -> StyledText {
         let row = &mut self.lines[idx];
         let mut text = StyledText::new(self.source[row.range.clone()].to_owned());
         if let Some(sel) = selection.filter(|s| s.source == self.source) {
@@ -206,14 +236,18 @@ impl Output {
             let start = range.start.max(row.range.start);
             let end = range.end.min(row.range.end);
             if start < end {
-                text = text.with_highlights([(
+                styles.clear();
+                styles.push((
                     start - row.range.start..end - row.range.start,
                     HighlightStyle {
                         background_color: Some(t.c("terminal-selection-tint")),
                         ..Default::default()
                     },
-                )]);
+                ));
             }
+        }
+        if !styles.is_empty() {
+            text = text.with_highlights(styles);
         }
         row.layout = text.layout().clone();
         text
@@ -337,6 +371,8 @@ impl Output {
             this.panes.terminal.selection = None;
         }
 
+        let live_focus = self.live_focus.clone();
+        let live = live_focus.is_some();
         let output = Rc::new(self);
         let down = output.clone();
         let moving = output.clone();
@@ -349,7 +385,14 @@ impl Output {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.panes.terminal.per_project[project].focused_side = side;
+                    if live {
+                        let Some(panel) = this.live_terminal.panels.get_mut(&this.active) else {
+                            return;
+                        };
+                        panel.right = side == TermSide::Right;
+                    } else {
+                        this.panes.terminal.per_project[project].focused_side = side;
+                    }
                     let Some(owner) = this
                         .terminal_owner(window)
                         .filter(|o| o.project == project && o.tab == tab)
@@ -358,7 +401,7 @@ impl Output {
                     };
                     let index = down.byte_at(event.position);
                     let range = down.initial_range(index, event.click_count);
-                    let focus = cx.focus_handle();
+                    let focus = live_focus.clone().unwrap_or_else(|| cx.focus_handle());
                     focus.focus(window, cx);
                     this.panes.terminal.selection = Some(OutputSelection {
                         owner,
@@ -419,7 +462,8 @@ impl Output {
         col()
             .relative()
             .w_full()
-            .when_some(selected, |d, selection| {
+            .when(live, |d| d.h_full().min_h_0())
+            .when_some(selected.filter(|_| !live), |d, selection| {
                 d.track_focus(&selection.focus)
                     .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                         if this

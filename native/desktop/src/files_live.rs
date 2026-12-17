@@ -1,0 +1,532 @@
+//! Project-scoped live Files state. Nothing in this module accesses the filesystem.
+use gpui::{Entity, SharedString, Subscription, UniformListScrollHandle};
+use gpui_component::input::EditorState;
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+};
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub projects: HashMap<usize, Workspace>,
+}
+
+impl State {
+    pub(crate) fn disconnect(&mut self) {
+        for workspace in self.projects.values_mut() {
+            workspace.pending.clear();
+            workspace.reset_tree();
+            workspace.confirm = None;
+            workspace.documents.retain(|_, doc| doc.dirty());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Workspace {
+    pub tree: Option<Tree>,
+    pub tree_error: Option<Failure>,
+    pub folder_errors: HashMap<String, Failure>,
+    pub pending: HashMap<u32, Pending>,
+    pub documents: HashMap<String, Document>,
+    pub error: Option<Failure>,
+    pub confirm: Option<Confirm>,
+    pub scroll: UniformListScrollHandle,
+    pub refresh: bool,
+    pub wide: Option<bool>,
+    pub visible: Option<Visible>,
+}
+
+pub(crate) struct Pending {
+    pub id: usize,
+    pub project: String,
+    pub action: Action,
+}
+
+pub(crate) enum Action {
+    List,
+    Folder(String),
+    Read(String),
+    Write { path: String, sent: SharedString },
+    Create { path: String, folder: bool },
+    Rename { from: String, to: String },
+    PrepareDelete(String),
+    Delete(String),
+}
+
+pub(crate) enum Confirm {
+    Delete {
+        id: usize,
+        path: String,
+        nonce: String,
+    },
+    Discard {
+        path: String,
+        close: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Conflict,
+    Taken,
+    Invalid,
+    Restricted,
+    Missing,
+    Large,
+    Disconnected,
+    Changed,
+    Dirty,
+    Failed,
+}
+
+impl Failure {
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "conflict" => Self::Conflict,
+            "invalid_path" | "invalid_request" => Self::Invalid,
+            "operation_restricted" => Self::Restricted,
+            "not_found" => Self::Missing,
+            "text_too_long" => Self::Large,
+            "session_closed" | "project_unavailable" => Self::Disconnected,
+            _ => Self::Failed,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub(crate) enum Content {
+    Text {
+        text: String,
+        size: u64,
+        version: Option<String>,
+        redacted: bool,
+    },
+    Binary {
+        size: u64,
+    },
+    TooLarge {
+        size: u64,
+    },
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Saved {
+    pub version: String,
+    pub size: u64,
+}
+
+pub(crate) enum Document {
+    Text(Text),
+    Binary(u64),
+    TooLarge(u64),
+    Failed(Failure),
+}
+
+pub(crate) struct Text {
+    pub editor: Entity<EditorState>,
+    pub _subscription: Subscription,
+    pub version: Option<String>,
+    pub baseline: SharedString,
+    pub size: u64,
+    pub dirty: bool,
+    pub redacted: bool,
+    pub error: Option<Failure>,
+}
+
+impl Document {
+    pub fn dirty(&self) -> bool {
+        matches!(self, Self::Text(text) if text.dirty)
+    }
+}
+
+pub(crate) fn inside(path: &str, parent: &str) -> bool {
+    path == parent
+        || path
+            .strip_prefix(parent)
+            .is_some_and(|s| s.starts_with('/'))
+}
+
+impl Workspace {
+    pub fn reset_tree(&mut self) {
+        self.tree = None;
+        self.visible = None;
+        self.tree_error = None;
+        self.folder_errors.clear();
+        self.pending
+            .retain(|_, p| !matches!(p.action, Action::List | Action::Folder(_)));
+        self.refresh = false;
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| !matches!(p.action, Action::List | Action::Folder(_) | Action::Read(_)))
+    }
+
+    pub fn saving(&self, path: &str) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(&p.action, Action::Write{path: file, ..} if file == path))
+    }
+
+    pub fn reading(&self, path: &str) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(&p.action, Action::Read(file) if file == path))
+    }
+
+    pub fn dirty_under(&self, path: &str) -> bool {
+        self.documents
+            .iter()
+            .any(|(p, doc)| inside(p, path) && doc.dirty())
+    }
+
+    pub fn forget(&mut self, path: &str) {
+        self.pending
+            .retain(|_, pending| !matches!(&pending.action, Action::Read(p) if inside(p, path)));
+        self.documents.retain(|p, _| !inside(p, path));
+    }
+
+    pub fn claim(&mut self, id: usize, project: &str, token: u32) -> Option<Action> {
+        let pending = self.pending.get(&token)?;
+        if pending.id != id || pending.project != project {
+            return None;
+        }
+        self.pending.remove(&token).map(|p| p.action)
+    }
+}
+
+/// Reject traversal before sending a request. The service and host additionally
+/// check aliases, reserved names, the registered root and real symlink targets.
+pub(crate) fn relative_path(root: &str, input: &str) -> Option<String> {
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let path = input.replace('\\', "/");
+    let path = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+        let prefix = path.get(..root.len())?;
+        if prefix != root && !(cfg!(windows) && prefix.eq_ignore_ascii_case(root)) {
+            return None;
+        }
+        path.get(root.len()..)?.strip_prefix('/')?
+    } else {
+        path.strip_prefix("./").unwrap_or(&path)
+    };
+    if path.is_empty()
+        || path.len() > 4096
+        || path.contains("<redacted>")
+        || path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        || path
+            .split('/')
+            .any(|s| s.is_empty() || s.ends_with(['.', ' ']) || s.eq_ignore_ascii_case(".git"))
+    {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Listing {
+    paths: Vec<String>,
+    folders: Vec<String>,
+    ignored: Vec<String>,
+    ignored_folders: Vec<String>,
+    external_symlinks: Vec<String>,
+    truncated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Kind {
+    Folder,
+    External,
+    File,
+}
+
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub path: SharedString,
+    pub kind: Kind,
+    pub ignored: bool,
+}
+
+pub(crate) struct Visible {
+    pub expanded: BTreeSet<String>,
+    pub query: String,
+    pub show_ignored: bool,
+    pub rows: Rc<Vec<Row>>,
+}
+
+pub(crate) struct Row {
+    pub entry: Entry,
+    pub depth: usize,
+    pub expanded: bool,
+    pub note: Option<Note>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Note {
+    Outside,
+    Retry,
+    Loading,
+    Empty,
+}
+
+#[derive(Default)]
+pub(crate) struct Tree {
+    pub children: HashMap<String, Vec<Entry>>,
+    pub lazy: BTreeSet<String>,
+    pub truncated: bool,
+    names: Vec<(String, Entry)>,
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(p, _)| p)
+}
+
+impl Tree {
+    // Run in the background. A project may contain tens of thousands of paths.
+    pub fn parse(value: Value, folder: Option<&str>) -> Result<Self, Failure> {
+        let list: Listing = serde_json::from_value(value).map_err(|_| Failure::Failed)?;
+        let mut tree = Self {
+            truncated: list.truncated,
+            ..Self::default()
+        };
+        let mut entries = HashMap::<String, (Kind, bool)>::new();
+        let root = folder.unwrap_or_default();
+        tree.children.entry(root.to_owned()).or_default();
+        for (paths, kind, ignored) in [
+            (list.paths, Kind::File, false),
+            (list.folders, Kind::Folder, false),
+            (list.ignored, Kind::File, true),
+            (list.ignored_folders, Kind::Folder, true),
+            (list.external_symlinks, Kind::External, false),
+        ] {
+            for path in paths {
+                if folder.is_some() && parent(&path) != root {
+                    return Err(Failure::Invalid);
+                }
+                let ignored = ignored || folder.is_some();
+                if kind == Kind::Folder && ignored {
+                    tree.lazy.insert(path.clone());
+                }
+                let mut ancestor = parent(&path);
+                while ancestor != root {
+                    if entries.contains_key(ancestor) {
+                        break;
+                    }
+                    entries.insert(ancestor.to_owned(), (Kind::Folder, false));
+                    ancestor = parent(ancestor);
+                }
+                entries.entry(path).or_insert((kind, ignored));
+            }
+        }
+        for (path, (kind, ignored)) in entries {
+            let entry = Entry {
+                path: path.into(),
+                kind,
+                ignored,
+            };
+            if kind == Kind::File {
+                tree.names.push((entry.path.to_lowercase(), entry.clone()));
+            }
+            tree.children
+                .entry(parent(&entry.path).to_owned())
+                .or_default()
+                .push(entry);
+        }
+        for children in tree.children.values_mut() {
+            children.sort_by_cached_key(|e| (e.kind, e.path.to_lowercase(), e.path.clone()));
+        }
+        tree.names.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+        Ok(tree)
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.truncated |= other.truncated;
+        self.lazy.extend(other.lazy);
+        self.children.extend(other.children);
+        self.names.extend(other.names);
+    }
+
+    pub fn filter<'a>(
+        &'a self,
+        query: &'a str,
+        show_ignored: bool,
+    ) -> impl Iterator<Item = &'a Entry> {
+        self.names.iter().filter_map(move |(name, entry)| {
+            ((show_ignored || !entry.ignored) && name.contains(query)).then_some(entry)
+        })
+    }
+
+    pub fn kind(&self, path: &str) -> Option<Kind> {
+        self.children
+            .get(parent(path))?
+            .iter()
+            .find(|e| e.path.as_ref() == path)
+            .map(|e| e.kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn paths_are_relative_to_the_exact_project() {
+        let root = r"E:\repo";
+        assert_eq!(
+            relative_path(root, r"E:\repo\dir\a.rs").as_deref(),
+            Some("dir/a.rs")
+        );
+        assert_eq!(
+            relative_path(root, "./src/lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+        for path in [
+            "E:/repo2/a",
+            "E:/repo",
+            "C:/else",
+            "//server/share",
+            "../a",
+            "a/../b",
+            "a/.git/config",
+            "b:ads",
+            "a//b",
+            "a/./b",
+            "a/<redacted>",
+            "a/.. ",
+        ] {
+            assert!(relative_path(root, path).is_none(), "{path}");
+        }
+        assert!(!inside("src2/f", "src"));
+        assert!(inside("src/f", "src"));
+    }
+
+    #[test]
+    fn delayed_replies_cannot_cross_projects_or_reopen_closed_files() {
+        let mut ws = Workspace::default();
+        ws.pending.insert(
+            4,
+            Pending {
+                id: 7,
+                project: "a".into(),
+                action: Action::Read("d/f".into()),
+            },
+        );
+        assert!(ws.claim(8, "a", 4).is_none());
+        assert!(ws.claim(7, "b", 4).is_none());
+        assert!(ws.claim(7, "a", 1).is_none());
+        ws.forget("d");
+        assert!(ws.claim(7, "a", 4).is_none());
+        ws.pending.insert(
+            5,
+            Pending {
+                id: 7,
+                project: "a".into(),
+                action: Action::List,
+            },
+        );
+        assert!(ws.claim(7, "a", 5).is_some());
+        assert!(ws.claim(7, "a", 5).is_none());
+    }
+
+    #[test]
+    fn refresh_only_retires_directory_reads_and_disconnect_invalidates_every_request() {
+        let mut state = State::default();
+        let ws = state.projects.entry(0).or_default();
+        for (token, action) in [
+            (1, Action::List),
+            (2, Action::Folder("cache".into())),
+            (3, Action::Read("note.md".into())),
+            (
+                4,
+                Action::Write {
+                    path: "src/a.rs".into(),
+                    sent: "draft".into(),
+                },
+            ),
+        ] {
+            ws.pending.insert(
+                token,
+                Pending {
+                    id: 3,
+                    project: "repo".into(),
+                    action,
+                },
+            );
+        }
+        ws.confirm = Some(Confirm::Delete {
+            id: 3,
+            path: "old".into(),
+            nonce: "once".into(),
+        });
+        ws.reset_tree();
+        assert!(ws.claim(3, "repo", 1).is_none());
+        assert!(ws.claim(3, "repo", 2).is_none());
+        assert!(ws.reading("note.md"));
+        assert!(ws.saving("src/a.rs"));
+        state.disconnect();
+        let ws = &state.projects[&0];
+        assert!(ws.pending.is_empty());
+        assert!(ws.confirm.is_none());
+        assert!(!ws.busy());
+    }
+
+    #[test]
+    fn file_failures_and_non_text_responses_stay_distinct() {
+        assert_eq!(Failure::from_code("conflict"), Failure::Conflict);
+        assert_eq!(
+            Failure::from_code("operation_restricted"),
+            Failure::Restricted
+        );
+        assert_eq!(Failure::from_code("private-host-field"), Failure::Failed);
+        assert!(matches!(
+            serde_json::from_value::<Content>(json!({"kind":"too-large", "size":1234567})),
+            Ok(Content::TooLarge { size: 1_234_567 })
+        ));
+        assert!(matches!(
+            serde_json::from_value::<Content>(json!({"kind":"binary", "size":23})),
+            Ok(Content::Binary { size: 23 })
+        ));
+        assert!(serde_json::from_value::<Content>(json!({"kind":"text","size":2})).is_err());
+    }
+
+    #[test]
+    fn listing_keeps_empty_ignored_and_external_folders_distinct() {
+        let mut tree = Tree::parse(
+            json!({
+                "paths":["src/a.rs", "README.md"], "folders":["empty"],
+                "ignored":["src/private"], "ignoredFolders":["cache"],
+                "externalSymlinks":["link"], "truncated":false
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(tree.kind("src"), Some(Kind::Folder));
+        assert_eq!(tree.kind("empty"), Some(Kind::Folder));
+        assert_eq!(tree.kind("link"), Some(Kind::External));
+        assert!(tree.children["src"].iter().any(|e| e.ignored));
+        assert!(tree.lazy.contains("cache"));
+        assert_eq!(tree.filter("private", false).count(), 0);
+        assert_eq!(tree.filter("private", true).count(), 1);
+        assert_eq!(tree.filter("read", false).next().unwrap().path, "README.md");
+        let folder = json!({
+            "paths":["cache/log"], "folders":["cache/sub"], "ignored":[],
+            "ignoredFolders":[], "externalSymlinks":[], "truncated":true
+        });
+        assert!(Tree::parse(folder.clone(), Some("else")).is_err());
+        tree.merge(Tree::parse(folder, Some("cache")).unwrap());
+        assert!(tree.lazy.contains("cache/sub"));
+        assert!(tree.truncated);
+        assert_eq!(tree.kind("cache/log"), Some(Kind::File));
+        assert_eq!(tree.filter("log", false).count(), 0);
+        assert_eq!(tree.filter("log", true).count(), 1);
+    }
+}

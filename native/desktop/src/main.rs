@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod account_live;
 mod actions;
 mod board;
 mod catalog;
@@ -10,6 +11,8 @@ mod channels;
 mod composer;
 mod deck;
 mod export;
+mod files_live;
+mod git_live;
 mod host;
 mod keys;
 mod layout;
@@ -22,13 +25,16 @@ mod requests;
 mod search;
 mod session;
 mod settings;
+mod settings_live;
 mod shell;
 mod sidebar;
 mod sidechat;
 mod split;
 mod surfaces;
+mod terminal_live;
 mod thread;
 mod ui;
+mod usage_live;
 #[cfg(feature = "visual-tests")]
 mod visual_tests;
 
@@ -153,10 +159,13 @@ impl Options {
                     result.height = h as f32;
                 }
                 #[cfg(feature = "visual-tests")]
-                "--capture" | "--capture-suite" | "--capture-uia" => {
+                "--capture" | "--capture-suite" | "--capture-uia" | "--capture-services"
+                | "--check-services" => {
                     result.capture = Some(args.next().ok_or("Missing capture directory")?.into());
                     result.suite = match arg.as_str() {
                         "--capture-uia" => visual_tests::Suite::Accessibility,
+                        "--capture-services" => visual_tests::Suite::Services,
+                        "--check-services" => visual_tests::Suite::CheckServices,
                         "--capture-suite" => visual_tests::Suite::Full,
                         _ => visual_tests::Suite::Initial,
                     };
@@ -171,6 +180,14 @@ impl Options {
         #[cfg(feature = "visual-tests")]
         if result.suite == visual_tests::Suite::Accessibility && result.scene != Scene::Host {
             return Err("--capture-uia needs --test-host".into());
+        }
+        #[cfg(feature = "visual-tests")]
+        if matches!(
+            result.suite,
+            visual_tests::Suite::Services | visual_tests::Suite::CheckServices
+        ) && result.scene != Scene::Empty
+        {
+            return Err("Service checks need --empty".into());
         }
         Ok(result)
     }
@@ -212,6 +229,12 @@ struct Workbench {
     toast_timer: Option<Task<()>>,
     host: Option<host::Host>,
     live: Option<host::live::Live>,
+    live_account: account_live::State,
+    live_files: files_live::State,
+    live_git: git_live::State,
+    live_settings: settings_live::State,
+    live_terminal: terminal_live::State,
+    live_usage: usage_live::State,
     next_queue_token: u32,
 }
 
@@ -320,10 +343,23 @@ impl Workbench {
             toast_timer: None,
             host: None,
             live: (options.scene == Scene::Live).then(host::live::Live::default),
+            live_account: Default::default(),
+            live_files: Default::default(),
+            live_git: Default::default(),
+            live_settings: settings_live::State::new(options),
+            live_terminal: Default::default(),
+            live_usage: Default::default(),
             next_queue_token: 0,
         };
         if app.onboarding.is_some() {
             app.scan_commands(cx);
+        }
+        if app.live.is_some() {
+            let view = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                view.update(cx, |app, cx| app.can_close_window(window, cx))
+                    .unwrap_or(true)
+            });
         }
         if matches!(options.scene, Scene::Host | Scene::Live) {
             app.connect_host(window, cx);
@@ -373,7 +409,7 @@ fn main() -> ExitCode {
         );
         #[cfg(feature = "visual-tests")]
         println!(
-            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-uia DIR   Test accessible tool search with --test-host."
+            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-services DIR Capture service controls with --empty and isolated data."
         );
         return ExitCode::SUCCESS;
     }
@@ -481,6 +517,17 @@ mod tests {
         assert!(parse("--test-host --live").is_err());
         assert!(parse("--live --empty").is_err());
         assert!(parse("--live --capture-suite frames").is_err());
+        assert!(parse("--live --capture-services frames").is_err());
+        assert!(parse("--live --check-services frames").is_err());
+        assert!(parse("--test-host --check-services frames").is_err());
+        assert!(parse("--demo --capture-services frames").is_err());
+        #[cfg(feature = "visual-tests")]
+        assert_eq!(
+            parse("--empty --capture-services frames").unwrap().suite,
+            visual_tests::Suite::Services
+        );
+        #[cfg(not(feature = "visual-tests"))]
+        assert!(parse("--empty --capture-services frames").is_err());
         assert!(parse("--capture-uia frames").is_err());
         #[cfg(feature = "visual-tests")]
         assert_eq!(

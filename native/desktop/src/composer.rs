@@ -3,6 +3,7 @@ mod live;
 mod panes;
 pub(crate) mod stash;
 mod usage;
+pub(crate) use usage::token_count as format_live_tokens;
 mod workflow;
 
 use std::path::{Path, PathBuf};

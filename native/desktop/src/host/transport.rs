@@ -68,11 +68,32 @@ impl Connection {
 }
 
 pub(super) fn connect(target: Target) -> Connection {
+    connect_command(target, target.command())
+}
+
+#[cfg(feature = "visual-tests")]
+pub(super) fn isolated(profile: &Path, zh: bool) -> Connection {
+    let target = Target::Live { zh };
+    let mut node = target.command();
+    node.env("KETTU_GPUI_DATA_DIR", profile);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            node.env_remove(key);
+        }
+    }
+    connect_command(target, node)
+}
+
+fn connect_command(target: Target, command: Command) -> Connection {
     let (commands, requests) = bounded(32);
     let (responses, events) = bounded(64);
     let (done, exited) = bounded(1);
     thread::spawn(move || {
-        if let Err(error) = serve(target, &requests, &responses) {
+        if let Err(error) = serve(target, command, &requests, &responses) {
             fail(&requests, &responses, error);
         }
         done.close();
@@ -119,11 +140,11 @@ fn write_frame(output: &mut impl Write, request: &CommandLine) -> io::Result<()>
 
 fn serve(
     target: Target,
+    mut command: Command,
     requests: &Receiver<CommandLine>,
     responses: &Sender<Event>,
 ) -> Result<(), &'static str> {
-    let mut child = target
-        .command()
+    let mut child = command
         .spawn()
         .map_err(|_| "Could not start the Node agent host")?;
     let mut input = BufReader::new(child.stdout.take().expect("piped stdout"));

@@ -1,3 +1,5 @@
+mod input;
+mod live;
 mod selection;
 
 use super::{
@@ -249,6 +251,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.live.is_some() {
+            return self.close_live_terminal(None, true, cx);
+        }
         let Some(index) = self.terminal_project_index() else {
             return false;
         };
@@ -260,6 +265,10 @@ impl Workbench {
 
     pub(crate) fn new_terminal_tab(&mut self, cx: &mut Context<Self>) {
         self.show_pane(Some(crate::Pane::Terminal), cx);
+        if self.live.is_some() {
+            self.create_live_terminal(false, cx);
+            return;
+        }
         let index = self
             .panes
             .ensure_project(&self.sessions[self.active].project);
@@ -344,6 +353,9 @@ pub(super) fn render_terminal_pane(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
+    if this.live.is_some() {
+        return live::render(this, proj_idx, width, height, window, cx);
+    }
     ensure_terminal_inputs(this, proj_idx, window, cx);
     if width < 360.0 {
         this.panes.terminal.per_project[proj_idx].focused_side = TermSide::Left;

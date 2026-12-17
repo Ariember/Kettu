@@ -835,7 +835,7 @@ fn tokens(n: u64, unit: TokenUnit, zh: bool) -> String {
     if unit == TokenUnit::Exact {
         return exact(n);
     }
-    let units: &[(u64, &str)] = if zh {
+    let units: &[(u64, &str)] = if zh && unit != TokenUnit::Kmb {
         &[
             (1_000_000_000_000, "万亿"),
             (100_000_000, "亿"),

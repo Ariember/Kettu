@@ -146,10 +146,13 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
                     flashed,
                     false,
                     t.tr("Restore the last session on launch", "启动时恢复上次的会话"),
-                    Some(t.tr(
+                    Some(if this.live.is_some() { t.tr(
+                        "Reopen the last active local session without sending a message.",
+                        "重新打开上次使用的本机会话，不会自动发送消息。",
+                    ) } else { t.tr(
                         "A split view comes back with its panes.",
                         "分屏会连同其中的窗格一起恢复。",
-                    )),
+                    ) }),
                     switch_btn(t, "sw-restore-session", restore, false, cx, |this, _, cx| {
                         this.settings.restore_last_session = !this.settings.restore_last_session;
                         cx.notify();
@@ -168,7 +171,7 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
                         "On by default. Automatically resumes running sessions interrupted by an update restart, skipping sessions waiting for your approval or input. Turn off to flag them for manual continuation instead.",
                         "默认开启。更新重启后自动续跑被打断的运行中会话，跳过重启前等待你确认或输入的会话；关闭后改为仅标记中断，由你手动点击继续。",
                     )),
-                    switch_btn(t, "sw-auto-resume", auto_resume, false, cx, |this, _, cx| {
+                    switch_btn(t, "sw-auto-resume", auto_resume, this.live.is_some(), cx, |this, _, cx| {
                         this.settings.auto_resume_after_update =
                             !this.settings.auto_resume_after_update;
                         cx.notify();
@@ -185,7 +188,7 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
                         t,
                         "sw-keep-tray",
                         keep_tray,
-                        remote_locks_tray,
+                        remote_locks_tray || this.live.is_some(),
                         cx,
                         |this, _, cx| {
                             this.settings.keep_in_tray = !this.settings.keep_in_tray;
@@ -884,7 +887,9 @@ pub(crate) fn render_appearance_page(this: &mut Workbench, cx: &mut Context<Work
                         false,
                         cx,
                         |this, window, cx| {
-                            this.theme.reduce_motion = !this.theme.reduce_motion;
+                            this.settings.always_reduce_motion = !this.theme.reduce_motion;
+                            this.theme.reduce_motion =
+                                this.settings.always_reduce_motion || cx.reduce_motion();
                             this.apply_theme(window, cx);
                         },
                     ),
@@ -1276,7 +1281,8 @@ fn render_zoom_control(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                         .hover(|s| s.bg(t.c("shell-hover")))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.settings.zoom_pct > 80 {
-                                this.settings.zoom_pct -= 10;
+                                this.settings.zoom_pct =
+                                    crate::settings_live::step_zoom(this.settings.zoom_pct, false);
                                 this.settings.sync_typography_to_theme(&mut this.theme);
                                 this.apply_theme(window, cx);
                             }
@@ -1313,7 +1319,8 @@ fn render_zoom_control(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                         .hover(|s| s.bg(t.c("shell-hover")))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.settings.zoom_pct < 150 {
-                                this.settings.zoom_pct += 10;
+                                this.settings.zoom_pct =
+                                    crate::settings_live::step_zoom(this.settings.zoom_pct, true);
                                 this.settings.sync_typography_to_theme(&mut this.theme);
                                 this.apply_theme(window, cx);
                             }

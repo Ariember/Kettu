@@ -6,7 +6,6 @@ import { Worker } from 'node:worker_threads'
 import type { HostEvent } from '@shared/agent-host'
 import { matchLocale, type Locale } from '@shared/locale'
 import { captureConsole, openProcessLogFromEnv } from '@shared/log/process-log'
-import { DEFAULT_SETTINGS } from '@shared/settings'
 import { version } from '../../../package.json'
 import { configureAgyWorker } from '../../../src/agent-host/acp/agy-worker-client'
 import { createGitService } from '../../../src/agent-host/git'
@@ -14,7 +13,8 @@ import { AgentHost } from '../../../src/agent-host/host'
 import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/paths'
 import { nodeThreadWorker } from '../../../src/agent-host/threads/store'
 import { nodeUsageWorker } from '../../../src/agent-host/usage/store'
-import { hostSettings, withFirstStart } from '../../../src/main/settings-schema'
+import { LiveSettings } from './live-settings'
+import type { DesktopRuntime } from './live-services'
 import { AdapterPort } from './adapter-port'
 import type { HostRequester } from './replica'
 
@@ -83,6 +83,7 @@ export async function startLiveService(
   locale: Locale = matchLocale([Intl.DateTimeFormat().resolvedOptions().locale]),
 ): Promise<{
   port: HostRequester
+  runtime: DesktopRuntime
   close(): Promise<void>
 }> {
   const port = new AdapterPort(onEvent)
@@ -114,18 +115,8 @@ export async function startLiveService(
       ),
     )
     configureAgyWorker(bundle('agy-worker'))
-    const settings = hostSettings(DEFAULT_SETTINGS, locale)
-    settings.usage.fromComputer = false
-    settings.downloadService = false
-    settings.git.backgroundFetch = false
-    settings.autoResumeAfterUpdate = false
-    settings.continueAfterLimit = false
-    settings.autoUpdateSafeExtensions = false
-    settings.sessionTitles = false
-    settings.localizeUpstreamTitles = false
-    settings.promptSuggestions = false
-    // Keep the two primary agents visible even when detection reports a missing executable.
-    settings.agents = { codex: { enabled: true }, antigravity: { enabled: true } }
+    const settings = new LiveSettings(profile.dir, locale)
+    await settings.load()
     const worker = (name: string, workerData: unknown): Worker => {
       const thread = new Worker(bundle(name), { workerData, stdout: true, stderr: true })
       thread.stdout.resume()
@@ -144,7 +135,7 @@ export async function startLiveService(
       threadWorker: (data) => nodeThreadWorker(worker('thread-worker', data)),
       usageWorker: (file) => nodeUsageWorker(worker('usage-worker', { file })),
       git: (deps) => createGitService(deps),
-      settings,
+      settings: settings.host(),
       baseEnv: process.env,
       liveActivityEnabled: false,
       onCreated: (created) => {
@@ -161,12 +152,16 @@ export async function startLiveService(
     })
     // Wait for the host's own PATH detection, including the Windows registry on first start.
     await local.agents.detectAll()
-    if (local.env.info().source !== 'fallback') {
-      const { agents } = withFirstStart(DEFAULT_SETTINGS, local.agents.userPrograms())
-      await local.updateSettings({ ...settings, agents: { ...settings.agents, ...agents } })
-    }
+    await settings.bind(
+      (next) => local.updateSettings(next),
+      local.env.info().source === 'fallback' ? undefined : local.agents.userPrograms(),
+    )
     local.connect(port, null)
-    return { port, close: () => (closing ??= shutdown()) }
+    return {
+      port,
+      runtime: { profile: profile.dir, settings },
+      close: () => (closing ??= shutdown()),
+    }
   } catch (error) {
     await shutdown()
     throw error instanceof ServiceError ? error : new ServiceError('host_start_failed')

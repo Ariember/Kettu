@@ -119,8 +119,8 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    fn token(&mut self) -> u32 {
-        self.next_token = self.next_token.wrapping_add(1);
+    pub(super) fn token(&mut self) -> u32 {
+        self.next_token = self.next_token.wrapping_add(1).max(1);
         self.next_token
     }
 
@@ -152,6 +152,10 @@ impl Slot {
 
     pub fn is_draft(&self) -> bool {
         self.key.is_none() && self.epoch.is_none()
+    }
+
+    pub(crate) fn session_key(&self) -> Option<&str> {
+        self.key.as_deref()
     }
 
     pub fn current(&self) -> bool {
@@ -340,7 +344,8 @@ impl Workbench {
             return Err(live.error.clone().unwrap_or_else(|| "connecting".into()));
         }
         match request {
-            Request::AddProject { .. }
+            Request::Service { .. }
+            | Request::AddProject { .. }
             | Request::CheckAgent { .. }
             | Request::Open { .. }
             | Request::Detach { .. } => return Ok(request),
@@ -420,6 +425,7 @@ impl Workbench {
                 }
             }
         }
+        self.remember_live_selection(cx);
     }
 }
 
@@ -458,12 +464,12 @@ impl Workbench {
                     row.apply_summary(summary);
                 }
                 self.sync_live_sessions(cx);
+                self.load_live_settings(cx);
             }
             Update::Project { id, project } => {
                 let path = project.path.clone();
                 live.projects.retain(|p| p.path != path);
                 live.projects.insert(0, project);
-                self.register_local_project(path.clone(), path.clone().into(), cx);
                 if id == self.active {
                     self.select_live_project(path, window, cx);
                 }

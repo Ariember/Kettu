@@ -1,0 +1,712 @@
+//! GPUI owns edits and presentation. The live host validates, applies and persists
+//! the small projection of desktop settings shared with the Electron client.
+use crate::{
+    Options, Page, Theme, Workbench,
+    settings::{
+        ColorMode, EffortStyle, FontScale, LanguagePref, SHORTCUT_DEFS, Settings, TokenUnit,
+    },
+};
+use gpui::{Context, Window};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+mod close;
+
+const PAGES: [&str; 6] = [
+    "overview",
+    "artifacts",
+    "routines",
+    "marketplace",
+    "usage",
+    "remoteDesktop",
+];
+const INDICATORS: [&str; 3] = ["context", "quota", "reset"];
+const SIDEBAR: [&str; 4] = ["today", "cost", "limit", "off"];
+const ZOOM: [u16; 6] = [80, 90, 100, 110, 125, 150];
+
+pub(crate) fn step_zoom(percent: u16, up: bool) -> u16 {
+    if up {
+        ZOOM.into_iter().find(|v| *v > percent).unwrap_or(150)
+    } else {
+        ZOOM.into_iter().rev().find(|v| *v < percent).unwrap_or(80)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct General {
+    language: LanguagePref,
+    send_key: String,
+    running_send: String,
+    restore_last_session: bool,
+    confirm_quit_while_running: bool,
+    session_titles: bool,
+    prompt_suggestions: bool,
+    continue_after_limit: bool,
+    auto_resume_after_update: bool,
+    strict_permissions: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Appearance {
+    theme: ColorMode,
+    text_size: FontScale,
+    code_size: FontScale,
+    conversation_width: String,
+    code_block_wrap: bool,
+    zoom: f32,
+    sidebar_hover: bool,
+    sidebar_auto_follow: bool,
+    close_side_panel_with_last_tab: bool,
+    sidebar_hidden: Vec<String>,
+    fonts: BTreeMap<String, String>,
+    effort_glow: bool,
+    effort_style: String,
+    reduce_motion: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Thread {
+    restore_prompt_on_cancel: bool,
+    restore_attachments_on_cancel: bool,
+    guided_questions: bool,
+    auto_expand_tools: String,
+    auto_collapse_after_turn: bool,
+    prompt_cache_expiry_notice: bool,
+    confirm_links: bool,
+    thought_expand: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Notifications {
+    permission: bool,
+    turn_ended: bool,
+    error: bool,
+    sound: bool,
+    badge: bool,
+}
+
+#[derive(Deserialize)]
+struct Shortcuts {
+    overrides: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Git {
+    background_fetch: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Terminal {
+    font_size: u8,
+    ctrl_copy_paste: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Usage {
+    from_computer: bool,
+    sidebar: String,
+    limits: String,
+    token_unit: String,
+    indicators: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Cloud {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    #[serde(rename = "lastSession")]
+    last_session: Option<String>,
+    general: General,
+    appearance: Appearance,
+    thread: Thread,
+    notifications: Notifications,
+    shortcuts: Shortcuts,
+    git: Git,
+    terminal: Terminal,
+    usage: Usage,
+    cloud: Cloud,
+}
+
+impl Snapshot {
+    fn install(&self, s: &mut Settings) {
+        let g = &self.general;
+        s.language = g.language;
+        s.send_with_enter = g.send_key == "enter";
+        s.queue_while_running = g.running_send == "queue";
+        s.restore_last_session = g.restore_last_session;
+        s.confirm_quit = g.confirm_quit_while_running;
+        s.auto_session_titles = g.session_titles;
+        s.prompt_suggestions = g.prompt_suggestions;
+        s.plan_limit_fallback = g.continue_after_limit;
+        s.auto_resume_after_update = g.auto_resume_after_update;
+        s.strict_command_guard = g.strict_permissions;
+        let a = &self.appearance;
+        s.color_mode = a.theme;
+        s.text_scale = a.text_size;
+        s.code_scale = a.code_size;
+        s.conversation_width = if a.conversation_width == "wide" { 2 } else { 1 };
+        s.wrap_code_blocks = a.code_block_wrap;
+        s.zoom_pct = (a.zoom * 100.).round() as u16;
+        s.hover_open_sidebar = a.sidebar_hover;
+        s.auto_follow_turns = a.sidebar_auto_follow;
+        s.collapse_empty_panel = a.close_side_panel_with_last_tab;
+        for (i, page) in PAGES.iter().enumerate() {
+            s.sidebar_pages[i] = !a.sidebar_hidden.iter().any(|p| p == page);
+        }
+        let font = |key: &str| a.fonts.get(key).map(String::as_str);
+        s.ui_font_idx = usize::from(font("ui") == Some("Manrope"));
+        s.prose_font_idx = match font("prose") {
+            Some("Source Serif 4") => 1,
+            Some("Manrope") => 2,
+            _ => 0,
+        };
+        s.code_font_idx = usize::from(font("code") == Some("Consolas"));
+        s.effort_ambient_glow = a.effort_glow;
+        s.always_reduce_motion = a.reduce_motion == "always";
+        s.effort_style = match a.effort_style.as_str() {
+            "spectrum" => EffortStyle::Spectrum,
+            "harmonic" => EffortStyle::Wave,
+            _ => EffortStyle::Dial,
+        };
+        let th = &self.thread;
+        s.restore_cancelled_prompt = th.restore_prompt_on_cancel;
+        s.restore_cancelled_attachments = th.restore_attachments_on_cancel;
+        s.guided_questions = th.guided_questions;
+        s.auto_expand_tools = th.auto_expand_tools == "all";
+        s.collapse_after_turn = th.auto_collapse_after_turn;
+        s.prompt_cache_notices = th.prompt_cache_expiry_notice;
+        s.browser_confirm_links = th.confirm_links;
+        s.thinking_mode = if th.thought_expand == "expanded" {
+            1
+        } else {
+            2
+        };
+        let n = &self.notifications;
+        s.notify_permission = n.permission;
+        s.notify_turn_done = n.turn_ended;
+        s.notify_failure = n.error;
+        s.notify_sound = n.sound;
+        s.dock_badge = n.badge;
+        for (binding, def) in s.shortcuts.bindings.iter_mut().zip(SHORTCUT_DEFS) {
+            *binding = self
+                .shortcuts
+                .overrides
+                .get(def.row_id)
+                .cloned()
+                .unwrap_or_else(|| def.default_combo.to_owned());
+        }
+        s.git_background_fetch = self.git.background_fetch;
+        s.terminal_font_size = self.terminal.font_size;
+        s.terminal_ctrl_c_copy = self.terminal.ctrl_copy_paste;
+        s.usage_local_scan = self.usage.from_computer;
+        s.usage_sidebar_mode = SIDEBAR
+            .iter()
+            .position(|name| *name == self.usage.sidebar)
+            .unwrap_or(0);
+        s.usage_show_left = self.usage.limits == "left";
+        s.usage_token_unit = if self.usage.token_unit == "kmb" {
+            TokenUnit::Kmb
+        } else {
+            TokenUnit::Compact
+        };
+        for (i, name) in INDICATORS.iter().enumerate() {
+            s.usage_composer_pills[i] = self.usage.indicators.iter().any(|v| v == name);
+        }
+        s.use_kettu_cloud = self.cloud.enabled;
+    }
+}
+
+pub(crate) fn capture(s: &Settings) -> Value {
+    let hidden = PAGES
+        .into_iter()
+        .zip(s.sidebar_pages)
+        .filter_map(|(name, show)| (!show).then_some(name))
+        .collect::<Vec<_>>();
+    let indicators = INDICATORS
+        .into_iter()
+        .zip(s.usage_composer_pills)
+        .filter_map(|(name, show)| show.then_some(name))
+        .collect::<Vec<_>>();
+    let overrides = SHORTCUT_DEFS
+        .into_iter()
+        .zip(&s.shortcuts.bindings)
+        .filter(|(def, key)| def.default_combo != *key)
+        .map(|(def, key)| (def.row_id, key))
+        .collect::<BTreeMap<_, _>>();
+    json!({
+        "general": {
+            "language": s.language, "sendKey": if s.send_with_enter {"enter"} else {"mod-enter"},
+            "runningSend": if s.queue_while_running {"queue"} else {"steer"},
+            "restoreLastSession": s.restore_last_session, "confirmQuitWhileRunning": s.confirm_quit,
+            "sessionTitles": s.auto_session_titles, "promptSuggestions": s.prompt_suggestions,
+            "continueAfterLimit": s.plan_limit_fallback, "autoResumeAfterUpdate": s.auto_resume_after_update,
+            "strictPermissions": s.strict_command_guard
+        },
+        "appearance": {
+            "theme": s.color_mode, "textSize": s.text_scale, "codeSize": s.code_scale,
+            "conversationWidth": if s.conversation_width == 2 {"wide"} else {"standard"},
+            "codeBlockWrap": s.wrap_code_blocks, "zoom": f64::from(s.zoom_pct) / 100.,
+            "reduceMotion": if s.always_reduce_motion {"always"} else {"system"},
+            "sidebarHover": s.hover_open_sidebar, "sidebarAutoFollow": s.auto_follow_turns,
+            "closeSidePanelWithLastTab": s.collapse_empty_panel, "sidebarHidden": hidden,
+            "fonts": {"ui": s.ui_family(), "prose": s.prose_family(), "code": s.code_family()},
+            "effortGlow": s.effort_ambient_glow, "effortStyle": match s.effort_style {
+                EffortStyle::Dial => "morph", EffortStyle::Spectrum => "spectrum", EffortStyle::Wave => "harmonic"
+            },
+        },
+        "thread": {
+            "restorePromptOnCancel": s.restore_cancelled_prompt,
+            "restoreAttachmentsOnCancel": s.restore_cancelled_attachments,
+            "guidedQuestions": s.guided_questions,
+            "autoExpandTools": if s.auto_expand_tools {"all"} else {"none"},
+            "autoCollapseAfterTurn": s.collapse_after_turn,
+            "promptCacheExpiryNotice": s.prompt_cache_notices, "confirmLinks": s.browser_confirm_links,
+            "thoughtExpand": if s.thinking_mode == 1 {"expanded"} else {"collapsed"}
+        },
+        "notifications": {
+            "permission": s.notify_permission, "turnEnded": s.notify_turn_done, "error": s.notify_failure,
+            "sound": s.notify_sound, "badge": s.dock_badge
+        },
+        "shortcuts": {"overrides": overrides},
+        "git": {"backgroundFetch": s.git_background_fetch},
+        "terminal": {"fontSize": s.terminal_font_size, "ctrlCopyPaste": s.terminal_ctrl_c_copy},
+        "usage": {
+            "fromComputer": s.usage_local_scan, "sidebar": SIDEBAR[s.usage_sidebar_mode],
+            "limits": if s.usage_show_left {"left"} else {"used"},
+            "tokenUnit": if s.usage_token_unit == TokenUnit::Kmb {"kmb"} else {"locale"},
+            "indicators": indicators
+        },
+        "cloud": {"enabled": s.use_kettu_cloud}
+    })
+}
+
+// Send only fields the user changed. In particular, command-line appearance
+// overrides and platform font fallbacks must not overwrite saved preferences.
+fn delta(previous: &Value, current: &Value) -> Option<Value> {
+    let mut diff = serde_json::Map::new();
+    for (section, fields) in current.as_object()? {
+        let mut changes = serde_json::Map::new();
+        for (key, value) in fields.as_object()? {
+            if previous[section][key] != *value {
+                changes.insert(key.clone(), value.clone());
+            }
+        }
+        if !changes.is_empty() {
+            diff.insert(section.clone(), Value::Object(changes));
+        }
+    }
+    (!diff.is_empty()).then_some(Value::Object(diff))
+}
+
+struct Pending {
+    token: u32,
+    sent: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LogStatus {
+    pub(crate) agent_id: String,
+    pub(crate) rows: u64,
+    pub(crate) failed: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Today {
+    total: u64,
+    cost: Option<f64>,
+    unpriced: u64,
+    pub(crate) scanning: bool,
+    pub(crate) recorded: bool,
+    pub(crate) logs: Vec<LogStatus>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    startup: bool,
+    last_session: Option<String>,
+    remembering: Option<(u32, Option<String>)>,
+    close_prompt: bool,
+    startup_language: Option<bool>,
+    startup_dark: Option<bool>,
+    baseline: Option<Value>,
+    pending: Option<Pending>,
+    pub(crate) failed: bool,
+    pub(crate) today: Option<Today>,
+    pub(crate) today_failed: bool,
+    pub(crate) maintenance: Option<u32>,
+    today_token: Option<u32>,
+    refresh_again: bool,
+}
+
+impl State {
+    pub(crate) fn new(options: &Options) -> Self {
+        Self {
+            startup: true,
+            startup_language: options.zh,
+            startup_dark: options.dark,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn disconnected(&mut self) {
+        self.remembering = None;
+        self.baseline = None;
+        self.pending = None;
+        self.failed = true;
+        self.today = None;
+        self.today_token = None;
+        self.refresh_again = false;
+        self.maintenance = None;
+    }
+
+    pub(crate) fn loaded(&self) -> bool {
+        self.baseline.is_some()
+    }
+}
+
+impl Workbench {
+    pub(crate) fn remember_live_selection(&mut self, cx: &mut Context<Self>) {
+        let state = &self.live_settings;
+        if !state.loaded()
+            || state.pending.is_some()
+            || state.remembering.is_some()
+            || !self.settings.restore_last_session
+            || self.page != Page::Chat
+        {
+            return;
+        }
+        let key = self.sessions[self.active].live.session_key();
+        if state.last_session.as_deref() == key {
+            return;
+        }
+        let key = key.map(str::to_owned);
+        let data = json!({"action":"remember", "session":key});
+        if let Some(token) = self.send_service("settings", self.active, data, cx) {
+            self.live_settings.remembering = Some((token, key));
+        }
+    }
+
+    fn restore_live_selection(
+        &mut self,
+        saved: &Snapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_settings.last_session = saved.last_session.clone();
+        // A reconnect or a slow first catalog must not displace the user's work.
+        let first = std::mem::take(&mut self.live_settings.startup);
+        let active = &self.sessions[self.active];
+        if first
+            && self.settings.restore_last_session
+            && self.page == Page::Chat
+            && self.overlay.is_none()
+            && self.pane.is_none()
+            && self.active == 0
+            && active.is_draft()
+            && active.project.is_empty()
+            && self.composer.value(cx).is_empty()
+            && let Some(key) = saved.last_session.as_deref()
+            && let Some(index) = self.sessions.iter().position(|s| {
+                !s.archived && s.live.error.is_none() && s.live.session_key() == Some(key)
+            })
+        {
+            self.open_session(index, window, cx);
+        } else {
+            self.remember_live_selection(cx);
+        }
+    }
+
+    pub(crate) fn today_label(&self) -> Option<String> {
+        let today = self.live_settings.today.as_ref()?;
+        match self.settings.usage_sidebar_mode {
+            0 => Some(crate::composer::format_live_tokens(
+                today.total,
+                self.theme.zh,
+                self.settings.usage_token_unit,
+            )),
+            1 => today
+                .cost
+                .map(|cost| format!("${cost:.2}{}", if today.unpriced > 0 { "+" } else { "" })),
+            2 => self.sessions[self.active]
+                .host_info
+                .plan
+                .as_ref()
+                .and_then(|plan| {
+                    plan.limits
+                        .iter()
+                        .filter_map(|v| v.used_percent)
+                        .max_by(f64::total_cmp)
+                        .map(|used| {
+                            format!(
+                                "{:.0}%",
+                                if self.settings.usage_show_left {
+                                    100. - used
+                                } else {
+                                    used
+                                }
+                            )
+                        })
+                }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn refresh_today(&mut self, cx: &mut Context<Self>) {
+        if self.live_settings.today_token.is_some() {
+            self.live_settings.refresh_again = true;
+            return;
+        }
+        self.live_settings.today_token =
+            self.send_service("settings", self.active, json!({"action":"today"}), cx);
+        self.live_settings.today_failed = self.live_settings.today_token.is_none();
+    }
+
+    pub(crate) fn maintain_usage(&mut self, clear: bool, cx: &mut Context<Self>) {
+        if self.live_settings.maintenance.is_some() {
+            return;
+        }
+        let data = if clear {
+            if !std::mem::take(&mut self.settings.confirm_clear_usage) {
+                return;
+            }
+            json!({"action":"clearRecord","confirm":true})
+        } else {
+            json!({"action":"sync"})
+        };
+        self.live_settings.maintenance = self.send_service("settings", self.active, data, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn load_live_settings(&mut self, cx: &mut Context<Self>) {
+        if self.live_settings.pending.is_some() {
+            return;
+        }
+        if let Some(token) = self.send_service("settings", self.active, json!({"action":"get"}), cx)
+        {
+            self.live_settings.failed = false;
+            self.live_settings.pending = Some(Pending { token, sent: None });
+        } else {
+            self.live_settings.failed = true;
+        }
+    }
+
+    pub(crate) fn set_live_cloud(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !self.live_settings.loaded() || !self.services_ready() {
+            return;
+        }
+        self.settings.use_kettu_cloud = enabled;
+        self.sync_live_settings(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_live_settings(&mut self, cx: &mut Context<Self>) {
+        if self.live_settings.pending.is_some() {
+            return;
+        }
+        let Some(previous) = &self.live_settings.baseline else {
+            return;
+        };
+        let sent = capture(&self.settings);
+        let Some(patch) = delta(previous, &sent) else {
+            return;
+        };
+        let data = json!({"action":"patch","patch":patch});
+        if let Some(token) = self.send_service("settings", self.active, data, cx) {
+            self.live_settings.pending = Some(Pending {
+                token,
+                sent: Some(sent),
+            });
+        } else {
+            self.live_settings.disconnected();
+        }
+    }
+
+    fn install_preferences(
+        &mut self,
+        saved: &Snapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = &mut self.settings;
+        saved.install(s);
+        if let Some(zh) = self.live_settings.startup_language.take() {
+            s.language = if zh {
+                LanguagePref::Chinese
+            } else {
+                LanguagePref::English
+            };
+        }
+        if let Some(dark) = self.live_settings.startup_dark.take() {
+            s.color_mode = if dark {
+                ColorMode::Dark
+            } else {
+                ColorMode::Light
+            };
+        }
+        let system = Theme::system(cx);
+        self.theme.dark = match s.color_mode {
+            ColorMode::Light => false,
+            ColorMode::Dark => true,
+            ColorMode::System => system.dark,
+        };
+        self.theme.zh = match s.language {
+            LanguagePref::English => false,
+            LanguagePref::Chinese => true,
+            LanguagePref::System => system.zh,
+        };
+        self.theme.reduce_motion |= saved.appearance.reduce_motion == "always";
+        s.last_theme_dark = Some(self.theme.dark);
+        s.last_theme_zh = Some(self.theme.zh);
+        s.sync_typography_to_theme(&mut self.theme);
+        self.composer.set_submit_on_enter(s.send_with_enter, cx);
+        self.live_settings.baseline = Some(capture(s));
+        let left = s.usage_show_left;
+        self.set_limit_display(left);
+        self.apply_theme(window, cx);
+    }
+
+    pub(crate) fn receive_settings(
+        &mut self,
+        _id: usize,
+        token: u32,
+        result: Result<Value, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if token == 0 {
+            if result.is_ok_and(|data| data["event"] == "usage") && self.live_settings.loaded() {
+                self.refresh_today(cx);
+            }
+            return;
+        }
+        if let Some((_, key)) = self
+            .live_settings
+            .remembering
+            .take_if(|(id, _)| *id == token)
+        {
+            if result.is_ok_and(|data| data["remembered"] == true) {
+                self.live_settings.last_session = key;
+                self.remember_live_selection(cx);
+            } else {
+                self.notice(
+                    self.theme.tr(
+                        "Could not save the last session.",
+                        "无法保存上次打开的会话。",
+                    ),
+                    cx,
+                );
+            }
+            return;
+        }
+        if self.live_settings.today_token == Some(token) {
+            self.live_settings.today_token = None;
+            self.live_settings.today = result.ok().and_then(|v| serde_json::from_value(v).ok());
+            self.live_settings.today_failed = self.live_settings.today.is_none();
+            if std::mem::take(&mut self.live_settings.refresh_again) {
+                self.refresh_today(cx);
+            }
+            return;
+        }
+        if self.live_settings.maintenance == Some(token) {
+            self.live_settings.maintenance = None;
+            let t = self.theme;
+            let message = match result {
+                Ok(data) if data["cleared"] == true => {
+                    t.tr("Usage record cleared.", "已清除用量记录。")
+                }
+                Ok(data) if data["synced"] == true => {
+                    t.tr("Usage sync requested.", "已请求同步用量。")
+                }
+                _ => t.tr("Usage operation failed.", "用量操作失败。"),
+            };
+            self.notice(message, cx);
+            self.refresh_today(cx);
+            return;
+        }
+        let Some(pending) = self.live_settings.pending.take_if(|p| p.token == token) else {
+            return;
+        };
+        let saved = result
+            .ok()
+            .and_then(|v| serde_json::from_value::<Snapshot>(v).ok());
+        match (pending.sent, saved) {
+            (None, Some(saved)) => {
+                self.install_preferences(&saved, window, cx);
+                self.restore_live_selection(&saved, window, cx);
+                self.load_live_account(cx);
+                self.refresh_today(cx);
+            }
+            (Some(sent), Some(saved)) => {
+                self.live_settings.failed = false;
+                if !saved.general.restore_last_session {
+                    self.live_settings.last_session = None;
+                }
+                self.live_settings.baseline = Some(sent);
+                // Edits made during the write form the next patch.
+                self.sync_live_settings(cx);
+                self.remember_live_selection(cx);
+            }
+            (_, None) => {
+                let changed = self.live_settings.baseline.take();
+                self.live_settings.failed = true;
+                if let Some(baseline) = changed
+                    && let Ok(previous) = serde_json::from_value(baseline)
+                {
+                    self.install_preferences(&previous, window, cx);
+                }
+                self.notice(
+                    self.theme
+                        .tr("Could not save or load settings.", "设置读取或保存失败。"),
+                    cx,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_only_send_changes_since_last_ack() {
+        let mut settings = Settings::default();
+        let original = capture(&settings);
+        assert!(delta(&original, &original).is_none());
+        settings.terminal_font_size = 14;
+        let saving = capture(&settings);
+        assert_eq!(
+            delta(&original, &saving),
+            Some(json!({"terminal":{"fontSize":14}}))
+        );
+        settings.sidebar_pages[4] = false;
+        settings.language = LanguagePref::Chinese;
+        let changed = capture(&settings);
+        assert_eq!(
+            delta(&saving, &changed),
+            Some(json!({
+                "appearance":{"sidebarHidden":["usage"]},"general":{"language":"zh-CN"}
+            }))
+        );
+    }
+
+    #[test]
+    fn zoom_follows_shared_settings_steps() {
+        assert_eq!(step_zoom(110, true), 125);
+        assert_eq!(step_zoom(150, false), 125);
+        assert_eq!(step_zoom(80, false), 80);
+        assert_eq!(step_zoom(150, true), 150);
+    }
+}

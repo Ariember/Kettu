@@ -1,3 +1,5 @@
+mod live;
+
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use gpui::{
@@ -98,9 +100,13 @@ impl Workbench {
         &mut self,
         width: f32,
         height: f32,
-        _window: &mut gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        if self.live.is_some() {
+            return self.render_live_usage_page(width, height, window, cx);
+        }
+
         let t = self.theme;
         let page = div()
             .w(px(width.max(0.0)))

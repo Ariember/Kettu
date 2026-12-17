@@ -14,8 +14,8 @@ const desktop = fileURLToPath(new URL('../', import.meta.url))
 const root = resolve(desktop, '../..')
 const options = process.argv.slice(2)
 assert.ok(
-  options.every((option) => ['--matrix', '--host'].includes(option)),
-  'Expected --matrix or --host',
+  options.every((option) => ['--matrix', '--host', '--services'].includes(option)),
+  'Expected --matrix, --host or --services',
 )
 const metadata = JSON.parse(
   execFileSync('cargo', ['metadata', '--locked', '--format-version=1', '--no-deps'], {
@@ -47,18 +47,31 @@ const matrix = [
   ['host-narrow', '--test-host --en --light --size 640x800'],
 ]
 const host = ['host', '--test-host --zh --dark --size 1282x823']
+const services = [
+  ['services-zh-light', '--empty --zh --light --size 1282x823'],
+  ['services-en-dark', '--empty --en --dark --size 1280x820'],
+  ['services-zh-narrow', '--empty --zh --dark --size 640x600'],
+  ['services-en-narrow', '--empty --en --light --size 640x600'],
+]
 const runs = options.includes('--host')
   ? [host]
-  : [...cases, ...(options.includes('--matrix') ? matrix : []), host]
+  : options.includes('--services')
+    ? services
+    : [...cases, ...(options.includes('--matrix') ? [...matrix, ...services] : []), host]
 let parseWorkflow
 for (const [name, flags] of runs) {
   const dir = resolve(output, name)
   console.log(name, flags)
-  execFileSync(app, [...flags.split(' '), '--capture-suite', dir], {
-    cwd: root,
-    timeout: 240_000,
-    stdio: 'inherit',
-  })
+  const isolated = name.startsWith('services-')
+  execFileSync(
+    app,
+    [...flags.split(' '), isolated ? '--capture-services' : '--capture-suite', dir],
+    {
+      cwd: root,
+      timeout: 240_000,
+      stdio: 'inherit',
+    },
+  )
   const files = readdirSync(dir)
   function requireFrames(...stems) {
     for (const stem of stems) {
@@ -66,7 +79,19 @@ for (const [name, flags] of runs) {
     }
   }
   requireFrames('initial')
-  if (flags.includes('--test-host')) {
+  if (isolated) {
+    requireFrames(
+      'preferences',
+      'account',
+      'developer',
+      'usage-settings',
+      'usage',
+      'tree',
+      'editor',
+      'changes',
+      'shell',
+    )
+  } else if (flags.includes('--test-host')) {
     const metrics = JSON.parse(readFileSync(resolve(dir, 'metrics.json'), 'utf8'))
     assert.ok(metrics.stream.receivedBytes > 0 && metrics.historyPages > 0)
     assert.ok(metrics.stream.keys > 0)

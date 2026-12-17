@@ -1,0 +1,826 @@
+// Live usage service for GPUI --live mode. Reads real host usage and plan-limit data
+// with strict parameter validation and credential-free wire payloads.
+import type { AgentStatus, HostEvent, PlanLimit } from '@shared/agent-host'
+import { harnessOf, isAgentId } from '@shared/agents'
+import type {
+  ClockRequest,
+  ClockZone,
+  DayUsage,
+  HourUsage,
+  ModelUsage,
+  ProjectUsage,
+  TokenParts,
+  UsageScope,
+  UsageSource,
+  UsageStatus,
+  UsageSummary,
+} from '@shared/usage'
+import type { ServiceContext } from './live-services'
+import { PreviewError, toSafeErrorCode } from './protocol'
+
+const DAY_MS = 86_400_000
+const HOUR_MS = 3_600_000
+const QUARTER_MS = 900_000
+const HEATMAP_WEEKS = 53
+const CLOCK_DAYS = 30
+const MAX_USAGE_DAYS = 18_263
+const MAX_MODEL_CHARS = 512
+const MAX_PROJECT_CHARS = 32_768
+const MAX_DISPLAY_CHARS = 160
+const MAX_ARRAY_ITEMS = 20_000
+
+const RANGE_KINDS = new Set(['1', '7', '30', '90', '365', 'all'] as const)
+type RangeKind = '1' | '7' | '30' | '90' | '365' | 'all'
+
+const LOAD_KEYS = new Set(['action', 'range', 'scope', 'model', 'project', 'firstDay'])
+const STATUS_KEYS = new Set(['action'])
+
+interface DayRange {
+  from: number
+  to: number
+}
+
+interface ParsedLoadRequest {
+  action: 'load' | 'sync'
+  range: RangeKind
+  scope: UsageScope
+  model?: string
+  project?: string
+  firstDay: number
+}
+
+type ParsedRequest = { action: 'status' } | ParsedLoadRequest
+
+export interface WireTokenParts {
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  requests: number
+  turns: number
+  cost: number | null
+  unpricedTokens: number
+  cacheSaved: number
+}
+
+export interface WireDayUsage extends WireTokenParts {
+  day: number
+  agentId: string
+}
+
+export interface WireHourUsage extends WireTokenParts {
+  hour: number
+  agentId: string
+}
+
+export interface WireModelUsage extends WireTokenParts {
+  agentId: string
+  model: string
+}
+
+export interface WireProjectUsage extends WireTokenParts {
+  agentId: string
+  project: string | null
+  name: string | null
+  scratch: boolean
+}
+
+export interface WireUsageSummary {
+  days: WireDayUsage[]
+  clock: WireHourUsage[]
+  models: WireModelUsage[]
+  projects: WireProjectUsage[]
+  sources: Record<string, UsageSource>
+  first: number | null
+  agents: string[]
+  pricesAsOf: string
+}
+
+export interface WireScanProgress {
+  files: number
+  bytes: number
+  doneFiles: number
+  doneBytes: number
+}
+
+export interface WireUsageStatus {
+  fromComputer: boolean
+  scanning: WireScanProgress | null
+  recordSince: number | null
+  unavailable: boolean
+  latestSyncedAt: number | null
+  foundAgents: string[]
+  logEarliest: number | null
+  hasLogError: boolean
+}
+
+export interface WirePlanLimit {
+  window: string
+  label: string
+  state: 'ok' | 'warning' | 'reached'
+  usedPercent: number | null
+  resetsAt: number | null
+  observedAt: number
+}
+
+export interface WirePlanCard {
+  id: string
+  agentId: string
+  harnessId: string
+  name: string
+  tier: string | null
+  limits: WirePlanLimit[]
+}
+
+export interface WireUsageSnapshot {
+  action: 'load' | 'sync'
+  generatedAt: number
+  today: number
+  range: RangeKind
+  scope: UsageScope
+  rangeFrom: number
+  rangeTo: number
+  compareKind: 'before' | 'sameTime' | 'since'
+  compareFrom: number
+  compareTo: number
+  starts: number[]
+  hourStarts: number[] | null
+  summary: WireUsageSummary
+  hoursSummary: WireUsageSummary | null
+  sameTimeSummary: WireUsageSummary | null
+  status: WireUsageStatus
+  limits: WirePlanCard[]
+  agentNames: Record<string, string>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function hasForbiddenChars(value: string): boolean {
+  return /[\p{Cc}\ud800-\udfff]/u.test(value)
+}
+
+function nonNegInt(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
+}
+
+function nonNegNum(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
+}
+
+function optTimestamp(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+function safeDisplayLabel(value: unknown, maxLen = MAX_DISPLAY_CHARS): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > maxLen) return null
+  if (/[@\r\n]|[\p{Cc}\ud800-\udfff]|:\/\//u.test(trimmed)) return null
+  return trimmed
+}
+
+function safeModelName(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  if (value.length > MAX_MODEL_CHARS || hasForbiddenChars(value)) return ''
+  return value
+}
+
+function folderBasename(projectPath: string): string {
+  const trimmed = projectPath.replace(/[\\/]+$/, '')
+  if (!trimmed) return projectPath
+  const sep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  return sep >= 0 ? trimmed.slice(sep + 1) || trimmed : trimmed
+}
+
+function isRealAgent(agentId: unknown): agentId is string {
+  return typeof agentId === 'string' && isAgentId(agentId) && harnessOf(agentId) !== 'fake-agent'
+}
+
+function sanitizeParts(parts: TokenParts): WireTokenParts {
+  return {
+    input: nonNegNum(parts.input),
+    output: nonNegNum(parts.output),
+    reasoning: nonNegNum(parts.reasoning),
+    cacheRead: nonNegNum(parts.cacheRead),
+    cacheWrite: nonNegNum(parts.cacheWrite),
+    requests: nonNegInt(parts.requests),
+    turns: nonNegInt(parts.turns),
+    cost:
+      typeof parts.cost === 'number' && Number.isFinite(parts.cost) && parts.cost >= 0
+        ? parts.cost
+        : null,
+    unpricedTokens: nonNegNum(parts.unpricedTokens),
+    cacheSaved: nonNegNum(parts.cacheSaved),
+  }
+}
+
+function sanitizeStatus(status: UsageStatus): WireUsageStatus {
+  let latestSyncedAt: number | null = null
+  let logEarliest: number | null = null
+  let hasLogError = false
+  const foundAgents: string[] = []
+  const seen = new Set<string>()
+  for (const log of Array.isArray(status.logs) ? status.logs : []) {
+    if (!isRealAgent(log.agentId)) continue
+    const synced = optTimestamp(log.syncedAt)
+    if (synced !== null && (latestSyncedAt === null || synced > latestSyncedAt)) {
+      latestSyncedAt = synced
+    }
+    if (log.error) hasLogError = true
+    if (log.found === true || nonNegInt(log.rows) > 0) {
+      if (!seen.has(log.agentId)) {
+        seen.add(log.agentId)
+        foundAgents.push(log.agentId)
+      }
+      const first = optTimestamp(log.first)
+      if (first !== null && (logEarliest === null || first < logEarliest)) {
+        logEarliest = first
+      }
+    }
+  }
+  const scan = status.scanning
+  return {
+    fromComputer: status.fromComputer === true,
+    scanning: scan
+      ? {
+          files: nonNegInt(scan.files),
+          bytes: nonNegInt(scan.bytes),
+          doneFiles: nonNegInt(scan.doneFiles),
+          doneBytes: nonNegInt(scan.doneBytes),
+        }
+      : null,
+    recordSince: optTimestamp(status.recordSince),
+    unavailable: status.unavailable === true,
+    latestSyncedAt,
+    foundAgents,
+    logEarliest,
+    hasLogError,
+  }
+}
+
+function sanitizeSummary(summary: UsageSummary, knownProjects: Set<string>): WireUsageSummary {
+  const days: WireDayUsage[] = []
+  for (const row of (Array.isArray(summary.days) ? summary.days : []).slice(0, MAX_ARRAY_ITEMS)) {
+    const r = row as DayUsage
+    if (!isRealAgent(r.agentId)) continue
+    const day = nonNegInt(r.day)
+    days.push({ day, agentId: r.agentId, ...sanitizeParts(r) })
+  }
+
+  const clock: WireHourUsage[] = []
+  for (const row of (Array.isArray(summary.clock) ? summary.clock : []).slice(0, MAX_ARRAY_ITEMS)) {
+    const r = row as HourUsage
+    if (!isRealAgent(r.agentId)) continue
+    if (typeof r.hour !== 'number' || !Number.isInteger(r.hour) || r.hour < 0 || r.hour > 23) {
+      continue
+    }
+    clock.push({ hour: r.hour, agentId: r.agentId, ...sanitizeParts(r) })
+  }
+
+  const models: WireModelUsage[] = []
+  for (const row of (Array.isArray(summary.models) ? summary.models : []).slice(
+    0,
+    MAX_ARRAY_ITEMS,
+  )) {
+    const r = row as ModelUsage
+    if (!isRealAgent(r.agentId)) continue
+    models.push({ agentId: r.agentId, model: safeModelName(r.model), ...sanitizeParts(r) })
+  }
+
+  const projects: WireProjectUsage[] = []
+  for (const row of (Array.isArray(summary.projects) ? summary.projects : []).slice(
+    0,
+    MAX_ARRAY_ITEMS,
+  )) {
+    const r = row as ProjectUsage
+    if (!isRealAgent(r.agentId)) continue
+    const scratch = r.scratch === true
+    let project: string | null = null
+    let name: string | null = null
+    if (
+      !scratch &&
+      typeof r.project === 'string' &&
+      r.project.length > 0 &&
+      r.project.length <= MAX_PROJECT_CHARS &&
+      !hasForbiddenChars(r.project)
+    ) {
+      project = r.project
+      name = folderBasename(r.project)
+      knownProjects.add(r.project)
+    }
+    projects.push({ agentId: r.agentId, project, name, scratch, ...sanitizeParts(r) })
+  }
+
+  const sources: Record<string, UsageSource> = {}
+  if (isRecord(summary.sources)) {
+    for (const [agentId, src] of Object.entries(summary.sources)) {
+      if (isRealAgent(agentId) && (src === 'kettu' || src === 'log')) {
+        sources[agentId] = src
+      }
+    }
+  }
+
+  const agents: string[] = []
+  const seenAgents = new Set<string>()
+  for (const id of Array.isArray(summary.agents) ? summary.agents : []) {
+    if (isRealAgent(id) && !seenAgents.has(id)) {
+      seenAgents.add(id)
+      agents.push(id)
+    }
+  }
+
+  const pricesAsOf =
+    typeof summary.pricesAsOf === 'string' &&
+    summary.pricesAsOf.length <= 32 &&
+    !hasForbiddenChars(summary.pricesAsOf)
+      ? summary.pricesAsOf
+      : ''
+
+  return {
+    days,
+    clock,
+    models,
+    projects,
+    sources,
+    first: optTimestamp(summary.first),
+    agents,
+    pricesAsOf,
+  }
+}
+
+function sanitizeLimit(limit: PlanLimit): WirePlanLimit | null {
+  const window = safeDisplayLabel(limit.window, 80)
+  const label = safeDisplayLabel(limit.label, 80)
+  if (!window || !label) return null
+  if (limit.state !== 'ok' && limit.state !== 'warning' && limit.state !== 'reached') return null
+  const usedPercent =
+    typeof limit.usedPercent === 'number' &&
+    Number.isFinite(limit.usedPercent) &&
+    limit.usedPercent >= 0
+      ? Math.min(100, limit.usedPercent)
+      : null
+  if (usedPercent === null) return null
+  return {
+    window,
+    label,
+    state: limit.state,
+    usedPercent,
+    resetsAt: optTimestamp(limit.resetsAt),
+    observedAt: nonNegInt(limit.observedAt),
+  }
+}
+
+function windowSortRank(window: string): number {
+  if (window === 'five_hour' || window === 'rolling') return 0
+  if (window === 'seven_day' || window === 'weekly') return 1
+  if (window.startsWith('five_hour_')) return 2
+  if (window.startsWith('seven_day_')) return 3
+  if (window === 'monthly') return 4
+  if (window === 'annual') return 5
+  return 6
+}
+
+function sanitizeTier(status: AgentStatus): string | null {
+  const account = status.account
+  if (!account || account.kind !== 'account') return null
+  const label = safeDisplayLabel(account.label, 60)
+  const tier = safeDisplayLabel(account.tier, 24)
+  if (label && tier) {
+    return label.toLowerCase().includes(tier.toLowerCase()) ? label : `${label} ${tier}`
+  }
+  return label ?? tier ?? null
+}
+
+function sanitizeAgentLimits(status: AgentStatus): WirePlanCard[] {
+  if (
+    !isRealAgent(status.id) ||
+    status.harnessId === 'fake-agent' ||
+    status.disabled ||
+    status.registered === false ||
+    status.uninstalled
+  ) {
+    return []
+  }
+
+  const cards: WirePlanCard[] = []
+  const agentName = safeDisplayLabel(status.name, 80) ?? status.id
+
+  if (status.harnessId === 'opencode' && Array.isArray(status.providers)) {
+    for (const provider of status.providers) {
+      const rawLimits = provider.usage?.limits
+      if (!Array.isArray(rawLimits) || rawLimits.length === 0) continue
+      const limits = rawLimits
+        .map(sanitizeLimit)
+        .filter((item): item is WirePlanLimit => item !== null)
+        .sort((a, b) => windowSortRank(a.window) - windowSortRank(b.window))
+      if (limits.length === 0) continue
+      const provId = safeDisplayLabel(provider.id, 64) ?? 'provider'
+      const provName = safeDisplayLabel(provider.name, 80) ?? agentName
+      cards.push({
+        id: `${status.id}:${provId}`,
+        agentId: status.id,
+        harnessId: status.harnessId,
+        name: provName,
+        tier: null,
+        limits,
+      })
+    }
+    if (cards.length > 0) return cards
+  }
+
+  const rawLimits = Array.isArray(status.limits) ? status.limits : []
+  const limits = rawLimits
+    .map(sanitizeLimit)
+    .filter((item): item is WirePlanLimit => item !== null)
+    .sort((a, b) => windowSortRank(a.window) - windowSortRank(b.window))
+  if (limits.length > 0) {
+    cards.push({
+      id: status.id,
+      agentId: status.id,
+      harnessId: status.harnessId,
+      name: agentName,
+      tier: sanitizeTier(status),
+      limits,
+    })
+  }
+  return cards
+}
+
+function dayOf(at: number): number {
+  const date = new Date(at)
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+}
+
+function addDays(day: number, n: number): number {
+  const date = new Date(day)
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + n).getTime()
+}
+
+function weekStartOf(day: number, firstDay: number): number {
+  return addDays(day, -((new Date(day).getDay() - firstDay + 7) % 7))
+}
+
+function heatmapRange(today: number, firstDay: number): DayRange {
+  return {
+    from: addDays(weekStartOf(today, firstDay), -(HEATMAP_WEEKS - 1) * 7),
+    to: addDays(today, 1),
+  }
+}
+
+function rangeOf(kind: RangeKind, today: number, first: number | null): DayRange {
+  const to = addDays(today, 1)
+  if (kind === 'all') {
+    const earliestAllowed = addDays(today, -(MAX_USAGE_DAYS - 1))
+    const rawFrom = first === null ? today : Math.min(dayOf(first), today)
+    return { from: Math.max(rawFrom, earliestAllowed), to }
+  }
+  return { from: addDays(today, 1 - Number(kind)), to }
+}
+
+function dayStarts(span: DayRange): number[] {
+  const starts: number[] = []
+  for (
+    let day = span.from;
+    day < span.to && starts.length < MAX_USAGE_DAYS;
+    day = addDays(day, 1)
+  ) {
+    starts.push(day)
+  }
+  starts.push(span.to)
+  return starts
+}
+
+function hourStarts(range: DayRange): number[] {
+  const date = new Date(range.from)
+  const starts = [range.from]
+  let last = range.from
+  for (let hour = 1; last < range.to; hour++) {
+    const local = new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour).getTime()
+    const next = Math.min(local, range.to)
+    for (; next - last > HOUR_MS; last += HOUR_MS) starts.push(last + HOUR_MS)
+    if (next > last) {
+      starts.push(next)
+      last = next
+    }
+  }
+  return starts
+}
+
+function comparison(
+  kind: RangeKind,
+  range: DayRange,
+  today: number,
+  now: number,
+): { kind: 'before' | 'sameTime' | 'since'; from: number; to: number } {
+  if (kind === '365' || kind === 'all') {
+    return { kind: 'since', from: range.from, to: range.to }
+  }
+  if (kind === '1') {
+    const from = addDays(today, -1)
+    const at = new Date(now)
+    const same = new Date(
+      at.getFullYear(),
+      at.getMonth(),
+      at.getDate() - 1,
+      at.getHours(),
+      at.getMinutes(),
+    ).getTime()
+    const to = Math.ceil((same + 1) / QUARTER_MS) * QUARTER_MS
+    return {
+      kind: 'sameTime',
+      from,
+      to: Math.min(today, Math.max(from + QUARTER_MS, to)),
+    }
+  }
+  const days = Math.max(1, dayStarts(range).length - 1)
+  return { kind: 'before', from: addDays(range.from, -days), to: range.from }
+}
+
+function quarterOffset(at: number): number {
+  const raw = -new Date(at).getTimezoneOffset()
+  const snapped = Math.round(raw / 15) * 15
+  return Math.max(-720, Math.min(840, snapped))
+}
+
+function clockZones(from: number, to: number): ClockZone[] {
+  const zones: ClockZone[] = [
+    { from: Math.floor(from / QUARTER_MS) * QUARTER_MS, offset: quarterOffset(from) },
+  ]
+  let at = from
+  while (at < to && zones.length < 256) {
+    const next = Math.min(at + DAY_MS, to)
+    const current = zones[zones.length - 1]!.offset
+    if (quarterOffset(next) !== current) {
+      let low = Math.floor(at / QUARTER_MS)
+      let high = Math.ceil(next / QUARTER_MS)
+      while (high - low > 1) {
+        const middle = Math.floor((low + high) / 2)
+        if (quarterOffset(middle * QUARTER_MS) === current) low = middle
+        else high = middle
+      }
+      const changeAt = high * QUARTER_MS
+      if (changeAt > zones[zones.length - 1]!.from) {
+        zones.push({ from: changeAt, offset: quarterOffset(changeAt) })
+      }
+    }
+    at = next
+  }
+  return zones
+}
+
+function summaryParams(
+  span: DayRange,
+  scope: UsageScope,
+  boundaries: number[],
+  clockRange: DayRange | null,
+  model: string | undefined,
+  project: string | undefined,
+) {
+  const clock: ClockRequest | undefined = clockRange
+    ? {
+        from: clockRange.from,
+        to: clockRange.to,
+        zones: clockZones(clockRange.from, clockRange.to),
+      }
+    : undefined
+  return {
+    dayStarts: boundaries,
+    from: span.from,
+    to: span.to,
+    scope,
+    ...(clock ? { clock } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(project !== undefined ? { project } : {}),
+  }
+}
+
+export class UsageService {
+  private readonly knownProjects = new Set<string>()
+  private closing = false
+
+  constructor(private readonly ctx: ServiceContext) {}
+
+  private parseRequest(data: unknown): ParsedRequest {
+    if (!isRecord(data)) throw new PreviewError('invalid_request')
+    const { action } = data
+    if (typeof action !== 'string') throw new PreviewError('invalid_request')
+
+    if (action === 'status') {
+      for (const key of Object.keys(data)) {
+        if (!STATUS_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      return { action: 'status' }
+    }
+
+    if (action !== 'load' && action !== 'sync') {
+      throw new PreviewError('unsupported_op')
+    }
+
+    for (const key of Object.keys(data)) {
+      if (!LOAD_KEYS.has(key)) throw new PreviewError('unexpected_field')
+    }
+
+    if (typeof data.range !== 'string' || !RANGE_KINDS.has(data.range as RangeKind)) {
+      throw new PreviewError('invalid_request')
+    }
+    const range = data.range as RangeKind
+
+    let scope: UsageScope = 'computer'
+    if (data.scope !== undefined) {
+      if (data.scope !== 'computer' && data.scope !== 'kettu') {
+        throw new PreviewError('invalid_request')
+      }
+      scope = data.scope
+    }
+
+    let model: string | undefined
+    if (data.model !== undefined) {
+      if (
+        typeof data.model !== 'string' ||
+        data.model.length > MAX_MODEL_CHARS ||
+        hasForbiddenChars(data.model)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      model = data.model
+    }
+
+    let project: string | undefined
+    if (data.project !== undefined) {
+      if (
+        typeof data.project !== 'string' ||
+        data.project.length > MAX_PROJECT_CHARS ||
+        hasForbiddenChars(data.project)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      if (data.project === '' || this.knownProjects.has(data.project)) {
+        project = data.project
+      } else {
+        try {
+          project = this.ctx.project(data.project)
+        } catch (error) {
+          throw new PreviewError(toSafeErrorCode(error, 'project_unavailable'))
+        }
+      }
+    }
+
+    let firstDay = 1
+    if (data.firstDay !== undefined) {
+      if (
+        typeof data.firstDay !== 'number' ||
+        !Number.isSafeInteger(data.firstDay) ||
+        data.firstDay < 0 ||
+        data.firstDay > 6
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      firstDay = data.firstDay
+    }
+
+    return { action, range, scope, model, project, firstDay }
+  }
+
+  private async loadSnapshot(req: ParsedLoadRequest): Promise<WireUsageSnapshot> {
+    const now = Date.now()
+    const today = dayOf(now)
+    const heat = heatmapRange(today, req.firstDay)
+
+    const [rawStatus, rawAgents] = await Promise.all([
+      this.ctx.port.request('usage.status', undefined),
+      this.ctx.port.request('agents.list', undefined),
+    ])
+
+    const status = sanitizeStatus(rawStatus)
+    const agentNames: Record<string, string> = {}
+    const limits: WirePlanCard[] = []
+    for (const agent of rawAgents) {
+      if (isRealAgent(agent.id)) {
+        const display = safeDisplayLabel(agent.name, 80)
+        if (display) agentNames[agent.id] = display
+      }
+      limits.push(...sanitizeAgentLimits(agent))
+    }
+
+    let first: number | null = null
+    for (let pass = 0; pass < 2; pass++) {
+      const range = rangeOf(req.range, today, first)
+      const cmp = comparison(req.range, range, today, now)
+      const earliestAllowed = addDays(today, -(MAX_USAGE_DAYS - 1))
+      const spanFrom = Math.max(
+        earliestAllowed,
+        Math.min(range.from, heat.from, cmp.kind === 'before' ? cmp.from : range.from),
+      )
+      const spanTo = Math.max(range.to, heat.to)
+      const starts = dayStarts({ from: spanFrom, to: spanTo })
+      const hourly = req.range === '1' ? hourStarts(range) : null
+      const clockRange = hourly ? { from: addDays(range.to, -CLOCK_DAYS), to: range.to } : range
+      const sameTimeSpan = cmp.kind === 'sameTime' ? { from: cmp.from, to: cmp.to } : null
+
+      const [rawSummary, rawHours, rawSameTime] = await Promise.all([
+        this.ctx.port.request(
+          'usage.summary',
+          summaryParams(range, req.scope, starts, clockRange, req.model, req.project),
+        ),
+        hourly
+          ? this.ctx.port.request(
+              'usage.summary',
+              summaryParams(range, req.scope, hourly, null, req.model, req.project),
+            )
+          : Promise.resolve(null),
+        sameTimeSpan
+          ? this.ctx.port.request(
+              'usage.summary',
+              summaryParams(
+                sameTimeSpan,
+                req.scope,
+                [sameTimeSpan.from, sameTimeSpan.to],
+                null,
+                req.model,
+                req.project,
+              ),
+            )
+          : Promise.resolve(null),
+      ])
+
+      const summary = sanitizeSummary(rawSummary, this.knownProjects)
+      if (pass === 0 && rangeOf(req.range, today, summary.first).from !== range.from) {
+        first = summary.first
+        continue
+      }
+
+      const hoursSummary = rawHours ? sanitizeSummary(rawHours, this.knownProjects) : null
+      const sameTimeSummary = rawSameTime ? sanitizeSummary(rawSameTime, this.knownProjects) : null
+
+      return {
+        action: req.action,
+        generatedAt: now,
+        today,
+        range: req.range,
+        scope: req.scope,
+        rangeFrom: range.from,
+        rangeTo: range.to,
+        compareKind: cmp.kind,
+        compareFrom: cmp.from,
+        compareTo: cmp.to,
+        starts,
+        hourStarts: hourly,
+        summary,
+        hoursSummary,
+        sameTimeSummary,
+        status,
+        limits,
+        agentNames,
+      }
+    }
+
+    throw new PreviewError('request_failed')
+  }
+
+  async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
+    if (this.closing) throw new PreviewError('request_failed')
+    const req = this.parseRequest(data)
+    try {
+      if (req.action === 'status') {
+        const status = await this.ctx.port.request('usage.status', undefined)
+        return { action: 'status', status: sanitizeStatus(status) }
+      }
+      if (req.action === 'sync') {
+        await this.ctx.port.request('usage.sync', undefined)
+      }
+      return await this.loadSnapshot(req)
+    } catch (error) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+  }
+
+  receive(event: HostEvent): void {
+    if (this.closing) return
+    if (event.type === 'usage.changed') {
+      this.ctx.emit(0, { event: 'changed' })
+      return
+    }
+    if (event.type === 'usage.status') {
+      this.ctx.emit(0, { event: 'status', status: sanitizeStatus(event.status) })
+      return
+    }
+    if (event.type === 'agent.status' && isRealAgent(event.status.id)) {
+      const name = safeDisplayLabel(event.status.name, 80)
+      const cards = sanitizeAgentLimits(event.status)
+      this.ctx.emit(0, {
+        event: 'limits',
+        agentId: event.status.id,
+        ...(name ? { name } : {}),
+        cards,
+      })
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closing = true
+    this.knownProjects.clear()
+  }
+}

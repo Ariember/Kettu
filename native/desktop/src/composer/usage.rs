@@ -183,7 +183,7 @@ fn shown_percent(limit: &PlanLimit, remaining: bool) -> Option<u64> {
     })
 }
 
-fn token_count(n: u64, zh: bool, unit: TokenUnit) -> String {
+pub(crate) fn token_count(n: u64, zh: bool, unit: TokenUnit) -> String {
     if unit == TokenUnit::Exact {
         let mut out = n.to_string();
         for pos in (1..out.len()).rev().skip(2).step_by(3) {
@@ -191,7 +191,7 @@ fn token_count(n: u64, zh: bool, unit: TokenUnit) -> String {
         }
         return out;
     }
-    let units: &[(u64, &str)] = if zh {
+    let units: &[(u64, &str)] = if zh && unit != TokenUnit::Kmb {
         &[
             (1_000_000_000_000, "万亿"),
             (100_000_000, "亿"),
@@ -663,6 +663,11 @@ fn quota_indicator(limit: &PlanLimit, shown: u64, wide: bool, now: i64, t: Theme
 }
 
 impl Workbench {
+    pub(crate) fn set_limit_display(&mut self, left: bool) {
+        self.composer.usage.remaining = left;
+        self.settings.usage_show_left = left;
+    }
+
     #[cfg(feature = "visual-tests")]
     pub(crate) fn usage_view(&self) -> Option<(bool, bool)> {
         (self.composer.open_menu == Some(ComposerMenu::Context)).then_some((
@@ -1164,7 +1169,8 @@ impl Workbench {
                     .child(text)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.composer.usage.remaining = left;
+                        this.set_limit_display(left);
+                        this.sync_live_settings(cx);
                         cx.notify();
                     })),
             );

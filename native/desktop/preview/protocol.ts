@@ -58,6 +58,7 @@ export type SafeErrorCode =
   | 'auth_required'
   | 'operation_restricted'
   | 'not_found'
+  | 'conflict'
   | 'snapshot_failed'
   | 'page_failed'
   | 'watch_failed'

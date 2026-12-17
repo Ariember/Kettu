@@ -123,10 +123,10 @@ impl Changes {
 
     pub(super) fn render(
         &self,
-        session_ix: usize,
-        msg_ix: usize,
+        (session_ix, msg_ix): (usize, usize),
         files: &[FileChange],
         width: f32,
+        live: bool,
         t: Theme,
         cx: &mut Context<Workbench>,
     ) -> AnyElement {
@@ -156,7 +156,7 @@ impl Changes {
             // Let the focused button receive Enter/Space, without starting a
             // drag or a selection on the thread's canvas behind the card.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(turn.header(files, open, width, t, cx));
+            .child(turn.header(files, open, width, live, t, cx));
         if open {
             let hidden = files.len().saturating_sub(SHOWN);
             for (index, file) in visible_files(files, state.show_all).into_iter().enumerate() {
@@ -287,6 +287,7 @@ impl Turn {
         files: &[FileChange],
         open: bool,
         width: f32,
+        live: bool,
         t: Theme,
         cx: &mut Context<Workbench>,
     ) -> Div {
@@ -336,7 +337,7 @@ impl Turn {
             .gap_y(px(6.))
             .when(open, |d| d.pb(px(4.)))
             .child(toggle)
-            .child(actions(self, width - PADDING * 2. < 480., t, cx))
+            .child(actions(self, width - PADDING * 2. < 480., live, t, cx))
     }
 
     fn file(
@@ -416,37 +417,64 @@ impl Turn {
     }
 }
 
-fn actions(turn: Turn, compact: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
+fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
     let mut buttons = row().gap(px(4.)).ml_auto().flex_none();
-    for (id, label, glyph, primary, reason) in [
-        (
-            "changes-undo",
-            t.tr("Undo", "撤销更改"),
-            "Undo02Icon",
-            false,
-            Some(t.tr(
-                "Read-only preview. No file changes were undone.",
-                "当前为只读预览，未撤销文件改动。",
-            )),
-        ),
-        (
-            "changes-review",
-            t.tr("Review", "查看"),
-            "ViewIcon",
-            false,
-            None,
-        ),
-        (
-            "changes-commit",
-            t.tr("Commit and open PR", "提交并创建 PR"),
-            "GitPullRequestIcon",
-            true,
-            Some(t.tr(
-                "Read-only preview. No commit or pull request was created.",
-                "当前为只读预览，未提交或创建 PR。",
-            )),
-        ),
-    ] {
+    let choices = if live {
+        [
+            (
+                "changes-open",
+                t.tr("Open file", "打开文件"),
+                "FolderOpenIcon",
+                false,
+                None,
+            ),
+            (
+                "changes-review",
+                t.tr("Review", "查看"),
+                "ViewIcon",
+                false,
+                None,
+            ),
+            (
+                "changes-git",
+                t.tr("Open Git", "打开 Git"),
+                "GitBranchIcon",
+                true,
+                None,
+            ),
+        ]
+    } else {
+        [
+            (
+                "changes-undo",
+                t.tr("Undo", "撤销更改"),
+                "Undo02Icon",
+                false,
+                Some(t.tr(
+                    "Read-only preview. No file changes were undone.",
+                    "当前为只读预览，未撤销文件改动。",
+                )),
+            ),
+            (
+                "changes-review",
+                t.tr("Review", "查看"),
+                "ViewIcon",
+                false,
+                None,
+            ),
+            (
+                "changes-commit",
+                t.tr("Commit and open PR", "提交并创建 PR"),
+                "GitPullRequestIcon",
+                true,
+                Some(t.tr(
+                    "Read-only preview. No commit or pull request was created.",
+                    "当前为只读预览，未提交或创建 PR。",
+                )),
+            ),
+        ]
+    };
+    for (id, label, glyph, primary, reason) in choices {
         let fg = if primary {
             t.c("primary-foreground")
         } else {
@@ -474,6 +502,13 @@ fn actions(turn: Turn, compact: bool, t: Theme, cx: &mut Context<Workbench>) -> 
                 cx.stop_propagation();
                 if let Some(reason) = reason {
                     this.notice(reason, cx);
+                } else if live && id == "changes-review" {
+                    turn.open_review(this, cx);
+                } else if live && id == "changes-git" {
+                    if turn.files(this).is_some() {
+                        this.close_turn_review(cx);
+                        this.show_pane(Some(crate::Pane::Git), cx);
+                    }
                 } else {
                     turn.open_working(this, cx);
                 }

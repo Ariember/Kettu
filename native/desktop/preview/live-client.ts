@@ -10,10 +10,18 @@ import {
 } from './live-protocol'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import { ReplicaManager, type HostRequester } from './replica'
+import { LiveServices, type DesktopRuntime } from './live-services'
 
 export { LiveAgents }
+export { AccountService } from './live-account'
+export { FilesService } from './live-files'
+export { GitService } from './live-git'
+export { LiveSettings } from './live-settings'
+export { TerminalService } from './live-terminal'
+export { UsageService } from './live-usage'
 
 const fallback: Record<LiveRequest['op'], SafeErrorCode> = {
+  service: 'request_failed',
   addproject: 'project_add_failed',
   checkagent: 'agent_check_failed',
   create: 'create_failed',
@@ -41,6 +49,7 @@ function listed(s: SessionSummary): boolean {
 export class LiveClient {
   private readonly drafts = new Map<number, LiveAgents>()
   private readonly replicas: ReplicaManager
+  private readonly services: LiveServices
   private readonly projects = new Map<string, Project>()
   private readonly sessions = new Set<string>()
   private readonly bindings = new Map<number, string>()
@@ -51,7 +60,25 @@ export class LiveClient {
   constructor(
     private readonly port: HostRequester,
     private readonly emit: (frame: LiveResponse) => void,
+    runtime?: DesktopRuntime,
   ) {
+    this.services = new LiveServices(
+      {
+        port,
+        listed: (session) => this.sessions.has(session),
+        project: (path) => {
+          if (typeof path !== 'string') throw new PreviewError('invalid_path')
+          return this.project(path)
+        },
+        session: (id) => {
+          const key = this.bindings.get(id)
+          if (!key) throw new PreviewError('session_not_started')
+          return key
+        },
+      },
+      emit,
+      runtime,
+    )
     this.replicas = new ReplicaManager({
       port,
       projectPath: null,
@@ -90,6 +117,7 @@ export class LiveClient {
 
   receive(event: HostEvent): void {
     if (this.closing) return
+    this.services.receive(event)
     if (event.type === 'session.patches') this.replicas.receivePatchBatch(event.batch)
     if (event.type === 'session.summary' && this.sessions.has(event.summary.id)) {
       // A new session is indexed only by its create response. This avoids a
@@ -109,6 +137,11 @@ export class LiveClient {
       return
     }
 
+    // Services have independent queues. A slow diff cannot hold up the terminal or Stop.
+    if (req.op === 'service') {
+      this.services.process(req)
+      return
+    }
     // Waiting for a model list or a snapshot must not block another row's Stop.
     const prior = this.pending.get(req.id) ?? Promise.resolve()
     const task = prior
@@ -157,7 +190,7 @@ export class LiveClient {
     }
   }
 
-  private async dispatch(req: LiveRequest): Promise<void> {
+  private async dispatch(req: Exclude<LiveRequest, { op: 'service' }>): Promise<void> {
     if (this.closing) return
     const { id } = req
     switch (req.op) {
@@ -273,12 +306,15 @@ export class LiveClient {
   }
 
   async drain(): Promise<void> {
-    await Promise.all(this.pending.values())
+    await Promise.all([...this.pending.values(), this.services.drain()])
   }
 
   async close(): Promise<void> {
     this.closing = true
-    await this.drain()
-    await this.replicas.close()
+    try {
+      await Promise.all([...this.pending.values(), this.services.close()])
+    } finally {
+      await this.replicas.close()
+    }
   }
 }

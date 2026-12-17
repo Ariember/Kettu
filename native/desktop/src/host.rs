@@ -2,6 +2,7 @@
 //! state. Rust keeps view state such as tool expansion and the scroll anchor.
 pub(crate) mod live;
 pub(crate) mod review;
+mod services;
 mod transport;
 
 use gpui::{Context, Window};
@@ -25,16 +26,21 @@ pub(crate) fn draft_limit_notice(t: crate::Theme) -> &'static str {
 }
 
 #[derive(Serialize)]
-struct CommandLine {
+pub(crate) struct CommandLine {
     v: u8,
-    id: usize,
+    pub(crate) id: usize,
     #[serde(flatten)]
-    request: Request,
+    pub(crate) request: Request,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub(crate) enum Request {
+    Service {
+        service: &'static str,
+        token: u32,
+        data: serde_json::Value,
+    },
     AddProject {
         path: String,
     },
@@ -128,6 +134,7 @@ struct Response {
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Update {
     Ready,
+    Service(services::Frame),
     Catalog {
         projects: Vec<live::Project>,
         sessions: Vec<live::Summary>,
@@ -414,6 +421,26 @@ impl RemoteSession {
 }
 
 impl Host {
+    /// A capture fixture has no Node child, credential store or project on disk.
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn fixture() -> (Self, async_channel::Receiver<CommandLine>) {
+        let (commands, requests) = async_channel::bounded(32);
+        let (_, events) = async_channel::bounded(1);
+        let (_, exited) = async_channel::bounded(1);
+        (
+            Self {
+                connection: transport::Connection {
+                    commands,
+                    events,
+                    exited,
+                },
+                sessions: HashMap::new(),
+                ready: true,
+            },
+            requests,
+        )
+    }
+
     pub(crate) fn has_more(&self, id: usize) -> bool {
         self.sessions.get(&id).is_some_and(|session| session.more)
     }
@@ -453,7 +480,39 @@ impl Workbench {
         } else {
             transport::Target::Test
         };
-        let connection = transport::connect(target);
+        self.bind_host(transport::connect(target), window, cx);
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn connect_isolated_host(
+        &mut self,
+        profile: &tempfile::TempDir,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        assert!(self.host.is_none() && self.live.is_none() && !self.demo);
+        self.live = Some(live::Live::default());
+        self.sessions[self.active].agent = live::mark("");
+        self.bind_host(
+            transport::isolated(profile.path(), self.theme.zh),
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn stop_isolated_host(&self) -> async_channel::Receiver<()> {
+        let connection = &self.host.as_ref().unwrap().connection;
+        connection.close();
+        connection.exited.clone()
+    }
+
+    fn bind_host(
+        &mut self,
+        connection: transport::Connection,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.host.is_none() {
             cx.on_app_quit(|this, _| {
                 let exited = this.host.as_ref().map(|host| {
@@ -499,6 +558,9 @@ impl Workbench {
                                 }
                                 this.requests.disconnected();
                                 this.working_diff_disconnected();
+                                if this.live.is_some() {
+                                    this.disconnect_services();
+                                }
                                 if let Some(live) = &mut this.live {
                                     live.error.get_or_insert_with(|| reason.to_owned());
                                 }
@@ -562,6 +624,7 @@ impl Workbench {
         match update {
             Update::Ready if self.live.is_none() => host.ready = true,
             Update::Ready => return Err("unsupported_version"),
+            Update::Service(frame) => self.receive_service(frame, window, cx)?,
             Update::Catalog { .. }
             | Update::Project { .. }
             | Update::Created { .. }

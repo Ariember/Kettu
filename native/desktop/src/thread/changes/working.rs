@@ -99,6 +99,10 @@ impl Turn {
             );
             return;
         };
+        if app.live.is_some() {
+            app.open_live_file(&path, true, cx);
+            return;
+        }
         app.thread.changes.comparisons.shown.insert(
             self.0,
             Document {

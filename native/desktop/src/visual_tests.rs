@@ -14,12 +14,14 @@ mod files;
 mod host;
 mod input;
 mod panel;
+mod services;
 mod sidechat;
 mod timing;
 pub(crate) use timing::paint_sample;
 pub(crate) mod split;
 mod views;
 mod workflows;
+mod workspace;
 
 // Bottom-aligned short lists can report a logical scroll offset at the
 // end sentinel. The actual card's prepaint bounds are the click target.
@@ -46,6 +48,8 @@ pub(crate) enum Suite {
     Initial,
     Full,
     Accessibility,
+    Services,
+    CheckServices,
 }
 
 pub(crate) fn capture(
@@ -152,6 +156,8 @@ async fn run(
     match suite {
         Suite::Initial => return Ok(()),
         Suite::Accessibility => return host::accessible_search(path, &view, cx).await,
+        Suite::Services => return services::exercise(path, &view, cx).await,
+        Suite::CheckServices => return workspace::exercise(&view, cx).await,
         Suite::Full => {}
     }
     if cx.update(|_, cx| view.read(cx).host.is_some())? {

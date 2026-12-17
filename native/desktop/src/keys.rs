@@ -165,12 +165,13 @@ impl Workbench {
             self.settings.zoom_pct = if matches("Mod+0") {
                 100
             } else if matches("Mod+-") || matches("Mod+Shift+-") {
-                (pct - 10).max(80)
+                crate::settings_live::step_zoom(pct, false)
             } else {
-                (pct + 10).min(150)
+                crate::settings_live::step_zoom(pct, true)
             };
             self.settings.sync_typography_to_theme(&mut self.theme);
             self.apply_theme(window, cx);
+            self.sync_live_settings(cx);
         } else if self.overlay.is_some() || self.composer.is_composing(cx) {
             return;
         } else if self.page == Page::Chat
@@ -243,7 +244,9 @@ impl Workbench {
                 self.new_session(None, window, cx);
             }
         } else if matches("Mod+Q") {
-            window.remove_window();
+            if self.can_close_window(window, cx) {
+                window.remove_window();
+            }
         } else {
             let Some((definition, _)) = SHORTCUT_DEFS
                 .iter()

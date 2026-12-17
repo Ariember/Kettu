@@ -1,0 +1,129 @@
+// Each service translates a small set of validated UI actions. No host method name,
+// session key, filesystem root or account object is accepted directly from the wire.
+import type { HostEvent } from '@shared/agent-host'
+import type { Locale } from '@shared/locale'
+import { AccountService } from './live-account'
+import { FilesService } from './live-files'
+import { GitService } from './live-git'
+import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
+import { SettingsService, type LiveSettings } from './live-settings'
+import { TerminalService } from './live-terminal'
+import { UsageService } from './live-usage'
+import { PreviewError, toSafeErrorCode } from './protocol'
+import type { HostRequester } from './replica'
+
+export interface DesktopRuntime {
+  profile: string
+  settings: LiveSettings
+}
+
+interface Bindings {
+  port: HostRequester
+  listed(session: string): boolean
+  project(path: unknown): string
+  session(id: number): string
+}
+
+export interface ServiceContext extends Bindings {
+  profile: string
+  locale(): Locale
+  cloud(): boolean
+  emit(id: number, data: unknown): void
+}
+
+interface Service {
+  handle(id: number, token: number, data: unknown): Promise<unknown>
+  receive?(event: HostEvent): void
+  close?(): Promise<void>
+}
+
+export class LiveServices {
+  private readonly instances = new Map<ServiceName, Service>()
+  private readonly pending = new Map<string, Promise<void>>()
+  private closing = false
+
+  constructor(
+    private readonly bindings: Bindings,
+    private readonly emit: (frame: LiveResponse) => void,
+    private readonly runtime?: DesktopRuntime,
+  ) {}
+
+  private create(service: ServiceName): Service {
+    const runtime = this.runtime
+    const context: ServiceContext = {
+      ...this.bindings,
+      get profile() {
+        if (!runtime) throw new PreviewError('operation_restricted')
+        return runtime.profile
+      },
+      locale: () => runtime?.settings.locale() ?? 'en',
+      cloud: () => runtime?.settings.cloud() ?? false,
+      emit: (id, data) => {
+        if (!this.closing) this.emit({ v: 1, op: 'service', service, id, token: 0, data })
+      },
+    }
+    switch (service) {
+      case 'files':
+        return new FilesService(context)
+      case 'git':
+        return new GitService(context)
+      case 'terminal':
+        return new TerminalService(context)
+      case 'usage':
+        return new UsageService(context)
+      case 'settings':
+        if (!runtime) throw new PreviewError('operation_restricted')
+        return new SettingsService(context, runtime.settings)
+      case 'account':
+        if (!runtime) throw new PreviewError('operation_restricted')
+        return new AccountService(context)
+    }
+  }
+
+  process({ id, service, token, data }: ServiceRequest): void {
+    // Serialize writes in a service, across rows for shared project and profile
+    // state. OAuth cancellation must be able to pass an outstanding login.
+    const key =
+      service === 'account' ? service + token : service === 'terminal' ? service + id : service
+    const header = { v: 1, op: 'service', id, service, token } as const
+    const task = (this.pending.get(key) ?? Promise.resolve())
+      .then(async () => {
+        if (this.closing) return
+        let instance = this.instances.get(service)
+        if (!instance) {
+          instance = this.create(service)
+          this.instances.set(service, instance)
+        }
+        const result = await instance.handle(id, token, data)
+        if (!this.closing) this.emit({ ...header, data: result ?? null })
+      })
+      .catch((error: unknown) => {
+        if (!this.closing) this.emit({ ...header, error: toSafeErrorCode(error, 'request_failed') })
+      })
+      .finally(() => {
+        if (this.pending.get(key) === task) this.pending.delete(key)
+      })
+    this.pending.set(key, task)
+  }
+
+  receive(event: HostEvent): void {
+    if (!this.closing) {
+      for (const instance of this.instances.values()) instance.receive?.(event)
+    }
+  }
+
+  async drain(): Promise<void> {
+    await Promise.all(this.pending.values())
+  }
+
+  async close(): Promise<void> {
+    this.closing = true
+    // Cancel a pending browser sign-in before waiting for its callback.
+    const account = this.instances.get('account')
+    this.instances.delete('account')
+    await account?.close?.()
+    await this.drain()
+    await Promise.all([...this.instances.values()].map((instance) => instance.close?.()))
+    this.instances.clear()
+  }
+}

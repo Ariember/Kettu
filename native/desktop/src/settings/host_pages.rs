@@ -1867,7 +1867,7 @@ pub(crate) fn render_usage_page(this: &mut Workbench, cx: &mut Context<Workbench
             return "0".to_owned();
         }
         match unit {
-            TokenUnit::Compact => {
+            TokenUnit::Compact | TokenUnit::Kmb => {
                 if raw >= 1_000_000 {
                     format!("{:.2}M", raw as f64 / 1_000_000.0)
                 } else if raw >= 1_000 {

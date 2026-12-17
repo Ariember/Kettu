@@ -2,6 +2,7 @@ mod catalog;
 mod client_pages;
 mod controls;
 mod host_pages;
+mod local;
 mod shortcuts_page;
 
 use gpui::{
@@ -34,11 +35,14 @@ pub(crate) const fn host_os_mark() -> &'static str {
     }
 }
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum LanguagePref {
     #[default]
+    #[serde(rename = "system")]
     System,
+    #[serde(rename = "en")]
     English,
+    #[serde(rename = "zh-CN")]
     Chinese,
 }
 
@@ -64,7 +68,8 @@ impl LanguagePref {
     }
 }
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum ColorMode {
     #[default]
     System,
@@ -72,7 +77,8 @@ pub(crate) enum ColorMode {
     Dark,
 }
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum FontScale {
     Small,
     #[default]
@@ -101,6 +107,7 @@ pub(crate) enum EffortLevel {
 pub(crate) enum TokenUnit {
     #[default]
     Compact,
+    Kmb,
     Exact,
 }
 
@@ -138,6 +145,7 @@ pub(crate) struct Settings {
     pub(crate) color_mode: ColorMode,
     pub(crate) last_theme_dark: Option<bool>,
     pub(crate) last_theme_zh: Option<bool>,
+    pub(crate) always_reduce_motion: bool,
     pub(crate) launch_at_login: bool,
     pub(crate) restore_last_session: bool,
     pub(crate) auto_resume_after_update: bool,
@@ -217,6 +225,7 @@ pub(crate) struct Settings {
     pub(crate) artifacts_mirror_workspace: bool,
     pub(crate) usage_local_scan: bool,
     pub(crate) usage_sidebar_mode: usize,
+    pub(crate) usage_show_left: bool,
     pub(crate) usage_composer_pills: [bool; 5],
     pub(crate) usage_token_unit: TokenUnit,
     pub(crate) usage_record_cleared: bool,
@@ -262,6 +271,7 @@ impl Default for Settings {
             color_mode: ColorMode::System,
             last_theme_dark: None,
             last_theme_zh: None,
+            always_reduce_motion: false,
             launch_at_login: false,
             restore_last_session: true,
             auto_resume_after_update: true,
@@ -341,6 +351,7 @@ impl Default for Settings {
             artifacts_mirror_workspace: false,
             usage_local_scan: true,
             usage_sidebar_mode: 0,
+            usage_show_left: false,
             usage_composer_pills: [true, true, false, false, false],
             usage_token_unit: TokenUnit::Compact,
             usage_record_cleared: false,
@@ -642,6 +653,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.settings.sync_external_theme(self.theme);
+        if self.live.is_some() {
+            self.sync_live_settings(cx);
+        }
         let (search_input, title_input, proxy_url, proxy_bypass) =
             self.ensure_settings_inputs(window, cx);
 
@@ -703,7 +717,9 @@ impl Workbench {
             cx,
         );
 
-        let page_content = if searching {
+        let page_content = if self.live.is_some() && !self.live_settings.loaded() {
+            local::connection(self, cx)
+        } else if searching {
             self.render_search_results_page(&query_str, &results, &search_input, cx)
         } else {
             self.render_active_section_page(&title_input, &proxy_url, &proxy_bypass, window, cx)
@@ -1502,6 +1518,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.live.is_some()
+            && let Some(page) = local::section(self, cx)
+        {
+            return page;
+        }
         match self.settings.section {
             SectionId::General => client_pages::render_general_page(self, cx),
             SectionId::Appearance => client_pages::render_appearance_page(self, cx),

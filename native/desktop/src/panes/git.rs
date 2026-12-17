@@ -1,3 +1,5 @@
+mod live;
+
 use super::{
     SessionCtx,
     data::{ChangeKind, CommitNode, DiffHunk, ProjectData},
@@ -238,6 +240,10 @@ pub(super) fn render_git_pane(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = this.theme;
+
+    if this.live.is_some() {
+        return live::render(this, width, height, window, cx);
+    }
 
     if this.panes.projects[proj_idx].local_root.is_some() {
         return col()

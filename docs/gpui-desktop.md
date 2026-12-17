@@ -2,7 +2,7 @@
 
 Migration plan for the `rust` branch · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md)
 
-The [GPUI](https://github.com/zed-industries/gpui) workbench can run a real local agent and resume saved conversations in an independent development profile. Keep Electron available for daily work and visual comparison. The side browser remains separate.
+The [GPUI](https://github.com/zed-industries/gpui) workbench runs local agents and restores conversations in an independent development profile. In `--live`, users can also inspect usage, manage preferences and their Kettu account, edit files, review Git changes and run a terminal. Keep Electron available for daily work and visual comparison. The side browser remains separate.
 
 ## Current preview
 
@@ -17,7 +17,7 @@ The [native workbench](../native/desktop/README.md) includes the sidebar, compos
 
 The [Rust transport](../native/desktop/src/host/transport.rs) selects a fixed Node entry point for each host mode. The [test adapter](../native/desktop/preview/test-host.ts) calls [`startTestHost`](../src/agent-host/testing/harness.ts) with a fixture agent and project. The [live entry point](../native/desktop/preview/run-live.mjs) builds the [local service](../native/desktop/preview/live-service.ts) and its workers from this checkout. Both use private standard input and output. Neither starts the remote daemon.
 
-The Windows preview passed `pnpm test:gpui` and the ten scenarios in `pnpm test:gpui:visual --matrix`. The visual checks cover both themes and languages, wide and narrow windows, a 120 KiB reply and 1,002 messages across 16 history pages. Those checks establish a regression baseline. They do not establish live account access or pixel parity.
+The [verification guide](../native/desktop/README.md#verify) separates protocol tests, visual scenarios and checks that start real services. The Windows visual matrix covers 14 scenarios, including four service layouts with fixed data. It exercises both themes and languages, wide and narrow windows, a 120 KiB reply and 1,002 messages across 16 history pages. Live sign-in and pixel-level comparisons with Electron require separate checks.
 
 ## Next milestone for local services
 
@@ -25,9 +25,17 @@ Start with [a local project and an authenticated CLI](../native/desktop/README.m
 
 ### Connection and ownership
 
-- Only `--live` starts a real service. The [native connection state](../native/desktop/src/host/live.rs) disables sending until the client has a checked agent or a current session snapshot. A disconnect preserves unconfirmed text as a draft. Reconnecting fetches the catalog again and reconciles rows by host session ID. It never sends a prompt on its own.
+- The `--live` scene starts the persistent service. The opt-in `--empty --check-services` test uses a disposable profile. The [native connection state](../native/desktop/src/host/live.rs) disables sending until the client has a checked agent or a current session snapshot. A disconnect preserves unconfirmed text as a draft. Reconnecting fetches the catalog again and reconciles rows by host session ID. It never sends a prompt on its own.
 - The [local protocol](../native/desktop/preview/live-protocol.ts) validates an explicit set of versioned operations. The [client adapter](../native/desktop/preview/live-client.ts) translates them into the existing [host contract](../src/shared/agent-host.ts). Requests are ordered within a row so one agent's startup cannot block another session's cancellation. Each new subscription carries a distinct number to reject late frames.
 - A SQLite exclusive lock protects the separate `Kettu GPUI Dev` profile until the service finishes shutting down. The operating system releases it after a crash. The agent host owns the persistent stores and CLI authentication. The desktop receives only display data and identifiers needed for its operations. Capturing private conversations with the preview suites is disabled.
+
+### Desktop services
+
+The [service adapter](../native/desktop/preview/live-services.ts) and [GPUI dispatcher](../native/desktop/src/host/services.rs) share the session pipe. A service request carries a row ID, a service name and a nonzero request number. Zero identifies a subscription event. Project operations require a path in the host catalog. The user can [open a project and use its tools](../native/desktop/README.md#desktop-services) before sending a message.
+
+- The host validates preferences against the shared settings schema and writes the supported fields to the GPUI profile. A failed save rolls back changes to the running host. The account adapter owns browser sign-in and token storage. The usage view reads totals and activity from the host.
+- File saves carry the version seen by the editor. A conflicting save keeps the local draft. Git checks the working tree again before a confirmed commit or branch switch. A turn review shows the patch the agent reported, while the Git panel reads the current checkout.
+- Each terminal belongs to a project and a desktop row. The host checks the session binding and terminal ID before forwarding input. Terminal requests are ordered per row so another session can continue independently.
 
 ### First working session
 
@@ -38,6 +46,8 @@ Start with [a local project and an authenticated CLI](../native/desktop/README.m
 
 ### Acceptance checks
 
+- Run the [real service and native window checks](../native/desktop/README.md#verify) in temporary profiles. Confirm file conflict handling, Git commit contents, branch switching, shell output and preference persistence. The window check also dispatches the editor's save shortcut and compares the file on disk.
+- With a test account, check browser sign-in, cancellation, refresh and sign-out. Confirm that local CLI availability remains separate from Kettu account status.
 - In a disposable project, select a real agent and model. Ask about a file with known contents and verify the answer and tool output. Send a follow-up that depends on the first turn.
 - Deny a proposed edit and check that the file is unchanged. Approve a separate edit and verify its contents on disk. Cancel a running turn, then send another message.
 - Switch between two sessions while one is streaming. Restart the native app, reopen the saved conversation and continue it without lost, duplicated or misrouted messages.

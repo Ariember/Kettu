@@ -17,7 +17,19 @@ import {
 type SessionOp =
   'prompt' | 'cancel' | 'page' | 'choose' | 'queue' | 'unqueue' | 'sendnow' | 'resume'
 
+const services = ['usage', 'settings', 'account', 'files', 'git', 'terminal'] as const
+export type ServiceName = (typeof services)[number]
+
+export type ServiceRequest = {
+  op: 'service'
+  id: number
+  service: ServiceName
+  token: number
+  data: unknown
+}
+
 export type LiveRequest =
+  | ServiceRequest
   | Extract<AdapterRequest, { op: SessionOp }>
   | { op: 'addproject'; id: number; path: string }
   | { op: 'checkagent'; id: number; token: number; project: string; agent: string }
@@ -49,6 +61,7 @@ type LiveSummary = Pick<
 >
 
 export type LiveResponse =
+  | (Omit<ServiceRequest, 'data'> & { v: 1 } & ({ data: unknown } | { error: SafeErrorCode }))
   | { v: 1; op: 'accepted'; id: number }
   | { v: 1; op: 'catalog'; projects: LiveProject[]; sessions: LiveSummary[]; agents: LiveAgent[] }
   | { v: 1; op: 'project'; id: number; project: LiveProject }
@@ -120,6 +133,15 @@ export function parseLiveRequest(line: string): LiveRequest {
       throw new PreviewError('unexpected_field')
   }
   switch (op) {
+    case 'service': {
+      fields('service', 'token', 'data')
+      const service = services.find((name) => name === data.service)
+      if (!service) throw new PreviewError('unsupported_op')
+      const token = numberKey(data.token)
+      // Token zero is reserved for unsolicited host events.
+      if (!token) throw new PreviewError('invalid_token')
+      return { op, id, service, token, data: data.data }
+    }
     case 'addproject':
       fields('path')
       return { op, id, path: projectPath(data.path) }

@@ -8,10 +8,16 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
 import { buildLiveBundle } from './live-service-build.mjs'
+import { initTestRepository, verifyWorkspace } from './live-workspace-check.mjs'
 
 const launcher = join(import.meta.dirname, 'run-live.mjs')
 let step = 'build'
 async function check() {
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('GIT_')) delete process.env[key]
+  }
+  process.env.GIT_CONFIG_NOSYSTEM = '1'
+  process.env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null'
   const bundle = await buildLiveBundle(true)
   const { startLiveService } = await import(bundle)
   const start = () => startLiveService(() => {})
@@ -117,6 +123,8 @@ async function check() {
     // Exercise the same bundle, locale, pipe and EOF path as the native client.
     const another = join(root, 'project-\u6587\u4ef6')
     await mkdir(another)
+    step = 'prepare disposable repository'
+    await initTestRepository(another)
     const desktop = spawn(process.execPath, [launcher, 'zh-CN'], {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'ignore'],
@@ -140,6 +148,14 @@ async function check() {
       assert.equal(added.op, 'project')
       assert.equal(added.id, 9)
       assert.equal(added.project.path, another)
+      await verifyWorkspace({
+        project: another,
+        desktop,
+        read,
+        step: (name) => {
+          step = name
+        },
+      })
       step = 'clean shutdown'
     } finally {
       desktop.stdin.end()
@@ -151,6 +167,11 @@ async function check() {
     try {
       const projects = await restarted.port.request('projects.list', undefined)
       assert.deepEqual(projects.map(({ path }) => path).sort(), [project, another].sort())
+      step = 'persisted settings'
+      assert.equal(restarted.runtime.settings.locale(), 'en')
+      const settings = await restarted.runtime.settings.handle(0, 1, { action: 'get' })
+      assert.equal(settings.terminal.fontSize, 14)
+      assert.equal(settings.appearance.theme, 'dark')
     } finally {
       await restarted.close()
     }

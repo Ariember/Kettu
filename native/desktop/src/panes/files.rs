@@ -1,3 +1,5 @@
+mod live;
+
 use super::{
     Panes,
     data::{ChangeKind, ProjectData, SyntheticFile},
@@ -517,48 +519,53 @@ pub(super) fn open_file_at(
         return;
     }
 
-    {
-        let ui = &mut panes.files.per_project[proj_idx];
-        for ancestor in ancestor_folders(path) {
-            ui.expanded_folders.insert(ancestor);
-        }
-        ui.selected_path = Some(path.to_string());
-
-        let default_mode = if !is_local && show_diff {
-            DocViewMode::Diff
-        } else if is_markdown_path(path) {
-            DocViewMode::Preview
-        } else {
-            DocViewMode::Code
-        };
-
-        if let Some(existing_idx) = ui.tabs.iter().position(|t| t.path == path) {
-            if pin {
-                ui.tabs[existing_idx].preview = false;
-            }
-            if !is_local && show_diff {
-                ui.tabs[existing_idx].view_mode = DocViewMode::Diff;
-            }
-            ui.active_tab = Some(existing_idx);
-        } else if !pin && let Some(preview_idx) = ui.tabs.iter().position(|t| t.preview) {
-            ui.tabs[preview_idx] = OpenTab {
-                path: path.to_string(),
-                preview: true,
-                view_mode: default_mode,
-            };
-            ui.active_tab = Some(preview_idx);
-        } else {
-            ui.tabs.push(OpenTab {
-                path: path.to_string(),
-                preview: !pin,
-                view_mode: default_mode,
-            });
-            ui.active_tab = Some(ui.tabs.len() - 1);
-        }
-    }
-
+    select_tab(
+        &mut panes.files.per_project[proj_idx],
+        path,
+        pin,
+        !is_local && show_diff,
+    );
     if is_local {
         request_local_file_preview(panes, proj_idx, path, false, cx);
+    }
+}
+
+fn select_tab(ui: &mut ProjectFilesUi, path: &str, pin: bool, show_diff: bool) {
+    for ancestor in ancestor_folders(path) {
+        ui.expanded_folders.insert(ancestor);
+    }
+    ui.selected_path = Some(path.to_string());
+
+    let default_mode = if show_diff {
+        DocViewMode::Diff
+    } else if is_markdown_path(path) {
+        DocViewMode::Preview
+    } else {
+        DocViewMode::Code
+    };
+
+    if let Some(existing_idx) = ui.tabs.iter().position(|t| t.path == path) {
+        if pin {
+            ui.tabs[existing_idx].preview = false;
+        }
+        if show_diff {
+            ui.tabs[existing_idx].view_mode = DocViewMode::Diff;
+        }
+        ui.active_tab = Some(existing_idx);
+    } else if !pin && let Some(preview_idx) = ui.tabs.iter().position(|t| t.preview) {
+        ui.tabs[preview_idx] = OpenTab {
+            path: path.to_string(),
+            preview: true,
+            view_mode: default_mode,
+        };
+        ui.active_tab = Some(preview_idx);
+    } else {
+        ui.tabs.push(OpenTab {
+            path: path.to_string(),
+            preview: !pin,
+            view_mode: default_mode,
+        });
+        ui.active_tab = Some(ui.tabs.len() - 1);
     }
 }
 
@@ -891,6 +898,9 @@ fn commit_tree_edit(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
+    if this.live.is_some() {
+        return live::commit(this, proj_idx, cx);
+    }
     if this.panes.files.per_project[proj_idx].is_local() {
         this.panes.files.per_project[proj_idx].tree_edit = None;
         return;
@@ -1066,6 +1076,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.live.is_some() {
+            return live::close_tab(self, index, idx, window, cx);
+        }
         let ui = &mut self.panes.files.per_project[index];
         let active = ui.active_tab == Some(idx);
         match ui.request_close(&self.panes.projects[index], idx) {
@@ -1113,7 +1126,11 @@ impl Workbench {
         let ui = &mut self.panes.files.per_project[index];
         ui.rail_open = true;
         ui.scope = RailScope::All;
-        ensure_files_inputs(self, index, window, cx);
+        if self.live.is_some() {
+            live::inputs(self, index, window, cx);
+        } else {
+            ensure_files_inputs(self, index, window, cx);
+        }
         if let Some(input) = &self.panes.files.per_project[index].search_input {
             input.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -1130,9 +1147,16 @@ pub(super) fn render_files_pane(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    ensure_files_inputs(this, proj_idx, window, cx);
     let t = this.theme;
     let wide = width >= WIDE_FILES_PX;
+    let is_live = this.live.is_some();
+    if is_live {
+        if let Some(status) = live::prepare(this, proj_idx, wide, window, cx) {
+            return status;
+        }
+    } else {
+        ensure_files_inputs(this, proj_idx, window, cx);
+    }
     let rail_open = this.panes.files.per_project[proj_idx].rail_open;
     let rail_wide = this.panes.files.per_project[proj_idx].rail_wide;
     let rail_w = if wide {
@@ -1142,12 +1166,16 @@ pub(super) fn render_files_pane(
     };
 
     let tabbar = render_file_tabbar(this, proj_idx, t, cx);
-    let stage = if this.panes.files.per_project[proj_idx].is_local() {
+    let stage = if is_live {
+        live::stage(this, proj_idx, t, cx)
+    } else if this.panes.files.per_project[proj_idx].is_local() {
         render_local_file_stage(this, proj_idx, t, cx)
     } else {
         render_synthetic_file_stage(this, proj_idx, width, t, cx)
     };
-    let rail = if rail_open {
+    let rail = if rail_open && is_live {
+        Some(live::rail(this, proj_idx, rail_w, wide, t, cx))
+    } else if rail_open {
         Some(render_files_rail(
             this,
             proj_idx,
@@ -1186,7 +1214,12 @@ pub(super) fn render_files_pane(
             .w_full()
             .h(px(body_h))
             .overflow_hidden()
-            .child(row().size_full().items_stretch().child(stage))
+            .when(
+                !(is_live
+                    && rail_open
+                    && this.panes.files.per_project[proj_idx].active_tab.is_none()),
+                |d| d.child(row().size_full().items_stretch().child(stage)),
+            )
             .when_some(rail, |d, r| {
                 d.child(
                     div()
@@ -1257,12 +1290,20 @@ fn render_file_tabbar(
             } else {
                 String::new()
             };
-            let dirty = !is_local
-                && project
-                    .files
-                    .iter()
-                    .find(|f| f.path == tab.path)
-                    .is_some_and(SyntheticFile::is_dirty);
+            let dirty = if this.live.is_some() {
+                this.live_files
+                    .projects
+                    .get(&proj_idx)
+                    .and_then(|workspace| workspace.documents.get(&tab.path))
+                    .is_some_and(crate::files_live::Document::dirty)
+            } else {
+                !is_local
+                    && project
+                        .files
+                        .iter()
+                        .find(|f| f.path == tab.path)
+                        .is_some_and(SyntheticFile::is_dirty)
+            };
             let selected = active_idx == Some(idx);
             (
                 idx,

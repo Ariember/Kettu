@@ -15,6 +15,12 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL, URL } from 'node:url'
 import { verifyLiveAgents } from './live-agents.test.mjs'
 import { verifyLiveClient } from './live-client.test.mjs'
+import { verifyLiveAccount } from './live-account.test.mjs'
+import { verifyLiveFiles } from './live-files.test.mjs'
+import { verifyLiveGit } from './live-git.test.mjs'
+import { verifyLiveSettings } from './live-settings.test.mjs'
+import { verifyLiveTerminal } from './live-terminal.test.mjs'
+import { verifyLiveUsage } from './live-usage.test.mjs'
 
 const previewDir = fileURLToPath(new URL('.', import.meta.url))
 const repoRoot = path.resolve(previewDir, '../../..')
@@ -2658,6 +2664,13 @@ try {
   const live = await import(pathToFileURL(path.join(outBundleDir, 'live-client.cjs')).href)
   await verifyLiveAgents(live.LiveAgents ?? live.default?.LiveAgents)
   await verifyLiveClient(live.LiveClient ?? live.default?.LiveClient)
+  const services = { ...live.default, ...live }
+  await verifyLiveSettings(services.LiveSettings, services.LiveClient)
+  await verifyLiveUsage(services.UsageService)
+  await verifyLiveAccount(services.AccountService)
+  await verifyLiveFiles(services.FilesService)
+  await verifyLiveGit(services.GitService)
+  await verifyLiveTerminal(services.TerminalService)
   await verifyWorkingDiffProtocol()
   await verifyWorkingDiffFiles()
   await verifySideProtocol()
