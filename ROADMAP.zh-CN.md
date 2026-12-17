@@ -36,6 +36,14 @@ Kettu 现在有什么、接下来做什么。版本没有固定的发布日期�
 - [ ] 把对话导出成文件（[#1836](https://github.com/KettuAI/Kettu/issues/1836)），往项目里上传文件（[#1838](https://github.com/KettuAI/Kettu/issues/1838)），以及预览 PDF 和 Word 文件（[#1839](https://github.com/KettuAI/Kettu/issues/1839)）
 - [ ] 自己设定界面、回复和代码的字体、字重和字号（[#1841](https://github.com/KettuAI/Kettu/issues/1841)）
 
+### `rust` 分支的原生桌面界面
+
+[Rust 与 GPUI 改造提案](./docs/gpui-desktop.md)的目标是让 Agent 持续输出时的输入和滚动更流畅。桌面端保留现有外观、快捷键和内置浏览器。新旧客户端对照验证期间，Electron 版继续可用。
+
+- [ ] 先用 GPUI 还原一屏工作台，包括侧边栏、会话、输入框和可调宽度的右侧面板。对照现有版本检查深浅主题、中英文排版和输入法行为。
+- [ ] 在右栏嵌入 Chromium，优先验证 CEF 离屏渲染。拖动分隔条和切换标签页时，检查实时预览、停靠的开发者工具、Agent 操作和用户接管。
+- [ ] 接入现有 TypeScript 服务，在两个客户端回放相同的长会话，测量输入延迟和滚动表现。Windows、macOS 和 Linux 的外观和交互通过对照后，再扩大原生界面的覆盖范围。Web 客户端继续使用 React。
+
 ## 以后
 
 - [ ] 原生 Android 应用，排在 iPhone 和 iPad 应用之后

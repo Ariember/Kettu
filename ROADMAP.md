@@ -36,6 +36,14 @@ Asked for and being weighed. A thumbs-up on the issue helps:
 - [ ] Exporting a conversation to a file ([#1836](https://github.com/KettuAI/Kettu/issues/1836)), uploading files into a project ([#1838](https://github.com/KettuAI/Kettu/issues/1838)) and previewing PDF and Word files ([#1839](https://github.com/KettuAI/Kettu/issues/1839))
 - [ ] Your own font, weight and size for the interface, replies and code ([#1841](https://github.com/KettuAI/Kettu/issues/1841))
 
+### Native desktop interface on the `rust` branch
+
+The [Rust and GPUI proposal](./docs/gpui-desktop.md) aims to keep typing and scrolling smooth while agents stream replies. The desktop app would keep its current appearance, shortcuts and built-in browser. Electron stays available while we compare the two clients.
+
+- [ ] Recreate one workspace in GPUI, including the sidebar, conversation, composer and resizable right pane. Compare both themes, Chinese and English text, and input method behavior against the current app.
+- [ ] Embed Chromium in the right pane. Try off-screen rendering with CEF first, then check live previews, docked DevTools, agent control and user takeover while dragging the divider and switching tabs.
+- [ ] Connect the existing TypeScript hosts, replay the same long sessions in both clients and measure input latency and scrolling. Expand the native client only after checking visual and interaction parity on Windows, macOS and Linux. Keep the web client in React.
+
 ## Later
 
 - [ ] A native Android app, after the iPhone and iPad app
