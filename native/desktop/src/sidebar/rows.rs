@@ -15,13 +15,15 @@ pub(super) fn visible_rows(sessions: &[Session]) -> (Vec<usize>, FolderStats, us
     let mut stats = FolderStats::default();
     let mut approvals = 0;
     for (id, session) in sessions.iter().enumerate() {
-        if session.archived || session.messages.is_empty() {
+        if session.archived || session.is_draft() {
             continue;
         }
         ids.push(id);
         stats.record(session);
         // Avoid walking long histories on every streamed token.
-        if session.waiting {
+        if session.live.permissions > 0 {
+            approvals += session.live.permissions;
+        } else if session.waiting {
             approvals += session
                 .messages
                 .iter()

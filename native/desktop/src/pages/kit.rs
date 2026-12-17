@@ -556,7 +556,7 @@ pub(crate) fn empty_card(
 }
 
 pub(crate) fn is_live_session(s: &Session) -> bool {
-    !s.archived && !s.messages.is_empty()
+    !s.archived && !s.is_draft()
 }
 
 impl Workbench {

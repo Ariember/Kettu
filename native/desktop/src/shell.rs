@@ -444,14 +444,67 @@ impl Workbench {
             .gap(px(6.))
             .pl(px(if width < 480. { 12. } else { 20. }))
             .pr(px(12.));
-        if self.host.as_ref().is_some_and(|h| h.disconnected()) {
+        if let Some(live) = &self.live {
+            let reason = self.live_reason(index);
+            let failed = live.error.is_some()
+                || session.live.error.is_some()
+                || matches!(reason, Some("auth_required" | "session_failed"));
+            let status = reason.map_or_else(
+                || t.tr("Local · Connected", "本机已连接"),
+                |code| crate::host::live::label(code, t),
+            );
+            head = head.child(
+                row()
+                    .id("local-service-status")
+                    .gap(px(6.))
+                    .min_w_0()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c(if failed { "danger" } else { "text-secondary" }))
+                    .child(div().truncate().child(status))
+                    .when(failed, |d| {
+                        if let Some(epoch) = session.failed_turn_epoch() {
+                            let label = t.tr("Retry failed turn", "重试失败的任务");
+                            return d.child(
+                                button("live-retry-turn", "RefreshIcon", label, t)
+                                    .w_auto()
+                                    .px(px(6.))
+                                    .gap(px(4.))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.send_host_for(
+                                            index,
+                                            crate::host::Request::Retry { epoch },
+                                            cx,
+                                        );
+                                    })),
+                            );
+                        }
+                        let retry = if live.error.is_some() {
+                            t.tr("Reconnect", "重新连接")
+                        } else {
+                            t.tr("Retry", "重试")
+                        };
+                        d.child(
+                            button("live-retry", "RefreshIcon", retry, t)
+                                .flex_shrink_0()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.retry_live(index, window, cx);
+                                })),
+                        )
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(status).build(window, cx)),
+            );
+        } else if self.host.as_ref().is_some_and(|h| h.disconnected()) {
             head = head.child(t.tr(
                 "Test host disconnected. Restart the preview.",
                 "测试主机已断开，请重新启动预览。",
             ));
         } else if self.host.as_ref().is_some_and(|h| !h.ready) {
             head = head.child(t.tr("Waiting for the test host…", "正在等待测试主机…"));
-        } else if !session.messages.is_empty() {
+        }
+        if !session.is_draft()
+            && (self.live.is_some() || self.host.as_ref().is_none_or(|h| h.ready))
+        {
             head = head
                 .child(
                     row()
@@ -575,7 +628,7 @@ impl Workbench {
     ) -> AnyElement {
         let t = self.theme;
         let focused = self.active == index;
-        let empty = self.sessions[index].messages.is_empty();
+        let empty = self.sessions[index].is_draft();
         // The start screen has 24px side insets. Active turns reserve 32px for width grips.
         let insets = if empty { 48. } else { 64. };
         let available = (width - insets - crate::thread::SCROLLBAR_GUTTER).max(1.);

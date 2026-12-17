@@ -69,6 +69,12 @@ export type SafeErrorCode =
   | 'sendnow_failed'
   | 'resume_failed'
   | 'host_start_failed'
+  | 'profile_busy'
+  | 'project_unavailable'
+  | 'project_add_failed'
+  | 'agent_check_failed'
+  | 'create_failed'
+  | 'retry_failed'
   | 'cleanup_failed'
   | 'request_failed'
 
@@ -212,7 +218,7 @@ const MAX_U32 = 0xffff_ffff
 const ALLOWED_REQUEST_KEYS = new Set(['v', 'op', 'id', 'text', 'entry', 'allow', 'now', 'token'])
 const CHOOSE_REQUEST_KEYS = new Set(['v', 'op', 'id', 'entry', 'request', 'option'])
 
-function parseSessionIndex(value: unknown): number | undefined {
+export function parseSessionIndex(value: unknown): number | undefined {
   if (
     typeof value === 'number' &&
     Number.isSafeInteger(value) &&
@@ -224,14 +230,14 @@ function parseSessionIndex(value: unknown): number | undefined {
   return undefined
 }
 
-function parseU32(value: unknown): number | undefined {
+export function parseU32(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_U32) {
     return value
   }
   return undefined
 }
 
-function parseEntryId(value: unknown): string | undefined {
+export function parseEntryId(value: unknown): string | undefined {
   if (
     typeof value === 'string' &&
     value.length <= MAX_ENTRY_ID_CHARS &&
@@ -258,6 +264,10 @@ export function parseAdapterRequest(line: string): ParseOutcome {
   } catch {
     return { ok: false, error: 'invalid_json' }
   }
+  return parseAdapterObject(raw)
+}
+
+export function parseAdapterObject(raw: unknown): ParseOutcome {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { ok: false, error: 'invalid_request' }
   }
@@ -926,6 +936,8 @@ export function sameWireQueue(a: readonly WireQueueItem[], b: readonly WireQueue
 // Limit the UI replica to display values. Full choices, paths, environment,
 // commands and connection settings stay in the host.
 export interface DisplayInfo {
+  status?: SessionStatus
+  fullAccess?: boolean
   title: string | null
   createdAt: number
   updatedAt: number
@@ -977,6 +989,8 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
 
 function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
   return (
+    a.status === b.status &&
+    a.fullAccess === b.fullAccess &&
     a.title === b.title &&
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&

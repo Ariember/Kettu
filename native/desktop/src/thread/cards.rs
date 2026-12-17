@@ -290,9 +290,11 @@ fn command_button(
                     let state = selection.borrow();
                     let node = SelectableId { msg_ix, seg_ix: 0 };
                     if state.has_selection()
-                        || !state.hit_point(event.position(), false).is_some_and(|point| {
-                            point.node == node && point.byte_ix < command.len()
-                        })
+                        || !state
+                            .hit_point(event.position(), false)
+                            .is_some_and(|point| {
+                                point.node == node && point.byte_ix < command.len()
+                            })
                     {
                         return;
                     }
@@ -306,11 +308,7 @@ fn command_button(
                 if this.host.is_some()
                     && draft.encode_utf16().count() > crate::host::MAX_PROMPT_UNITS
                 {
-                    let message = t.tr(
-                        "The combined message exceeds the test host limit. Your draft is unchanged.",
-                        "合并后超过测试主机的消息长度限制，原草稿已保留。",
-                    );
-                    this.notice(message, cx);
+                    this.notice(crate::host::draft_limit_notice(t), cx);
                     return;
                 }
                 this.composer.focus(window, cx);
@@ -2151,6 +2149,8 @@ fn agent_display_name(agent_mark: &str) -> &'static str {
         crate::session::FAKE_AGENT => "Fake agent",
         "ClaudeMark" => "Claude",
         "CodexMark" => "Codex",
+        "AntigravityMark" => "Google Antigravity",
+        "DevinMark" => "Devin",
         "OpenCodeMark" => "OpenCode",
         _ => "Agent",
     }

@@ -2,7 +2,7 @@
 
 This is the native workbench on the local `rust` branch. GPUI draws the window, editor input, conversation, menus, panels and settings.
 
-**For real agent work today, use `pnpm dev` to start Electron.** The GPUI preview uses in-memory samples or a temporary test host. Neither mode opens saved sessions or sends prompts to a configured agent. [Connecting local services](../../docs/gpui-desktop.md#next-milestone-for-local-services) comes next, ahead of visual refinements and the side browser.
+Use `pnpm dev:gpui --live` for a [local agent session](../../docs/gpui-desktop.md#next-milestone-for-local-services) in a separate development profile. The default workbench still uses samples. `pnpm dev` starts Electron with its own profile.
 
 ## Run
 
@@ -23,10 +23,24 @@ Choose one starting scene. Without a scene the app opens the sample workbench.
 | `--history`     | A long conversation                                          |
 | `--permissions` | Pending approvals                                            |
 | `--test-host`   | Temporary sessions on the existing TypeScript test host      |
+| `--live`        | Real local agents and saved GPUI development sessions        |
 
 Combine the scene with `--en` or `--zh`, `--light` or `--dark`, `--reduce-motion` and `--size 1280x820`. The minimum window size is 640 × 600 logical pixels. Use `pnpm build:gpui` for a release build. With the default Cargo target directory the Windows binary is `native/desktop/target/release/kettu-desktop.exe`.
 
-## Try the workbench
+## Work with a local agent
+
+Install and sign in to the agent's CLI first. From the repository root run `pnpm dev:gpui --live --zh` for Chinese or `pnpm dev:gpui --live --en` for English. The native client starts a local Node process from this checkout. Startup includes building the adapter and detecting installed agents.
+
+1. Open a local folder from **Projects** or the project picker. The selected directory is the agent's working directory. Use a disposable folder for a first run.
+2. Choose an agent in the composer and wait for its model list. Select a model and permission mode before sending. The agent can run commands, change files and use your account according to those permissions. Full access can skip approval prompts.
+3. Send a text message. Inspect tool results and grant or deny supported requests on the matching card. Stop cancels the current turn. Switching chats leaves the turn running on the host.
+4. Reopen the same profile and choose the saved session in the sidebar to continue. After a disconnect, reconnect and check the restored history before resending anything. Reconnecting never repeats a prompt. **Retry failed turn** explicitly asks the host to run a failed turn again.
+
+The default profile is `Kettu GPUI Dev` inside the platform application data directory, for example `%APPDATA%\Kettu GPUI Dev` on Windows. To isolate a test, set `KETTU_GPUI_DATA_DIR` to an absolute **parent** directory before launch. A second writer is refused. The host owns storage and uses the agent's normal CLI authentication. No Electron session data is imported.
+
+This mode supports local project conversations. Agent, model and permission selection apply to new sessions. File attachments, permission forms that need a note, workflows, side chats, remote hosts, raw request inspection and live working-tree comparison are outside this adapter. The GPUI capture suites refuse `--live` to keep private conversations out of test output.
+
+## Try the preview workbench
 
 - Drag a session from the sidebar onto an edge of a conversation, resize the split and switch panes with different drafts. The session menu also offers right and bottom splits. Ctrl+1 through Ctrl+9 focus the numbered panes on Windows.
 - Open the right panel to choose a tool. In the picker or the + menu, use the arrow keys and Enter, or press a letter shown beside an available tool. Artifacts can be filtered by session, project, computer or all computers. The preview includes only the local source.
@@ -49,13 +63,15 @@ Combine the scene with `--en` or `--zh`, `--light` or `--dark`, `--reduce-motion
 
 The sample scenes keep session data in memory and answer locally. The opt-in [preview adapter](./preview/test-host.ts) launches the repository's existing test host with a temporary data directory and the fake agent. It needs the source checkout and development dependencies at runtime. The versioned standard I/O protocol carries snapshots, ordered updates, older pages, queued prompts, approvals, cancellation, context summaries, recent requests, temporary file comparisons and independent side questions. The [side chat adapter](./preview/side.ts) shows up to 50 recent entries within a limit of 131,072 UTF-16 code units and up to 20 queued questions. The question and quote can each contain up to 16,000 UTF-16 code units. For each expanded request, [the adapter](./preview/records.ts) limits the redacted records to 160 entries, 64 KiB and 4,096 lines. It reports omitted entries. Closing the app shuts the host down and requests cleanup of its temporary data.
 
-The preview leaves saved sessions, credentials and the Electron profile alone. The settings screens and sample workspaces are local to the preview. Sign-in, real agents and remote connections, plugin installation, scheduled execution, shell processes and changes to Git or project files need the corresponding production services. The side browser is outside this phase. The Electron and web clients and the existing hosts keep their current entry points.
+The sample and test-host scenes leave saved sessions, credentials and the Electron profile alone. The settings screens and sample workspaces are local to the preview. The side browser is outside this phase. The Electron and web clients keep their current entry points.
 
 [build.rs](./build.rs) and [assets.mjs](./assets.mjs) compile the existing font files, icon paths, translations, shortcut definitions and light and dark color tokens into the executable. GPUI uses native font rasterization and platform fallback fonts. CSS selectors, custom DOM rules and third-party web themes have no native equivalent here. Check line wrapping and UI scale on the target display.
 
 ## Verify
 
-From the repository root, `pnpm test:gpui` runs the Rust unit tests and the Node test-host contract and integration checks. To run the compiler and lint checks from this directory use the pinned toolchain.
+From the repository root, `pnpm test:gpui` runs Rust tests, the isolated test host and the live adapter contract against a simulated host port. It requires no agent credentials. For an opt-in check of real service startup, agent detection, storage and crash recovery, run `node native/desktop/preview/live-service-check.mjs`. It creates a temporary profile and sends no prompts. See the [live acceptance checks](../../docs/gpui-desktop.md#acceptance-checks) for checks that use an account.
+
+To run the compiler and lint checks from this directory use the pinned toolchain.
 
 ```sh
 cargo fmt --all --check

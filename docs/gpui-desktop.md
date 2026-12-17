@@ -2,31 +2,32 @@
 
 Migration plan for the `rust` branch · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md)
 
-The [GPUI](https://github.com/zed-industries/gpui) workbench is ready for service integration. The next goal is to complete a real task in a local project, restart the native app and continue the same conversation. Keep Electron available for daily work and visual comparison. Visual refinements and the side browser can follow the service work.
+The [GPUI](https://github.com/zed-industries/gpui) workbench can run a real local agent and resume saved conversations in an independent development profile. Keep Electron available for daily work and visual comparison. The side browser remains separate.
 
 ## Current preview
 
 The [native workbench](../native/desktop/README.md) includes the sidebar, composer, Markdown conversation, tool and permission cards, split panes, side chat, settings and right-hand panels. Choose the entry point according to the data you need.
 
-| Command                          | What it runs                                                   | Session data                 |
-| -------------------------------- | -------------------------------------------------------------- | ---------------------------- |
-| `pnpm dev:gpui --empty --zh`     | Native new-session screen                                      | In-memory preview            |
-| `pnpm dev:gpui --test-host --zh` | Native client and the TypeScript test host with the fake agent | Temporary test directory     |
-| `pnpm dev`                       | Electron development client with the existing services         | Electron development profile |
+| Command                          | What it runs                                                   | Session data                        |
+| -------------------------------- | -------------------------------------------------------------- | ----------------------------------- |
+| `pnpm dev:gpui --empty --zh`     | Native new-session screen                                      | In-memory preview                   |
+| `pnpm dev:gpui --test-host --zh` | Native client and the TypeScript test host with the fake agent | Temporary test directory            |
+| `pnpm dev:gpui --live --zh`      | Native client and the local TypeScript agent host              | Persistent GPUI development profile |
+| `pnpm dev`                       | Electron development client with the existing services         | Electron development profile        |
 
-The [Rust transport](../native/desktop/src/host/transport.rs) starts a [Node adapter](../native/desktop/preview/test-host.ts) over standard input and output. The adapter calls [`startTestHost`](../src/agent-host/testing/harness.ts). Its streaming replies, tool events, permissions, queues and history exercise the host protocol. The agent and project are fixtures. There is no GPUI launch option for live services yet.
+The [Rust transport](../native/desktop/src/host/transport.rs) selects a fixed Node entry point for each host mode. The [test adapter](../native/desktop/preview/test-host.ts) calls [`startTestHost`](../src/agent-host/testing/harness.ts) with a fixture agent and project. The [live entry point](../native/desktop/preview/run-live.mjs) builds the [local service](../native/desktop/preview/live-service.ts) and its workers from this checkout. Both use private standard input and output. Neither starts the remote daemon.
 
 The Windows preview passed `pnpm test:gpui` and the ten scenarios in `pnpm test:gpui:visual --matrix`. The visual checks cover both themes and languages, wide and narrow windows, a 120 KiB reply and 1,002 messages across 16 history pages. Those checks establish a regression baseline. They do not establish live account access or pixel parity.
 
 ## Next milestone for local services
 
-Connect the native client to the existing local TypeScript services. Start with one installed, authenticated agent in a user-selected project. Keep the backend and the embedded browser unchanged. Preserve the demo and `--test-host` as separate, reproducible test modes.
+Start with [a local project and an authenticated CLI](../native/desktop/README.md#work-with-a-local-agent). The first integration covers text conversations, agent options, streaming, permission cards, cancellation, queue operations and recovery. The existing backend and embedded browser remain unchanged. The demo and `--test-host` remain isolated.
 
 ### Connection and ownership
 
-- Add an explicit live mode to the native launcher. Report connecting, ready, disconnected and failed states. A missing executable, expired login or incompatible protocol should explain what to fix. Never fall back to a sample reply or send a prompt again after an ambiguous disconnect.
-- Reuse the [host contract](../src/shared/agent-host.ts) behind a versioned local adapter. Validate requests at the host boundary and expose only the methods the client needs. The [Electron host](../src/main/agent-host.ts) shows how the app starts and supervises the agent service. The [daemon](../src/daemon/hosts.ts) shows how to run hosts under Node, but also starts remote access. Keep the desktop connection local.
-- Keep one writer for each profile. Use a separate, persistent development profile for restart tests. Let the existing services own sessions, agent configuration and credentials. Keep secrets out of GPUI state, logs and test captures. Surface a profile conflict before starting a second writer.
+- Only `--live` starts a real service. The [native connection state](../native/desktop/src/host/live.rs) disables sending until the client has a checked agent or a current session snapshot. A disconnect preserves unconfirmed text as a draft. Reconnecting fetches the catalog again and reconciles rows by host session ID. It never sends a prompt on its own.
+- The [local protocol](../native/desktop/preview/live-protocol.ts) validates an explicit set of versioned operations. The [client adapter](../native/desktop/preview/live-client.ts) translates them into the existing [host contract](../src/shared/agent-host.ts). Requests are ordered within a row so one agent's startup cannot block another session's cancellation. Each new subscription carries a distinct number to reject late frames.
+- A SQLite exclusive lock protects the separate `Kettu GPUI Dev` profile until the service finishes shutting down. The operating system releases it after a crash. The agent host owns the persistent stores and CLI authentication. The desktop receives only display data and identifiers needed for its operations. Capturing private conversations with the preview suites is disabled.
 
 ### First working session
 

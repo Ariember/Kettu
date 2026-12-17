@@ -7,6 +7,9 @@ pub(crate) const FAKE_AGENT: &str = "FakeAgentMark";
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostInfo {
+    pub(crate) status: Option<crate::host::live::Status>,
+    #[serde(default)]
+    pub(crate) full_access: bool,
     title: Option<String>,
     created_at: Option<i64>,
     pub(crate) updated_at: Option<i64>,
@@ -163,6 +166,7 @@ pub(crate) enum ExampleArtifact {
 
 pub(crate) struct Session {
     pub title: String,
+    pub(crate) live: crate::host::live::Slot,
     pub(crate) started_at: Option<time::OffsetDateTime>,
     pub(crate) host_info: HostInfo,
     pub(crate) side_chat: crate::sidechat::State,
@@ -205,6 +209,7 @@ impl Session {
         let waiting = messages.iter().any(Message::pending);
         Self {
             title: title.into(),
+            live: Default::default(),
             started_at: (!messages.is_empty()).then(time::OffsetDateTime::now_utc),
             generated_title: None,
             host_info: HostInfo::default(),
@@ -232,6 +237,11 @@ impl Session {
             history_revision: 0,
             tail_revision: 0,
         }
+    }
+
+    /// A saved conversation can have an empty or still unopened local replica.
+    pub(crate) fn is_draft(&self) -> bool {
+        self.messages.is_empty() && self.live.is_draft()
     }
 
     fn with_example_artifact(mut self, artifact: ExampleArtifact) -> Self {
@@ -286,7 +296,7 @@ impl Session {
         {
             match time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(created) * 1_000_000) {
                 Ok(start) => self.started_at = Some(start),
-                Err(error) => eprintln!("Ignoring invalid test host creation time: {error}"),
+                Err(error) => eprintln!("Ignoring invalid host creation time: {error}"),
             }
         }
         self.context_percent = info.context_percent;

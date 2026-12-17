@@ -17,7 +17,7 @@ enum Entry {
 
 struct Transcript {
     title: String,
-    agent: &'static str,
+    agent: String,
     model: String,
     project: String,
     entries: Vec<Entry>,
@@ -105,7 +105,7 @@ impl Transcript {
             }
             if !reply {
                 text.push_str("\n\n## ");
-                text.push_str(self.agent);
+                text.push_str(&self.agent);
                 reply = true;
             }
             match entry {
@@ -237,7 +237,7 @@ mod tests {
         };
         let snapshot = Transcript {
             title: "Review\r\n# A".into(),
-            agent: "Fake",
+            agent: "Fake".into(),
             model: String::new(),
             project: String::new(),
             entries: vec![

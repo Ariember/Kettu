@@ -1,5 +1,6 @@
-//! Narrow client for the optional isolated preview host. The host owns session
+//! Narrow client for the optional Node hosts. The host owns session
 //! state. Rust keeps view state such as tool expansion and the scroll anchor.
+pub(crate) mod live;
 pub(crate) mod review;
 mod transport;
 
@@ -16,6 +17,13 @@ use crate::{Message, Page, Session, Workbench};
 const VERSION: u8 = 1;
 pub(crate) const MAX_PROMPT_UNITS: usize = 256 * 1024;
 
+pub(crate) fn draft_limit_notice(t: crate::Theme) -> &'static str {
+    t.tr(
+        "The combined message exceeds the host limit. Your draft is unchanged.",
+        "合并后超过主机的消息长度限制，原草稿已保留。",
+    )
+}
+
 #[derive(Serialize)]
 struct CommandLine {
     v: u8,
@@ -27,6 +35,34 @@ struct CommandLine {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub(crate) enum Request {
+    AddProject {
+        path: String,
+    },
+    CheckAgent {
+        token: u32,
+        project: String,
+        agent: String,
+    },
+    Open {
+        epoch: u32,
+        session: String,
+    },
+    Detach {
+        epoch: u32,
+    },
+    Retry {
+        epoch: u32,
+    },
+    Create {
+        epoch: u32,
+        project: String,
+        agent: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        text: String,
+    },
     Watch,
     Context,
     WorkingDiff {
@@ -92,6 +128,31 @@ struct Response {
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Update {
     Ready,
+    Catalog {
+        projects: Vec<live::Project>,
+        sessions: Vec<live::Summary>,
+        agents: Vec<live::Agent>,
+    },
+    Project {
+        id: usize,
+        project: live::Project,
+    },
+    Agent {
+        id: usize,
+        token: u32,
+        agent: Box<live::Agent>,
+    },
+    Created {
+        id: usize,
+        session: live::Summary,
+    },
+    Accepted {
+        id: usize,
+    },
+    Summary {
+        session: live::Summary,
+    },
+    Failure(live::Failure),
     WorkingDiff {
         id: usize,
         token: u32,
@@ -137,6 +198,7 @@ enum Update {
     },
     Thread {
         id: usize,
+        epoch: Option<u32>,
         from: usize,
         messages: Vec<WireMessage>,
         #[serde(default)]
@@ -172,7 +234,7 @@ enum WireMessage {
 }
 
 pub(crate) struct Host {
-    commands: async_channel::Sender<CommandLine>,
+    connection: transport::Connection,
     sessions: HashMap<usize, RemoteSession>,
     pub(crate) ready: bool,
 }
@@ -360,7 +422,7 @@ impl Host {
     }
 
     pub(crate) fn disconnected(&self) -> bool {
-        self.commands.is_closed()
+        self.connection.commands.is_closed()
     }
     pub(crate) fn permission(&self, id: usize, index: usize) -> Option<String> {
         let session = self.sessions.get(&id)?;
@@ -378,42 +440,68 @@ impl Workbench {
     }
 
     pub(crate) fn connect_host(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.sessions[self.active].agent = crate::session::FAKE_AGENT;
-        let transport::Connection {
-            commands,
-            events,
-            exited,
-        } = transport::connect();
-        let shutdown = commands.clone();
-        cx.on_app_quit(move |_, _| {
-            shutdown.close();
-            let exited = exited.clone();
-            async move {
-                let _ = exited.recv().await;
+        if let Some(live) = &mut self.live {
+            live.error = None;
+            if self.sessions[self.active].is_draft() {
+                self.sessions[self.active].agent = live::mark("");
             }
-        })
-        .detach();
+        } else {
+            self.sessions[self.active].agent = crate::session::FAKE_AGENT;
+        }
+        let target = if self.live.is_some() {
+            transport::Target::Live { zh: self.theme.zh }
+        } else {
+            transport::Target::Test
+        };
+        let connection = transport::connect(target);
+        if self.host.is_none() {
+            cx.on_app_quit(|this, _| {
+                let exited = this.host.as_ref().map(|host| {
+                    host.connection.close();
+                    host.connection.exited.clone()
+                });
+                async move {
+                    if let Some(exited) = exited {
+                        let _ = exited.recv().await;
+                    }
+                }
+            })
+            .detach();
+        }
+        let events = connection.events.clone();
         self.host = Some(Host {
-            commands,
+            connection,
             sessions: HashMap::new(),
             ready: false,
         });
         cx.spawn_in(window, async move |weak, cx| {
             while let Ok(event) = events.recv().await {
                 let Some(view) = weak.upgrade() else { break };
-                let closed = event.is_err();
+                let mut closed = event.is_err();
                 if cx
                     .update(|window, cx| {
                         view.update(cx, |this, cx| {
+                            if !this
+                                .host
+                                .as_ref()
+                                .is_some_and(|h| events.same_channel(&h.connection.events))
+                            {
+                                closed = true;
+                                return;
+                            }
                             if let Err(reason) = event
                                 .and_then(|response| this.apply_update(response.update, window, cx))
                             {
+                                closed = true;
                                 if let Some(host) = &mut this.host {
                                     host.ready = false;
-                                    host.commands.close();
+                                    host.connection.close();
                                 }
                                 this.requests.disconnected();
                                 this.working_diff_disconnected();
+                                if let Some(live) = &mut this.live {
+                                    live.error.get_or_insert_with(|| reason.to_owned());
+                                }
                                 for id in 0..this.sessions.len() {
                                     let queue = &mut this.sessions[id].queue;
                                     let mut recovering = std::mem::take(&mut queue.pending)
@@ -429,8 +517,12 @@ impl Workbench {
                                     this.sessions[id].running = false;
                                     this.sessions[id].finish_context_read(true);
                                     this.sessions[id].side_chat.disconnected();
+                                    this.sessions[id].live.disconnect();
                                 }
-                                this.notice(reason, cx);
+                                let message = this.live.as_ref().map_or(reason, |live| {
+                                    live::label(live.error.as_deref().unwrap_or(reason), this.theme)
+                                });
+                                this.notice(message, cx);
                             }
                         })
                     })
@@ -442,6 +534,7 @@ impl Workbench {
             }
         })
         .detach();
+        cx.notify();
     }
 
     fn restore_prompt(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -467,7 +560,15 @@ impl Workbench {
             return Err("Unexpected test host response");
         };
         match update {
-            Update::Ready => host.ready = true,
+            Update::Ready if self.live.is_none() => host.ready = true,
+            Update::Ready => return Err("unsupported_version"),
+            Update::Catalog { .. }
+            | Update::Project { .. }
+            | Update::Created { .. }
+            | Update::Agent { .. }
+            | Update::Accepted { .. }
+            | Update::Summary { .. }
+            | Update::Failure(_) => self.apply_live_update(update, window, cx)?,
             Update::WorkingDiff { id, token, result } => {
                 self.receive_working_diff(id, token, result);
             }
@@ -507,6 +608,10 @@ impl Workbench {
                 token,
                 entry,
             } => {
+                if let Some(live) = &mut self.live {
+                    live.error = Some(error);
+                    return Err("host_start_failed");
+                }
                 if let Some(id) = id {
                     let session = self
                         .sessions
@@ -551,6 +656,7 @@ impl Workbench {
             }
             Update::Thread {
                 id,
+                epoch,
                 from,
                 messages,
                 info,
@@ -563,12 +669,21 @@ impl Workbench {
                     .sessions
                     .get_mut(id)
                     .ok_or("Unknown test host session")?;
+                if self.live.is_some() {
+                    if !session.live.accept(epoch, from)? {
+                        return Ok(());
+                    }
+                    if info.as_ref().is_none_or(|info| info.status.is_none()) {
+                        return Err("unsupported_version");
+                    }
+                }
                 let state = host
                     .sessions
                     .get_mut(&id)
                     .ok_or("Unwatched test host session")?;
                 let finished = session.running && !running;
                 let change = state.replace(session, from, messages, running, more)?;
+                session.live.permissions = state.permissions.len();
                 if let Some(info) = info {
                     session.apply_host_info(*info);
                 }
@@ -581,6 +696,10 @@ impl Workbench {
                     self.finish_interruption(id, window, cx);
                 }
                 self.update_request_panel(id, cx);
+                if self.live.is_some() && self.page == Page::Overview && !self.sessions[id].waiting
+                {
+                    self.sync_live_sessions(cx);
+                }
             }
         }
         cx.notify();
@@ -592,6 +711,7 @@ impl Workbench {
         // freshness window and pushes loading, categories and errors as patches.
         let session = &self.sessions[self.active];
         if self.host.is_none()
+            || self.live.is_some()
             || session.running
             || session.reading_context
             || session.host_info.context_size.is_none()
@@ -618,33 +738,46 @@ impl Workbench {
         request: Request,
         cx: &mut Context<Self>,
     ) -> bool {
+        let request = match self.live_request(id, request) {
+            Ok(request) => request,
+            Err(code) => {
+                self.notice(live::label(&code, self.theme), cx);
+                return false;
+            }
+        };
         let Some(host) = &mut self.host else {
             return false;
         };
         let t = self.theme;
-        if host.commands.is_closed() {
+        if host.disconnected() {
             self.notice(
-                t.tr(
-                    "Test host disconnected. Restart the preview.",
-                    "测试主机已断开，请重新启动预览。",
-                ),
+                if self.live.is_some() {
+                    live::label("Agent host disconnected", t)
+                } else {
+                    t.tr(
+                        "Test host disconnected. Restart the preview.",
+                        "测试主机已断开，请重新启动预览。",
+                    )
+                },
                 cx,
             );
             return false;
         }
-        if let Request::Prompt { text } | Request::Queue { text, .. } = &request
+        if let Request::Prompt { text } | Request::Queue { text, .. } | Request::Create { text, .. } =
+            &request
             && text.encode_utf16().count() > MAX_PROMPT_UNITS
         {
             self.notice(
-                t.tr(
-                    "Prompt exceeds the test host limit.",
-                    "消息超过测试主机长度限制。",
-                ),
+                t.tr("Message exceeds the host limit.", "消息超过主机长度限制。"),
                 cx,
             );
             return false;
         }
-        let prompt = if let Request::Prompt { text } = &request {
+        let creating = match &request {
+            Request::Create { epoch, .. } => Some(*epoch),
+            _ => None,
+        };
+        let prompt = if let Request::Prompt { text } | Request::Create { text, .. } = &request {
             Some(text.clone())
         } else {
             None
@@ -654,6 +787,7 @@ impl Workbench {
             _ => None,
         };
         if host
+            .connection
             .commands
             .try_send(CommandLine {
                 v: VERSION,
@@ -664,14 +798,17 @@ impl Workbench {
         {
             self.notice(
                 t.tr(
-                    "Test host unavailable. Request was not sent.",
-                    "测试主机暂时不可用，请求未发送。",
+                    "Host unavailable. Request was not sent.",
+                    "主机暂时不可用，请求未发送。",
                 ),
                 cx,
             );
             return false;
         }
         let state = host.sessions.entry(id).or_default();
+        if let Some(epoch) = creating {
+            self.sessions[id].live.begin_creation(epoch);
+        }
         if let Some(entry) = answering {
             state.answering.insert(entry);
         }

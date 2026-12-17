@@ -152,10 +152,7 @@ impl Workbench {
         self.thread.clear_selection();
         if self.host.is_some() {
             let Some(draft) = copy_to_draft(&source, &self.composer.value(cx)) else {
-                self.notice(t.tr(
-                    "The combined message exceeds the test host limit. Your draft is unchanged.",
-                    "合并后超过测试主机的消息长度限制，原草稿已保留。",
-                ), cx);
+                self.notice(crate::host::draft_limit_notice(t), cx);
                 return;
             };
             self.composer.focus(window, cx);

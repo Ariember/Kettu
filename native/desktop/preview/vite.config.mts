@@ -97,6 +97,7 @@ export default defineConfig({
       input: {
         'test-host': resolve(root, 'native/desktop/preview/test-host.ts'),
         replica: resolve(root, 'native/desktop/preview/replica.ts'),
+        'live-client': resolve(root, 'native/desktop/preview/live-client.ts'),
         protocol: resolve(root, 'native/desktop/preview/protocol.ts'),
       },
       external: [/^node:/, 'node-pty', /^node-datachannel(\/|$)/],

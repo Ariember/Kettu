@@ -246,6 +246,7 @@ impl Workbench {
                 self.open_session(next, window, cx);
             } else {
                 self.dismiss(window, cx);
+                self.sync_live_sessions(cx);
             }
         }
     }

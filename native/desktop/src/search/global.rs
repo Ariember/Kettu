@@ -635,7 +635,7 @@ impl Workbench {
         // 1. Sessions & unique Projects
         let mut project_counts: Vec<(String, usize, i64)> = Vec::new();
         for (idx, s) in self.sessions.iter().enumerate() {
-            if s.messages.is_empty() {
+            if s.is_draft() {
                 continue;
             }
             let project_label = if s.project.trim().is_empty() {

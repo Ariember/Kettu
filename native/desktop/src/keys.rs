@@ -45,7 +45,7 @@ impl Workbench {
         let step = if forward { 1 } else { n - 1 };
         if let Some(id) = (1..n).map(|i| (self.active + i * step) % n).find(|&id| {
             let s = &self.sessions[id];
-            !s.archived && !s.messages.is_empty()
+            !s.archived && !s.is_draft()
         }) {
             self.open_session(id, window, cx);
         }

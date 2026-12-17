@@ -1,0 +1,168 @@
+// Real local detection only. Never open a session, send a prompt or use a supplied profile.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, symlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import process from 'node:process'
+import { createInterface } from 'node:readline'
+import { buildLiveBundle } from './live-service-build.mjs'
+
+const launcher = join(import.meta.dirname, 'run-live.mjs')
+let step = 'build'
+async function check() {
+  const bundle = await buildLiveBundle(true)
+  const { startLiveService } = await import(bundle)
+  const start = () => startLiveService(() => {})
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'gpui-live-check-')))
+  const project = join(root, 'project')
+  try {
+    step = 'close during build'
+    const quick = spawn(process.execPath, [launcher], {
+      env: { ...process.env, KETTU_GPUI_DATA_DIR: root },
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      timeout: 30_000,
+    })
+    let output = 0
+    quick.stdout.on('data', (data) => {
+      output += data.length
+    })
+    const finished = once(quick, 'close')
+    quick.stdin.end()
+    assert.equal((await finished)[0], 0)
+    assert.equal(output, 0)
+    assert.deepEqual(await readdir(root), [])
+    step = 'reject relative profile'
+    process.env.KETTU_GPUI_DATA_DIR = 'relative'
+    await assert.rejects(start, { code: 'host_start_failed' })
+    await mkdir(project)
+    step = 'reject redirected profile'
+    const redirected = join(root, 'redirected')
+    await mkdir(redirected)
+    await symlink(project, join(redirected, 'Kettu GPUI Dev'), 'junction')
+    process.env.KETTU_GPUI_DATA_DIR = redirected
+    await assert.rejects(start, { code: 'host_start_failed' })
+    assert.deepEqual(await readdir(project), [])
+    step = 'reject an unrelated existing profile'
+    const other = join(root, 'other')
+    const unrelated = join(other, 'Kettu GPUI Dev')
+    await mkdir(join(unrelated, 'keep'), { recursive: true })
+    process.env.KETTU_GPUI_DATA_DIR = other
+    await assert.rejects(start, { code: 'host_start_failed' })
+    assert.deepEqual(await readdir(unrelated), ['keep'])
+    step = 'reject Electron profile'
+    process.env.KETTU_USER_DATA = project
+    process.env.KETTU_GPUI_DATA_DIR = project
+    await assert.rejects(start, { code: 'host_start_failed' })
+    assert.deepEqual(await readdir(project), [])
+    delete process.env.KETTU_USER_DATA
+    process.env.KETTU_GPUI_DATA_DIR = root
+    step = 'start'
+    const service = await start()
+    try {
+      step = 'projects'
+      const { port } = service
+      assert.deepEqual(await port.request('projects.list', undefined), [])
+      const added = await port.request('projects.add', { path: project })
+      assert.equal(added.path, project)
+      step = 'agents.list'
+      const agents = await port.request('agents.list', undefined)
+      assert(!agents.some(({ id }) => id === 'fake-agent'))
+      for (const agentId of ['codex', 'antigravity']) {
+        step = 'agents.check ' + agentId
+        assert(agents.find(({ id }) => id === agentId)?.registered)
+        const checked = await port.request('agents.check', { agentId })
+        const status = checked.find(({ id }) => id === agentId)
+        assert(status?.registered)
+        const detected = ['available', 'starting', 'ready'].includes(status.state)
+        process.stderr.write(agentId + (detected ? ' detected\n' : ' unavailable\n'))
+      }
+    } finally {
+      await Promise.all([service.close(), service.close()])
+    }
+
+    step = 'worker storage'
+    for (const file of ['threads.db', 'usage.db']) {
+      assert((await stat(join(root, 'Kettu GPUI Dev', 'state', file))).size > 0)
+    }
+    step = 'second process'
+    const child = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        "const {startLiveService}=await import(process.argv[1]); await startLiveService(()=>{}); process.send('ready')",
+        bundle,
+      ],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore', 'ipc'], timeout: 60_000 },
+    )
+    let noisy = false
+    child.stdout.on('data', () => {
+      noisy = true
+    })
+    const exited = once(child, 'close')
+    try {
+      const [message] = await Promise.race([once(child, 'message'), exited])
+      assert.equal(message, 'ready')
+      step = 'profile lock'
+      await assert.rejects(start, { code: 'profile_busy' })
+    } finally {
+      child.kill('SIGKILL')
+      await exited
+    }
+    assert(!noisy)
+    step = 'crash recovery'
+    // Exercise the same bundle, locale, pipe and EOF path as the native client.
+    const another = join(root, 'project-\u6587\u4ef6')
+    await mkdir(another)
+    const desktop = spawn(process.execPath, [launcher, 'zh-CN'], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      timeout: 120_000,
+    })
+    const closed = once(desktop, 'close')
+    const lines = createInterface({ input: desktop.stdout })[Symbol.asyncIterator]()
+    const read = async () => JSON.parse((await lines.next()).value)
+    try {
+      const catalog = await read()
+      assert.equal(catalog.v, 1)
+      assert.equal(catalog.op, 'catalog')
+      assert.deepEqual(catalog.sessions, [])
+      assert.deepEqual(
+        catalog.projects.map(({ path }) => path),
+        [project],
+      )
+      step = 'private host pipe'
+      desktop.stdin.write(JSON.stringify({ v: 1, op: 'addproject', id: 9, path: another }) + '\n')
+      const added = await read()
+      assert.equal(added.op, 'project')
+      assert.equal(added.id, 9)
+      assert.equal(added.project.path, another)
+      step = 'clean shutdown'
+    } finally {
+      desktop.stdin.end()
+      assert.equal((await closed)[0], 0)
+    }
+    assert((await lines.next()).done)
+    step = 'persisted projects'
+    const restarted = await start()
+    try {
+      const projects = await restarted.port.request('projects.list', undefined)
+      assert.deepEqual(projects.map(({ path }) => path).sort(), [project, another].sort())
+    } finally {
+      await restarted.close()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 3 })
+  }
+}
+
+try {
+  await check()
+  process.stderr.write('Live service checks passed.\n')
+} catch {
+  process.stderr.write('Live service check failed at ' + step + '.\n')
+  process.exitCode = 1
+}

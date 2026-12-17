@@ -24,9 +24,19 @@ pub(crate) struct Surfaces {
 struct Availability {
     project: bool,
     started: bool,
+    live: bool,
     requests: bool,
     swarm: bool,
     deck: bool,
+}
+
+impl Pane {
+    pub(crate) fn available_in_live(self) -> bool {
+        !matches!(
+            self,
+            Self::SideChat | Self::Swarm | Self::Requests | Self::Diff
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +133,13 @@ impl Availability {
         if self.deck {
             push("surface-deck", Some(Pane::Deck), None, None);
         }
+        if self.live {
+            for item in &mut items {
+                if item.tab.is_some_and(|tab| !tab.available_in_live()) {
+                    item.off = Some(Unsupported);
+                }
+            }
+        }
         items
     }
 }
@@ -188,6 +205,7 @@ impl Workbench {
         Availability {
             project: !session.project.trim().is_empty(),
             started: !session.messages.is_empty(),
+            live: self.live.is_some(),
             requests: self.host.is_some(),
             swarm: self.demo,
             deck: self.demo && session.example_artifact() == Some(ExampleArtifact::RetentionDeck),
@@ -600,10 +618,30 @@ mod tests {
     const EMPTY: Availability = Availability {
         project: false,
         started: false,
+        live: false,
         requests: false,
         swarm: false,
         deck: false,
     };
+
+    #[test]
+    fn live_picker_skips_unavailable_host_actions_even_after_the_first_message() {
+        let items = Availability {
+            live: true,
+            project: true,
+            started: true,
+            requests: true,
+            ..EMPTY
+        }
+        .items();
+        for tab in [Pane::SideChat, Pane::Requests] {
+            let item = items.iter().find(|i| i.tab == Some(tab)).unwrap();
+            assert_eq!(item.off, Some(Unavailable::Unsupported));
+            assert_eq!(selection(&items, Some(tab), "enter"), None);
+        }
+        assert_eq!(selection(&items, None, "r"), None);
+        assert_eq!(selection(&items, None, "f"), Some(Pane::Files));
+    }
 
     #[test]
     fn an_empty_session_always_has_one_keyboard_destination() {

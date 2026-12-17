@@ -38,10 +38,10 @@ Asked for and being weighed. A thumbs-up on the issue helps:
 
 ### Native desktop interface on the `rust` branch
 
-The [GPUI preview](./native/desktop/README.md) runs alongside Electron with sample sessions or an isolated test agent. The [next milestone](./docs/gpui-desktop.md#next-milestone-for-local-services) is to use a real local agent from the native workbench. Electron remains the shipping desktop client and the web client keeps React.
+The [GPUI preview](./native/desktop/README.md) runs alongside Electron. Start `pnpm dev:gpui --live` for [local agents](./docs/gpui-desktop.md#next-milestone-for-local-services) in a separate persistent profile. Sample sessions and the isolated test agent remain available. Electron remains the shipping desktop client and the web client keeps React.
 
 - [x] Build the native sidebar, conversation, composer, split panes, settings and resizable tool panel. Exercise streaming, approvals, side chat and history with the test host.
-- [ ] Connect the existing TypeScript services. Choose a local project, agent and model, send a prompt, see live tool results, approve or deny actions and cancel a turn. Reopen the saved session after a restart and continue working.
+- [x] Connect the existing TypeScript services. Choose a local project, agent and model, send a prompt, see live tool results, approve or deny actions and cancel a turn. Reopen the saved session after a restart and continue working.
 - [ ] Refine typography, spacing and motion against Electron. Compare typing, scrolling, input methods and accessibility on Windows, macOS and Linux.
 - [ ] Integrate the side browser separately. Check live previews, docked DevTools, agent control and user takeover while resizing and switching tabs.
 

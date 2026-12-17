@@ -1,4 +1,5 @@
 mod completions;
+mod live;
 mod panes;
 pub(crate) mod stash;
 mod usage;
@@ -247,8 +248,8 @@ fn host_attachment_notice(t: Theme, hosted: bool, items: &[Attachment]) -> Optio
             .iter()
             .any(|item| !matches!(item.kind, AttachmentKind::Text { .. })))
     .then_some(t.tr(
-        "The test host accepts text only. Remove file attachments to send. Your draft was kept.",
-        "测试主机仅接收文本。请移除非文本附件后发送，已保留草稿。",
+        "This host accepts text only. Remove file attachments to send. Your draft was kept.",
+        "当前主机仅接收文本。请移除非文本附件后发送，已保留草稿。",
     ))
 }
 
@@ -842,10 +843,13 @@ impl Workbench {
     fn is_new_session(&self) -> bool {
         self.sessions
             .get(self.active)
-            .is_none_or(|session| session.messages.is_empty())
+            .is_none_or(crate::Session::is_draft)
     }
 
-    pub(crate) fn session_agent_model(&self, index: usize) -> (&'static str, &'static str, String) {
+    pub(crate) fn session_agent_model(&self, index: usize) -> (&'static str, String, String) {
+        if let Some(live) = &self.live {
+            return self.live_model(index, live);
+        }
         let model_override = self
             .composer
             .drafts
@@ -858,7 +862,11 @@ impl Workbench {
             .as_deref()
             .filter(|label| self.host.is_some() && !label.trim().is_empty())
             .unwrap_or(model.name);
-        (model.agent_mark, model.agent_name, label.to_owned())
+        (
+            model.agent_mark,
+            model.agent_name.to_owned(),
+            label.to_owned(),
+        )
     }
 
     fn active_model(&self) -> (usize, ModelChoice) {
@@ -930,6 +938,14 @@ impl Workbench {
     }
 
     fn known_projects(&self) -> Vec<String> {
+        if let Some(live) = &self.live {
+            return live
+                .projects
+                .iter()
+                .filter(|p| !p.missing)
+                .map(|p| p.path.clone())
+                .collect();
+        }
         let mut out = Vec::new();
         for session in &self.sessions {
             if !session.project.is_empty() && !out.contains(&session.project) {
@@ -981,8 +997,8 @@ impl Workbench {
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.host.is_some() && matches!(kind, ComposerMenu::Model | ComposerMenu::Permission) {
-            self.notice(host_controls_notice(self.theme), cx);
+        if let Some(reason) = self.locked_controls(kind) {
+            self.notice(reason, cx);
             return;
         }
         if self.composer.dismissed_at.take() == Some((kind, pos)) {
@@ -1129,7 +1145,7 @@ impl Workbench {
             && self
                 .sessions
                 .get(self.active)
-                .is_some_and(|s| !s.archived && !s.running && s.messages.is_empty()))
+                .is_some_and(|s| !s.archived && !s.running && s.is_draft()))
         .then_some(self.active);
         self.composer.open_menu = None;
         cx.notify();
@@ -1141,6 +1157,7 @@ impl Workbench {
             prompt: None,
         });
         let background = cx.background_executor().clone();
+        let live = self.live.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let selected = match rx.await {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
@@ -1163,6 +1180,23 @@ impl Workbench {
             let Some(raw_folder) = selected else {
                 return;
             };
+            if live {
+                _ = cx.update(|_, cx| {
+                    this.update(cx, |this, cx| {
+                        if let Some(path) = raw_folder.to_str() {
+                            this.send_host(
+                                crate::host::Request::AddProject {
+                                    path: path.to_owned(),
+                                },
+                                cx,
+                            );
+                        } else {
+                            this.notice(crate::host::live::label("invalid_path", this.theme), cx);
+                        }
+                    })
+                });
+                return;
+            }
             let inspected = background
                 .spawn(async move {
                     let canonical =
@@ -2128,22 +2162,43 @@ impl Workbench {
                 .child(t.tr("Project", "项目")),
         );
 
+        let mut items = col()
+            .id("composer-projects")
+            .gap(px(2.))
+            .max_h(px(232.))
+            .overflow_y_scroll();
         for (idx, project) in projects.into_iter().enumerate() {
             let selected = project == current;
             let chosen = project.clone();
-            panel = panel.child(
+            let label = self
+                .live
+                .as_ref()
+                .map_or(&*project, |live| live.project_name(&project))
+                .to_owned();
+            items = items.child(
                 row()
                     .id(("composer-proj-item", idx))
                     .h(px(32.))
+                    .flex_shrink_0()
                     .px(px(8.))
                     .gap(px(8.))
                     .rounded(px(8.))
                     .justify_between()
                     .cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::new(project.clone()))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                    .tooltip(move |window, cx| Tooltip::new(project.clone()).build(window, cx))
                     .when(selected, |d| d.bg(t.c("bg-selected")))
                     .hover(|s| s.bg(t.c("bg-hover")))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.composer.open_menu = None;
+                        if this.live.is_some() {
+                            this.select_live_project(chosen.clone(), window, cx);
+                            return;
+                        }
                         if let Some(session) = this.sessions.get_mut(this.active)
                             && session.messages.is_empty()
                         {
@@ -2159,7 +2214,7 @@ impl Workbench {
                             .gap(px(8.))
                             .min_w_0()
                             .child(icon("FolderMark", 16., t.c("project-folder-body")))
-                            .child(div().text_size(px(t.ui)).truncate().child(project)),
+                            .child(div().text_size(px(t.ui)).truncate().child(label)),
                     )
                     .when(selected, |d| {
                         d.child(icon("Tick02Icon", 14., t.c("text-primary")))
@@ -2169,40 +2224,43 @@ impl Workbench {
 
         let no_project_selected = current.is_empty();
         panel = panel
-            .child(
-                row()
-                    .id("composer-proj-none")
-                    .h(px(32.))
-                    .px(px(8.))
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .justify_between()
-                    .cursor_pointer()
-                    .when(no_project_selected, |d| d.bg(t.c("bg-selected")))
-                    .hover(|s| s.bg(t.c("bg-hover")))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.composer.open_menu = None;
-                        if let Some(session) = this.sessions.get_mut(this.active)
-                            && session.messages.is_empty()
-                        {
-                            session.project.clear();
-                            this.composer.drafts.current.launch_mode = LaunchMode::Chat;
-                            this.composer.focus(window, cx);
-                            cx.notify();
-                        } else {
-                            this.new_session(None, window, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(t.ui))
-                            .text_color(t.c("text-secondary"))
-                            .child(t.tr("No project", "无项目")),
-                    )
-                    .when(no_project_selected, |d| {
-                        d.child(icon("Tick02Icon", 14., t.c("text-primary")))
-                    }),
-            )
+            .child(items)
+            .when(self.live.is_none(), |panel| {
+                panel.child(
+                    row()
+                        .id("composer-proj-none")
+                        .h(px(32.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .justify_between()
+                        .cursor_pointer()
+                        .when(no_project_selected, |d| d.bg(t.c("bg-selected")))
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.composer.open_menu = None;
+                            if let Some(session) = this.sessions.get_mut(this.active)
+                                && session.messages.is_empty()
+                            {
+                                session.project.clear();
+                                this.composer.drafts.current.launch_mode = LaunchMode::Chat;
+                                this.composer.focus(window, cx);
+                                cx.notify();
+                            } else {
+                                this.new_session(None, window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(t.ui))
+                                .text_color(t.c("text-secondary"))
+                                .child(t.tr("No project", "无项目")),
+                        )
+                        .when(no_project_selected, |d| {
+                            d.child(icon("Tick02Icon", 14., t.c("text-primary")))
+                        }),
+                )
+            })
             .child(div().my(px(3.)).h(px(1.)).bg(t.c("border-subtle")))
             .child(
                 menu_item(
@@ -2242,8 +2300,7 @@ impl Workbench {
             return base;
         }
         let base = base.aria_label(label);
-        if self.host.is_some() && matches!(kind, ComposerMenu::Model | ComposerMenu::Permission) {
-            let reason = host_controls_notice(t);
+        if let Some(reason) = self.locked_controls(kind) {
             return base
                 .role(gpui::Role::Group)
                 .aria_description(reason)
@@ -2634,7 +2691,7 @@ impl Workbench {
             .drafts
             .get(self.active, index)
             .unwrap_or(&default_state);
-        let is_new = session.messages.is_empty();
+        let is_new = session.is_draft();
         let running = session.running;
         let waiting = session.waiting;
         let project = session.project.as_str();
@@ -2789,7 +2846,17 @@ impl Workbench {
         } else {
             None
         };
-        let perm = state.permission;
+        let perm = if session.host_info.full_access
+            || session
+                .live
+                .checked
+                .as_ref()
+                .is_some_and(|a| a.full_access())
+        {
+            PermissionMode::FullAccess
+        } else {
+            state.permission
+        };
         let show_perm_label = width > 400.;
         let (model_mark, _, model_name) = self.session_agent_model(index);
         let effort = state.effort.unwrap_or_else(|| default_effort(is_new));
@@ -2804,6 +2871,7 @@ impl Workbench {
                 .effort
                 .as_deref()
                 .filter(|x| !x.trim().is_empty());
+            let mode = mode.or_else(|| session.live.checked.as_ref()?.label(true));
             (mode.unwrap_or(t.tr("Host permissions", "主机权限")), level)
         } else {
             (perm.label(t), Some(effort.button_label()))
@@ -2853,7 +2921,10 @@ impl Workbench {
                 .child(div().size(px(8.)).rounded(px(1.6)).bg(t.c("composer-bg")))
                 .into_any_element()
         } else {
-            let blocked = host_attachment_notice(t, self.host.is_some(), &state.attachments);
+            let blocked = self
+                .live_reason(index)
+                .map(|reason| crate::host::live::label(reason, t))
+                .or_else(|| host_attachment_notice(t, self.host.is_some(), &state.attachments));
             let can_send = has_content && (!waiting || running) && !composing && blocked.is_none();
             let send_label = if running
                 && !send_immediately(waiting, self.settings.queue_while_running, false)
@@ -2914,7 +2985,9 @@ impl Workbench {
 
         let bottom_tray = if is_new {
             let project_text = if has_project {
-                project
+                self.live
+                    .as_ref()
+                    .map_or(project, |live| live.project_name(project))
             } else {
                 t.tr("Choose a project", "选择项目")
             };
@@ -2985,44 +3058,53 @@ impl Workbench {
                                 }),
                         ),
                 )
-                .child(
-                    row()
-                        .h(px(26.))
-                        .p(px(2.))
-                        .mr(px(2.))
-                        .gap(px(2.))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(t.c("segment-track"))
-                        .shadow(inset_ring(t.c("segment-track-border").opacity(if t.dark {
-                            0.85
-                        } else {
-                            0.65
-                        })))
-                        .child(self.render_mode_segment(
-                            focused,
-                            state.launch_mode,
-                            LaunchMode::Chat,
-                            fold.show_mode_labels,
-                            has_project,
-                            cx,
-                        ))
-                        .child(self.render_mode_segment(
-                            focused,
-                            state.launch_mode,
-                            LaunchMode::Workflow,
-                            fold.show_mode_labels,
-                            has_project,
-                            cx,
-                        )),
-                )
+                .when(self.live.is_none(), |tray| {
+                    tray.child(
+                        row()
+                            .h(px(26.))
+                            .p(px(2.))
+                            .mr(px(2.))
+                            .gap(px(2.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(t.c("segment-track"))
+                            .shadow(inset_ring(t.c("segment-track-border").opacity(if t.dark {
+                                0.85
+                            } else {
+                                0.65
+                            })))
+                            .child(self.render_mode_segment(
+                                focused,
+                                state.launch_mode,
+                                LaunchMode::Chat,
+                                fold.show_mode_labels,
+                                has_project,
+                                cx,
+                            ))
+                            .child(self.render_mode_segment(
+                                focused,
+                                state.launch_mode,
+                                LaunchMode::Workflow,
+                                fold.show_mode_labels,
+                                has_project,
+                                cx,
+                            )),
+                    )
+                })
         } else {
             let shown_project = if has_project {
-                project
+                self.live
+                    .as_ref()
+                    .map_or(project, |live| live.project_name(project))
             } else {
                 t.tr("No project", "无项目")
             };
             let project_label = SharedString::new(shown_project);
+            let project_path = if has_project {
+                SharedString::new(project)
+            } else {
+                project_label.clone()
+            };
 
             row()
                 .w_full()
@@ -3050,17 +3132,22 @@ impl Workbench {
                                 .rounded_full()
                                 .aria_label(project_label.clone())
                                 .tooltip({
-                                    let label = project_label.clone();
+                                    let label = project_path;
                                     move |window, cx| Tooltip::new(label.clone()).build(window, cx)
                                 })
-                                .when(focused && has_project && self.host.is_none(), |d| {
-                                    d.role(gpui::Role::Button)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(wash))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_pane(Some(Pane::Files), cx);
-                                        }))
-                                })
+                                .when(
+                                    focused
+                                        && has_project
+                                        && (self.host.is_none() || self.live.is_some()),
+                                    |d| {
+                                        d.role(gpui::Role::Button)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(wash))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_pane(Some(Pane::Files), cx);
+                                            }))
+                                    },
+                                )
                                 .child(if has_project {
                                     icon("FolderMark", 17., t.c("project-folder-body"))
                                 } else {
@@ -3445,7 +3532,17 @@ impl Workbench {
                                             })
                                             .when(perm_open, |d| {
                                                 d.child(div().absolute().top_0().left_0().child(
-                                                    self.render_permission_popover(width, cx),
+                                                    if let Some(live) = &self.live {
+                                                        self.live_popover(
+                                                            live,
+                                                            ComposerMenu::Permission,
+                                                            width,
+                                                            cx,
+                                                        )
+                                                    } else {
+                                                        self.render_permission_popover(width, cx)
+                                                            .into_any_element()
+                                                    },
                                                 ))
                                             }),
                                     ),
@@ -3539,28 +3636,41 @@ impl Workbench {
                                                         )
                                                     },
                                                 )
-                                                .child(row().ml(px(-2.)).child(
-                                                    if self.host.is_some() {
-                                                        icon(
-                                                            "SquareLock02Icon",
-                                                            14.,
-                                                            t.c("composer-faint"),
-                                                        )
-                                                    } else {
-                                                        icon(
-                                                            "ArrowDown01Icon",
-                                                            14.,
-                                                            t.c("composer-muted"),
-                                                        )
-                                                    },
-                                                )),
+                                                .child(
+                                                    row().ml(px(-2.)).child(
+                                                        if self
+                                                            .locked_controls(ComposerMenu::Model)
+                                                            .is_some()
+                                                        {
+                                                            icon(
+                                                                "SquareLock02Icon",
+                                                                14.,
+                                                                t.c("composer-faint"),
+                                                            )
+                                                        } else {
+                                                            icon(
+                                                                "ArrowDown01Icon",
+                                                                14.,
+                                                                t.c("composer-muted"),
+                                                            )
+                                                        },
+                                                    ),
+                                                ),
                                             )
                                             .when(model_open, |d| {
-                                                d.child(
-                                                    div().absolute().top_0().right_0().child(
-                                                        self.render_model_popover(width, cx),
-                                                    ),
-                                                )
+                                                d.child(div().absolute().top_0().right_0().child(
+                                                    if let Some(live) = &self.live {
+                                                        self.live_popover(
+                                                            live,
+                                                            ComposerMenu::Model,
+                                                            width,
+                                                            cx,
+                                                        )
+                                                    } else {
+                                                        self.render_model_popover(width, cx)
+                                                            .into_any_element()
+                                                    },
+                                                ))
                                             }),
                                     )
                                     .child(send_slot),

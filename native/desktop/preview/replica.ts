@@ -1,5 +1,6 @@
 import { clearTimeout, setTimeout } from 'node:timers'
 import type { AgentStatus, HostMethod, HostParams, HostResult } from '@shared/agent-host'
+import { isFullAccessMode } from '@shared/agents'
 import {
   applyPatches,
   coalescePatches,
@@ -26,6 +27,7 @@ import {
   type AdapterResponse,
   type SentThreadSnapshot,
 } from './protocol'
+import { modeLabel } from './live-agents'
 import { NO_RECORDS, RecordReads, type WireRecords } from './records'
 import { SideChannel, type SideRequest } from './side'
 import { PreviewPlan } from './usage'
@@ -38,6 +40,7 @@ export interface HostRequester {
 export interface ReplicaManagerOptions {
   port: HostRequester
   projectPath: string | null
+  live?: boolean
   working?: WorkingProject
   emit: (response: AdapterResponse) => void
   batchWindowMs?: number
@@ -116,6 +119,7 @@ interface SessionSlot {
 
 export class ReplicaManager {
   private readonly port: HostRequester
+  private readonly live: boolean
   private readonly mapper: MessageMapper
   private readonly working: WorkingProject | undefined
   private readonly plan = new PreviewPlan()
@@ -130,6 +134,7 @@ export class ReplicaManager {
 
   constructor(options: ReplicaManagerOptions) {
     this.port = options.port
+    this.live = options.live === true
     this.mapper = new MessageMapper(options.projectPath)
     this.working = options.working?.project === options.projectPath ? options.working : undefined
     this.emit = options.emit
@@ -150,6 +155,16 @@ export class ReplicaManager {
 
   sessionIdOf(id: number): string | undefined {
     return this.slotsById.get(id)?.sessionId
+  }
+
+  canRetry(id: number): boolean {
+    const slot = this.slotsById.get(id)
+    if (!slot || this.closed || slot.suppressEmit) return false
+    this.applyIncomingLiveBatches(slot)
+    if (slot.snapshotInFlight || slot.pendingOverflowed || slot.pendingBeforeSnapshot.length)
+      return false
+    const status = slot.state?.session.status
+    return status === 'failed' || status === 'auth_required'
   }
 
   /**
@@ -195,9 +210,21 @@ export class ReplicaManager {
 
     const gen = slot.gen
     const watchReq = this.port.request('sessions.watch', { sessionId })
-    const showReq = this.port.request('sessions.show', { sessionIds: [sessionId], focused: true })
+    const showReq = this.show(sessionId)
     const openPromise = this.fetchSnapshot(slot, 'sessions.open', gen)
     await Promise.all([watchReq, showReq, openPromise])
+  }
+
+  private show(sessionId?: string): Promise<void> {
+    const sessionIds = this.live ? [...this.slotsBySessionId.keys()] : sessionId ? [sessionId] : []
+    return this.port.request('sessions.show', { sessionIds, focused: true })
+  }
+
+  async detach(id: number): Promise<void> {
+    const slot = this.slotsById.get(id)
+    if (!slot) return
+    await this.detachSlot(slot)
+    await this.show()
   }
 
   /** Waits until the session status leaves `starting` so `sessions.prompt` is accepted cleanly. */
@@ -661,6 +688,8 @@ export class ReplicaManager {
   }
 
   private receiveSnapshot(slot: SessionSlot, snapshot: SessionSnapshot, gen: number): void {
+    if (this.live && snapshot.session.id !== slot.sessionId)
+      throw new PreviewError('snapshot_failed')
     let state = threadFromSnapshot(snapshot)
     let seq = snapshot.seq
     const older = snapshot.older
@@ -778,6 +807,16 @@ export class ReplicaManager {
       queue: mapSessionQueue(slot.state.session.queue),
       paused: slot.state.session.queuePaused,
     }
+    if (this.live) {
+      const { status, config } = slot.state.session
+      const mode = config.find((option) => option.category === 'mode' && option.type === 'select')
+      nextSnapshot.info.status = status
+      nextSnapshot.info.fullAccess = typeof mode?.value === 'string' && isFullAccessMode(mode.value)
+      if (mode && typeof mode.value === 'string') {
+        nextSnapshot.info.mode =
+          modeLabel(slot.state.session.agentId, mode, mode.value) ?? nextSnapshot.info.mode
+      }
+    }
     const useFull = forceFull || slot.forceFullEmit
     slot.forceFullEmit = false
 
@@ -798,6 +837,7 @@ export class ReplicaManager {
       })
     }
 
+    if (this.live) return
     // A side-only patch changes no main messages. Conversely a forced replay of
     // the main thread (watch / page) must not replay an unchanged side history.
     const chat = slot.side.changed(

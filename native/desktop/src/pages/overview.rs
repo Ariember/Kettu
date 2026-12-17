@@ -129,11 +129,13 @@ impl Workbench {
         let t = self.theme;
         let mut items = Vec::new();
         for (s_idx, s) in self.sessions.iter().enumerate() {
-            if !is_live_session(s) {
+            if !is_live_session(s) || (self.live.is_some() && (!s.waiting || !s.live.current())) {
                 continue;
             }
             let project = if s.project.trim().is_empty() {
                 t.tr("No project", "无项目").to_string()
+            } else if let Some(live) = &self.live {
+                live.project_name(&s.project).to_owned()
             } else {
                 s.project.clone()
             };
@@ -872,10 +874,14 @@ impl Workbench {
             .gap(px(10.0))
             .child(
                 row()
+                    .min_w_0()
+                    .max_w_full()
                     .gap(px(8.0))
                     .child(icon(item.agent, 16.0, agent_mark_color(item.agent, t)))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.c("text-secondary"))
@@ -987,6 +993,9 @@ impl Workbench {
                         .child(icon("CodeIcon", 15.0, t.c("icon-default")))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .font_family("JetBrains Mono")
                                 .text_size(px(12.5))
                                 .text_color(t.c("text-primary"))
@@ -995,11 +1004,22 @@ impl Workbench {
                 )
                 .child(
                     row()
+                        .flex_wrap()
                         .gap(px(6.0))
-                        .child(fact_chip(t.tr("Project", "项目"), &item.project, t))
+                        .child(fact_chip(
+                            t.tr("Project", "项目"),
+                            if self.live.is_some() {
+                                &self.sessions[s_idx].project
+                            } else {
+                                &item.project
+                            },
+                            t,
+                        ))
                         .child(fact_chip(
                             t.tr("Mode", "执行模式"),
-                            if self.host.is_some() {
+                            if self.live.is_some() {
+                                t.tr("Local agent", "本机智能体")
+                            } else if self.host.is_some() {
                                 t.tr("Test host", "测试主机")
                             } else {
                                 t.tr("Local preview", "本地预览")
@@ -1958,15 +1978,24 @@ fn pulse_card(spec: PulseSpec, narrow: bool, t: Theme) -> gpui::Stateful<Div> {
 
 fn fact_chip(key: &'static str, val: &str, t: Theme) -> Div {
     row()
+        .max_w_full()
+        .min_w_0()
         .px(px(8.0))
         .py(px(3.5))
         .gap(px(5.0))
         .rounded(px(6.0))
         .bg(t.c("bg-subtle"))
         .text_size(px(11.5))
-        .child(div().text_color(t.c("text-tertiary")).child(key))
         .child(
             div()
+                .flex_shrink_0()
+                .text_color(t.c("text-tertiary"))
+                .child(key),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_normal()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.c("text-secondary"))
                 .child(val.to_string()),

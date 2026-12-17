@@ -732,7 +732,7 @@ impl Workbench {
             && self
                 .sessions
                 .get(self.active)
-                .is_none_or(|s| s.archived || s.messages.is_empty());
+                .is_none_or(|s| s.archived || s.is_draft());
         let active_real_chat_idx =
             (self.page == Page::Chat && !active_is_empty_chat).then_some(self.active);
 
@@ -1214,7 +1214,9 @@ impl Workbench {
             self.demo,
         );
 
-        let mut distinct_projects = Vec::new();
+        let mut distinct_projects = self.live.as_ref().map_or_else(Vec::new, |live| {
+            live.projects.iter().map(|p| p.path.clone()).collect()
+        });
         for &idx in real_indices {
             let proj = &self.sessions[idx].project;
             if (self.sidebar.is_project_pinned(proj) || !self.sessions[idx].pinned)
@@ -1562,7 +1564,14 @@ impl Workbench {
 
         let stats = self.project_folder_stats(project_key, real_indices, include_pinned);
         let is_scratch = project_key.trim().is_empty();
-        let display_name = project_display_name(project_key, t).to_string();
+        let display_name = self
+            .live
+            .as_ref()
+            .map_or_else(
+                || project_display_name(project_key, t),
+                |live| live.project_name(project_key),
+            )
+            .to_string();
         let row_fg = if show_tools {
             t.c("shell-ink")
         } else {
@@ -2282,7 +2291,9 @@ impl Workbench {
         let hover_bg = t.c("shell-hover");
         let muted = t.c("shell-muted");
 
-        let user_label = if signed_in {
+        let user_label = if self.live.is_some() {
+            t.tr("Local profile", "本机配置")
+        } else if signed_in {
             "Alex Chen"
         } else {
             t.tr("Not signed in", "未登录")
@@ -2650,9 +2661,10 @@ impl Workbench {
             SidebarPopup::Project { project, pos } => {
                 let is_pinned = self.sidebar.is_project_pinned(&project);
                 let by_title = self.sidebar.title_sorted_projects.contains(&project);
-                let has_unread = self.sessions.iter().any(|s| {
-                    !s.archived && !s.messages.is_empty() && s.project == project && s.unread
-                });
+                let has_unread = self
+                    .sessions
+                    .iter()
+                    .any(|s| !s.archived && !s.is_draft() && s.project == project && s.unread);
                 let (p_new, p_pin, p_sort, p_read) =
                     (project.clone(), project.clone(), project.clone(), project);
 
@@ -2814,7 +2826,7 @@ impl Workbench {
         let Some(sess) = self.sessions.get(self.active) else {
             return;
         };
-        if sess.archived || sess.messages.is_empty() {
+        if sess.archived || sess.is_draft() {
             return;
         }
         let proj = sess.project.clone();

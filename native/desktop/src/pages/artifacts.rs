@@ -313,11 +313,7 @@ impl Workbench {
         self.new_session(project, window, cx);
         let draft = kind.with_ask_line(&self.composer.value(cx), t);
         if self.host.is_some() && draft.encode_utf16().count() > crate::host::MAX_PROMPT_UNITS {
-            let message = t.tr(
-                "The combined message exceeds the test host limit. Your draft is unchanged.",
-                "合并后超过测试主机的消息长度限制，原草稿已保留。",
-            );
-            self.notice(message, cx);
+            self.notice(crate::host::draft_limit_notice(t), cx);
             return;
         }
         self.composer.set_value(draft, window, cx);

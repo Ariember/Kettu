@@ -13,6 +13,8 @@ import { createInterface } from 'node:readline'
 import { mock } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL, URL } from 'node:url'
+import { verifyLiveAgents } from './live-agents.test.mjs'
+import { verifyLiveClient } from './live-client.test.mjs'
 
 const previewDir = fileURLToPath(new URL('.', import.meta.url))
 const repoRoot = path.resolve(previewDir, '../../..')
@@ -2653,6 +2655,9 @@ async function verifyRecordReads() {
 
 try {
   await verifyProcessEndToEnd()
+  const live = await import(pathToFileURL(path.join(outBundleDir, 'live-client.cjs')).href)
+  await verifyLiveAgents(live.LiveAgents ?? live.default?.LiveAgents)
+  await verifyLiveClient(live.LiveClient ?? live.default?.LiveClient)
   await verifyWorkingDiffProtocol()
   await verifyWorkingDiffFiles()
   await verifySideProtocol()

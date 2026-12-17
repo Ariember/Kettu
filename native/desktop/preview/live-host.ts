@@ -1,0 +1,92 @@
+// Local development entry. The stdio pipe is private to this GPUI process.
+import process from 'node:process'
+import { createRedactor } from '@shared/log/redact'
+import { LiveClient } from './live-client'
+import type { LiveResponse } from './live-protocol'
+import { startLiveService } from './live-service'
+
+// An escaped 256 KiB UTF-16 prompt, the selected directory and protocol fields.
+const MAX_LINE = 2 * 1024 * 1024
+const redact = createRedactor()
+
+function encode(frame: LiveResponse): string {
+  return (
+    JSON.stringify(frame, (_key, value: unknown) =>
+      typeof value === 'string' ? redact(value) : value,
+    ) + '\n'
+  )
+}
+
+export async function startLiveHost(): Promise<void> {
+  let client: LiveClient | undefined
+  let service: Awaited<ReturnType<typeof startLiveService>> | undefined
+  let stopped = false
+  let failed = false
+  function stop(): void {
+    stopped = true
+    process.stdin.destroy()
+  }
+  function write(frame: LiveResponse): void {
+    if (!stopped) process.stdout.write(encode(frame))
+  }
+  process.stdout.once('error', () => {
+    failed = true
+    stop()
+  })
+  process.stdin.once('end', stop)
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGBREAK'] as const) {
+    process.once(signal, stop)
+  }
+
+  try {
+    const locale = process.argv[2]
+    if (locale !== undefined && locale !== 'zh-CN' && locale !== 'en') {
+      throw new Error('Unsupported desktop locale')
+    }
+    service = await startLiveService((event) => client?.receive(event), locale)
+    if (stopped) return
+    client = new LiveClient(service.port, write)
+    await client.start()
+    if (stopped) return
+    process.stdin.setEncoding('utf8')
+    let buffered = ''
+    for await (const chunk of process.stdin) {
+      if (stopped) break
+      buffered += chunk
+      let nl = buffered.indexOf('\n')
+      while (nl >= 0 && nl <= MAX_LINE) {
+        client.processLine(buffered.slice(0, nl))
+        buffered = buffered.slice(nl + 1)
+        nl = buffered.indexOf('\n')
+      }
+      if (buffered.length > MAX_LINE) {
+        write({ v: 1, op: 'error', error: 'invalid_request' })
+        failed = true
+        break
+      }
+    }
+  } catch (error) {
+    if (!stopped) {
+      failed = true
+      const busy = error instanceof Error && 'code' in error && error.code === 'profile_busy'
+      write({ v: 1, op: 'error', error: busy ? 'profile_busy' : 'host_start_failed' })
+    }
+  } finally {
+    stopped = true
+    try {
+      await client?.close()
+    } catch {
+      failed = true
+    }
+    try {
+      await service?.close()
+    } catch {
+      failed = true
+    }
+    // Flush the final frame before exiting, including when startup failed.
+    if (process.stdout.writable) {
+      await new Promise<void>((resolve) => process.stdout.write('', () => resolve()))
+    }
+    process.exit(failed ? 1 : 0)
+  }
+}

@@ -282,6 +282,24 @@ impl Workbench {
     }
 
     pub(crate) fn show_pane(&mut self, pane: Option<Pane>, cx: &mut Context<Self>) {
+        if self.live.is_some() && pane.is_some_and(|tab| !tab.available_in_live()) {
+            self.layout.tabs_menu = false;
+            self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
+            return;
+        }
+        if pane == Some(Pane::Files)
+            && let Some(live) = &self.live
+        {
+            let path = &self.sessions[self.active].project;
+            if live.projects.iter().any(|p| !p.missing && &p.path == path)
+                && self
+                    .panes
+                    .board_project(path)
+                    .is_none_or(|p| p.path.is_none())
+            {
+                self.register_local_project(path.clone(), path.into(), cx);
+            }
+        }
         self.pane = pane;
         self.tab_strip.dismiss();
         self.tab_strip.used = pane.is_some();

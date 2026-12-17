@@ -80,6 +80,7 @@ enum Scene {
     History,
     Permissions,
     Host,
+    Live,
 }
 
 struct Options {
@@ -109,7 +110,23 @@ impl Options {
             #[cfg(feature = "visual-tests")]
             suite: visual_tests::Suite::Initial,
         };
+        let mut scene_selected = false;
         while let Some(arg) = args.next() {
+            if matches!(
+                arg.as_str(),
+                "--demo"
+                    | "--empty"
+                    | "--welcome"
+                    | "--history"
+                    | "--permissions"
+                    | "--test-host"
+                    | "--live"
+            ) {
+                if scene_selected && (result.scene == Scene::Live || arg == "--live") {
+                    return Err("Use --live on its own, without another starting scene.".into());
+                }
+                scene_selected = true;
+            }
             match arg.as_str() {
                 "--dark" => result.dark = Some(true),
                 "--light" => result.dark = Some(false),
@@ -121,6 +138,7 @@ impl Options {
                 "--history" => result.scene = Scene::History,
                 "--permissions" => result.scene = Scene::Permissions,
                 "--test-host" => result.scene = Scene::Host,
+                "--live" => result.scene = Scene::Live,
                 "--reduce-motion" => result.reduced = true,
                 "--size" => {
                     let invalid = || "Expected --size WIDTHxHEIGHT (at least 640x600)".to_string();
@@ -145,6 +163,10 @@ impl Options {
                 }
                 _ => return Err("Unknown option. Use --help to see supported options.".into()),
             }
+        }
+        #[cfg(feature = "visual-tests")]
+        if result.scene == Scene::Live && result.capture.is_some() {
+            return Err("Live sessions cannot be captured by the preview test suites.".into());
         }
         #[cfg(feature = "visual-tests")]
         if result.suite == visual_tests::Suite::Accessibility && result.scene != Scene::Host {
@@ -189,13 +211,14 @@ struct Workbench {
     toast: Option<String>,
     toast_timer: Option<Task<()>>,
     host: Option<host::Host>,
+    live: Option<host::live::Live>,
     next_queue_token: u32,
 }
 
 impl Workbench {
     fn new(options: &Options, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (mut sessions, active) = match options.scene {
-            Scene::Empty | Scene::Welcome | Scene::Host => {
+            Scene::Empty | Scene::Welcome | Scene::Host | Scene::Live => {
                 (vec![Session::blank(String::new(), theme)], 0)
             }
             Scene::Workbench => (session::examples(theme), 2),
@@ -296,12 +319,13 @@ impl Workbench {
             toast: None,
             toast_timer: None,
             host: None,
+            live: (options.scene == Scene::Live).then(host::live::Live::default),
             next_queue_token: 0,
         };
         if app.onboarding.is_some() {
             app.scan_commands(cx);
         }
-        if options.scene == Scene::Host {
+        if matches!(options.scene, Scene::Host | Scene::Live) {
             app.connect_host(window, cx);
         }
         app
@@ -311,7 +335,7 @@ impl Workbench {
         self.theme.install(&self.settings, cx);
         for session in &mut self.sessions {
             session.list.remeasure();
-            if session.messages.is_empty() {
+            if session.is_draft() {
                 session.title = self.theme.tr("New session", "新建会话").into();
             }
         }
@@ -345,7 +369,7 @@ fn main() -> ExitCode {
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
         println!(
-            "Kettu GPUI desktop\n\n  --demo (default) | --empty | --welcome | --history | --permissions | --test-host\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n\nSessions and drafts are isolated. --test-host requires the local Node development environment."
+            "Kettu GPUI desktop\n\n  --demo (default) | --empty | --welcome | --history | --permissions | --test-host | --live\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n\n--live runs real local agents in a persistent GPUI development profile.\n--test-host uses a temporary project and the fake agent. Both require Node and development dependencies."
         );
         #[cfg(feature = "visual-tests")]
         println!(
@@ -453,6 +477,10 @@ mod tests {
             Scene::Empty
         );
         assert_eq!(parse("--test-host").unwrap().scene, Scene::Host);
+        assert_eq!(parse("--live --zh").unwrap().scene, Scene::Live);
+        assert!(parse("--test-host --live").is_err());
+        assert!(parse("--live --empty").is_err());
+        assert!(parse("--live --capture-suite frames").is_err());
         assert!(parse("--capture-uia frames").is_err());
         #[cfg(feature = "visual-tests")]
         assert_eq!(

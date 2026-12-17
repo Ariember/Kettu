@@ -61,10 +61,14 @@ impl Workbench {
         self.sync_working_diff(cx);
         if self.page == Page::Chat {
             self.sessions[self.active].unread = false;
-            if self.host.is_some() && !self.sessions[self.active].messages.is_empty() {
+            if self.live.is_none()
+                && self.host.is_some()
+                && !self.sessions[self.active].messages.is_empty()
+            {
                 self.send_host(Request::Watch, cx);
             }
         }
+        self.sync_live_sessions(cx);
         if let Some(section) = place.settings {
             self.settings.open_section(section);
             self.overlay = Some(Overlay::Settings);
@@ -158,12 +162,14 @@ impl Workbench {
                 (index == self.active || !self.split.contains(index))
                     && !s.archived
                     && !s.running
-                    && s.messages.is_empty()
+                    && s.is_draft()
                     && s.project == project
             })
             .unwrap_or_else(|| {
                 let mut session = Session::blank(project, self.theme);
-                if self.host.is_some() {
+                if self.live.is_some() {
+                    session.agent = crate::host::live::mark("");
+                } else if self.host.is_some() {
                     session.agent = crate::session::FAKE_AGENT;
                 }
                 self.sessions.push(session);
@@ -266,6 +272,10 @@ impl Workbench {
     }
 
     pub(crate) fn archive(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.is_some() {
+            self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
+            return;
+        }
         if self.sessions[index].running
             || self.sessions[index].waiting
             || self.sessions[index].queue.has_messages()
@@ -317,6 +327,10 @@ impl Workbench {
     ) -> bool {
         let id = self.active;
         if text.trim().is_empty() {
+            return false;
+        }
+        if let Some(reason) = self.live_reason(id) {
+            self.notice(crate::host::live::label(reason, self.theme), cx);
             return false;
         }
         // A pending review can hold a follow-up for later. It cannot be

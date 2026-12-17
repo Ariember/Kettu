@@ -307,7 +307,11 @@ mod tests {
         session.permissions.insert(3, card.entry.clone());
         session.reviews.insert(3, card);
         Host {
-            commands: async_channel::bounded(1).0,
+            connection: super::super::transport::Connection {
+                commands: async_channel::bounded(1).0,
+                events: async_channel::bounded(1).1,
+                exited: async_channel::bounded(1).1,
+            },
             sessions: [(0, session)].into(),
             ready: true,
         }

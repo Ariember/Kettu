@@ -1,8 +1,8 @@
-//! Only the opt-in test client launches a process. Its command and entry point
-//! are fixed, and none of the session data is passed on the command line.
+//! Only opt-in clients start a child process. Project paths, agent choices and
+//! prompts travel on the private pipe, never on the command line.
 use async_channel::{Receiver, Sender, bounded};
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -14,19 +14,66 @@ use super::{CommandLine, Response, VERSION};
 pub(super) type Event = Result<Response, &'static str>;
 const MAX_FRAME: u64 = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Test,
+    Live { zh: bool },
+}
+
+impl Target {
+    fn command(self) -> Command {
+        let mut node = Command::new("node");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            node.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        node.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        match self {
+            Self::Test => {
+                node.arg("native/desktop/preview/run.mjs");
+            }
+            Self::Live { zh } => {
+                node.arg("native/desktop/preview/run-live.mjs")
+                    .arg(if zh { "zh-CN" } else { "en" })
+                    .stderr(Stdio::null());
+            }
+        }
+        node
+    }
+
+    fn shutdown_timeout(self) -> Duration {
+        // The persistent host must also flush its thread store and stop real agents.
+        Duration::from_secs(match self {
+            Self::Test => 3,
+            Self::Live { .. } => 10,
+        })
+    }
+}
+
 pub(super) struct Connection {
     pub commands: Sender<CommandLine>,
     pub events: Receiver<Event>,
     pub exited: Receiver<()>,
 }
 
-pub(super) fn connect() -> Connection {
+impl Connection {
+    pub fn close(&self) {
+        self.commands.close();
+        // Release a reader waiting for space even if the UI has stopped draining events.
+        self.events.close();
+    }
+}
+
+pub(super) fn connect(target: Target) -> Connection {
     let (commands, requests) = bounded(32);
     let (responses, events) = bounded(64);
     let (done, exited) = bounded(1);
     thread::spawn(move || {
-        if let Err(error) = serve(requests, &responses) {
-            let _ = responses.send_blocking(Err(error));
+        if let Err(error) = serve(target, &requests, &responses) {
+            fail(&requests, &responses, error);
         }
         done.close();
     });
@@ -37,21 +84,29 @@ pub(super) fn connect() -> Connection {
     }
 }
 
+// A broken pipe can wake both threads. Only the first failure is actionable.
+// A user-initiated close must not turn the resulting EOF into a second error.
+fn fail(requests: &Receiver<CommandLine>, responses: &Sender<Event>, reason: &'static str) {
+    if requests.close() {
+        let _ = responses.send_blocking(Err(reason));
+    }
+}
+
 fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>) -> Event {
     line.clear();
     let n = input
         .take(MAX_FRAME)
         .read_until(b'\n', line)
-        .map_err(|_| "Test host read failed")?;
+        .map_err(|_| "Agent host read failed")?;
     if n == 0 {
-        return Err("Test host disconnected");
+        return Err("Agent host disconnected");
     }
     if line.last() != Some(&b'\n') {
-        return Err("Incomplete or oversized test host frame");
+        return Err("Incomplete or oversized agent host frame");
     }
-    let frame: Response = serde_json::from_slice(line).map_err(|_| "Invalid test host frame")?;
+    let frame: Response = serde_json::from_slice(line).map_err(|_| "Invalid agent host frame")?;
     if frame.v != VERSION {
-        return Err("Incompatible test host version");
+        return Err("Incompatible agent host version");
     }
     Ok(frame)
 }
@@ -62,63 +117,65 @@ fn write_frame(output: &mut impl Write, request: &CommandLine) -> io::Result<()>
     output.flush()
 }
 
-fn serve(requests: Receiver<CommandLine>, responses: &Sender<Event>) -> Result<(), &'static str> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut node = Command::new("node");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        node.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let mut child = node
-        .current_dir(root)
-        .arg("native/desktop/preview/run.mjs")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+fn serve(
+    target: Target,
+    requests: &Receiver<CommandLine>,
+    responses: &Sender<Event>,
+) -> Result<(), &'static str> {
+    let mut child = target
+        .command()
         .spawn()
-        .map_err(|_| "Could not start the Node test host")?;
+        .map_err(|_| "Could not start the Node agent host")?;
     let mut input = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let mut output = child.stdin.take().expect("piped stdin");
+    let mut output = BufWriter::new(child.stdin.take().expect("piped stdin"));
     let pending = requests.clone();
     let tx = responses.clone();
     let reader = thread::spawn(move || {
         let mut line = Vec::new();
-        loop {
-            let event = read_frame(&mut input, &mut line);
-            if pending.is_closed() {
-                break;
-            }
-            let stop = event.is_err();
-            if tx.send_blocking(event).is_err() || stop {
-                break;
+        while !pending.is_closed() {
+            match read_frame(&mut input, &mut line) {
+                Ok(frame) => {
+                    if tx.send_blocking(Ok(frame)).is_err() {
+                        pending.close();
+                        break;
+                    }
+                }
+                Err(error) => {
+                    fail(&pending, &tx, error);
+                    break;
+                }
             }
         }
-        pending.close();
     });
     while let Ok(request) = requests.recv_blocking() {
+        // Closing a channel leaves queued commands readable. Never send these
+        // into a session after closing or on a partially failed connection.
+        if requests.is_closed() {
+            break;
+        }
         if write_frame(&mut output, &request).is_err() {
-            requests.close();
-            let _ = responses.send_blocking(Err("Test host write failed"));
+            fail(requests, responses, "Agent host write failed");
             break;
         }
     }
-    // EOF asks the harness to release its temporary project and sessions.
-    drop(output);
-    let end = Instant::now() + Duration::from_secs(3);
+    // Each frame has already flushed. Drop unsent bytes on write failure
+    // instead of letting BufWriter retry during drop.
+    drop(output.into_parts());
+    let end = Instant::now() + target.shutdown_timeout();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
-                child.wait().map_err(|_| "Could not stop test host")?;
+                child.wait().map_err(|_| "Could not stop agent host")?;
                 break;
             }
         }
     }
     reader
         .join()
-        .map_err(|_| "Test host reader stopped unexpectedly")
+        .map_err(|_| "Agent host reader stopped unexpectedly")
 }
 
 #[cfg(test)]
@@ -159,5 +216,39 @@ mod tests {
             data,
             serde_json::json!({"v":1,"op":"prompt","id":3,"text":text})
         );
+    }
+
+    #[test]
+    fn only_live_launches_the_real_host_with_a_known_locale() {
+        for (target, args) in [
+            (Target::Test, vec!["native/desktop/preview/run.mjs"]),
+            (
+                Target::Live { zh: true },
+                vec!["native/desktop/preview/run-live.mjs", "zh-CN"],
+            ),
+            (
+                Target::Live { zh: false },
+                vec!["native/desktop/preview/run-live.mjs", "en"],
+            ),
+        ] {
+            let command = target.command();
+            assert_eq!(command.get_program(), "node");
+            assert_eq!(command.get_args().collect::<Vec<_>>(), args);
+        }
+    }
+
+    #[test]
+    fn a_broken_pipe_reports_once_and_a_normal_close_reports_nothing() {
+        let (commands, requests) = bounded(1);
+        let (responses, events) = bounded(2);
+        fail(&requests, &responses, "read");
+        fail(&requests, &responses, "write");
+        assert!(commands.is_closed());
+        assert!(matches!(events.try_recv(), Ok(Err("read"))));
+        assert!(events.is_empty());
+        let (commands, requests) = bounded(1);
+        commands.close();
+        fail(&requests, &responses, "eof");
+        assert!(events.is_empty());
     }
 }
