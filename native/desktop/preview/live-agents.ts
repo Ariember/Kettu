@@ -54,7 +54,7 @@ interface Selection {
 
 interface CheckedAgent {
   agentId: AgentId
-  project: string
+  project: string | null
   model?: Selection
   mode?: Selection
   efforts: Map<string | undefined, Selection & { revision: string; picked?: string }>
@@ -305,7 +305,7 @@ export function selectChoices(agentId: AgentId, option: ConfigOption): Choice[] 
 
 function selection(
   entry: AgentOptions | undefined,
-  project: string,
+  project: string | null,
   category: 'model' | 'mode',
 ): Selection | undefined {
   if (!entry) return
@@ -319,7 +319,7 @@ function selection(
   // when tracked, must belong to the selected project.
   const own = entry.provisional
     ? undefined
-    : category === 'model' && entry.defaults
+    : category === 'model' && project !== null && entry.defaults
       ? entry.defaults[pathKey(project, platform)]?.[option.id]
       : option.value
   const start =
@@ -417,13 +417,20 @@ export class LiveAgents {
     }
   }
 
-  async check(agent: string, project: string, options?: CheckAgentOptions): Promise<LiveAgent> {
+  async check(
+    agent: string,
+    project: string | null,
+    options?: CheckAgentOptions,
+  ): Promise<LiveAgent> {
     const revision = ++this.revision
     this.checked = undefined
     const stale = () => revision !== this.revision || options?.stale?.() === true
     let visibleAgent: AgentId | undefined
     try {
-      if (!isAgentId(agent) || typeof project !== 'string' || !project.trim()) {
+      if (
+        !isAgentId(agent) ||
+        (project !== null && (typeof project !== 'string' || !project.trim()))
+      ) {
         throw new PreviewError('invalid_request')
       }
       const current = await this.resolveStatus(agent)
@@ -498,7 +505,7 @@ export class LiveAgents {
 
   createParams(
     agent: string,
-    project: string,
+    project: string | null,
     model?: string,
     mode?: string,
   ): Pick<HostParams<'sessions.create'>, 'agentId' | 'projectPath' | 'options'> {

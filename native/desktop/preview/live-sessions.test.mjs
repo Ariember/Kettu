@@ -28,12 +28,12 @@ export async function verifyLiveSessions(LiveClient) {
   const child = { ...saved, id: 'child', parentId: 'other' }
   const excluded = [
     { ...saved, id: 'fake', agentId: 'fake-agent' },
-    { ...saved, id: 'scratch', scratch: true },
     { ...saved, id: 'prepared', prepared: {} },
     { ...saved, id: 'subagent', origin: 'subagent' },
     { ...saved, id: 'bot', origin: 'bot_main' },
   ]
-  const records = [saved, other, child]
+  const scratch = { ...saved, id: 'scratch', scratch: true }
+  const records = [saved, other, child, scratch]
   const project = { name: 'Project', path: projectPath, missing: false }
   const unrelated = { name: 'Other', path: path.resolve('unrelated'), missing: false }
   let projects = [project]
@@ -173,8 +173,13 @@ export async function verifyLiveSessions(LiveClient) {
   }
   const catalog = await connect()
   assert.deepEqual(
-    catalog.map((s) => s.id),
-    ['saved', 'other', 'child'],
+    catalog.map((s) => [s.id, s.projectPath, s.scratch]),
+    [
+      ['saved', projectPath, undefined],
+      ['other', projectPath, undefined],
+      ['child', projectPath, undefined],
+      ['scratch', '', true],
+    ],
   )
   const [{ handle }, second, sub] = catalog
   assert.equal(second.pinnedAt, 1)
@@ -321,7 +326,7 @@ export async function verifyLiveSessions(LiveClient) {
   projects = [{ ...project, archivedAt: 3 }]
   assert.deepEqual(
     (await connect()).map((s) => s.id),
-    ['other', 'child'],
+    ['other', 'child', 'scratch'],
   )
   assert.equal((await invoke({ action: 'restore', handle })).error, 'not_found')
   const list = (page) => invoke({ action: 'list', page }, 0)

@@ -145,8 +145,11 @@ export async function verifyLiveClient(LiveClient) {
   assert(!Object.hasOwn(catalog, 'agents'))
   assert.deepEqual(catalog.projects, [])
   assert.deepEqual(
-    catalog.sessions.map((s) => s.id),
-    ['saved'],
+    catalog.sessions.map((s) => [s.id, s.projectPath, s.scratch]),
+    [
+      ['saved', project, undefined],
+      ['scratch', '', true],
+    ],
   )
   await client.loadAgents()
   const [installed] = frames.splice(0)
@@ -173,6 +176,20 @@ export async function verifyLiveClient(LiveClient) {
     assert.equal(calls.length, before)
   }
   assert.equal((await invoke(check))[0].error, 'project_unavailable')
+  // Scratch (No project) checks and creations pass null to the host without a registered folder.
+  const scratchCheck = await invoke({
+    op: 'checkagent',
+    id: 9,
+    project: '',
+    agent: 'codex',
+    token: 90,
+  })
+  assert.equal(scratchCheck[0].op, 'agent')
+  assert.equal(scratchCheck[0].agent.state, 'available')
+  assert.deepEqual(paramsFor('agents.readOptions').at(-1), {
+    agentId: 'codex',
+    projectPath: null,
+  })
   assert.equal((await invoke({ op: 'addproject', path: project }))[0].op, 'project')
   assert.deepEqual(paramsFor('projects.add'), [{ path: project }])
   assert.equal((await invoke(create))[0].error, 'agent_unavailable')

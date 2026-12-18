@@ -8,6 +8,7 @@ import { parseEntryId, parseU32, PreviewError, toSafeErrorCode } from './protoco
 type Summary = ReturnType<typeof liveSummary> & { handle: string }
 interface Entry {
   summary: Summary
+  hostProjectPath: string
   row?: number
   archiving: boolean
 }
@@ -16,7 +17,6 @@ export function userSession(s: SessionSummary): boolean {
   return (
     s.origin === 'user' &&
     !s.prepared &&
-    !s.scratch &&
     isAgentId(s.agentId) &&
     harnessOf(s.agentId) !== 'fake-agent' &&
     parseEntryId(s.id) !== undefined &&
@@ -29,7 +29,8 @@ function sameSession(known: Summary, s: SessionSummary): boolean {
     userSession(s) &&
     s.id === known.id &&
     s.agentId === known.agentId &&
-    s.projectPath === known.projectPath &&
+    Boolean(s.scratch) === Boolean(known.scratch) &&
+    (s.scratch ? '' : s.projectPath) === known.projectPath &&
     s.createdAt === known.createdAt
   )
 }
@@ -81,7 +82,7 @@ export class SessionDirectory {
     }
     if (!userSession(s) || this.removed.has(s.id)) throw new PreviewError('operation_restricted')
     const summary = { ...liveSummary(s), handle: randomUUID() }
-    const entry = { summary, archiving: false }
+    const entry = { summary, hostProjectPath: s.projectPath, archiving: false }
     this.entries.set(s.id, entry)
     this.handles.set(summary.handle, entry)
     return summary
@@ -245,7 +246,7 @@ export class SessionsService {
     if (
       session.id !== sessionId ||
       session.agentId !== known.agentId ||
-      session.projectPath !== known.projectPath ||
+      session.projectPath !== entry.hostProjectPath ||
       session.origin !== 'user' ||
       this.ctx.sessionDirectory.get(sessionId)?.handle !== known.handle ||
       entry.summary.archivedAt != null
@@ -307,6 +308,7 @@ export class SessionsService {
       throw new PreviewError('conflict')
     const session = this.ctx.sessionDirectory.track(after)
     if (req.action !== 'restore') return { action: req.action, session }
+    if (session.scratch) return { action: req.action, session, projectFailed: false }
     // The session is already restored even if refreshing its project fails.
     const project = await this.ctx.restoredProject(session.id).catch(() => undefined)
     const current = this.ctx.sessionDirectory.get(session.id)

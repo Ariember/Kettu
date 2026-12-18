@@ -23,6 +23,8 @@ pub(crate) struct Project {
     pub path: String,
     pub name: String,
     pub missing: bool,
+    #[serde(default)]
+    pub git: bool,
     handle: Option<String>,
     #[serde(default, rename = "pinnedAt")]
     pin: Pin,

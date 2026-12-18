@@ -201,6 +201,8 @@ struct Cloud {
 struct Snapshot {
     #[serde(rename = "lastSession")]
     last_session: Option<String>,
+    #[serde(default, rename = "lastProject")]
+    last_project: Option<String>,
     general: General,
     #[serde(rename = "idleSessions", default)]
     idle_sessions: IdleSessions,
@@ -611,6 +613,9 @@ pub(crate) struct State {
     startup: bool,
     last_session: Option<String>,
     remembering: Option<(u32, Option<String>)>,
+    last_project: Option<String>,
+    desired_project: Option<Option<String>>,
+    remembering_project: Option<(u32, Option<String>)>,
     close_prompt: bool,
     startup_language: Option<bool>,
     welcome_language: Option<LanguagePref>,
@@ -680,6 +685,7 @@ impl State {
 
     pub(crate) fn disconnected(&mut self) {
         self.remembering = None;
+        self.remembering_project = None;
         self.baseline = None;
         self.pending = None;
         self.failed = true;
@@ -697,12 +703,71 @@ impl State {
         self.agent_details_token = None;
     }
 
+    pub(crate) fn effective_project(&self) -> Option<&str> {
+        self.desired_project
+            .as_ref()
+            .unwrap_or(&self.last_project)
+            .as_deref()
+    }
+
     pub(crate) fn loaded(&self) -> bool {
         self.baseline.is_some()
     }
 }
 
 impl Workbench {
+    pub(crate) fn default_draft_project(&self) -> Option<String> {
+        if let Some(live) = &self.live {
+            let path = self.live_settings.effective_project()?;
+            return live
+                .projects
+                .iter()
+                .find(|p| !p.missing && p.path == path)
+                .map(|p| p.path.clone());
+        }
+        self.composer.remembered_project()
+    }
+
+    pub(crate) fn remember_live_project(
+        &mut self,
+        project: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let project = project.filter(|p| !p.trim().is_empty());
+        if self.live.is_none() {
+            self.composer.set_remembered_project(project);
+            return;
+        }
+        self.live_settings.desired_project = Some(project);
+        self.flush_live_project(cx);
+    }
+
+    fn flush_live_project(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.live_settings;
+        if !state.loaded() || state.pending.is_some() || state.remembering_project.is_some() {
+            return;
+        }
+        let Some(target) = state.desired_project.clone() else {
+            return;
+        };
+        if target == state.last_project {
+            state.desired_project = None;
+            return;
+        }
+        if let Some(path) = target.as_deref()
+            && !self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.projects.iter().any(|p| !p.missing && p.path == path))
+        {
+            return;
+        }
+        let data = json!({"action":"rememberProject", "project":target});
+        if let Some(token) = self.send_service("settings", self.active, data, cx) {
+            self.live_settings.remembering_project = Some((token, target));
+        }
+    }
+
     pub(crate) fn remember_live_selection(&mut self, cx: &mut Context<Self>) {
         let state = &self.live_settings;
         if !state.loaded()
@@ -731,17 +796,19 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.live_settings.last_session = saved.last_session.clone();
+        self.live_settings.last_project = saved.last_project.clone();
         // A reconnect or a slow first catalog must not displace the user's work.
         let first = std::mem::take(&mut self.live_settings.startup);
         let active = &self.sessions[self.active];
-        if first
-            && self.settings.restore_last_session
+        let untouched_draft = first
             && self.page == Page::Chat
             && self.overlay.is_none()
             && self.pane.is_none()
             && self.active == 0
             && active.is_draft()
-            && active.project.is_empty()
+            && active.project.is_empty();
+        if untouched_draft
+            && self.settings.restore_last_session
             && self.composer.value(cx).is_empty()
             && let Some(key) = saved.last_session.as_deref()
             && let Some(index) = self.sessions.iter().position(|s| {
@@ -750,8 +817,16 @@ impl Workbench {
         {
             self.open_session(index, window, cx);
         } else {
+            if untouched_draft
+                && self.live_settings.desired_project.is_none()
+                && let Some(project) = self.default_draft_project()
+            {
+                self.sessions[self.active].project = project;
+                cx.notify();
+            }
             self.remember_live_selection(cx);
         }
+        self.flush_live_project(cx);
     }
 
     pub(crate) fn today_label(&self) -> Option<String> {
@@ -1003,6 +1078,31 @@ impl Workbench {
             }
             return;
         }
+        if let Some((_, project)) = self
+            .live_settings
+            .remembering_project
+            .take_if(|(id, _)| *id == token)
+        {
+            if result.is_ok_and(|data| data["remembered"] == true) {
+                self.live_settings.last_project = project;
+                if self.live_settings.desired_project.as_ref()
+                    == Some(&self.live_settings.last_project)
+                {
+                    self.live_settings.desired_project = None;
+                }
+                self.flush_live_project(cx);
+            } else {
+                self.live_settings.desired_project = None;
+                self.notice(
+                    self.theme.tr(
+                        "Could not save the last selected project.",
+                        "无法保存上次选择的项目。",
+                    ),
+                    cx,
+                );
+            }
+            return;
+        }
         if self.live_settings.today_token == Some(token) {
             self.live_settings.today_token = None;
             self.live_settings.today = result.ok().and_then(|v| serde_json::from_value(v).ok());
@@ -1134,6 +1234,7 @@ impl Workbench {
                 if self.page == Page::Usage && self.live_usage.dirty {
                     self.ensure_live_usage_loaded(cx);
                 }
+                self.flush_live_project(cx);
             }
             (_, None) => {
                 let changed = self.live_settings.baseline.take();
@@ -1211,5 +1312,23 @@ mod tests {
         assert_eq!(step_zoom(150, false), 125);
         assert_eq!(step_zoom(80, false), 80);
         assert_eq!(step_zoom(150, true), 150);
+    }
+
+    #[test]
+    fn effective_project_prefers_pending_user_choice_over_saved_value() {
+        let mut state = State::default();
+        assert_eq!(state.effective_project(), None);
+        state.last_project = Some("/work/kettu".into());
+        assert_eq!(state.effective_project(), Some("/work/kettu"));
+        state.desired_project = Some(None);
+        assert_eq!(state.effective_project(), None);
+        state.desired_project = Some(Some("/work/pinara".into()));
+        assert_eq!(state.effective_project(), Some("/work/pinara"));
+
+        let mut payload = capture(&Settings::default());
+        payload["lastSession"] = json!(null);
+        payload["lastProject"] = json!("/work/kettu");
+        let saved: Snapshot = serde_json::from_value(payload).unwrap();
+        assert_eq!(saved.last_project.as_deref(), Some("/work/kettu"));
     }
 }

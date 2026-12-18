@@ -94,6 +94,7 @@ export class LiveClient {
         restoredProject: async (session) => {
           const row = this.sessions.get(session)
           if (!row || row.archivedAt != null) throw new PreviewError('session_closed')
+          if (row.scratch || !row.projectPath) return
           const known = this.projects.get(row.projectPath)
           if (known && !known.missing) return known
           // Unarchiving can re-register a project. Only the exact active root returned by
@@ -280,6 +281,10 @@ export class LiveClient {
     return project.path
   }
 
+  private projectOrScratch(path: string): string | null {
+    return path === '' ? null : this.project(path)
+  }
+
   private startCheckAgent(req: AgentCheck): void {
     const { id } = req
     const prior = this.pending.get(id) ?? Promise.resolve()
@@ -302,7 +307,7 @@ export class LiveClient {
         if (!current()) return
         this.sessions.checkRow(id, 'checkagent')
         if (this.bindings.has(id)) throw new PreviewError('invalid_session_id')
-        const project = this.project(req.project)
+        const project = this.projectOrScratch(req.project)
         let agent: LiveAgent
         if (req.accept !== undefined) {
           if (!preview?.agent || preview.req.id !== id || preview.req.token !== req.accept)
@@ -421,7 +426,7 @@ export class LiveClient {
         if (!draft) throw new PreviewError('agent_unavailable')
         const options = draft.createParams(
           req.agent,
-          this.project(req.project),
+          this.projectOrScratch(req.project),
           req.model,
           req.mode,
         )
