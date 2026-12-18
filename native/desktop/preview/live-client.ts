@@ -437,7 +437,11 @@ export class LiveClient {
           (prompt) => {
             if (this.closing) throw new PreviewError('session_closed')
             this.agentCatalog.assertUsable(options.agentId)
-            return this.port.request('sessions.create', { ...options, prompt })
+            return this.port.request('sessions.create', {
+              ...options,
+              prompt,
+              ...(req.worktree ? { worktree: req.worktree } : {}),
+            })
           },
         )
         const summary = this.sessions.track(session)

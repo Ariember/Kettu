@@ -1,12 +1,20 @@
 import type { HostEvent } from '@shared/agent-host'
+import { branchProblem, branchTemplateProblem } from '@shared/branch-name'
 import { diffLinesMyers } from '@shared/diff-hunks'
-import { isValidTagName, type ChangedFile, type FileDiff, type GitStatus } from '@shared/git'
+import {
+  DEFAULT_BRANCH_TEMPLATE,
+  isValidTagName,
+  type ChangedFile,
+  type FileDiff,
+  type GitStatus,
+} from '@shared/git'
 import { redactLogText as redact } from '@shared/log/process-log'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import { workingPath } from './working'
 
 const watcher = 'gpui-git'
+const workspaceWatcher = 'gpui-composer'
 const MAX_PATHS = 1_000
 // Leave room for UTF-8, escaped fields and the commit message in a 2 MiB pipe request.
 const LIST_BUDGET = 512 * 1024
@@ -54,6 +62,26 @@ interface View {
 
 function canWrite(status: GitStatus): boolean {
   return !!status.repo && !status.stale && !status.operation && status.changes.conflicted === 0
+}
+
+function uncommittedCount(status: GitStatus): number {
+  const c = status.changes
+  return (c.staged ?? 0) + (c.unstaged ?? 0) + (c.untracked ?? 0) + (c.conflicted ?? 0)
+}
+
+function switchFailureKind(error: unknown): 'busy' | 'localChanges' | 'exists' | 'failed' {
+  if (error instanceof PreviewError && error.code === 'session_busy') return 'busy'
+  const message = error instanceof Error ? error.message : ''
+  if (/already running|another git/i.test(message)) return 'busy'
+  if (
+    /your local changes to the following files would be overwritten|would be overwritten by checkout|untracked working tree files would be overwritten|please commit your changes or stash them|cannot switch branch|overwrite untracked/i.test(
+      message,
+    )
+  ) {
+    return 'localChanges'
+  }
+  if (/already exists/i.test(message)) return 'exists'
+  return 'failed'
 }
 
 // Diff before crossing the pipe. Mask whole sides first, including multi-line keys,
@@ -116,6 +144,7 @@ function preview(diff: FileDiff, file: ChangedFile) {
 export class GitService {
   private view?: View
   private watching?: string
+  private workspaceWatching?: { id: number; project: string }
   private writing = false
   private closed = false
 
@@ -130,6 +159,22 @@ export class GitService {
       if (req.action === 'status') {
         fields(req)
         return await this.status(id, token, project)
+      }
+      if (req.action === 'workspace') {
+        fields(req)
+        return await this.workspaceStatus(id, project)
+      }
+      if (req.action === 'workspaceBranches') {
+        fields(req)
+        return await this.workspaceBranches(project)
+      }
+      if (req.action === 'workspaceSwitch') {
+        fields(req, 'branch', 'create')
+        return await this.workspaceSwitch(project, req.branch, req.create)
+      }
+      if (req.action === 'workspaceTemplate') {
+        fields(req, 'branchTemplate')
+        return await this.workspaceTemplate(project, req.branchTemplate)
       }
       const view = this.view
       requireValid(
@@ -335,12 +380,154 @@ export class GitService {
     }
   }
 
+  private async workspaceStatus(id: number, project: string) {
+    if (this.workspaceWatching && this.workspaceWatching.project !== project) {
+      await this.unwatchWorkspace()
+    }
+    requireValid(!this.closed)
+    this.workspaceWatching = { id, project }
+    const status = await this.ctx.port.request('git.status', {
+      projectPath: project,
+      watcher: workspaceWatcher,
+    })
+    if (status.stale) return { kind: 'stale' }
+    if (!status.repo || status.head.oid === null) return { kind: 'empty' }
+    let branchTemplate = DEFAULT_BRANCH_TEMPLATE
+    let defaultWorkspace: 'inherit' | 'local' | 'worktree' = 'inherit'
+    let templateFailed = false
+    try {
+      const settings = await this.ctx.port.request('projects.worktreeSettings', { path: project })
+      branchTemplate = settings.branchTemplate || DEFAULT_BRANCH_TEMPLATE
+      defaultWorkspace = settings.defaultWorkspace ?? 'inherit'
+    } catch {
+      templateFailed = true
+    }
+    return {
+      kind: 'repo',
+      branch: status.head.branch === null ? null : redact(status.head.branch),
+      oid: status.head.oid,
+      detached: status.head.detached,
+      defaultBranch: status.defaultBranch === null ? null : redact(status.defaultBranch),
+      uncommitted: uncommittedCount(status),
+      branchTemplate: redact(branchTemplate),
+      defaultWorkspace,
+      templateFailed,
+    }
+  }
+
+  private async workspaceBranches(project: string) {
+    const data = await this.ctx.port.request('git.branches', { projectPath: project })
+    const branches = []
+    const remoteBranches = []
+    let budget = LIST_BUDGET
+    for (const { name, current, oid, committedAt, worktree } of data.branches) {
+      budget -= name.length + 96
+      if (budget < 0) break
+      branches.push({
+        name: redact(name),
+        current,
+        oid,
+        committedAt,
+        inWorktree: Boolean(worktree),
+      })
+    }
+    for (const { name, oid, committedAt } of data.remoteBranches) {
+      budget -= name.length + 96
+      if (budget < 0) break
+      remoteBranches.push({
+        name: redact(name),
+        oid,
+        committedAt,
+      })
+    }
+    return {
+      branches,
+      remoteBranches,
+      omitted:
+        data.branches.length + data.remoteBranches.length - branches.length - remoteBranches.length,
+    }
+  }
+
+  private async workspaceSwitch(project: string, branch: unknown, create: unknown) {
+    requireValid(
+      typeof branch === 'string' &&
+        typeof create === 'boolean' &&
+        branchProblem(branch) === null &&
+        redact(branch) === branch,
+    )
+    if (this.writing) {
+      return { ok: false, kind: 'busy' as const, suggestWorktree: false }
+    }
+    this.writing = true
+    let uncommitted = 0
+    try {
+      const before = await this.ctx.port.request('git.status', {
+        projectPath: project,
+        watcher: workspaceWatcher,
+      })
+      if (!before.repo || before.stale || before.operation || before.changes.conflicted > 0) {
+        return { ok: false, kind: 'failed' as const, suggestWorktree: false }
+      }
+      uncommitted = uncommittedCount(before)
+      const result = await this.ctx.port.request('git.switchBranch', {
+        projectPath: project,
+        branch,
+        create,
+      })
+      if (this.view?.project === project) {
+        const stale = this.view
+        this.view = undefined
+        this.ctx.emit(stale.id, {
+          action: 'changed',
+          project: stale.project,
+          version: stale.version,
+        })
+      }
+      const next = result.status
+      return {
+        ok: true,
+        branch: next.head.branch === null ? null : redact(next.head.branch),
+        oid: next.head.oid,
+        detached: next.head.detached,
+        uncommitted: uncommittedCount(next),
+      }
+    } catch (error) {
+      const kind = switchFailureKind(error)
+      return {
+        ok: false,
+        kind,
+        suggestWorktree: kind !== 'busy' && (kind === 'localChanges' || uncommitted > 0),
+      }
+    } finally {
+      this.writing = false
+    }
+  }
+
+  private async workspaceTemplate(project: string, branchTemplate: unknown) {
+    requireValid(
+      typeof branchTemplate === 'string' &&
+        branchTemplateProblem(branchTemplate) === null &&
+        redact(branchTemplate) === branchTemplate,
+    )
+    const current = await this.ctx.port.request('projects.worktreeSettings', { path: project })
+    const next = { ...current, branchTemplate }
+    await this.ctx.port.request('projects.setWorktreeSettings', { path: project, settings: next })
+    return { branchTemplate }
+  }
+
   receive(event: HostEvent): void {
+    if (event.type !== 'git.changed') return
     const view = this.view
-    if (!view || event.type !== 'git.changed' || event.status.projectPath !== view.project) return
-    if (event.status.updatedAt === view.status.updatedAt && !event.status.stale) return
-    this.view = undefined
-    this.ctx.emit(view.id, { action: 'changed', project: view.project, version: view.version })
+    if (view && event.status.projectPath === view.project) {
+      if (event.status.updatedAt !== view.status.updatedAt || event.status.stale) {
+        this.view = undefined
+        this.ctx.emit(view.id, { action: 'changed', project: view.project, version: view.version })
+      }
+    }
+    const workspace = this.workspaceWatching
+    if (workspace && event.status.projectPath === workspace.project) {
+      this.ctx.emit(workspace.id, { action: 'workspaceChanged', project: workspace.project })
+    }
   }
 
   private async unwatch(): Promise<void> {
@@ -349,11 +536,21 @@ export class GitService {
     this.watching = undefined
   }
 
+  private async unwatchWorkspace(): Promise<void> {
+    if (!this.workspaceWatching) return
+    await this.ctx.port.request('git.unwatch', {
+      projectPath: this.workspaceWatching.project,
+      watcher: workspaceWatcher,
+    })
+    this.workspaceWatching = undefined
+  }
+
   async close(): Promise<void> {
     this.closed = true
     this.view = undefined
     try {
       await this.unwatch()
+      await this.unwatchWorkspace()
     } catch {
       throw new PreviewError('cleanup_failed')
     }

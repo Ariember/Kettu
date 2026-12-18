@@ -564,6 +564,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if token == 0
+            && let Ok(data) = &result
+            && data["action"] == "workspaceChanged"
+        {
+            self.receive_composer_git_event(data, cx);
+            return;
+        }
+        if self.composer.worktree.handles_token(token) {
+            self.receive_composer_git(token, result, window, cx);
+            return;
+        }
         let Some(session) = self.sessions.get(id) else {
             return;
         };

@@ -165,6 +165,10 @@ export async function verifyLiveClient(LiveClient) {
     { op: 'addproject', path: path.join('relative', 'path') },
     { ...create, token: 1 },
     { ...create, text: '\ud800' },
+    { ...create, worktree: { base: '-bad' } },
+    { ...create, worktree: { base: 'main', branch: 'bad..name' } },
+    { ...create, worktree: { base: 'main', extra: true } },
+    { ...create, project: '', worktree: { base: 'main' } },
     { op: 'open', session: 'saved', epoch: -1 },
     { op: 'choose', entry: 'edit', request: 'review', option: 'deny', allow: true },
     { op: 'sessions.prompt', params: hidden },
@@ -650,13 +654,27 @@ async function verifyProgressiveAndDraftSwitching(LiveClient, project) {
     calls.some(([method, params]) => method === 'agents.check' && params.agentId === 'codex'),
   )
 
-  // Creating on draft id 0 still works with token 11's intact draft.
-  send({ op: 'create', id: 0, epoch: 5, project, agent: 'codex', model: 'one', text: 'hello' })
+  // Creating on draft id 0 still works with token 11's intact draft, forwarding worktree options.
+  calls.length = 0
+  send({
+    op: 'create',
+    id: 0,
+    epoch: 5,
+    project,
+    agent: 'codex',
+    model: 'one',
+    worktree: { base: 'main', branch: 'kettu/fix-tray' },
+    text: 'hello',
+  })
   await client.drain()
   assert.equal(
     frames.some((f) => f.op === 'created' && f.id === 0),
     true,
   )
+  assert.deepEqual(calls.find(([method]) => method === 'sessions.create')?.[1]?.worktree, {
+    base: 'main',
+    branch: 'kettu/fix-tray',
+  })
   frames.splice(0)
 
   // An old check result cannot re-register a CLI removed while the check was running.

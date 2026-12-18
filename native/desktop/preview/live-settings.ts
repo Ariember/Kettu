@@ -92,7 +92,7 @@ const fields = {
   ],
   notifications: ['permission', 'turnEnded', 'error', 'sound', 'badge'],
   shortcuts: ['overrides'],
-  git: ['backgroundFetch'],
+  git: ['backgroundFetch', 'newSessionWorkspace'],
   terminal: ['fontSize', 'ctrlCopyPaste'],
   usage: ['fromComputer', 'sidebar', 'limits', 'tokenUnit', 'indicators'],
   cloud: ['enabled'],
@@ -608,7 +608,13 @@ export class SettingsService {
         action === 'agentSetColor' ||
         action === 'agentRemove')
     // Registration installs settings.apply. Reads can restore the workspace while it runs.
-    if (action === 'remember' || action === 'patch' || action === 'rememberProject' || isAgentAction) await this.agentsReady()
+    if (
+      action === 'remember' ||
+      action === 'patch' ||
+      action === 'rememberProject' ||
+      isAgentAction
+    )
+      await this.agentsReady()
     if (isAgentAction) return this.handleAgentAction(action, data)
     if (action === 'remember') {
       const session = data.session

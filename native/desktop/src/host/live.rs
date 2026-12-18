@@ -103,6 +103,8 @@ pub(super) struct Summary {
     child: bool,
     #[serde(default)]
     background: bool,
+    #[serde(default)]
+    worktree: Option<crate::composer::worktree::SessionWorktree>,
 }
 
 #[derive(Deserialize)]
@@ -291,6 +293,7 @@ impl Session {
         }
         self.archived = summary.archived_at.is_some();
         self.project = summary.project_path;
+        self.worktree = summary.worktree;
         self.started_at = time::OffsetDateTime::from_unix_timestamp_nanos(
             i128::from(summary.created_at) * 1_000_000,
         )
@@ -565,13 +568,22 @@ impl Workbench {
             let Request::Prompt { text } = request else {
                 return Err("session_not_started".into());
             };
+            if session.live.checked.is_none() {
+                return Err("select_agent".into());
+            }
+            let worktree = self
+                .worktree_request_for_create(id)
+                .map_err(str::to_owned)?;
+            let epoch = self.live.as_mut().unwrap().token();
+            let session = &self.sessions[id];
             let checked = session.live.checked.as_ref().ok_or("select_agent")?;
             return Ok(Request::Create {
-                epoch: live.token(),
+                epoch,
                 project: session.project.clone(),
                 agent: checked.id.clone(),
                 model: checked.model.clone(),
                 mode: checked.mode.clone(),
+                worktree,
                 text,
             });
         }
@@ -731,7 +743,9 @@ impl Workbench {
                     return Err("invalid_session_id");
                 }
                 live.rows.insert(session.id.clone(), id);
+                let created_project = session.project_path.clone();
                 row.apply_summary(session, self.theme.tr("Untitled session", "未命名会话"));
+                self.composer.worktree.clear_after_create(&created_project);
                 host.sessions
                     .get_mut(&id)
                     .ok_or("invalid_session_id")?
@@ -977,6 +991,10 @@ pub(crate) fn label(reason: &str, t: Theme) -> &'static str {
             "Queue update failed. Check queued messages.",
             "队列更新失败，请检查排队消息。",
         ),
+        "invalid_branch_name" => t.tr(
+            "Git can't take this as a branch name. Check the worktree branch name first.",
+            "Git 不接受这个分支名，请先修改工作树分支名。",
+        ),
         "unsupported_op" => t.tr(
             "This feature is unavailable in local service mode.",
             "本机服务模式暂不支持此功能。",
@@ -1141,6 +1159,7 @@ mod tests {
                 agent: "antigravity".into(),
                 model: Some("neon".into()),
                 mode: None,
+                worktree: None,
                 text: "hello\nworld".into(),
             },
         };

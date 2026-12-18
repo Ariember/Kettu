@@ -513,6 +513,7 @@ mod tests {
                 project: "project".into(),
                 model: None,
                 mode: None,
+                worktree: None,
                 text: message,
             })
             .unwrap(),
