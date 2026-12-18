@@ -384,6 +384,31 @@ fn render_list_pane(wb: &Workbench, narrow: bool, cx: &mut Context<Workbench>) -
                 })),
             ),
         )
+    } else if !wb.live_tasks.loaded {
+        col().p(px(12.0)).gap(px(10.0)).child(
+            empty_card(
+                "FlowIcon",
+                t.tr("Tasks not loaded", "任务列表尚未加载"),
+                t.tr(
+                    "Load the latest tasks from your local host.",
+                    "点击下方按钮从本机主机重新加载任务列表。",
+                ),
+                t,
+            )
+            .child(
+                action_btn(
+                    "tasks-list-load-again",
+                    Some("RefreshIcon"),
+                    t.tr("Retry", "重新加载"),
+                    false,
+                    t,
+                )
+                .mt(px(6.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_live_tasks(cx);
+                })),
+            ),
+        )
     } else {
         let visible_tasks: Vec<TaskSummary> = wb
             .live_tasks
@@ -800,7 +825,7 @@ fn render_detail_pane(wb: &Workbench, narrow: bool, cx: &mut Context<Workbench>)
     let tab_body = match tab {
         DetailTab::Steps => render_steps_tab(&view, &active_step_id, wb, act, cx),
         DetailTab::Needs => render_needs_tab(&view, wb, act, cx),
-        DetailTab::Deliverables => render_deliverables_tab(&view, t, cx),
+        DetailTab::Deliverables => render_deliverables_tab(&view, wb, act, cx),
         DetailTab::Pin => render_pin_tab(&view, &active_step_id, wb, act, cx),
     };
 
@@ -862,12 +887,29 @@ fn render_detail_header(
     let task_id_pin = view.summary.id.clone();
     let next_pinned = !view.summary.pinned;
     let task_id_cancel = view.summary.id.clone();
+    let task_id_save_wf = view.summary.id.clone();
     let is_running = view.summary.status == TaskStatus::Running;
     let confirming_cancel = wb
         .live_tasks
         .confirm_action
         .as_ref()
         .is_some_and(|c| c.kind == ConfirmKind::Cancel && c.task_id == view.summary.id);
+    let confirming_save_wf = wb
+        .live_tasks
+        .confirm_action
+        .as_ref()
+        .is_some_and(|c| c.kind == ConfirmKind::SaveWorkflow && c.task_id == view.summary.id);
+    let can_save_wf = view.summary.status == TaskStatus::Done
+        && view.save_workflow.eligible
+        && !view.workflow_steps.is_empty()
+        && !view.summary.workflow_name.trim().is_empty()
+        && view.save_workflow.saved.is_none();
+    let wf_saved_usable = view
+        .save_workflow
+        .saved
+        .as_ref()
+        .filter(|_| view.save_workflow.eligible)
+        .map(|s| s.usable);
 
     col()
         .flex_none()
@@ -940,7 +982,61 @@ fn render_detail_header(
                 .child(
                     row()
                         .flex_none()
+                        .flex_wrap()
                         .gap(px(6.0))
+                        .when(can_save_wf && !confirming_save_wf, |el| {
+                            el.child(
+                                action_btn(
+                                    "tasks-header-save-wf",
+                                    Some("FlowIcon"),
+                                    t.tr("Save & approve", "保存并批准工作流"),
+                                    false,
+                                    t,
+                                )
+                                .h(px(26.0))
+                                .text_size(px(12.0))
+                                .when(disabled, |btn| btn.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.stage_save_workflow(task_id_save_wf.clone(), cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .when_some(wf_saved_usable, |el, usable| {
+                            el.child(
+                                action_btn(
+                                    "tasks-header-open-wf",
+                                    Some(if usable {
+                                        "CheckmarkCircle02Icon"
+                                    } else {
+                                        "Alert02Icon"
+                                    }),
+                                    if usable {
+                                        t.tr("Approved · Workflows", "已存并批准 · 工作流")
+                                    } else {
+                                        t.tr(
+                                            "Saved (unapproved) · Workflows",
+                                            "已存未批准 · 工作流",
+                                        )
+                                    },
+                                    false,
+                                    t,
+                                )
+                                .h(px(26.0))
+                                .text_size(px(12.0))
+                                .text_color(if usable {
+                                    t.c("success")
+                                } else {
+                                    t.c("warning")
+                                })
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_live_workflows(window, cx);
+                                    },
+                                )),
+                            )
+                        })
                         .child(
                             action_btn(
                                 "tasks-toggle-pin",
@@ -1012,13 +1108,33 @@ fn render_confirm_action_bar(
         (t.c("warning-tint"), t.c("border-subtle"), t.c("warning"))
     };
 
-    let target_badge = confirm.step_id.as_deref().map(|sid| {
-        let name = step_title(view, sid);
-        match confirm.round_n {
-            Some(n) => format!("{name} · R{n}"),
-            None => name.to_owned(),
-        }
-    });
+    let target_badge = if confirm.kind == ConfirmKind::SaveWorkflow {
+        let short_hash: String = confirm
+            .workflow_hash
+            .as_deref()
+            .map(|h| h.chars().take(8).collect())
+            .unwrap_or_default();
+        let steps_n = view.workflow_steps.len();
+        Some(if t.zh {
+            format!(
+                "{} · {steps_n} 步 · #{short_hash}",
+                view.summary.workflow_name
+            )
+        } else {
+            format!(
+                "{} · {steps_n} steps · #{short_hash}",
+                view.summary.workflow_name
+            )
+        })
+    } else {
+        confirm.step_id.as_deref().map(|sid| {
+            let name = step_title(view, sid);
+            match confirm.round_n {
+                Some(n) => format!("{name} · R{n}"),
+                None => name.to_owned(),
+            }
+        })
+    };
 
     let (summary, confirm_label) = match confirm.kind {
         ConfirmKind::Cancel => (
@@ -1076,11 +1192,24 @@ fn render_confirm_action_bar(
             .to_owned(),
             t.tr("Confirm reopen", "确认重开"),
         ),
+        ConfirmKind::SaveWorkflow => (
+            t.tr(
+                "Save & approve this agent-written workflow as reusable in your local Workflows library? It will not run tasks immediately or publish to Marketplace.",
+                "确认将此智能体编写的工作流保存并批准为本地工作流库中的可复用工作流？不会立即运行任务，也不会发布到市场。",
+            )
+            .to_owned(),
+            t.tr("Confirm save & approve", "确认保存并批准"),
+        ),
     };
 
+    let preview_limit = if confirm.kind == ConfirmKind::SaveWorkflow {
+        240
+    } else {
+        120
+    };
     let preview_text = confirm.text.as_deref().map(|txt| {
-        let clipped: String = txt.chars().take(120).collect();
-        if txt.chars().count() > 120 {
+        let clipped: String = txt.chars().take(preview_limit).collect();
+        if txt.chars().count() > preview_limit {
             format!("“{clipped}…”")
         } else {
             format!("“{clipped}”")
@@ -2822,9 +2951,170 @@ fn render_notes_card(
     card
 }
 
-fn render_deliverables_tab(view: &TaskView, t: Theme, cx: &mut Context<Workbench>) -> Div {
+fn render_deliverables_tab(
+    view: &TaskView,
+    wb: &Workbench,
+    act: ActionCtx,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = wb.theme;
+    let disabled = !act.ready || act.busy;
+    let mut stack = col().gap(px(8.0));
+
+    if view.save_workflow.eligible
+        && !view.workflow_steps.is_empty()
+        && !view.summary.workflow_name.trim().is_empty()
+    {
+        let wf_card = if let Some(saved) = &view.save_workflow.saved {
+            let (badge_icon, badge_color, heading, subtitle) = if saved.usable {
+                (
+                    "CheckmarkCircle02Icon",
+                    t.c("success"),
+                    if t.zh {
+                        format!("已保存并批准工作流「{}」为可复用", saved.name)
+                    } else {
+                        format!(
+                            "Saved & approved workflow “{}” as reusable",
+                            saved.name
+                        )
+                    },
+                    t.tr(
+                        "Available in your local Workflows library (not started or published). Unsaved workflow edits are preserved.",
+                        "已加入本地工作流库并批准可复用（未自动运行或发布），前往工作流不会覆盖未保存草稿。",
+                    ),
+                )
+            } else {
+                (
+                    "Alert02Icon",
+                    t.c("warning"),
+                    if t.zh {
+                        format!("已保存工作流「{}」（仅保存未批准/暂不可用）", saved.name)
+                    } else {
+                        format!(
+                            "Saved workflow “{}” (not approved/usable yet)",
+                            saved.name
+                        )
+                    },
+                    t.tr(
+                        "Saved to your local library, but it is not approved or usable yet. Open Workflows to inspect and approve.",
+                        "仅保存到本地库，当前尚未处于批准可用状态，请前往「工作流」页面核对后批准。",
+                    ),
+                )
+            };
+            surface_card(t).p(px(12.0)).child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .child(icon(badge_icon, 15.0, badge_color))
+                            .child(
+                                col()
+                                    .min_w_0()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.c("text-primary"))
+                                            .child(heading),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(t.c("text-secondary"))
+                                            .child(subtitle),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        action_btn(
+                            "tasks-deliv-open-wf",
+                            Some("LinkSquare02Icon"),
+                            t.tr("Open in Workflows", "在工作流中查看"),
+                            false,
+                            t,
+                        )
+                        .h(px(26.0))
+                        .text_size(px(12.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_live_workflows(window, cx);
+                        })),
+                    ),
+            )
+        } else {
+            let tid = view.summary.id.clone();
+            let confirming = wb.live_tasks.confirm_action.as_ref().is_some_and(|c| {
+                c.kind == ConfirmKind::SaveWorkflow && c.task_id == view.summary.id
+            });
+            surface_card(t).p(px(12.0)).child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .child(icon("FlowIcon", 15.0, t.c("warning")))
+                            .child(
+                                col()
+                                    .min_w_0()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.c("text-primary"))
+                                            .child(t.tr(
+                                                "Save & approve as reusable workflow",
+                                                "保存并批准为可复用工作流",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(t.c("text-secondary"))
+                                            .child(t.tr(
+                                                "Saves and approves this completed agent-written draft in your local Workflows library. Does not run immediately or publish.",
+                                                "将此已完成任务中智能体编写的工作流草稿保存并批准到本地工作流库以便复用；不会立即运行，也不会发布。",
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        action_btn(
+                            "tasks-deliv-save-wf",
+                            Some("FlowIcon"),
+                            if confirming {
+                                t.tr("Confirm above", "请在上方确认")
+                            } else {
+                                t.tr("Save & approve workflow", "保存并批准为工作流")
+                            },
+                            !confirming,
+                            t,
+                        )
+                        .h(px(26.0))
+                        .text_size(px(12.0))
+                        .when(disabled || confirming, |el| el.opacity(0.5))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.stage_save_workflow(tid.clone(), cx);
+                        })),
+                    ),
+            )
+        };
+        stack = stack.child(wf_card);
+    }
+
     if view.deliverables.is_empty() {
-        return col().child(empty_card(
+        return stack.child(empty_card(
             "File01Icon",
             t.tr("No deliverables yet", "暂无交付物"),
             t.tr(
@@ -2834,8 +3124,6 @@ fn render_deliverables_tab(view: &TaskView, t: Theme, cx: &mut Context<Workbench
             t,
         ));
     }
-
-    let mut stack = col().gap(px(8.0));
     for (idx, item) in view.deliverables.iter().enumerate() {
         let card: AnyElement = match item {
             TaskDeliverable::Document {

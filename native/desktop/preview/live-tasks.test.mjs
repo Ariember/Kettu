@@ -4,6 +4,11 @@ import console from 'node:console'
 import path from 'node:path'
 
 const SECRET = 'secret-tasks-canary-9412'
+const DRAFT_HASH = 'a1'.repeat(32)
+const DRIFT_HASH = 'b2'.repeat(32)
+const MISSING_VERIFY_HASH = 'c3'.repeat(32)
+const UNAPPROVED_HASH = 'd4'.repeat(32)
+const EMPTY_STEPS_HASH = 'e5'.repeat(32)
 
 function makeWorkflow() {
   return {
@@ -209,6 +214,9 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
   let failList = false
   let locale = 'en'
   const store = new Map()
+  const workflowLibrary = []
+  let omitVerifyReadback = false
+  let saveApprovalOverride = null
 
   const seed = () => {
     store.clear()
@@ -477,6 +485,29 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
                 updatedAt: 1_700_000_016_000,
               },
             ]
+          }
+          case 'workflows.list': {
+            return [...workflowLibrary]
+          }
+          case 'tasks.saveWorkflow': {
+            const task = store.get(params.taskId)
+            assert.ok(task)
+            const entry = {
+              id: `wf-saved-${params.taskId}`,
+              name: task.workflowName,
+              approval: saveApprovalOverride ?? 'approved',
+              enabled: true,
+              workflow: task.workflow,
+              hash: task.workflowHash,
+              source: 'agent',
+              file: `/secret/${SECRET}/wf.yaml`,
+              problems: [],
+              token: SECRET,
+            }
+            if (!omitVerifyReadback) {
+              workflowLibrary.push(entry)
+            }
+            return entry
           }
           default:
             throw new Error(`Unexpected host call: ${method}`)
@@ -979,10 +1010,198 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
   assert.equal(linked.sessions[0].stepId, 'plan')
   assert.ok(!JSON.stringify(linked).includes(SECRET))
 
-  // saveWorkflow is intentionally not exposed because host saveDraft auto-approves.
+  // 8c. saveWorkflow: real eligibility, confirmation, drift protection, read-back verify, duplicate guard.
+  const draftTask = makeTaskView({
+    id: 'task-draft-done',
+    status: 'done',
+    running: false,
+    needsYou: false,
+    needs: [],
+    needKinds: [],
+    workflowId: 'draft:abcdefgh2345',
+    workflowHash: DRAFT_HASH,
+  })
+  store.set('task-draft-done', draftTask)
+
+  // Non-eligible running or non-draft task cannot saveWorkflow.
   await assert.rejects(
-    () => service.handle(0, 213, { action: 'saveWorkflow', taskId: 'task-recovery' }),
-    { name: 'PreviewError', code: 'unsupported_op' },
+    () =>
+      service.handle(0, 213, {
+        action: 'saveWorkflow',
+        taskId: 'task-recovery',
+        expectedWorkflowHash: DRAFT_HASH,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  const draftDetail = await service.handle(0, 214, { action: 'get', taskId: 'task-draft-done' })
+  assert.equal(draftDetail.task.saveWorkflow.eligible, true)
+  assert.equal(draftDetail.task.saveWorkflow.workflowHash, DRAFT_HASH)
+  assert.equal(draftDetail.task.saveWorkflow.saved, undefined)
+
+  // Missing confirmation or malformed hash rejected.
+  await assert.rejects(
+    () =>
+      service.handle(0, 215, {
+        action: 'saveWorkflow',
+        taskId: 'task-draft-done',
+        expectedWorkflowHash: DRAFT_HASH,
+        confirmed: false,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 216, {
+        action: 'saveWorkflow',
+        taskId: 'task-draft-done',
+        expectedWorkflowHash: 'not-a-sha256',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  // Hash drift on host re-read blocks save without invoking tasks.saveWorkflow.
+  const callsBeforeDrift = calls.filter(([m]) => m === 'tasks.saveWorkflow').length
+  draftTask.workflowHash = DRIFT_HASH
+  await assert.rejects(
+    () =>
+      service.handle(0, 217, {
+        action: 'saveWorkflow',
+        taskId: 'task-draft-done',
+        expectedWorkflowHash: DRAFT_HASH,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.equal(calls.filter(([m]) => m === 'tasks.saveWorkflow').length, callsBeforeDrift)
+
+  // Refresh with real hash, save succeeds, passes workflows.list read-back, strips secrets, never runs/publishes.
+  draftTask.workflowHash = DRAFT_HASH
+  await service.handle(0, 218, { action: 'get', taskId: 'task-draft-done' })
+  const savedWf = await service.handle(0, 219, {
+    action: 'saveWorkflow',
+    taskId: 'task-draft-done',
+    expectedWorkflowHash: DRAFT_HASH,
+    confirmed: true,
+  })
+  assert.equal(savedWf.action, 'saveWorkflow')
+  assert.equal(savedWf.workflow.id, 'wf-saved-task-draft-done')
+  assert.equal(savedWf.workflow.hash, DRAFT_HASH)
+  assert.equal(savedWf.workflow.usable, true)
+  assert.equal(savedWf.task.saveWorkflow.saved.id, 'wf-saved-task-draft-done')
+  assert.equal(savedWf.task.saveWorkflow.saved.usable, true)
+  assert.ok(!JSON.stringify(savedWf).includes(SECRET))
+  assert.equal(
+    calls.some(([m]) => m === 'tasks.start' || m === 'tasks.publishWorkflow'),
+    false,
+  )
+
+  // Duplicate save rejected via local cache AND after workflows.changed cache clear via host library check.
+  await assert.rejects(
+    () =>
+      service.handle(0, 220, {
+        action: 'saveWorkflow',
+        taskId: 'task-draft-done',
+        expectedWorkflowHash: DRAFT_HASH,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  service.receive({ type: 'workflows.changed' })
+  await assert.rejects(
+    () =>
+      service.handle(0, 221, {
+        action: 'saveWorkflow',
+        taskId: 'task-draft-done',
+        expectedWorkflowHash: DRAFT_HASH,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Missing entry on read-back verification fails explicitly (never fakes success).
+  const unverifiedTask = makeTaskView({
+    id: 'task-draft-unverified',
+    status: 'done',
+    running: false,
+    needsYou: false,
+    needs: [],
+    needKinds: [],
+    workflowId: 'draft:zyxwvuts7654',
+    workflowHash: MISSING_VERIFY_HASH,
+  })
+  store.set('task-draft-unverified', unverifiedTask)
+  await service.handle(0, 222, { action: 'get', taskId: 'task-draft-unverified' })
+  omitVerifyReadback = true
+  await assert.rejects(
+    () =>
+      service.handle(0, 223, {
+        action: 'saveWorkflow',
+        taskId: 'task-draft-unverified',
+        expectedWorkflowHash: MISSING_VERIFY_HASH,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  omitVerifyReadback = false
+
+  // Saved-but-unapproved read-back surfaces usable=false explicitly (never fakes approved/usable).
+  const unapprovedTask = makeTaskView({
+    id: 'task-draft-pending',
+    status: 'done',
+    running: false,
+    needsYou: false,
+    needs: [],
+    needKinds: [],
+    workflowId: 'draft:mnopqrst2345',
+    workflowHash: UNAPPROVED_HASH,
+  })
+  store.set('task-draft-pending', unapprovedTask)
+  await service.handle(0, 224, { action: 'get', taskId: 'task-draft-pending' })
+  saveApprovalOverride = 'pending'
+  const savedPending = await service.handle(0, 225, {
+    action: 'saveWorkflow',
+    taskId: 'task-draft-pending',
+    expectedWorkflowHash: UNAPPROVED_HASH,
+    confirmed: true,
+  })
+  saveApprovalOverride = null
+  assert.equal(savedPending.workflow.approval, 'pending')
+  assert.equal(savedPending.workflow.usable, false)
+  assert.equal(savedPending.task.saveWorkflow.saved.usable, false)
+
+  // Uninspectable workflow (zero steps) is blocked from saving.
+  const emptyStepsWf = makeWorkflow()
+  emptyStepsWf.steps = []
+  const uninspectableTask = makeTaskView({
+    id: 'task-draft-empty-steps',
+    status: 'done',
+    running: false,
+    needsYou: false,
+    needs: [],
+    needKinds: [],
+    workflowId: 'draft:qrstuvwx2345',
+    workflowHash: EMPTY_STEPS_HASH,
+    workflow: emptyStepsWf,
+    steps: [],
+  })
+  store.set('task-draft-empty-steps', uninspectableTask)
+  const emptyDetail = await service.handle(0, 226, {
+    action: 'get',
+    taskId: 'task-draft-empty-steps',
+  })
+  assert.equal(emptyDetail.task.saveWorkflow.eligible, false)
+  await assert.rejects(
+    () =>
+      service.handle(0, 227, {
+        action: 'saveWorkflow',
+        taskId: 'task-draft-empty-steps',
+        expectedWorkflowHash: EMPTY_STEPS_HASH,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
   )
 
   // 9. Host failures never return empty list and never leak secrets.

@@ -114,6 +114,10 @@ const STEP_BYS = new Set<StepBy>(['agent', 'you'])
 const HAND_INS = new Set<HandIn>(['document', 'outcome', 'note'])
 const BREAKER_KINDS = new Set<CircuitBreakerKind>(['max_rounds', 'max_duration'])
 
+const WORKFLOW_HASH_RE = /^[0-9a-f]{64}$/
+const DRAFT_WORKFLOW_ID_RE = /^draft:[a-z2-7]{12}$/
+const WORKFLOW_APPROVALS = new Set(['approved', 'pending', 'changed', 'official'])
+
 const LIST_KEYS = new Set(['action'])
 const GET_KEYS = new Set(['action', 'taskId'])
 const REVIEW_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'approve', 'note'])
@@ -155,6 +159,7 @@ const RETRIGGER_STEP_KEYS = new Set([
 const CLEAR_ASKING_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'confirmed'])
 const REOPEN_ROUND_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'note', 'confirmed'])
 const SESSIONS_KEYS = new Set(['action', 'taskId'])
+const SAVE_WORKFLOW_KEYS = new Set(['action', 'taskId', 'expectedWorkflowHash', 'confirmed'])
 
 type ParsedRequest =
   | { action: 'list' }
@@ -224,6 +229,12 @@ type ParsedRequest =
       confirmed: true
     }
   | { action: 'sessions'; taskId: string }
+  | {
+      action: 'saveWorkflow'
+      taskId: string
+      expectedWorkflowHash: string
+      confirmed: true
+    }
 
 export interface WireStepPick {
   agentId: string
@@ -393,6 +404,21 @@ export type WireTaskDeliverable =
   | { kind: 'file'; title: string; detail?: string }
   | { kind: 'link'; title: string; detail?: string; url: string }
 
+export interface WireSavedWorkflowRef {
+  id: string
+  name: string
+  approval: string
+  hash: string
+  usable: boolean
+}
+
+export interface WireTaskSaveWorkflowState {
+  eligible: boolean
+  workflowHash?: string
+  workflowDescription?: string
+  saved?: WireSavedWorkflowRef
+}
+
 export interface WireTaskView extends WireTaskSummary {
   text: string
   workflowSteps: WireWorkflowStep[]
@@ -403,6 +429,7 @@ export interface WireTaskView extends WireTaskSummary {
   needs: WireTaskNeed[]
   deliverables: WireTaskDeliverable[]
   circuitBreakerTripped: boolean
+  saveWorkflow: WireTaskSaveWorkflowState
 }
 
 export interface WireTasksListResult {
@@ -427,6 +454,13 @@ export interface WireTaskSessionsResult {
   revision: number
   taskId: string
   sessions: WireTaskSession[]
+}
+
+export interface WireSaveWorkflowResult {
+  action: 'saveWorkflow'
+  revision: number
+  task: WireTaskView
+  workflow: WireSavedWorkflowRef
 }
 
 export interface WireTaskResult {
@@ -482,6 +516,9 @@ interface KnownTaskView {
   id: string
   status: TaskStatus
   circuitBreakerTripped: boolean
+  saveEligible: boolean
+  workflowHash?: string
+  savedWorkflow?: WireSavedWorkflowRef
   steps: Map<string, KnownStepMeta>
   rounds: KnownRoundMeta[]
   needs: WireTaskNeed[]
@@ -748,6 +785,20 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'sessions': {
       checkAllowedKeys(data, SESSIONS_KEYS)
       return { action: 'sessions', taskId: parseRequiredId(data.taskId) }
+    }
+    case 'saveWorkflow': {
+      checkAllowedKeys(data, SAVE_WORKFLOW_KEYS)
+      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      const expectedWorkflowHash = parseRequiredId(data.expectedWorkflowHash, 64)
+      if (!WORKFLOW_HASH_RE.test(expectedWorkflowHash)) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'saveWorkflow',
+        taskId: parseRequiredId(data.taskId),
+        expectedWorkflowHash,
+        confirmed: true,
+      }
     }
     default:
       throw new PreviewError('unsupported_op')
@@ -1343,6 +1394,19 @@ function projectTaskView(raw: unknown, locale: string): WireTaskView | null {
     isRecord(raw.circuitBreaker) &&
     raw.circuitBreaker.tripped !== null &&
     raw.circuitBreaker.tripped !== undefined
+  const workflowHash =
+    typeof raw.workflowHash === 'string' && WORKFLOW_HASH_RE.test(raw.workflowHash)
+      ? raw.workflowHash
+      : undefined
+  const workflowDescription =
+    sanitizeMultiline(wfText.description, MAX_DETAIL_CHARS) ??
+    sanitizeLine(wfText.when, MAX_DETAIL_CHARS)
+  const saveEligible =
+    summary.status === 'done' &&
+    DRAFT_WORKFLOW_ID_RE.test(summary.workflowId) &&
+    workflowHash !== undefined &&
+    workflowSteps.length > 0 &&
+    summary.workflowName.trim().length > 0
 
   return {
     ...summary,
@@ -1355,7 +1419,28 @@ function projectTaskView(raw: unknown, locale: string): WireTaskView | null {
     needs,
     deliverables,
     circuitBreakerTripped,
+    saveWorkflow: {
+      eligible: saveEligible,
+      ...(workflowHash !== undefined ? { workflowHash } : {}),
+      ...(workflowDescription !== undefined ? { workflowDescription } : {}),
+    },
   }
+}
+
+function projectSavedWorkflowRef(raw: unknown): WireSavedWorkflowRef | null {
+  if (!isRecord(raw)) return null
+  const id = sanitizeLine(raw.id, WORKFLOW_ID_CHARS)
+  const name = sanitizeLine(raw.name, WORKFLOW_NAME_CHARS)
+  const approval =
+    typeof raw.approval === 'string' && WORKFLOW_APPROVALS.has(raw.approval) ? raw.approval : null
+  const hash = typeof raw.hash === 'string' && WORKFLOW_HASH_RE.test(raw.hash) ? raw.hash : null
+  if (!id || !name || !approval || !hash) return null
+  const hasWorkflow = isRecord(raw.workflow)
+  const noProblems = Array.isArray(raw.problems) && raw.problems.length === 0
+  const enabled = raw.enabled !== false
+  const usable =
+    enabled && hasWorkflow && noProblems && (approval === 'approved' || approval === 'official')
+  return { id, name, approval, hash, usable }
 }
 
 function projectTaskSession(raw: unknown): WireTaskSession | null {
@@ -1404,6 +1489,11 @@ function buildKnownTaskView(view: WireTaskView): KnownTaskView {
     id: view.id,
     status: view.status,
     circuitBreakerTripped: view.circuitBreakerTripped,
+    saveEligible: view.saveWorkflow.eligible,
+    ...(view.saveWorkflow.workflowHash !== undefined
+      ? { workflowHash: view.saveWorkflow.workflowHash }
+      : {}),
+    ...(view.saveWorkflow.saved !== undefined ? { savedWorkflow: view.saveWorkflow.saved } : {}),
     steps,
     rounds: view.rounds.map((r) => ({
       id: r.id,
@@ -1431,6 +1521,7 @@ export class TasksService {
   private revision = 0
   private readonly knownSummaries = new Map<string, WireTaskSummary>()
   private readonly knownViews = new Map<string, KnownTaskView>()
+  private readonly knownSavedWorkflows = new Map<string, WireSavedWorkflowRef>()
 
   constructor(private readonly ctx: ServiceContext) {}
 
@@ -1442,9 +1533,29 @@ export class TasksService {
   private rememberView(raw: unknown): WireTaskView {
     const projected = projectTaskView(raw, this.ctx.locale())
     if (!projected) throw new PreviewError('request_failed')
+    const hash = projected.saveWorkflow.workflowHash
+    if (hash) {
+      const cached = this.knownSavedWorkflows.get(hash)
+      if (cached) projected.saveWorkflow.saved = cached
+    }
     this.knownSummaries.set(projected.id, projected)
     this.knownViews.set(projected.id, buildKnownTaskView(projected))
     return projected
+  }
+
+  private findSavedInLibrary(
+    rawEntries: unknown,
+    hash: string,
+    expectedId?: string,
+  ): WireSavedWorkflowRef | null {
+    if (!Array.isArray(rawEntries)) throw new PreviewError('request_failed')
+    for (const raw of rawEntries) {
+      const ref = projectSavedWorkflowRef(raw)
+      if (!ref || ref.hash !== hash) continue
+      if (expectedId !== undefined && ref.id !== expectedId) continue
+      return ref
+    }
+    return null
   }
 
   private requireKnownView(taskId: string): KnownTaskView {
@@ -1505,6 +1616,23 @@ export class TasksService {
         case 'get': {
           const raw = await this.ctx.port.request('tasks.get', { taskId: req.taskId })
           const task = this.rememberView(raw)
+          const hash = task.saveWorkflow.workflowHash
+          if (task.saveWorkflow.eligible && hash) {
+            try {
+              const library = await this.ctx.port.request('workflows.list', undefined)
+              const existing = this.findSavedInLibrary(library, hash)
+              if (existing) {
+                this.knownSavedWorkflows.set(hash, existing)
+                task.saveWorkflow.saved = existing
+              } else {
+                this.knownSavedWorkflows.delete(hash)
+                delete task.saveWorkflow.saved
+              }
+              this.knownViews.set(task.id, buildKnownTaskView(task))
+            } catch {
+              // Keep task detail readable; saveWorkflow itself performs authoritative checks.
+            }
+          }
           const result: WireTaskResult = {
             action: 'get',
             revision: this.nextRevision(),
@@ -1868,6 +1996,69 @@ export class TasksService {
           }
           return result
         }
+
+        case 'saveWorkflow': {
+          const known = this.requireKnownView(req.taskId)
+          if (
+            known.status !== 'done' ||
+            !known.saveEligible ||
+            known.workflowHash !== req.expectedWorkflowHash ||
+            known.savedWorkflow !== undefined
+          ) {
+            throw new PreviewError('conflict')
+          }
+
+          // Re-read task and workflow library from host to prevent drift or duplicate saves.
+          const latestRaw = await this.ctx.port.request('tasks.get', { taskId: req.taskId })
+          const latestTask = this.rememberView(latestRaw)
+          if (
+            latestTask.status !== 'done' ||
+            !latestTask.saveWorkflow.eligible ||
+            latestTask.workflowSteps.length === 0 ||
+            latestTask.saveWorkflow.workflowHash !== req.expectedWorkflowHash
+          ) {
+            throw new PreviewError('conflict')
+          }
+
+          const beforeLibrary = await this.ctx.port.request('workflows.list', undefined)
+          const duplicate = this.findSavedInLibrary(beforeLibrary, req.expectedWorkflowHash)
+          if (duplicate) {
+            this.knownSavedWorkflows.set(req.expectedWorkflowHash, duplicate)
+            latestTask.saveWorkflow.saved = duplicate
+            this.knownViews.set(latestTask.id, buildKnownTaskView(latestTask))
+            throw new PreviewError('conflict')
+          }
+
+          const rawSaved = await this.ctx.port.request('tasks.saveWorkflow', {
+            taskId: req.taskId,
+          })
+          const savedRef = projectSavedWorkflowRef(rawSaved)
+          if (!savedRef || savedRef.hash !== req.expectedWorkflowHash) {
+            throw new PreviewError('request_failed')
+          }
+
+          // Read back from host library to confirm the saved workflow persisted with exact hash.
+          const afterLibrary = await this.ctx.port.request('workflows.list', undefined)
+          const verified = this.findSavedInLibrary(
+            afterLibrary,
+            req.expectedWorkflowHash,
+            savedRef.id,
+          )
+          if (!verified) {
+            throw new PreviewError('request_failed')
+          }
+
+          this.knownSavedWorkflows.set(req.expectedWorkflowHash, verified)
+          latestTask.saveWorkflow.saved = verified
+          this.knownViews.set(latestTask.id, buildKnownTaskView(latestTask))
+          const result: WireSaveWorkflowResult = {
+            action: 'saveWorkflow',
+            revision: this.nextRevision(),
+            task: latestTask,
+            workflow: verified,
+          }
+          return result
+        }
       }
     } catch (error) {
       throw new PreviewError(mapHostError(error, 'request_failed'))
@@ -1876,9 +2067,18 @@ export class TasksService {
 
   receive(event: HostEvent): void {
     if (this.closing) return
+    if (event.type === 'workflows.changed') {
+      this.knownSavedWorkflows.clear()
+      return
+    }
     if (event.type === 'task.changed') {
       const projected = projectTaskView(event.task, this.ctx.locale())
       if (!projected) return
+      const hash = projected.saveWorkflow.workflowHash
+      if (hash) {
+        const cached = this.knownSavedWorkflows.get(hash)
+        if (cached) projected.saveWorkflow.saved = cached
+      }
       this.knownSummaries.set(projected.id, projected)
       this.knownViews.set(projected.id, buildKnownTaskView(projected))
       const payload: WireTaskChangedEvent = {
@@ -1907,5 +2107,6 @@ export class TasksService {
     this.closing = true
     this.knownSummaries.clear()
     this.knownViews.clear()
+    this.knownSavedWorkflows.clear()
   }
 }

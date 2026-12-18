@@ -13,7 +13,7 @@ use model::{
     ActionKind, ConfirmAction, ConfirmKind, DetailTab, NoticeKind, PendingAction, PendingDetail,
     PendingList, PendingSessions, ReceiveOutcome, RoundState, StepBy, StepMode, StuckReason,
     TaskNeed, TaskStatus, error_label, is_live_round_state, is_reopenable_round_state,
-    latest_round_for_step,
+    latest_round_for_step, step_mode_label,
 };
 
 impl Workbench {
@@ -111,6 +111,14 @@ impl Workbench {
                     "已清除卡死提问并唤醒步骤。",
                 ),
                 NoticeKind::RoundReopened => t.tr("Round reopened.", "已原地重开当前轮次。"),
+                NoticeKind::WorkflowSavedApproved => t.tr(
+                    "Saved and approved as a reusable workflow in your local library (not started or published).",
+                    "已保存并批准为本地可复用工作流（未自动运行或发布）。",
+                ),
+                NoticeKind::WorkflowSavedUnapproved => t.tr(
+                    "Workflow saved to your local library, but it is not approved/usable yet. Review it in Workflows.",
+                    "工作流已保存到本地库，但尚未处于批准可用状态，请前往「工作流」页面核对。",
+                ),
                 NoticeKind::Conflict => error_label("conflict", t),
                 NoticeKind::ActionFailed => {
                     let code = self
@@ -163,6 +171,7 @@ impl Workbench {
     pub(super) fn request_live_tasks_list(&mut self, manual: bool, cx: &mut Context<Self>) {
         let id = self.active;
         if let Some(token) = self.send_service("tasks", id, json!({ "action": "list" }), cx) {
+            self.live_tasks.list_attempted = true;
             self.live_tasks.pending_list = Some(PendingList { id, token, manual });
             cx.notify();
         }
@@ -513,9 +522,112 @@ impl Workbench {
             outcome: None,
             outcome_label: None,
             text: None,
+            workflow_hash: None,
             restarts_ended: false,
         });
         cx.notify();
+    }
+
+    pub(super) fn stage_save_workflow(&mut self, task_id: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
+            return;
+        }
+        enum SaveCheck {
+            Ready { hash: String, desc: Option<String> },
+            AlreadySaved,
+            Conflict,
+        }
+        let t = self.theme;
+        let check = match self.live_tasks.detail.as_ref() {
+            Some(view) if view.summary.id == task_id => {
+                if view.save_workflow.saved.is_some() {
+                    SaveCheck::AlreadySaved
+                } else if view.summary.status == TaskStatus::Done
+                    && view.save_workflow.eligible
+                    && !view.workflow_steps.is_empty()
+                    && !view.summary.workflow_name.trim().is_empty()
+                    && let Some(hash) = view.save_workflow.workflow_hash.clone()
+                {
+                    let steps_preview = view
+                        .workflow_steps
+                        .iter()
+                        .take(5)
+                        .enumerate()
+                        .map(|(idx, step)| {
+                            format!(
+                                "{:02} {} ({})",
+                                idx + 1,
+                                step.name,
+                                step_mode_label(step.mode, t)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" → ");
+                    let steps_line = if view.workflow_steps.len() > 5 {
+                        if t.zh {
+                            format!("{steps_preview} 等 {} 步", view.workflow_steps.len())
+                        } else {
+                            format!("{steps_preview} (+{} more)", view.workflow_steps.len() - 5)
+                        }
+                    } else {
+                        steps_preview
+                    };
+                    let mut parts = Vec::new();
+                    if let Some(desc) = view
+                        .save_workflow
+                        .workflow_description
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        parts.push(desc.trim().to_owned());
+                    }
+                    parts.push(if t.zh {
+                        format!("步骤：{steps_line}")
+                    } else {
+                        format!("Steps: {steps_line}")
+                    });
+                    SaveCheck::Ready {
+                        hash,
+                        desc: Some(parts.join(" · ")),
+                    }
+                } else {
+                    SaveCheck::Conflict
+                }
+            }
+            _ => SaveCheck::Conflict,
+        };
+        match check {
+            SaveCheck::Ready { hash, desc } => {
+                self.live_tasks.confirm_action = Some(ConfirmAction {
+                    kind: ConfirmKind::SaveWorkflow,
+                    task_id,
+                    step_id: None,
+                    round_id: None,
+                    round_n: None,
+                    outcome: None,
+                    outcome_label: None,
+                    text: desc,
+                    workflow_hash: Some(hash),
+                    restarts_ended: false,
+                });
+                self.live_tasks.action_error = None;
+                cx.notify();
+            }
+            SaveCheck::AlreadySaved => {
+                self.notice(
+                    self.theme.tr(
+                        "This workflow is already saved in your local library.",
+                        "该工作流已保存在本地工作流库中，无需重复保存。",
+                    ),
+                    cx,
+                );
+            }
+            SaveCheck::Conflict => {
+                self.live_tasks.action_error = Some("conflict".into());
+                self.notice(error_label("conflict", self.theme), cx);
+                self.request_live_task_detail(task_id, cx);
+            }
+        }
     }
 
     pub(super) fn stage_complete_step(
@@ -574,6 +686,7 @@ impl Workbench {
             outcome: Some(outcome_name),
             outcome_label: Some(outcome_label),
             text: note,
+            workflow_hash: None,
             restarts_ended: false,
         });
         self.live_tasks.action_error = None;
@@ -636,6 +749,7 @@ impl Workbench {
             outcome: None,
             outcome_label: None,
             text: (!text.is_empty()).then_some(text),
+            workflow_hash: None,
             restarts_ended,
         });
         self.live_tasks.action_error = None;
@@ -680,6 +794,7 @@ impl Workbench {
             outcome: None,
             outcome_label: None,
             text: None,
+            workflow_hash: None,
             restarts_ended: false,
         });
         self.live_tasks.action_error = None;
@@ -749,6 +864,7 @@ impl Workbench {
             outcome: None,
             outcome_label: None,
             text: note,
+            workflow_hash: None,
             restarts_ended: false,
         });
         self.live_tasks.action_error = None;
@@ -825,6 +941,33 @@ impl Workbench {
                 }
                 payload.insert("confirmed".into(), json!(true));
                 ActionKind::ReopenRound
+            }
+            ConfirmKind::SaveWorkflow => {
+                let Some(expected_hash) = action.workflow_hash else {
+                    return;
+                };
+                let valid = self.live_tasks.detail.as_ref().is_some_and(|view| {
+                    view.summary.id == action.task_id
+                        && view.summary.status == TaskStatus::Done
+                        && view.save_workflow.eligible
+                        && !view.workflow_steps.is_empty()
+                        && !view.summary.workflow_name.trim().is_empty()
+                        && view.save_workflow.saved.is_none()
+                        && view.save_workflow.workflow_hash.as_deref()
+                            == Some(expected_hash.as_str())
+                });
+                if !valid {
+                    self.live_tasks.confirm_action = None;
+                    self.live_tasks.action_error = Some("conflict".into());
+                    self.notice(error_label("conflict", self.theme), cx);
+                    self.request_live_task_detail(action.task_id, cx);
+                    return;
+                }
+                payload.insert("action".into(), json!("saveWorkflow"));
+                payload.insert("taskId".into(), json!(action.task_id));
+                payload.insert("expectedWorkflowHash".into(), json!(expected_hash));
+                payload.insert("confirmed".into(), json!(true));
+                ActionKind::SaveWorkflow
             }
         };
 

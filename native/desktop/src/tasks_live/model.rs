@@ -344,6 +344,27 @@ pub(super) enum TaskDeliverable {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct SavedWorkflowRef {
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) usable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TaskSaveWorkflowState {
+    #[serde(default)]
+    pub(super) eligible: bool,
+    #[serde(default)]
+    pub(super) workflow_hash: Option<String>,
+    #[serde(default)]
+    pub(super) workflow_description: Option<String>,
+    #[serde(default)]
+    pub(super) saved: Option<SavedWorkflowRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct TaskView {
     #[serde(flatten)]
     pub(super) summary: TaskSummary,
@@ -363,6 +384,8 @@ pub(super) struct TaskView {
     pub(super) deliverables: Vec<TaskDeliverable>,
     #[serde(default)]
     pub(super) circuit_breaker_tripped: bool,
+    #[serde(default)]
+    pub(super) save_workflow: TaskSaveWorkflowState,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -404,6 +427,7 @@ pub(super) enum ConfirmKind {
     RetriggerStep,
     ClearAsking,
     ReopenRound,
+    SaveWorkflow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,6 +440,7 @@ pub(super) struct ConfirmAction {
     pub(super) outcome: Option<String>,
     pub(super) outcome_label: Option<String>,
     pub(super) text: Option<String>,
+    pub(super) workflow_hash: Option<String>,
     pub(super) restarts_ended: bool,
 }
 
@@ -434,6 +459,7 @@ pub(super) enum ActionKind {
     RetriggerStep,
     ClearAsking,
     ReopenRound,
+    SaveWorkflow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -480,6 +506,8 @@ pub(super) enum NoticeKind {
     StepRetriggered,
     AskingCleared,
     RoundReopened,
+    WorkflowSavedApproved,
+    WorkflowSavedUnapproved,
     Conflict,
     ActionFailed,
 }
@@ -533,6 +561,7 @@ enum PushEvent {
 pub(crate) struct State {
     pub(crate) visible: bool,
     pub(super) loaded: bool,
+    pub(super) list_attempted: bool,
     pub(super) last_revision: u64,
     pub(super) list_error: Option<String>,
     pub(super) detail_error: Option<String>,
@@ -564,7 +593,10 @@ pub(crate) struct State {
 
 impl State {
     pub(super) fn needs_initial_load(&self) -> bool {
-        !self.loaded && self.pending_list.is_none()
+        !self.loaded
+            && !self.list_attempted
+            && self.pending_list.is_none()
+            && self.list_error.is_none()
     }
 
     pub(super) fn list_loading(&self) -> bool {
@@ -685,6 +717,14 @@ impl State {
                                     != pending.round_id.as_deref()
                             })
                     }
+                    ConfirmKind::SaveWorkflow => {
+                        view.summary.status != TaskStatus::Done
+                            || !view.save_workflow.eligible
+                            || view.workflow_steps.is_empty()
+                            || view.summary.workflow_name.trim().is_empty()
+                            || view.save_workflow.saved.is_some()
+                            || view.save_workflow.workflow_hash != pending.workflow_hash
+                    }
                 };
                 if stale {
                     self.confirm_action = None;
@@ -753,6 +793,7 @@ impl State {
             .is_some_and(|p| p.id == id && p.token == token)
         {
             let pending = self.pending_list.take().unwrap();
+            self.list_attempted = true;
             if id != active_row {
                 return ReceiveOutcome::Ignored;
             }
@@ -884,6 +925,12 @@ impl State {
                             notice: Some(NoticeKind::ActionFailed),
                         };
                     };
+                    let saved_usable = resp
+                        .task
+                        .save_workflow
+                        .saved
+                        .as_ref()
+                        .is_some_and(|s| s.usable);
                     if resp.revision >= self.last_revision {
                         self.last_revision = resp.revision;
                         self.apply_view(resp.task);
@@ -904,10 +951,20 @@ impl State {
                         ActionKind::RetriggerStep => NoticeKind::StepRetriggered,
                         ActionKind::ClearAsking => NoticeKind::AskingCleared,
                         ActionKind::ReopenRound => NoticeKind::RoundReopened,
+                        ActionKind::SaveWorkflow => {
+                            if saved_usable {
+                                NoticeKind::WorkflowSavedApproved
+                            } else {
+                                NoticeKind::WorkflowSavedUnapproved
+                            }
+                        }
                     };
                     return ReceiveOutcome::Updated {
                         reload_detail: None,
-                        clear_inputs: !matches!(pending.kind, ActionKind::Update),
+                        clear_inputs: !matches!(
+                            pending.kind,
+                            ActionKind::Update | ActionKind::SaveWorkflow
+                        ),
                         notice: Some(notice),
                     };
                 }
@@ -1367,6 +1424,71 @@ mod tests {
         assert_eq!(switched, ReceiveOutcome::Ignored);
         assert!(!state.loaded);
         assert!(state.tasks.is_empty());
+        assert!(!state.needs_initial_load());
+    }
+
+    #[test]
+    fn initial_list_failure_and_bad_payload_stop_auto_reload_until_explicit_retry() {
+        let mut state = State::default();
+        assert!(state.needs_initial_load());
+
+        // First load fails with host error: must NOT auto-request again on re-render.
+        state.list_attempted = true;
+        state.pending_list = Some(PendingList {
+            id: 0,
+            token: 1,
+            manual: false,
+        });
+        let failed = state.apply_response(0, 1, 0, Err("request_failed".into()));
+        assert!(matches!(failed, ReceiveOutcome::Updated { .. }));
+        assert!(!state.loaded);
+        assert_eq!(state.list_error.as_deref(), Some("request_failed"));
+        assert!(!state.needs_initial_load());
+
+        // Dismissing the banner error must still not trigger an automatic reload loop.
+        state.list_error = None;
+        assert!(!state.needs_initial_load());
+
+        // Explicit retry receives malformed payload: records error and does NOT auto-loop.
+        state.pending_list = Some(PendingList {
+            id: 0,
+            token: 2,
+            manual: true,
+        });
+        let malformed = state.apply_response(0, 2, 0, Ok(json!({ "unexpected": true })));
+        assert!(matches!(malformed, ReceiveOutcome::Updated { .. }));
+        assert!(!state.loaded);
+        assert_eq!(state.list_error.as_deref(), Some("request_failed"));
+        assert!(!state.needs_initial_load());
+
+        // Subsequent explicit retry succeeds and clears error.
+        state.list_error = None;
+        state.pending_list = Some(PendingList {
+            id: 0,
+            token: 3,
+            manual: true,
+        });
+        let ok = state.apply_response(
+            0,
+            3,
+            0,
+            Ok(json!({
+                "action": "list",
+                "revision": 4,
+                "tasks": [sample_summary("t1", "running", true, 100)]
+            })),
+        );
+        assert_eq!(
+            ok,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: false,
+                notice: Some(NoticeKind::Refreshed),
+            }
+        );
+        assert!(state.loaded);
+        assert!(state.list_error.is_none());
+        assert_eq!(state.tasks.len(), 1);
     }
 
     #[test]
@@ -1457,6 +1579,7 @@ mod tests {
                 outcome: None,
                 outcome_label: None,
                 text: None,
+                workflow_hash: None,
                 restarts_ended: false,
             }),
             ..Default::default()
@@ -1495,5 +1618,127 @@ mod tests {
         );
         assert_eq!(ignored, ReceiveOutcome::Ignored);
         assert!(state.sessions.is_empty());
+    }
+
+    #[test]
+    fn save_workflow_confirm_clears_on_hash_drift_or_saved() {
+        let mut state = State {
+            selected_task_id: Some("t1".into()),
+            confirm_action: Some(ConfirmAction {
+                kind: ConfirmKind::SaveWorkflow,
+                task_id: "t1".into(),
+                step_id: None,
+                round_id: None,
+                round_n: None,
+                outcome: None,
+                outcome_label: None,
+                text: None,
+                workflow_hash: Some("a".repeat(64)),
+                restarts_ended: false,
+            }),
+            ..Default::default()
+        };
+        let mut drifted = sample_view("t1", "done");
+        drifted["saveWorkflow"] = json!({
+            "eligible": true,
+            "workflowHash": "b".repeat(64)
+        });
+        let outcome = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({ "event": "changed", "revision": 8, "task": drifted })),
+        );
+        assert!(matches!(outcome, ReceiveOutcome::Updated { .. }));
+        assert!(state.confirm_action.is_none());
+    }
+
+    #[test]
+    fn save_workflow_response_rejects_stale_row_and_updates_active_row() {
+        let hash = "a".repeat(64);
+        let mut saved_view = sample_view("t1", "done");
+        saved_view["saveWorkflow"] = json!({
+            "eligible": true,
+            "workflowHash": hash,
+            "saved": { "id": "wf-1", "name": "Delivery", "approval": "approved", "hash": hash, "usable": true }
+        });
+
+        let mut state = State {
+            selected_task_id: Some("t1".into()),
+            pending_action: Some(PendingAction {
+                id: 0,
+                token: 42,
+                task_id: "t1".into(),
+                kind: ActionKind::SaveWorkflow,
+            }),
+            ..Default::default()
+        };
+        // Switched active row rejects stale saveWorkflow response.
+        let ignored = state.apply_response(
+            0,
+            42,
+            1,
+            Ok(json!({ "action": "saveWorkflow", "revision": 9, "task": saved_view })),
+        );
+        assert_eq!(ignored, ReceiveOutcome::Ignored);
+        assert!(state.detail.is_none());
+
+        // Active row accepts usable response and records saved+approved state.
+        state.pending_action = Some(PendingAction {
+            id: 1,
+            token: 43,
+            task_id: "t1".into(),
+            kind: ActionKind::SaveWorkflow,
+        });
+        let accepted = state.apply_response(
+            1,
+            43,
+            1,
+            Ok(json!({ "action": "saveWorkflow", "revision": 10, "task": saved_view })),
+        );
+        assert_eq!(
+            accepted,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: false,
+                notice: Some(NoticeKind::WorkflowSavedApproved),
+            }
+        );
+        assert_eq!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|d| d.save_workflow.saved.as_ref())
+                .map(|s| (s.name.as_str(), s.usable)),
+            Some(("Delivery", true))
+        );
+
+        // Saved-only (unapproved/unusable) read-back surfaces explicit unapproved notice.
+        let mut unapproved_view = sample_view("t1", "done");
+        unapproved_view["saveWorkflow"] = json!({
+            "eligible": true,
+            "workflowHash": hash,
+            "saved": { "id": "wf-1", "name": "Delivery", "approval": "pending", "hash": hash, "usable": false }
+        });
+        state.pending_action = Some(PendingAction {
+            id: 1,
+            token: 44,
+            task_id: "t1".into(),
+            kind: ActionKind::SaveWorkflow,
+        });
+        let saved_only = state.apply_response(
+            1,
+            44,
+            1,
+            Ok(json!({ "action": "saveWorkflow", "revision": 11, "task": unapproved_view })),
+        );
+        assert_eq!(
+            saved_only,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: false,
+                notice: Some(NoticeKind::WorkflowSavedUnapproved),
+            }
+        );
     }
 }
