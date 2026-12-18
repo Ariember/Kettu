@@ -1,6 +1,8 @@
 // Only these operations cross the local desktop pipe. No generic host RPC.
 import { platform } from 'node:process'
 import { hasActiveBackgroundWork, type Project, type SessionSummary } from '@shared/agent-host'
+import { branchProblem } from '@shared/branch-name'
+import type { WorktreeState } from '@shared/git'
 import { isAbsolutePath } from '../../../src/agent-host/paths'
 import type { LiveAgent } from './live-agents'
 import type { SideRequest } from './side'
@@ -41,6 +43,11 @@ export type ServiceRequest = {
   data: unknown
 }
 
+export type CreateWorktree = {
+  base: string
+  branch?: string
+}
+
 export type LiveRequest =
   | ServiceRequest
   | PanelRequest
@@ -68,12 +75,20 @@ export type LiveRequest =
       agent: string
       model?: string
       mode?: string
+      worktree?: CreateWorktree
     })
 
 type LiveProject = Pick<Project, 'path' | 'name' | 'missing' | 'pinnedAt'> & {
   handle?: string
   git?: boolean
 }
+type LiveWorktree = {
+  branch: string
+  path: string
+  base: string
+  state: WorktreeState
+}
+
 type LiveSummary = Pick<
   SessionSummary,
   | 'id'
@@ -87,7 +102,13 @@ type LiveSummary = Pick<
   | 'pinnedAt'
   | 'pinScope'
   | 'archivedAt'
-> & { child: boolean; background: boolean; scratch?: true; handle?: string }
+> & {
+  child: boolean
+  background: boolean
+  scratch?: true
+  handle?: string
+  worktree?: LiveWorktree
+}
 
 export type LiveResponse =
   | (Omit<ServiceRequest, 'data'> & { v: 1 } & ({ data: unknown } | { error: SafeErrorCode }))
@@ -154,6 +175,15 @@ export function liveSummary(session: SessionSummary): LiveSummary {
     child: session.parentId != null,
     background: hasActiveBackgroundWork(session) || session.workPending === true,
     ...(scratch && { scratch: true as const }),
+    ...(session.worktree?.branch &&
+      session.worktree.path && {
+        worktree: {
+          branch: session.worktree.branch,
+          path: session.worktree.path,
+          base: session.worktree.base,
+          state: session.worktree.state,
+        },
+      }),
   }
 }
 
@@ -182,6 +212,35 @@ function numberKey(value: unknown): number {
   const key = parseU32(value)
   if (key === undefined) throw new PreviewError('invalid_token')
   return key
+}
+
+function parseCreateWorktree(value: unknown): CreateWorktree {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    throw new PreviewError('invalid_request')
+  const raw = value as Record<string, unknown>
+  if (Object.keys(raw).some((key) => key !== 'base' && key !== 'branch'))
+    throw new PreviewError('unexpected_field')
+  const { base, branch } = raw
+  if (
+    typeof base !== 'string' ||
+    !base ||
+    base.length > 256 ||
+    base.startsWith('-') ||
+    base.startsWith('/') ||
+    base.endsWith('/') ||
+    base.includes('//') ||
+    base.includes('..') ||
+    base.includes('@{') ||
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x20\x7f\ud800-\udfff~^:?*[\\]/u.test(base)
+  )
+    throw new PreviewError('invalid_request')
+  if (branch !== undefined) {
+    if (typeof branch !== 'string' || branchProblem(branch) !== null)
+      throw new PreviewError('invalid_request')
+    return { base, branch }
+  }
+  return { base }
 }
 
 function liveMessage(id: number, data: Record<string, unknown>): LiveMessage {
@@ -253,15 +312,19 @@ export function parseLiveRequest(line: string): LiveRequest {
       fields('epoch')
       return { op, id, epoch: numberKey(data.epoch) }
     case 'create': {
-      fields('epoch', 'project', 'agent', 'model', 'mode', 'text', 'attachments')
+      fields('epoch', 'project', 'agent', 'model', 'mode', 'worktree', 'text', 'attachments')
+      const project = optionalProjectPath(data.project)
+      const worktree = data.worktree === undefined ? undefined : parseCreateWorktree(data.worktree)
+      if (worktree && project === '') throw new PreviewError('invalid_request')
       return {
         op,
         id,
         epoch: numberKey(data.epoch),
-        project: optionalProjectPath(data.project),
+        project,
         agent: identifier(data.agent),
         ...(data.model === undefined ? {} : { model: identifier(data.model) }),
         ...(data.mode === undefined ? {} : { mode: identifier(data.mode) }),
+        ...(worktree ? { worktree } : {}),
         ...liveMessage(id, data),
       }
     }

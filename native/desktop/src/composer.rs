@@ -8,6 +8,7 @@ pub(crate) mod stash;
 mod usage;
 pub(crate) use usage::token_count as format_live_tokens;
 mod workflow;
+pub(crate) mod worktree;
 
 use std::path::{Path, PathBuf};
 
@@ -425,6 +426,7 @@ pub(crate) enum ComposerMenu {
     Model,
     Host,
     Project,
+    Worktree,
     Context,
     Workflow,
     Slash,
@@ -742,6 +744,7 @@ pub(crate) struct Composer {
     next_attachment_id: u64,
     attachment_copies: Vec<std::sync::Weak<[u8]>>,
     pub(crate) open_menu: Option<ComposerMenu>,
+    pub(crate) worktree: worktree::State,
     usage: usage::State,
     highlight: completions::Highlight,
     mention_target: Option<completions::MentionTarget>,
@@ -760,6 +763,7 @@ impl Composer {
         let wf_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search workflows…"));
         let project_search = cx.new(|cx| InputState::new(window, cx));
         let model_picker = models::Picker::new(window, cx);
+        let worktree = worktree::State::new(window, cx);
 
         let input_sub = cx.subscribe_in(
             &input,
@@ -834,6 +838,7 @@ impl Composer {
             next_attachment_id: 1,
             attachment_copies: Vec::new(),
             open_menu: None,
+            worktree,
             usage: usage::State::default(),
             highlight: completions::Highlight::default(),
             mention_target: None,
@@ -1223,6 +1228,9 @@ impl Workbench {
         self.composer.open_menu = (self.composer.open_menu != Some(kind)).then_some(kind);
         if self.composer.open_menu == Some(ComposerMenu::Project) {
             self.composer.project_search_reset = true;
+        }
+        if self.composer.open_menu == Some(ComposerMenu::Worktree) {
+            self.composer.worktree.reset_for_open();
         }
         if kind == ComposerMenu::Model && self.live.is_some() {
             self.sessions[self.active].live.preview = None;
@@ -1772,14 +1780,26 @@ impl Workbench {
                 return;
             }
         };
+        if self.is_new_session()
+            && self.live.is_none()
+            && let Err(code) = self.worktree_request_for_create(self.active)
+        {
+            self.notice(crate::host::live::label(code, t), cx);
+            return;
+        }
         let displayed = message.displayed();
         let waiting = self.sessions[self.active].waiting;
+        let active_project = self.sessions[self.active].project.clone();
+        let was_new = self.is_new_session();
         if self.submit(
             message,
             send_immediately(waiting, self.settings.queue_while_running, alternate),
             window,
             cx,
         ) {
+            if was_new && self.live.is_none() {
+                self.composer.worktree.clear_after_create(&active_project);
+            }
             self.track_composed_text(displayed, raw);
             self.composer.drafts.current.dismissed_suggestion = None;
             self.composer.drafts.current.attachments.clear();
@@ -1803,7 +1823,10 @@ impl Workbench {
             .id(id)
             .w(px(width_px))
             .when(
-                !matches!(kind, ComposerMenu::Context | ComposerMenu::Project),
+                !matches!(
+                    kind,
+                    ComposerMenu::Context | ComposerMenu::Project | ComposerMenu::Worktree
+                ),
                 |d| d.p(px(4.)),
             )
             .rounded(px(12.))
@@ -1822,6 +1845,9 @@ impl Workbench {
             })
             .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 if this.composer.open_menu == Some(kind) {
+                    if kind == ComposerMenu::Worktree {
+                        this.commit_worktree_prefix(cx);
+                    }
                     this.composer.dismissed_at = Some((kind, ev.position));
                     this.composer.open_menu = None;
                     cx.notify();
@@ -3058,6 +3084,12 @@ impl Workbench {
         if focused && self.composer.open_menu == Some(ComposerMenu::Project) {
             self.prepare_project_picker(window, cx);
         }
+        if focused {
+            self.ensure_composer_workspace(cx);
+        }
+        if focused && self.composer.open_menu == Some(ComposerMenu::Worktree) {
+            self.prepare_worktree_menu(window, cx);
+        }
         let session = &self.sessions[index];
         let context = usage::Tray::for_session(session, self.settings.usage_composer_pills);
         if focused && context.is_none() && self.composer.open_menu == Some(ComposerMenu::Context) {
@@ -3455,7 +3487,8 @@ impl Workbench {
                                             .child(self.render_project_popover(width, cx)),
                                     )
                                 }),
-                        ),
+                        )
+                        .children(self.render_worktree_tray_chip(index, focused, width, cx)),
                 )
                 .when(self.live.is_none(), |tray| {
                     tray.child(
@@ -3567,32 +3600,36 @@ impl Workbench {
                                 }),
                         )
                         .when(has_project, |d| {
-                            d.child(
-                                row()
-                                    .id("composer-tray-branch")
-                                    .h(px(26.))
-                                    .px(px(7.))
-                                    .gap(px(4.))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(wash))
-                                    .when(focused, |d| {
-                                        d.on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_pane(Some(Pane::Git), cx);
-                                        }))
-                                    })
-                                    .child(icon("GitBranchIcon", 13.5, t.c("composer-muted")))
-                                    .when(fold.show_branch_counts && session.branch, |b| {
-                                        b.child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .text_color(t.c("composer-muted"))
-                                                .child("↑1"),
-                                        )
-                                    }),
-                            )
+                            if let Some(wt) = &session.worktree {
+                                d.child(self.render_active_worktree_tag(wt))
+                            } else {
+                                d.child(
+                                    row()
+                                        .id("composer-tray-branch")
+                                        .h(px(26.))
+                                        .px(px(7.))
+                                        .gap(px(4.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(wash))
+                                        .when(focused, |d| {
+                                            d.on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_pane(Some(Pane::Git), cx);
+                                            }))
+                                        })
+                                        .child(icon("GitBranchIcon", 13.5, t.c("composer-muted")))
+                                        .when(fold.show_branch_counts && session.branch, |b| {
+                                            b.child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .line_height(px(16.))
+                                                    .text_color(t.c("composer-muted"))
+                                                    .child("↑1"),
+                                            )
+                                        }),
+                                )
+                            }
                         }),
                 )
                 .when_some(context, |bar, meter| {
@@ -4102,6 +4139,17 @@ impl Workbench {
                         .child(composer_card)
                         .children(self.render_workflow_launch_area(width, window, cx)),
                 )
+                .into_any_element()
+        } else if focused
+            && is_new
+            && let Some(note) = self.render_worktree_note(index)
+        {
+            col()
+                .w_full()
+                .max_w(px(width))
+                .min_w_0()
+                .child(composer_card)
+                .child(note)
                 .into_any_element()
         } else {
             composer_card.into_any_element()

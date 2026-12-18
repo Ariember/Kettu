@@ -102,6 +102,7 @@ impl Workbench {
         self.live_settings.disconnected();
         self.live_account = Default::default();
         self.live_git = Default::default();
+        self.composer.worktree.disconnect();
         self.live_files.disconnect();
         self.live_terminal = Default::default();
         self.live_usage = Default::default();

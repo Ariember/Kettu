@@ -74,6 +74,8 @@ pub(crate) enum Request {
         model: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worktree: Option<crate::composer::worktree::CreateWorktree>,
         #[serde(flatten)]
         text: crate::composer::Submission,
     },

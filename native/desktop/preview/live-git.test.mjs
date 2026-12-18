@@ -17,8 +17,9 @@ export async function verifyLiveGit(GitService) {
   const status = {
     repo: { root: project, gitDir: privateField },
     head: { branch: 'main', oid, detached: false },
+    defaultBranch: 'main',
     upstream: { name: 'origin/main', ahead: 3, behind: 2, extra: privateField },
-    changes: { conflicted: 0, insertions: 3, deletions: 2 },
+    changes: { staged: 0, unstaged: 0, untracked: 0, conflicted: 0, insertions: 3, deletions: 2 },
     remote: { url: privateField },
     commits: [{ oid, subject: 'save', pushed: false, extra: privateField }],
     operation: null,
@@ -39,6 +40,14 @@ export async function verifyLiveGit(GitService) {
   let current = status
   let content = { oldText: 'unchanged\nbefore\n', newText: 'unchanged\nafter\n' }
   let failure
+  let switchError
+  let worktreeSettings = {
+    branchTemplate: 'kettu/{slug}',
+    copy: [],
+    setup: null,
+    waitForSetup: true,
+    defaultWorkspace: 'inherit',
+  }
   let editDuringLoad = false
   const service = new GitService({
     port: {
@@ -59,13 +68,18 @@ export async function verifyLiveGit(GitService) {
           case 'git.branches':
             return {
               branches: [
-                { name: 'main', current: true, worktree: null },
-                { name: 'feature', current: false, worktree: null },
-                { name: 'busy', current: false, worktree: privateField },
+                { name: 'main', current: true, oid, committedAt: 1000, worktree: null },
+                { name: 'feature', current: false, oid, committedAt: 2000, worktree: null },
+                { name: 'busy', current: false, oid, committedAt: 3000, worktree: privateField },
               ],
-              remoteBranches: [{ name: 'origin/feature' }],
+              remoteBranches: [{ name: 'origin/feature', oid, committedAt: 1500 }],
               remotes: [{ url: privateField }],
             }
+          case 'projects.worktreeSettings':
+            return { ...worktreeSettings }
+          case 'projects.setWorktreeSettings':
+            worktreeSettings = { ...params.settings }
+            return
           case 'git.commit':
             return {
               oid,
@@ -77,8 +91,13 @@ export async function verifyLiveGit(GitService) {
           case 'git.fileDiff':
             return { path: params.path, ...content }
           case 'git.commitChanges':
-          case 'git.switchBranch':
             return { status, log: privateField }
+          case 'git.switchBranch':
+            if (switchError) throw switchError
+            return {
+              status: { ...status, head: { ...status.head, branch: params.branch } },
+              log: privateField,
+            }
           case 'git.unwatch':
             return
           default:
@@ -278,11 +297,73 @@ export async function verifyLiveGit(GitService) {
   current = { ...status, repo: null }
   assert.deepEqual(await load(), { kind: 'empty' })
   assert.deepEqual(await send({ action: 'status', project: other }), { kind: 'empty' })
+
+  // Composer workspace actions: status, branches, switch (success + dirty failure), template save.
+  current = status
+  const ws = await send({ action: 'workspace', project })
+  assert.equal(ws.kind, 'repo')
+  assert.equal(ws.branch, 'main')
+  assert.equal(ws.oid, oid)
+  assert.equal(ws.branchTemplate, 'kettu/{slug}')
+  assert.equal(ws.defaultWorkspace, 'inherit')
+  assert.equal(ws.templateFailed, false)
+  const wsBranches = await send({ action: 'workspaceBranches', project })
+  assert.deepEqual(
+    wsBranches.branches.map((b) => [b.name, b.inWorktree]),
+    [
+      ['main', false],
+      ['feature', false],
+      ['busy', true],
+    ],
+  )
+  assert.deepEqual(
+    wsBranches.remoteBranches.map((b) => b.name),
+    ['origin/feature'],
+  )
+  const switched = await send({
+    action: 'workspaceSwitch',
+    project,
+    branch: 'feat/new',
+    create: true,
+  })
+  assert.equal(switched.ok, true)
+  assert.equal(switched.branch, 'feat/new')
+  switchError = new Error(
+    'Your local changes to the following files would be overwritten: ' + privateField,
+  )
+  const blocked = await send({
+    action: 'workspaceSwitch',
+    project,
+    branch: 'feature',
+    create: false,
+  })
+  assert.deepEqual(blocked, { ok: false, kind: 'localChanges', suggestWorktree: true })
+  switchError = undefined
+  await invalid({ action: 'workspaceSwitch', project, branch: '-bad', create: false })
+  const savedTpl = await send({
+    action: 'workspaceTemplate',
+    project,
+    branchTemplate: 'dev/{slug}',
+  })
+  assert.deepEqual(savedTpl, { branchTemplate: 'dev/{slug}' })
+  assert.equal(worktreeSettings.branchTemplate, 'dev/{slug}')
+  await invalid({ action: 'workspaceTemplate', project, branchTemplate: 'bad/{unknown}' })
+  events.length = 0
+  service.receive({
+    type: 'git.changed',
+    status: { ...status, projectPath: project, updatedAt: 99 },
+  })
+  assert.deepEqual(events, [[7, { action: 'workspaceChanged', project }]])
+
   await service.close()
   assert.deepEqual(
-    calls.filter(([name]) => name === 'git.unwatch').map(([, p]) => p.projectPath),
-    [project, other],
+    calls.filter(([name]) => name === 'git.unwatch').map(([, p]) => [p.projectPath, p.watcher]),
+    [
+      [project, 'gpui-git'],
+      [other, 'gpui-git'],
+      [project, 'gpui-composer'],
+    ],
   )
   assert.equal(count('git.commitChanges'), 2)
-  assert.equal(count('git.switchBranch'), 1)
+  assert.equal(count('git.switchBranch'), 3)
 }

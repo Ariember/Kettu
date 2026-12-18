@@ -134,6 +134,7 @@ impl Workbench {
         } else if matches("Esc") {
             if self.query.read(cx).is_composing()
                 || self.composer.is_composing(cx)
+                || self.composer.worktree.is_composing(cx)
                 || (self.overlay == Some(Overlay::Settings)
                     && self.settings.is_composing(window, cx))
             {
@@ -141,6 +142,8 @@ impl Workbench {
             }
             if self.overlay == Some(Overlay::Settings) && self.settings.consume_escape(window, cx) {
                 cx.notify();
+            } else if self.consume_worktree_escape(window, cx) {
+                return;
             } else if self.overlay.is_some() || self.layout.drawer || self.layout.tabs_menu {
                 self.dismiss(window, cx);
             } else if self.sidebar.close_popups() {

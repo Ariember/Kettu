@@ -173,6 +173,8 @@ struct Shortcuts {
 #[serde(rename_all = "camelCase")]
 struct Git {
     background_fetch: bool,
+    #[serde(default)]
+    new_session_workspace: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -325,6 +327,13 @@ impl Snapshot {
                 .unwrap_or_else(|| def.default_combo.to_owned());
         }
         s.git_background_fetch = self.git.background_fetch;
+        if let Some(policy) = self.git.new_session_workspace.as_deref() {
+            s.new_session_workspace = match policy {
+                "worktree" => 1,
+                "remember" => 2,
+                _ => 0,
+            };
+        }
         s.terminal_font_size = self.terminal.font_size;
         s.terminal_ctrl_c_copy = self.terminal.ctrl_copy_paste;
         s.usage_local_scan = self.usage.from_computer;
@@ -442,7 +451,14 @@ pub(crate) fn capture(s: &Settings) -> Value {
             "sound": s.notify_sound, "badge": s.dock_badge
         },
         "shortcuts": {"overrides": overrides},
-        "git": {"backgroundFetch": s.git_background_fetch},
+        "git": {
+            "backgroundFetch": s.git_background_fetch,
+            "newSessionWorkspace": match s.new_session_workspace {
+                1 => "worktree",
+                2 => "remember",
+                _ => "local",
+            },
+        },
         "terminal": {"fontSize": s.terminal_font_size, "ctrlCopyPaste": s.terminal_ctrl_c_copy},
         "usage": {
             "fromComputer": s.usage_local_scan, "sidebar": SIDEBAR[s.usage_sidebar_mode],

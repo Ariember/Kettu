@@ -1829,6 +1829,7 @@ pub(crate) fn render_devtools_page(this: &mut Workbench, cx: &mut Context<Workbe
         cx,
         |this, val, _, cx| {
             this.settings.new_session_workspace = val;
+            this.sync_live_settings(cx);
             cx.notify();
         },
     );
