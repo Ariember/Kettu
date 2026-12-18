@@ -1,8 +1,10 @@
 //! Live session interruption recovery state, service responses, and composer tray UI
 //! for GPUI `--live` mode (`sessions.resumeInterrupted`, `sessions.dismissInterrupted`).
+mod returned;
+
 use std::collections::BTreeMap;
 
-use gpui::{Context, Div, FontWeight, Role, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Role, Stateful, Window, div, prelude::*, px};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -94,6 +96,7 @@ enum ResponseOutcome {
 #[derive(Default)]
 pub(crate) struct State {
     rows: BTreeMap<usize, RowState>,
+    returned: returned::ReturnedState,
 }
 
 impl State {
@@ -492,6 +495,14 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if token == 0 {
+            self.receive_returned_event(id, result, cx);
+            return;
+        }
+        if self.live_recovery.returned.owns_token(id, token) {
+            self.receive_returned_response(id, token, result, cx);
+            return;
+        }
         let bound_key = self
             .sessions
             .get(id)
@@ -532,6 +543,30 @@ impl Workbench {
         width: f32,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        self.live.as_ref()?;
+        self.schedule_returned_preview(index, cx);
+        let interruption = self.interruption_tray_card(index, width, cx);
+        let returned = self.returned_tray_card(index, width, cx);
+        if interruption.is_none() && returned.is_none() {
+            return None;
+        }
+        Some(
+            col()
+                .min_w_0()
+                .w_full()
+                .p(px(4.))
+                .gap(px(4.))
+                .children(interruption)
+                .children(returned),
+        )
+    }
+
+    fn interruption_tray_card(
+        &self,
+        index: usize,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         self.live.as_ref()?;
         let session = self.sessions.get(index)?;
         let (key, interruption) = interruption_key(session)?;
@@ -825,7 +860,7 @@ impl Workbench {
                     .child(actions)
             });
 
-        Some(col().min_w_0().w_full().p(px(4.)).child(card))
+        Some(card)
     }
 }
 

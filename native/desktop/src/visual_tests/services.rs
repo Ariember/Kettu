@@ -181,6 +181,24 @@ pub(super) async fn exercise(
                     ("rewind","status") => {
                         app.receive_rewind(id,token,Ok(pages::rewind_status()),window,cx)
                     }
+                    // Fixed empty response for automatic `recovery/returnedPreview` queries on live sessions.
+                    ("recovery","returnedPreview") => {
+                        let scope = data["scope"].as_str().unwrap_or("session");
+                        app.receive_recovery(
+                            id,
+                            token,
+                            Ok(json!({
+                                "action": "returnedPreview",
+                                "scope": scope,
+                                "revision": 1,
+                                "supported": true,
+                                "drafts": [],
+                                "more": false
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
                     // Fixed preview/discard mocks for single-turn file undo reachability check.
                     // `apply` is intentionally omitted so the test can never write or apply edits.
                     ("turnundo","preview") => {

@@ -2,10 +2,25 @@
 // through a strict whitelist and guards sessions.resumeInterrupted /
 // sessions.dismissInterrupted with row-binding, snapshot-match, and explicit
 // confirmation checks.
+import type { HostEvent } from '@shared/agent-host'
 import { PortRequestError } from '@shared/port-rpc'
 import type { SessionInterruptedReason, SessionView } from '@shared/thread'
+import {
+  isReturnedDraftAction,
+  ReturnedDraftsController,
+  type ReturnedRecoveryResult,
+} from './live-recovery-drafts'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
+
+export type {
+  ReturnedDraftKind,
+  ReturnedScope,
+  WireReturnedChangedEvent,
+  WireReturnedDismissResult,
+  WireReturnedDraft,
+  WireReturnedPreviewResult,
+} from './live-recovery-drafts'
 
 const VERSION_PATTERN = /^[0-9A-Za-z._+-]{1,32}$/
 const MAX_U32 = 0xffff_ffff
@@ -38,11 +53,8 @@ export interface WireRecoveryDismissResult {
   alreadyCleared: boolean
 }
 
-export type WireRecoveryResult = WireRecoveryResumeResult | WireRecoveryDismissResult
-
-export type RecoveryServiceContext = ServiceContext & {
-  recoverySession?(id: number): SessionView | undefined
-}
+export type WireRecoveryResult =
+  WireRecoveryResumeResult | WireRecoveryDismissResult | ReturnedRecoveryResult
 
 type ParsedRequest =
   | { action: 'resume'; at: number; reason: InterruptionReason }
@@ -159,14 +171,20 @@ export function projectInterruption(session: SessionView): WireInterruption | nu
 
 export class RecoveryService {
   private readonly inFlight = new Set<string>()
+  private readonly returned: ReturnedDraftsController
   private closed = false
 
-  constructor(private readonly context: RecoveryServiceContext) {}
+  constructor(private readonly context: ServiceContext) {
+    this.returned = new ReturnedDraftsController(context)
+  }
 
   async handle(id: number, token: number, data: unknown): Promise<WireRecoveryResult> {
     if (this.closed) throw new PreviewError('request_failed')
     const rowId = parseRowId(id)
     parseRequestToken(token)
+    if (isReturnedDraftAction(data)) {
+      return await this.returned.handle(rowId, data)
+    }
     const request = parseRequest(data)
 
     const sessionId = this.context.session(rowId)
@@ -250,8 +268,14 @@ export class RecoveryService {
     }
   }
 
+  receive(event: HostEvent): void {
+    if (this.closed) return
+    this.returned.receive(event)
+  }
+
   async close(): Promise<void> {
     this.closed = true
     this.inFlight.clear()
+    this.returned.close()
   }
 }
