@@ -146,6 +146,9 @@ export async function verifyLiveAccess(AccessService) {
   ]
 
   let failDevices = null
+  let failForgetDevice = null
+  let forgetDeviceNoop = false
+  let failDevicesOnReadback = false
   let failLeases = null
   let failForwards = null
   let revokeLeaseRaceZero = false
@@ -185,6 +188,16 @@ export async function verifyLiveAccess(AccessService) {
               deviceToken: SECRET_DEVICE_TOKEN,
               rawLog: SECRET_RAW_LOG,
             }
+          case 'devices.forget': {
+            if (failForgetDevice) throw failForgetDevice
+            if (!forgetDeviceNoop) {
+              allowedDevices = allowedDevices.filter((id) => id !== params.deviceId)
+            }
+            if (failDevicesOnReadback) {
+              failDevices = new Error(SECRET_RAW_LOG)
+            }
+            return undefined
+          }
           case 'devices.revokeAccess':
             return undefined
           case 'ssh.listLeases':
@@ -231,6 +244,40 @@ export async function verifyLiveAccess(AccessService) {
     [{ action: 'revokeDevice', deviceId: 'ios-sim:00008110-AAA1' }, 'invalid_request'],
     [
       { action: 'revokeDevice', deviceId: 'ios-sim:00008110-AAA1', confirmed: false },
+      'invalid_request',
+    ],
+    [{ action: 'forgetDevice', deviceId: 'ios-sim:00008110-AAA1' }, 'invalid_request'],
+    [
+      { action: 'forgetDevice', deviceId: 'ios-sim:00008110-AAA1', confirmed: false },
+      'invalid_request',
+    ],
+    [
+      {
+        action: 'forgetDevice',
+        deviceId: 'ios-sim:00008110-AAA1',
+        confirmed: true,
+        sessionId: SESSION_ACTIVE,
+      },
+      'unexpected_field',
+    ],
+    [
+      {
+        action: 'forgetDevice',
+        deviceId: 'ios-sim:00008110-AAA1',
+        confirmed: true,
+        all: true,
+      },
+      'unexpected_field',
+    ],
+    [{ action: 'forgetDevice', deviceId: '*', confirmed: true }, 'invalid_request'],
+    [{ action: 'forgetDevice', deviceId: 'unknown:abc', confirmed: true }, 'invalid_request'],
+    [
+      {
+        action: 'forgetDevice',
+        deviceId: 'ios-sim:00008110-AAA1',
+        confirmed: true,
+        expectedRevision: 0,
+      },
       'invalid_request',
     ],
     [
@@ -478,7 +525,7 @@ export async function verifyLiveAccess(AccessService) {
   )
   stopForwardRaceZero = false
 
-  // 8b. Device not_found vs concurrent disappearance conflict.
+  // 8b. Device not_found vs concurrent disappearance conflict (both revokeDevice and forgetDevice).
   await assert.rejects(
     () =>
       send(
@@ -489,6 +536,19 @@ export async function verifyLiveAccess(AccessService) {
           expectedRevision: withRaceFwd.revision,
         },
         0,
+      ),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  await assert.rejects(
+    () =>
+      send(
+        {
+          action: 'forgetDevice',
+          deviceId: 'ios:unknown-device-999',
+          confirmed: true,
+          expectedRevision: withRaceFwd.revision,
+        },
+        5,
       ),
     { name: 'PreviewError', code: 'not_found' },
   )
@@ -506,6 +566,122 @@ export async function verifyLiveAccess(AccessService) {
       ),
     { name: 'PreviewError', code: 'conflict' },
   )
+  await assert.rejects(
+    () =>
+      send(
+        {
+          action: 'forgetDevice',
+          deviceId: 'ios-sim:00008110-AAA1',
+          confirmed: true,
+          expectedRevision: withRaceFwd.revision,
+        },
+        5,
+      ),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // 8b2. Draft / unbound row can forget a single always-allowed device, with stale-revision,
+  // host-error, and read-back verification guards.
+  allowedDevices = ['ios-sim:00008110-AAA1', 'android:emulator-5554']
+  const draftBeforeForget = await send({ action: 'refresh' }, 5)
+  assert.equal(draftBeforeForget.activeSessionBound, false)
+  assert.equal(draftBeforeForget.devices.status, 'ok')
+  assert.equal(draftBeforeForget.devices.items.length, 2)
+
+  // Stale expectedRevision is rejected before calling devices.forget.
+  calls.length = 0
+  await assert.rejects(
+    () =>
+      send(
+        {
+          action: 'forgetDevice',
+          deviceId: 'ios-sim:00008110-AAA1',
+          confirmed: true,
+          expectedRevision: withRaceFwd.revision,
+        },
+        5,
+      ),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.ok(!calls.some(([m]) => m === 'devices.forget'))
+
+  // Host error during devices.forget fails safely without leaking raw details or pretending success.
+  failForgetDevice = new Error(SECRET_RAW_LOG)
+  await assert.rejects(
+    () =>
+      send(
+        {
+          action: 'forgetDevice',
+          deviceId: 'ios-sim:00008110-AAA1',
+          confirmed: true,
+          expectedRevision: draftBeforeForget.revision,
+        },
+        5,
+      ),
+    { name: 'PreviewError', code: 'request_failed', message: 'request_failed' },
+  )
+  failForgetDevice = null
+  assert.deepEqual(allowedDevices, ['ios-sim:00008110-AAA1', 'android:emulator-5554'])
+
+  // If host resolves devices.forget without removing the device, read-back refuses fake success.
+  forgetDeviceNoop = true
+  await assert.rejects(
+    () =>
+      send(
+        {
+          action: 'forgetDevice',
+          deviceId: 'ios-sim:00008110-AAA1',
+          confirmed: true,
+          expectedRevision: draftBeforeForget.revision,
+        },
+        5,
+      ),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  forgetDeviceNoop = false
+
+  // Fresh revision after noop read-back; genuine forget on draft row removes only the target device.
+  const readyForForget = await send({ action: 'refresh' }, 5)
+  calls.length = 0
+  const afterForget = await send(
+    {
+      action: 'forgetDevice',
+      deviceId: 'ios-sim:00008110-AAA1',
+      confirmed: true,
+      expectedRevision: readyForForget.revision,
+    },
+    5,
+  )
+  assert.equal(afterForget.activeSessionBound, false)
+  assert.equal(afterForget.revision, readyForForget.revision + 1)
+  assert.deepEqual(
+    calls.find(([m]) => m === 'devices.forget'),
+    ['devices.forget', { deviceId: 'ios-sim:00008110-AAA1' }],
+  )
+  assert.ok(!calls.some(([m]) => m === 'devices.revokeAccess'))
+  assert.deepEqual(afterForget.devices, {
+    status: 'ok',
+    items: [{ id: 'android:emulator-5554', platform: 'android', label: 'emulator-5554' }],
+  })
+
+  // If devices.allowed fails during read-back right after forget, fail closed instead of faking success.
+  failDevicesOnReadback = true
+  await assert.rejects(
+    () =>
+      send(
+        {
+          action: 'forgetDevice',
+          deviceId: 'android:emulator-5554',
+          confirmed: true,
+          expectedRevision: afterForget.revision,
+        },
+        5,
+      ),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  failDevicesOnReadback = false
+  failDevices = null
+  allowedDevices = ['android:emulator-5554']
 
   // 8c. Malformed or suspicious host payloads fail closed as section error, never leak or fake empty.
   const badLeases = [

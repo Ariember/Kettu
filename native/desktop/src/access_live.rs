@@ -127,6 +127,7 @@ pub(crate) struct Snapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Mutation {
+    ForgetDevice { device_id: String, revision: u64 },
     RevokeDevice { device_id: String, revision: u64 },
     RevokeLease { lease_id: String, revision: u64 },
     StopForward { forward_id: String, revision: u64 },
@@ -135,6 +136,15 @@ pub(crate) enum Mutation {
 impl Mutation {
     pub(crate) fn payload(&self) -> Value {
         match self {
+            Self::ForgetDevice {
+                device_id,
+                revision,
+            } => json!({
+                "action": "forgetDevice",
+                "deviceId": device_id,
+                "confirmed": true,
+                "expectedRevision": revision,
+            }),
             Self::RevokeDevice {
                 device_id,
                 revision,
@@ -164,6 +174,16 @@ impl Mutation {
 
     pub(crate) fn still_valid_for(&self, snapshot: &Snapshot) -> bool {
         match self {
+            Self::ForgetDevice {
+                device_id,
+                revision,
+            } => {
+                snapshot.revision == *revision
+                    && snapshot
+                        .devices
+                        .ok_items()
+                        .is_some_and(|items| items.iter().any(|d| d.id == *device_id))
+            }
             Self::RevokeDevice { device_id, .. } => {
                 snapshot.active_session_bound
                     && snapshot
@@ -184,6 +204,14 @@ impl Mutation {
 
     fn notice(&self, snapshot: &Snapshot) -> ActionNotice {
         match self {
+            Self::ForgetDevice { device_id, .. } => {
+                let label = snapshot
+                    .devices
+                    .ok_items()
+                    .and_then(|items| items.iter().find(|d| d.id == *device_id))
+                    .map_or_else(|| device_id.clone(), |d| d.label.clone());
+                ActionNotice::DeviceForgotten(label)
+            }
             Self::RevokeDevice { device_id, .. } => {
                 let label = snapshot
                     .devices
@@ -226,6 +254,7 @@ impl Mutation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActionNotice {
+    DeviceForgotten(String),
     DeviceRevoked(String),
     LeaseRevoked(String),
     ForwardStopped(String),
@@ -638,6 +667,19 @@ mod tests {
 
     #[test]
     fn mutation_payloads_target_single_confirmed_object_with_revision() {
+        let forget = Mutation::ForgetDevice {
+            device_id: "ios-sim:1234".to_owned(),
+            revision: 2,
+        };
+        assert_eq!(
+            forget.payload(),
+            json!({
+                "action": "forgetDevice",
+                "deviceId": "ios-sim:1234",
+                "confirmed": true,
+                "expectedRevision": 2,
+            })
+        );
         let device = Mutation::RevokeDevice {
             device_id: "ios-sim:1234".to_owned(),
             revision: 3,
@@ -838,5 +880,88 @@ mod tests {
             session_title: None,
         };
         assert_eq!(format_lease_targets(&lease), "web-1, web-2, web-3 +2");
+    }
+
+    #[test]
+    fn forget_device_works_without_active_session_and_rejects_stale_revision_or_missing_target() {
+        let mut raw = sample_snapshot_json(2);
+        raw["activeSessionBound"] = json!(false);
+        raw["activeSessionTitle"] = Value::Null;
+        let draft_snap: Snapshot = serde_json::from_value(raw).unwrap();
+
+        let forget = Mutation::ForgetDevice {
+            device_id: "ios-sim:00008110-AAA1".to_owned(),
+            revision: 2,
+        };
+        let revoke = Mutation::RevokeDevice {
+            device_id: "ios-sim:00008110-AAA1".to_owned(),
+            revision: 2,
+        };
+        assert!(forget.still_valid_for(&draft_snap));
+        assert!(!revoke.still_valid_for(&draft_snap));
+
+        // Stale revision or missing device invalidates staged forget confirmation.
+        let stale_rev = Mutation::ForgetDevice {
+            device_id: "ios-sim:00008110-AAA1".to_owned(),
+            revision: 1,
+        };
+        assert!(!stale_rev.still_valid_for(&draft_snap));
+        let missing = Mutation::ForgetDevice {
+            device_id: "android:emulator-5554".to_owned(),
+            revision: 2,
+        };
+        assert!(!missing.still_valid_for(&draft_snap));
+
+        // Successful read-back updates snapshot and surfaces DeviceForgotten notice.
+        let notice = forget.notice(&draft_snap);
+        assert_eq!(
+            notice,
+            ActionNotice::DeviceForgotten("00008110-AAA1".to_owned())
+        );
+        let mut state = State {
+            bound_row: Some(0),
+            bound_project: Some(String::new()),
+            snapshot: Some(draft_snap.clone()),
+            pending: Some(Pending {
+                id: 0,
+                project: String::new(),
+                token: 21,
+                kind: PendingKind::Mutation(notice.clone()),
+            }),
+            ..Default::default()
+        };
+        let mut after_forget = sample_snapshot_json(3);
+        after_forget["activeSessionBound"] = json!(false);
+        after_forget["activeSessionTitle"] = Value::Null;
+        after_forget["devices"] = json!({ "status": "ok", "items": [] });
+        assert!(state.receive(0, 21, 0, Some(""), Ok(after_forget)));
+        assert_eq!(
+            state.snapshot.as_ref().and_then(|s| s.devices.count()),
+            Some(0)
+        );
+        assert_eq!(state.last_notice, Some(notice));
+        assert!(state.last_error.is_none());
+
+        // Host not_found failure clears staged confirmation and never pretends success.
+        let mut err_state = State {
+            bound_row: Some(0),
+            bound_project: Some(String::new()),
+            snapshot: Some(draft_snap),
+            confirm: Some(forget),
+            pending: Some(Pending {
+                id: 0,
+                project: String::new(),
+                token: 22,
+                kind: PendingKind::Mutation(ActionNotice::DeviceForgotten(
+                    "00008110-AAA1".to_owned(),
+                )),
+            }),
+            ..Default::default()
+        };
+        assert!(err_state.receive(0, 22, 0, Some(""), Err("not_found".to_owned())));
+        assert!(err_state.confirm.is_none());
+        assert!(err_state.last_notice.is_none());
+        assert_eq!(err_state.last_error.as_deref(), Some("not_found"));
+        assert!(err_state.snapshot.is_some());
     }
 }

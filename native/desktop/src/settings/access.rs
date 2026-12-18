@@ -136,6 +136,17 @@ fn render_notice_banner(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let (title, detail) = match notice {
+        ActionNotice::DeviceForgotten(label) => (
+            if t.zh {
+                format!("已从长期允许列表中移除设备：{label}")
+            } else {
+                format!("Removed always-allowed access for {label}")
+            },
+            Some(t.tr(
+                "Removed from this computer’s always-allowed list. Agents will ask again next time; any active session grant can be revoked separately.",
+                "该设备已从这台电脑的长期允许列表中移除，智能体下次使用时会重新询问；当前会话若已单独授权可另行撤回。",
+            )),
+        ),
         ActionNotice::DeviceRevoked(label) => (
             if t.zh {
                 format!("已撤回当前会话对设备 {label} 的访问权限")
@@ -194,6 +205,34 @@ fn render_confirmation_card(
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
     let (title, detail, confirm_label) = match mutation {
+        Mutation::ForgetDevice { device_id, .. } => {
+            let device = snapshot
+                .devices
+                .ok_items()?
+                .iter()
+                .find(|d| d.id == *device_id)?;
+            let title = if t.zh {
+                format!("确认移除长期允许：{}", device.label)
+            } else {
+                format!("Confirm removing always-allowed device: {}", device.label)
+            };
+            let detail = if t.zh {
+                format!(
+                    "将从这台电脑的长期允许列表中移除 {}（{} · {}）。下次智能体使用该设备时会重新请求你的确认；不会影响其他已允许设备，也不会主动撤销当前已授权会话。",
+                    device.label,
+                    device.platform.label(t),
+                    device.id,
+                )
+            } else {
+                format!(
+                    "Removes {} ({} · {}) from this computer’s always-allowed list. Agents will ask for your approval next time they use it. Other allowed devices and active session grants stay unchanged.",
+                    device.label,
+                    device.platform.label(t),
+                    device.id,
+                )
+            };
+            (title, detail, t.tr("Confirm remove", "确认移除"))
+        }
         Mutation::RevokeDevice { device_id, .. } => {
             let device = snapshot
                 .devices
@@ -395,8 +434,8 @@ fn render_devices_section(
         snapshot.devices.count(),
         None,
         Some(t.tr(
-            "Mobile devices agents may use on this computer. Revoking removes access for the current session only.",
-            "允许智能体在这台电脑上使用的移动设备。撤回仅对当前活跃会话生效。",
+            "Mobile devices agents are always allowed to use on this computer. Remove always-allowed access here, or revoke current-session access separately.",
+            "智能体在这台电脑上可长期使用的移动设备。可在此移除长期允许，或在活跃会话中单独撤回当前会话权限。",
         )),
     ));
 
@@ -474,7 +513,10 @@ fn render_device_row(
     } = ctx;
     let staged = matches!(
         confirm,
-        Some(Mutation::RevokeDevice { device_id, .. }) if device_id == &device.id
+        Some(
+            Mutation::ForgetDevice { device_id, .. }
+                | Mutation::RevokeDevice { device_id, .. }
+        ) if device_id == &device.id
     );
     let info = col()
         .gap(px(4.))
@@ -498,36 +540,50 @@ fn render_device_row(
                 .child(SharedString::from(device.id.clone())),
         );
 
-    let action = if !active_session_bound {
-        status_pill(
-            t,
-            PillTone::Neutral,
-            t.tr("No active session", "无活跃会话"),
-        )
-        .into_any_element()
-    } else if staged {
+    let action = if staged {
         status_pill(t, PillTone::Warning, t.tr("Pending confirm", "待确认")).into_any_element()
     } else if busy {
         status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…")).into_any_element()
     } else {
-        let device_id = device.id.clone();
-        danger_btn(
-            t,
-            ("live-access-revoke-device", idx),
-            t.tr("Revoke in session", "撤回当前会话权限"),
-            false,
-            cx,
-            move |this, _, cx| {
-                this.stage_access_mutation(
-                    Mutation::RevokeDevice {
-                        device_id: device_id.clone(),
-                        revision,
-                    },
-                    cx,
-                );
-            },
-        )
-        .into_any_element()
+        let forget_id = device.id.clone();
+        let mut buttons = row().flex_wrap().gap(px(6.));
+        if active_session_bound {
+            let revoke_id = device.id.clone();
+            buttons = buttons.child(secondary_btn(
+                t,
+                ("live-access-revoke-device", idx),
+                t.tr("Revoke in session", "仅撤回当前会话"),
+                None,
+                cx,
+                move |this, _, cx| {
+                    this.stage_access_mutation(
+                        Mutation::RevokeDevice {
+                            device_id: revoke_id.clone(),
+                            revision,
+                        },
+                        cx,
+                    );
+                },
+            ));
+        }
+        buttons
+            .child(danger_btn(
+                t,
+                ("live-access-forget-device", idx),
+                t.tr("Remove always-allowed", "移除长期允许"),
+                false,
+                cx,
+                move |this, _, cx| {
+                    this.stage_access_mutation(
+                        Mutation::ForgetDevice {
+                            device_id: forget_id.clone(),
+                            revision,
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .into_any_element()
     };
 
     render_item_row(t, narrow, idx == 0, info, action)
@@ -880,8 +936,8 @@ impl Workbench {
             t,
             t.tr("Remote & access", "远程与访问权限"),
             t.tr(
-                "View and revoke allowed mobile devices, active SSH leases, and local port forwards in your visible sessions.",
-                "查看并撤回可见会话中的移动设备授权、活跃 SSH 租约与本地端口转发。",
+                "View and remove always-allowed mobile devices on this computer, or revoke active session grants, SSH leases, and local port forwards.",
+                "查看并移除本机长期允许的移动设备，或撤回当前会话设备权限、活跃 SSH 租约与本地端口转发。",
             ),
         ));
 

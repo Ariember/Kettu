@@ -1,8 +1,8 @@
 // Live access & SSH/device management service for GPUI --live mode.
-// Connects only to `devices.allowed`, `devices.revokeAccess`, `ssh.listLeases`,
-// `ssh.listForwards`, `ssh.revokeLease`, and `ssh.stopForward` with strict
-// visible-session scoping, whitelist field projection, explicit target confirmation,
-// and rejection of any wildcard or implicit revoke-all requests.
+// Connects only to `devices.allowed`, `devices.forget`, `devices.revokeAccess`,
+// `ssh.listLeases`, `ssh.listForwards`, `ssh.revokeLease`, and `ssh.stopForward`
+// with strict visible-session scoping, whitelist field projection, explicit target
+// confirmation, and rejection of any wildcard or implicit revoke-all requests.
 import { isDeepStrictEqual } from 'node:util'
 import type { HostEvent } from '@shared/agent-host'
 import type {
@@ -15,6 +15,7 @@ import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
 const LIST_KEYS = new Set(['action'])
+const FORGET_DEVICE_KEYS = new Set(['action', 'deviceId', 'confirmed', 'expectedRevision'])
 const REVOKE_DEVICE_KEYS = new Set(['action', 'deviceId', 'confirmed', 'expectedRevision'])
 const REVOKE_LEASE_KEYS = new Set(['action', 'leaseId', 'confirmed', 'expectedRevision'])
 const STOP_FORWARD_KEYS = new Set(['action', 'forwardId', 'confirmed', 'expectedRevision'])
@@ -94,6 +95,7 @@ type SnapshotBody = Omit<WireAccessSnapshot, 'revision'>
 
 type ParsedRequest =
   | { action: 'list' | 'refresh' }
+  | { action: 'forgetDevice'; deviceId: string; expectedRevision?: number }
   | { action: 'revokeDevice'; deviceId: string; expectedRevision?: number }
   | { action: 'revokeLease'; leaseId: string; expectedRevision?: number }
   | { action: 'stopForward'; forwardId: string; expectedRevision?: number }
@@ -172,6 +174,16 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'refresh':
       checkAllowedKeys(data, LIST_KEYS)
       return { action: data.action }
+    case 'forgetDevice': {
+      checkAllowedKeys(data, FORGET_DEVICE_KEYS)
+      requireConfirmed(data)
+      const expectedRevision = parseOptionalRevision(data)
+      return {
+        action: 'forgetDevice',
+        deviceId: parseDeviceIdParam(data.deviceId),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      }
+    }
     case 'revokeDevice': {
       checkAllowedKeys(data, REVOKE_DEVICE_KEYS)
       requireConfirmed(data)
@@ -565,6 +577,33 @@ export class AccessService {
     }
   }
 
+  private async forgetDevice(
+    rowId: number,
+    deviceId: string,
+    expectedRevision: number | undefined,
+  ): Promise<WireAccessSnapshot> {
+    this.checkExpectedRevision(expectedRevision)
+
+    const rawAllowed = await this.ctx.port.request('devices.allowed', {})
+    const currentDevices = projectAllowedDevices(rawAllowed)
+    if (!currentDevices.some((item) => item.id === deviceId)) {
+      const wasKnown =
+        this.cachedDevices?.status === 'ok' &&
+        this.cachedDevices.items.some((item) => item.id === deviceId)
+      throw new PreviewError(wasKnown ? 'conflict' : 'not_found')
+    }
+
+    await this.ctx.port.request('devices.forget', { deviceId })
+    const next = await this.readSnapshot(rowId)
+    if (next.devices.status !== 'ok') {
+      throw new PreviewError(next.devices.error)
+    }
+    if (next.devices.items.some((item) => item.id === deviceId)) {
+      throw new PreviewError('request_failed')
+    }
+    return next
+  }
+
   private async revokeDevice(
     rowId: number,
     deviceId: string,
@@ -666,6 +705,8 @@ export class AccessService {
         case 'list':
         case 'refresh':
           return await this.readSnapshot(id)
+        case 'forgetDevice':
+          return await this.forgetDevice(id, request.deviceId, request.expectedRevision)
         case 'revokeDevice':
           return await this.revokeDevice(id, request.deviceId, request.expectedRevision)
         case 'revokeLease':
