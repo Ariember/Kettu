@@ -561,16 +561,6 @@ impl Tree {
         self.names.extend(other.names);
     }
 
-    pub fn filter<'a>(
-        &'a self,
-        query: &'a str,
-        show_ignored: bool,
-    ) -> impl Iterator<Item = &'a Entry> {
-        self.names.iter().filter_map(move |(name, entry)| {
-            ((show_ignored || !entry.ignored) && name.contains(query)).then_some(entry)
-        })
-    }
-
     /// Ranks matching files by fuzzy subsequence score (favoring consecutive runs,
     /// word boundaries, and basename hits) and returns `(top_entries, total_matches)`.
     pub fn filter_ranked(
@@ -778,9 +768,18 @@ mod tests {
         assert_eq!(tree.kind("link"), Some(Kind::External));
         assert!(tree.children["src"].iter().any(|e| e.ignored));
         assert!(tree.lazy.contains("cache"));
-        assert_eq!(tree.filter("private", false).count(), 0);
-        assert_eq!(tree.filter("private", true).count(), 1);
-        assert_eq!(tree.filter("read", false).next().unwrap().path, "README.md");
+        let (hidden, hidden_total) = tree.filter_ranked("private", false, 10);
+        assert!(hidden.is_empty());
+        assert_eq!(hidden_total, 0);
+        let (shown, shown_total) = tree.filter_ranked("private", true, 10);
+        assert_eq!(shown_total, 1);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].path, "src/private");
+        assert!(shown[0].ignored);
+        let (readme, readme_total) = tree.filter_ranked("read", false, 10);
+        assert_eq!(readme_total, 1);
+        assert_eq!(readme.len(), 1);
+        assert_eq!(readme[0].path, "README.md");
         let folder = json!({
             "paths":["cache/log"], "folders":["cache/sub"], "ignored":[],
             "ignoredFolders":[], "externalSymlinks":[], "truncated":true
@@ -790,8 +789,14 @@ mod tests {
         assert!(tree.lazy.contains("cache/sub"));
         assert!(tree.truncated);
         assert_eq!(tree.kind("cache/log"), Some(Kind::File));
-        assert_eq!(tree.filter("log", false).count(), 0);
-        assert_eq!(tree.filter("log", true).count(), 1);
+        let (log_hidden, log_hidden_total) = tree.filter_ranked("log", false, 10);
+        assert!(log_hidden.is_empty());
+        assert_eq!(log_hidden_total, 0);
+        let (log_shown, log_shown_total) = tree.filter_ranked("log", true, 10);
+        assert_eq!(log_shown_total, 1);
+        assert_eq!(log_shown.len(), 1);
+        assert_eq!(log_shown[0].path, "cache/log");
+        assert!(log_shown[0].ignored);
     }
 
     #[test]
