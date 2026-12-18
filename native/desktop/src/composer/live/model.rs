@@ -4,14 +4,252 @@ use crate::{
         Agent, Availability, Choice, Live, label, mark,
         options::{self, Group, Item, Kind, Phase},
     },
-    session::Session,
+    session::{Session, UsagePlan},
     ui::Theme,
+    usage_live::PlanCard,
 };
 
 pub(super) const MODEL_FILTER_THRESHOLD: usize = 6;
 
 pub(in crate::composer) fn show_model_filter(count: usize) -> bool {
     count > MODEL_FILTER_THRESHOLD
+}
+
+/// Speed, quality and cost from 1 to 5 for model rows, matching upstream Kettu's table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModelRating {
+    pub speed: u8,
+    pub quality: u8,
+    pub cost: u8,
+}
+
+fn has_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let idx = start + pos;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right = idx + nlen;
+        let right_ok = right >= bytes.len() || !bytes[right].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn has_gpt_version(haystack: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find("gpt") {
+        let mut idx = start + pos + 3;
+        if idx < bytes.len() && bytes[idx] == b'-' {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            return true;
+        }
+        start += pos + 1;
+    }
+    false
+}
+
+fn has_long_context(haystack: &str) -> bool {
+    has_word(haystack, "1m") || haystack.contains("1m context") || haystack.contains("[1m]")
+}
+
+pub(crate) fn model_rating(id: &str, name: &str) -> Option<ModelRating> {
+    let text = format!("{id} {name}").to_ascii_lowercase();
+    let base = if text.contains("fable") {
+        (1, 5, 5)
+    } else if text.contains("opus") {
+        (2, 5, 4)
+    } else if text.contains("sonnet") {
+        (4, 4, 3)
+    } else if text.contains("haiku") {
+        (5, 3, 1)
+    } else if has_word(&text, "sol") || text.contains("-sol") {
+        (2, 5, 4)
+    } else if text.contains("astra") {
+        (1, 5, 5)
+    } else if text.contains("terra") {
+        (3, 4, 3)
+    } else if text.contains("luna") {
+        (5, 3, 2)
+    } else if text.contains("deepseek") && (text.contains("reasoner") || text.contains("r1")) {
+        (2, 4, 1)
+    } else if text.contains("deepseek") && (text.contains("chat") || text.contains("v3")) {
+        (4, 3, 1)
+    } else if text.contains("kimi") && text.contains("turbo") {
+        (5, 4, 3)
+    } else if text.contains("kimi") || has_word(&text, "k2") {
+        (3, 4, 2)
+    } else if text.contains("qwen") && text.contains("coder") {
+        (4, 4, 2)
+    } else if text.contains("qwen") && text.contains("max") {
+        (3, 4, 2)
+    } else if text.contains("glm") && (text.contains("air") || text.contains("flash")) {
+        (5, 3, 1)
+    } else if text.contains("glm") {
+        (3, 4, 2)
+    } else if (text.contains("doubao") || text.contains("seed")) && text.contains("code") {
+        (4, 4, 1)
+    } else if text.contains("minimax") {
+        (3, 4, 1)
+    } else if text.contains("codestral") || text.contains("devstral") {
+        (4, 4, 1)
+    } else if text.contains("mistral") {
+        (4, 4, 2)
+    } else if text.contains("mimo")
+        || text.contains("flash")
+        || text.contains("lite")
+        || text.contains("turbo")
+    {
+        (5, 3, 1)
+    } else if has_word(&text, "carbon") || has_word(&text, "argon") {
+        (2, 5, 4)
+    } else if has_word(&text, "neon") {
+        (3, 4, 3)
+    } else if has_word(&text, "hydrogen") {
+        (5, 3, 1)
+    } else if text.contains("gemini") {
+        (3, 5, 3)
+    } else if text.contains("nano") {
+        (5, 2, 1)
+    } else if text.contains("mini") {
+        (5, 3, 1)
+    } else if text.contains("deepseek") {
+        (3, 4, 1)
+    } else if text.contains("qwen") || text.contains("qwq") {
+        (3, 4, 2)
+    } else if text.contains("grok") && text.contains("fast") {
+        (5, 4, 1)
+    } else if text.contains("grok") {
+        (3, 4, 3)
+    } else if text.contains("gpt-oss") || text.contains("gptoss") {
+        (4, 3, 1)
+    } else if text.contains("codex") {
+        (3, 4, 3)
+    } else if has_gpt_version(&text) {
+        (3, 5, 4)
+    } else if ["o1", "o3", "o4", "o5"].iter().any(|w| has_word(&text, w)) {
+        (2, 5, 4)
+    } else {
+        return None;
+    };
+    let long = has_long_context(&text);
+    Some(ModelRating {
+        speed: base.0,
+        quality: base.1,
+        cost: (base.2 + u8::from(long)).min(5),
+    })
+}
+
+/// Split a trailing qualifier (`· ...` or `(...)`) into title + subtitle like upstream `splitQualifier`.
+pub(crate) fn split_qualifier(name: &str) -> (&str, Option<&str>) {
+    let trimmed = name.trim();
+    if trimmed.to_ascii_lowercase().starts_with("default") {
+        return (trimmed, None);
+    }
+    let bytes = trimmed.as_bytes();
+    for (idx, ch) in trimmed.char_indices() {
+        if (ch == '·' || ch == '(') && idx > 0 && bytes[idx - 1].is_ascii_whitespace() {
+            let main = trimmed[..idx].trim_end();
+            if main.is_empty() {
+                break;
+            }
+            let rest = trimmed[idx..].trim();
+            let rest = rest.strip_prefix('·').map_or(rest, str::trim);
+            let rest = rest
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .map_or(rest, str::trim);
+            if rest.is_empty() {
+                return (main, None);
+            }
+            return (main, Some(rest));
+        }
+    }
+    (trimmed, None)
+}
+
+/// Resolve a model's vendor mark so multi-vendor harnesses show each model's own icon.
+pub(crate) fn model_mark(id: &str, name: &str, fallback_agent: &str) -> &'static str {
+    let text = format!("{id} {name}").to_ascii_lowercase();
+    if text.contains("claude")
+        || text.contains("opus")
+        || text.contains("sonnet")
+        || text.contains("haiku")
+        || text.contains("fable")
+    {
+        return "ClaudeMark";
+    }
+    if text.contains("codex")
+        || has_gpt_version(&text)
+        || text.contains("astra")
+        || has_word(&text, "sol")
+        || text.contains("-sol")
+        || text.contains("terra")
+        || text.contains("luna")
+        || ["o1", "o3", "o4", "o5"].iter().any(|w| has_word(&text, w))
+    {
+        return "CodexMark";
+    }
+    if text.contains("gemini")
+        || text.contains("antigravity")
+        || has_word(&text, "carbon")
+        || has_word(&text, "neon")
+        || has_word(&text, "hydrogen")
+        || has_word(&text, "argon")
+        || text.contains("orchestrator")
+    {
+        return "AntigravityMark";
+    }
+    if text.contains("opencode") {
+        return "OpenCodeMark";
+    }
+    if text.contains("devin") {
+        return "DevinMark";
+    }
+    mark(fallback_agent)
+}
+
+/// Partition model indices into visible primary rows and overflow "More models" rows.
+pub(super) fn partition_models(
+    total: usize,
+    selected: Option<usize>,
+    max_main: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let cap = max_main.max(1);
+    if total <= cap {
+        return ((0..total).collect(), Vec::new());
+    }
+    let mut main: Vec<usize> = (0..cap).collect();
+    if let Some(sel) = selected
+        && sel >= cap
+        && sel < total
+    {
+        main[cap - 1] = sel;
+    }
+    let more = (0..total).filter(|i| !main.contains(i)).collect();
+    (main, more)
+}
+
+/// Detect whether a Speed option group is a 2-state Standard/Fast toggle switch.
+pub(super) fn is_fast_mode_toggle(group: &Group) -> Option<(usize, usize, bool)> {
+    if group.kind != Kind::Speed || group.choices.len() != 2 {
+        return None;
+    }
+    let first_fast = speed_badge_tone(&group.choices[0].name).is_some();
+    let second_fast = speed_badge_tone(&group.choices[1].name).is_some();
+    if first_fast == second_fast {
+        return None;
+    }
+    let (off_idx, on_idx) = if second_fast { (0, 1) } else { (1, 0) };
+    let on = group.choices[on_idx].selected || group.choices[on_idx].pending;
+    Some((off_idx, on_idx, on))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,8 +284,22 @@ impl PickerLayout {
             rail_width: if narrow_rail { 42. } else { 48. },
             slot_size: if narrow_rail { 32. } else { 36. },
             mark_size: if narrow_rail { 16. } else { 18. },
-            row_height: if compact { 32. } else { 34. },
+            row_height: if compact { 36. } else { 40. },
             compact,
+        }
+    }
+
+    pub(super) fn show_bars(self) -> bool {
+        !self.compact && self.width >= 340.
+    }
+
+    pub(super) fn main_model_cap(self, settings_rows: usize) -> usize {
+        if self.compact {
+            return 4;
+        }
+        match settings_rows {
+            0 | 1 => 6,
+            _ => 5,
         }
     }
 }
@@ -334,6 +586,7 @@ fn rail_state_label(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HeaderTagTone {
     Muted,
+    Accent,
     Attention,
     Danger,
 }
@@ -343,11 +596,90 @@ pub(super) struct HeaderView {
     pub title: String,
     pub subtitle: Option<String>,
     pub tag_tone: HeaderTagTone,
+    pub quota_tag: Option<(String, HeaderTagTone)>,
     pub locked_session: bool,
     pub can_retry_agent: bool,
 }
 
-pub(super) fn build_header(snap: &SessionSnapshot<'_>, t: Theme) -> HeaderView {
+pub(super) fn plan_header_meta(
+    agent_id: &str,
+    cards: Option<&[PlanCard]>,
+    session_plan: Option<&UsagePlan>,
+    t: Theme,
+) -> (Option<String>, Option<(String, HeaderTagTone)>) {
+    let harness = agent_id.split('~').next().unwrap_or(agent_id);
+    if let Some(card) = cards.and_then(|list| {
+        list.iter()
+            .find(|c| c.agent_id == agent_id)
+            .or_else(|| list.iter().find(|c| c.harness_id == harness))
+    }) {
+        let tier = card
+            .tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let quota = card
+            .limits
+            .iter()
+            .filter_map(|l| {
+                let used = l.used_percent?;
+                Some((l.state == "reached", used))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+            .and_then(|(reached, used)| format_remaining_tag(reached, used, t));
+        return (tier, quota);
+    }
+    if let Some(plan) = session_plan {
+        let quota = plan
+            .limits
+            .iter()
+            .filter(|l| l.holding)
+            .filter_map(|l| {
+                let used = l.used_percent?;
+                Some((l.state == "reached", used))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+            .and_then(|(reached, used)| format_remaining_tag(reached, used, t));
+        return (None, quota);
+    }
+    (None, None)
+}
+
+fn format_remaining_tag(
+    reached: bool,
+    used_percent: f64,
+    t: Theme,
+) -> Option<(String, HeaderTagTone)> {
+    let remaining = if reached {
+        0
+    } else {
+        (100.0 - used_percent).round().clamp(0.0, 100.0) as u64
+    };
+    if !reached && remaining > 40 {
+        return None;
+    }
+    let label = if t.zh {
+        format!("剩 {remaining}%")
+    } else {
+        format!("{remaining}% left")
+    };
+    let tone = if reached || remaining == 0 {
+        HeaderTagTone::Danger
+    } else if remaining <= 15 {
+        HeaderTagTone::Accent
+    } else {
+        HeaderTagTone::Muted
+    };
+    Some((label, tone))
+}
+
+pub(super) fn build_header(
+    snap: &SessionSnapshot<'_>,
+    plan_tier: Option<String>,
+    quota_tag: Option<(String, HeaderTagTone)>,
+    t: Theme,
+) -> HeaderView {
     if !snap.is_draft {
         let title = snap
             .active_agent_name()
@@ -366,17 +698,13 @@ pub(super) fn build_header(snap: &SessionSnapshot<'_>, t: Theme) -> HeaderView {
                 Some(t.tr("Load failed", "加载失败").into()),
                 HeaderTagTone::Danger,
             ),
-            OptionsView::Ready(_) => (
-                snap.options
-                    .group(Kind::Model)
-                    .map(|g| model_count_label(g.choices.len(), t)),
-                HeaderTagTone::Muted,
-            ),
+            OptionsView::Ready(_) => (plan_tier, HeaderTagTone::Muted),
         };
         return HeaderView {
             title,
             subtitle,
             tag_tone,
+            quota_tag,
             locked_session: true,
             can_retry_agent: false,
         };
@@ -399,6 +727,7 @@ pub(super) fn build_header(snap: &SessionSnapshot<'_>, t: Theme) -> HeaderView {
             title: title.into(),
             subtitle,
             tag_tone: HeaderTagTone::Muted,
+            quota_tag: None,
             locked_session: false,
             can_retry_agent: false,
         };
@@ -411,20 +740,23 @@ pub(super) fn build_header(snap: &SessionSnapshot<'_>, t: Theme) -> HeaderView {
             title,
             subtitle: Some(t.tr("Checking…", "检查中…").into()),
             tag_tone: HeaderTagTone::Muted,
+            quota_tag: None,
             locked_session: false,
             can_retry_agent: false,
         };
     }
     if let Some(checked) = snap.checked {
-        let subtitle = if checked.models.is_empty() {
-            Some(t.tr("Ready", "就绪").into())
-        } else {
-            Some(model_count_label(checked.models.len(), t))
-        };
+        let subtitle = plan_tier.or_else(|| {
+            checked
+                .models
+                .is_empty()
+                .then(|| t.tr("Ready", "就绪").into())
+        });
         return HeaderView {
             title,
             subtitle,
             tag_tone: HeaderTagTone::Muted,
+            quota_tag,
             locked_session: false,
             can_retry_agent: false,
         };
@@ -435,6 +767,7 @@ pub(super) fn build_header(snap: &SessionSnapshot<'_>, t: Theme) -> HeaderView {
             title,
             subtitle: Some(t.tr("Sign in required", "需要登录").into()),
             tag_tone: HeaderTagTone::Attention,
+            quota_tag: None,
             locked_session: false,
             can_retry_agent: !snap.project.is_empty(),
         };
@@ -444,6 +777,7 @@ pub(super) fn build_header(snap: &SessionSnapshot<'_>, t: Theme) -> HeaderView {
             title,
             subtitle: Some(t.tr("Check failed", "检查失败").into()),
             tag_tone: HeaderTagTone::Danger,
+            quota_tag: None,
             locked_session: false,
             can_retry_agent: !snap.project.is_empty(),
         };
@@ -457,24 +791,15 @@ pub(super) fn build_header(snap: &SessionSnapshot<'_>, t: Theme) -> HeaderView {
             Some(t.tr("Unavailable", "不可用").into()),
             HeaderTagTone::Danger,
         ),
-        _ => (None, HeaderTagTone::Muted),
+        _ => (plan_tier, HeaderTagTone::Muted),
     };
     HeaderView {
         title,
         subtitle,
         tag_tone,
+        quota_tag,
         locked_session: false,
         can_retry_agent: !snap.project.is_empty(),
-    }
-}
-
-fn model_count_label(count: usize, t: Theme) -> String {
-    if t.zh {
-        format!("{count} 个模型")
-    } else if count == 1 {
-        "1 model".into()
-    } else {
-        format!("{count} models")
     }
 }
 
@@ -760,7 +1085,7 @@ pub(super) fn is_intense_effort(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "max" | "xhigh" | "ultra" | "highest" | "extreme"
+        "max" | "xhigh" | "ultra" | "highest" | "extreme" | "persistent"
     ) || name.contains("极高")
         || name.contains("最高")
 }
@@ -1260,5 +1585,84 @@ mod tests {
         assert!(!show_model_filter(0));
         assert!(!show_model_filter(6));
         assert!(show_model_filter(7));
+    }
+
+    #[test]
+    fn ratings_qualifiers_marks_and_partition_match_upstream() {
+        assert_eq!(
+            model_rating("neon", "Gemini 4 Neon"),
+            Some(ModelRating {
+                speed: 3,
+                quality: 4,
+                cost: 3
+            })
+        );
+        assert_eq!(
+            model_rating("astra", "6.3 Astra"),
+            Some(ModelRating {
+                speed: 1,
+                quality: 5,
+                cost: 5
+            })
+        );
+        assert_eq!(
+            model_rating("opus-1m", "Claude Opus 5.5 (1M context)"),
+            Some(ModelRating {
+                speed: 2,
+                quality: 5,
+                cost: 5
+            })
+        );
+        assert_eq!(model_rating("custom", "Unknown Engine"), None);
+
+        assert_eq!(
+            split_qualifier("Orchestrator (Neon)"),
+            ("Orchestrator", Some("Neon"))
+        );
+        assert_eq!(
+            split_qualifier("GPT-6.2-Sol · Codex"),
+            ("GPT-6.2-Sol", Some("Codex"))
+        );
+        assert_eq!(split_qualifier("Gemini 4 Neon"), ("Gemini 4 Neon", None));
+
+        assert_eq!(
+            model_mark("opus", "Claude Opus 5.5", "antigravity"),
+            "ClaudeMark"
+        );
+        assert_eq!(
+            model_mark("neon", "Gemini 4 Neon", "antigravity"),
+            "AntigravityMark"
+        );
+        assert_eq!(model_mark("astra", "6.3 Astra", "codex"), "CodexMark");
+
+        assert_eq!(
+            partition_models(7, Some(1), 6),
+            (vec![0, 1, 2, 3, 4, 5], vec![6])
+        );
+        assert_eq!(
+            partition_models(7, Some(6), 6),
+            (vec![0, 1, 2, 3, 4, 6], vec![5])
+        );
+        assert_eq!(partition_models(3, Some(0), 6), (vec![0, 1, 2], vec![]));
+
+        let toggle_group = Group {
+            kind: Kind::Speed,
+            disabled: false,
+            choices: vec![
+                Item {
+                    name: "标准".into(),
+                    selected: false,
+                    pending: false,
+                    full_access: false,
+                },
+                Item {
+                    name: "快速".into(),
+                    selected: true,
+                    pending: false,
+                    full_access: false,
+                },
+            ],
+        };
+        assert_eq!(is_fast_mode_toggle(&toggle_group), Some((0, 1, true)));
     }
 }

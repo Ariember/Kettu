@@ -5,19 +5,31 @@ use crate::{
     host::live::options::{Group, Kind, Phase, Pick},
     ui::{icon, row},
 };
-use gpui::{App, Context, Div, Entity, ScrollHandle, Subscription, Window, prelude::*, px};
+use gpui::{App, Context, Div, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
     Sizable as _,
     input::{Input, InputEvent, InputState},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PickerHint {
+    Effort,
+    Speed,
+}
+
 pub(super) struct Picker {
     input: Entity<InputState>,
     _change: Subscription,
-    words: Vec<String>,
-    highlighted: Option<usize>,
+    pub(super) words: Vec<String>,
+    pub(super) highlighted: Option<usize>,
+    pub(super) hovered_model: Option<usize>,
+    pub(super) hint: Option<PickerHint>,
+    pub(super) effort_expanded: bool,
+    pub(super) effort_pinned: bool,
+    pub(super) more_open: bool,
     reset: bool,
     pub(super) scroll: ScrollHandle,
+    pub(super) more_scroll: ScrollHandle,
 }
 
 impl Picker {
@@ -32,6 +44,7 @@ impl Picker {
             picker.words = text.split_whitespace().map(str::to_lowercase).collect();
             picker.highlighted = None;
             picker.scroll.scroll_to_top_of_item(0);
+            picker.more_scroll.scroll_to_top_of_item(0);
             let first = this.model_rows().first().map(|&(index, _)| index);
             this.composer.model_picker.highlighted = first;
             cx.notify();
@@ -41,8 +54,14 @@ impl Picker {
             _change: change,
             words: Vec::new(),
             highlighted: None,
+            hovered_model: None,
+            hint: None,
+            effort_expanded: false,
+            effort_pinned: false,
+            more_open: false,
             reset: true,
             scroll: ScrollHandle::default(),
+            more_scroll: ScrollHandle::default(),
         }
     }
 
@@ -50,7 +69,17 @@ impl Picker {
         self.reset = true;
         self.words.clear();
         self.highlighted = None;
+        self.hovered_model = None;
+        self.hint = None;
+        self.effort_expanded = false;
+        self.effort_pinned = false;
+        self.more_open = false;
         self.scroll.scroll_to_top_of_item(0);
+        self.more_scroll.scroll_to_top_of_item(0);
+    }
+
+    pub(super) fn has_filter(&self) -> bool {
+        !self.words.is_empty()
     }
 }
 
@@ -129,13 +158,17 @@ impl Workbench {
         let t = self.theme;
         let muted = t.c("text-tertiary");
         row()
-            .h(px(32.))
+            .h(px(30.))
             .flex_shrink_0()
+            .mx(px(4.))
+            .mb(px(4.))
             .px(px(8.))
             .gap(px(6.))
-            .border_b_1()
-            .border_color(t.c("border-subtle"))
-            .child(icon("Search01Icon", 14., muted))
+            .rounded(px(6.))
+            .bg(t.c("bg-hover"))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .child(icon("Search01Icon", 13., muted))
             .child(
                 Input::new(&self.composer.model_picker.input)
                     .xsmall()
@@ -146,6 +179,61 @@ impl Workbench {
                     .text_size(px(t.ui))
                     .text_color(t.c("text-primary")),
             )
+    }
+
+    /// Zero-height mounted input so typing filters models immediately without showing a bar at rest.
+    pub(super) fn hidden_model_filter_input(&self) -> Div {
+        div()
+            .h(px(0.))
+            .w(px(0.))
+            .overflow_hidden()
+            .opacity(0.)
+            .child(
+                Input::new(&self.composer.model_picker.input)
+                    .xsmall()
+                    .appearance(false)
+                    .bordered(false),
+            )
+    }
+
+    pub(super) fn toggle_more_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = &mut self.composer.model_picker;
+        picker.more_open = !picker.more_open;
+        picker.words.clear();
+        picker.highlighted = None;
+        picker.more_scroll.scroll_to_top_of_item(0);
+        let placeholder = self.theme.tr("Search models…", "搜索模型…");
+        let focus_search = picker.more_open;
+        picker.input.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
+            if state.text().len() > 0 {
+                state.set_value("", window, cx);
+            }
+            if focus_search {
+                state.focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_more_models(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.model_open() || !self.composer.model_picker.more_open {
+            return false;
+        }
+        self.composer.model_picker.more_open = false;
+        self.composer.model_picker.words.clear();
+        self.composer.model_picker.highlighted = None;
+        self.composer.model_picker.input.update(cx, |state, cx| {
+            if state.text().len() > 0 {
+                state.set_value("", window, cx);
+            }
+        });
+        cx.notify();
+        true
     }
 
     pub(super) fn model_visible(&self, index: usize, name: &str) -> bool {

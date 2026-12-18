@@ -1,12 +1,13 @@
-//! Unified GPUI agent + model picker popover for live sessions and drafts.
+//! Unified GPUI agent + model picker popover matching upstream Kettu's visual layout.
 use super::model::{
-    BodyView, DotTone, HeaderTagTone, HeaderView, OptionsView, PickerLayout, RailItem,
+    BodyView, DotTone, HeaderTagTone, HeaderView, ModelRating, OptionsView, PickerLayout, RailItem,
     SessionSnapshot, SpeedTone, StateCard, StateCardAction, build_header, build_rail,
-    classify_body, is_intense_effort, show_model_filter, speed_badge_tone,
+    classify_body, is_fast_mode_toggle, is_intense_effort, model_mark, model_rating,
+    partition_models, plan_header_meta, show_model_filter, speed_badge_tone, split_qualifier,
 };
 use crate::{
     Page, Workbench,
-    composer::{ComposerMenu, inset_ring, popover_shadow},
+    composer::{ComposerMenu, inset_ring, models::PickerHint, popover_shadow},
     host::live::{
         Choice, Live,
         options::{self, Group, Kind, Pick},
@@ -34,76 +35,187 @@ fn segment_thumb_border(t: Theme) -> Hsla {
         .opacity(if t.dark { 0.85 } else { 0.65 })
 }
 
-struct RowStyle {
+/// Three 5-segment capability meters (Speed / Quality / Cost) matching upstream `.ui-mdpc__bars`.
+pub(in crate::composer) fn render_rating_bars(t: Theme, rating: ModelRating, lit: bool) -> Div {
+    let levels = [rating.speed, rating.quality, rating.cost];
+    let on_color = if lit {
+        t.c("control-on")
+    } else {
+        t.c("text-primary")
+            .opacity(if t.dark { 0.26 } else { 0.22 })
+    };
+    let off_color = t
+        .c("text-primary")
+        .opacity(if t.dark { 0.09 } else { 0.085 });
+    row()
+        .flex_shrink_0()
+        .gap(px(8.))
+        .items_center()
+        .children(levels.into_iter().map(|level| {
+            row()
+                .w(px(40.))
+                .h(px(4.))
+                .gap(px(2.))
+                .items_center()
+                .children((0..5_u8).map(|seg| {
+                    div().flex_1().h_full().rounded(px(1.)).bg(if seg < level {
+                        on_color
+                    } else {
+                        off_color
+                    })
+                }))
+        }))
+}
+
+fn kbd_cap(t: Theme, label: &'static str, nudge_up: bool) -> Div {
+    row()
+        .min_w(px(20.))
+        .h(px(20.))
+        .px(px(5.))
+        .when(nudge_up, |d| d.pb(px(1.5)))
+        .justify_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(t.c("border-default"))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.c("text-tertiary"))
+        .child(label)
+}
+
+struct RowStyle<'a> {
     key: &'static str,
     index: usize,
-    height: f32,
+    min_height: f32,
+    mark_name: &'static str,
+    show_mark: bool,
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    rating: Option<ModelRating>,
+    show_bars: bool,
     selected: bool,
     highlighted: bool,
+    hovered: bool,
+    lit: bool,
+    dimmed: bool,
+    pending: bool,
     disabled: bool,
 }
 
-fn model_row(t: Theme, style: RowStyle, title: &str) -> Stateful<Div> {
-    let active_bg = style.selected || (style.highlighted && !style.disabled);
+fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
+    let active_bg = (style.highlighted || style.hovered) && !style.disabled;
     row()
         .id((style.key, style.index))
-        .min_h(px(style.height))
+        .min_h(px(style.min_height))
         .w_full()
         .flex_shrink_0()
         .px(px(8.))
-        .py(px(4.))
-        .gap(px(8.))
+        .py(px(5.))
+        .gap(px(10.))
         .rounded(px(6.))
-        .aria_label(SharedString::new(title))
+        .aria_label(SharedString::new(style.title))
         .aria_selected(style.selected)
         .when(active_bg, |d| d.bg(t.c("bg-selected")))
         .when(style.highlighted && !style.disabled, |d| {
             d.shadow(inset_ring(t.c("focus-ring-color")))
         })
         .when(style.disabled, |d| d.role(gpui::Role::Group).opacity(0.55))
+        .when(!style.disabled && style.dimmed, |d| d.opacity(0.68))
         .when(!style.disabled, |d| {
             d.cursor_pointer()
                 .role(gpui::Role::Button)
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                .hover(|s| s.bg(t.c("bg-hover")))
+                .hover(|s| s.bg(t.c("bg-selected")))
+        })
+        .when(style.show_mark, |d| {
+            d.child(
+                row()
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(icon(
+                        style.mark_name,
+                        16.,
+                        agent_mark_color(style.mark_name, t),
+                    )),
+            )
         })
         .child(
-            div()
+            col()
                 .min_w_0()
                 .flex_1()
-                .truncate()
-                .text_size(px(t.ui))
-                .font_weight(if style.selected {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if style.selected {
-                    t.c("composer-ink")
-                } else {
-                    t.c("text-primary")
-                })
-                .child(title.to_owned()),
+                .gap(px(1.))
+                .child(
+                    row()
+                        .min_w_0()
+                        .gap(px(5.))
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(t.ui))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("text-primary"))
+                                .child(style.title.to_owned()),
+                        )
+                        .when(style.pending, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.))
+                                    .h(px(16.))
+                                    .rounded(px(4.))
+                                    .bg(t.c("control-on-tint"))
+                                    .text_size(px(10.5))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("control-on"))
+                                    .child(t.tr("Queued", "待切换")),
+                            )
+                        })
+                        .when(style.selected, |d| {
+                            d.child(icon("Tick02Icon", 14., t.c("control-on")))
+                        }),
+                )
+                .when_some(style.subtitle, |d, sub| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(t.c("text-secondary"))
+                            .child(sub.to_owned()),
+                    )
+                }),
         )
+        .when(style.show_bars, |d| {
+            d.when_some(style.rating, |d, r| {
+                d.child(render_rating_bars(t, r, style.lit))
+            })
+        })
 }
 
 fn skeleton_rows(t: Theme, compact: bool) -> Div {
     let widths = if compact {
         [84., 112., 72.]
     } else {
-        [104., 144., 88.]
+        [96., 128., 80.]
     };
     col()
         .flex_1()
         .min_h_0()
         .w_full()
-        .p(px(4.))
-        .gap(px(4.))
+        .px(px(4.))
+        .gap(px(2.))
         .children(widths.into_iter().map(|w| {
             col()
                 .w_full()
+                .min_h(px(44.))
                 .px(px(8.))
                 .py(px(8.))
                 .gap(px(6.))
@@ -113,14 +225,14 @@ fn skeleton_rows(t: Theme, compact: bool) -> Div {
                         .h(px(11.))
                         .w(px(w))
                         .rounded(px(5.))
-                        .bg(t.c("bg-hover")),
+                        .bg(t.c("bg-selected")),
                 )
                 .child(
                     div()
                         .h(px(9.))
-                        .w(px(w + 52.))
+                        .w(px(w + 56.))
                         .rounded(px(4.))
-                        .bg(t.c("bg-hover").opacity(0.65)),
+                        .bg(t.c("bg-hover")),
                 )
         }))
 }
@@ -130,7 +242,7 @@ fn hint_banner(t: Theme, text: &'static str) -> Div {
         .w_full()
         .flex_shrink_0()
         .px(px(10.))
-        .py(px(4.))
+        .py(px(3.))
         .text_size(px(11.5))
         .line_height(px(15.))
         .whitespace_normal()
@@ -149,6 +261,29 @@ fn empty_match_row(t: Theme) -> Div {
         .child(t.tr("No models match", "没有匹配的模型"))
 }
 
+enum FlyoutItems<'a> {
+    Draft {
+        agent_id: &'a str,
+        choices: &'a [Choice],
+        selected: Option<&'a str>,
+        indices: Vec<usize>,
+    },
+    Session {
+        agent_id: &'a str,
+        group: &'a Group,
+        token: u32,
+        indices: Vec<usize>,
+    },
+}
+
+impl<'a> FlyoutItems<'a> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Draft { indices, .. } | Self::Session { indices, .. } => indices.is_empty(),
+        }
+    }
+}
+
 impl Workbench {
     pub(super) fn render_live_model_popover(
         &self,
@@ -161,7 +296,7 @@ impl Workbench {
         let id = self.active;
         let session = &self.sessions[id];
         let (vp_w, vp_h) = (viewport.width.as_f32(), viewport.height.as_f32());
-        let mut layout = PickerLayout::compute(composer_width, vp_w, vp_h);
+        let layout = PickerLayout::compute(composer_width, vp_w, vp_h);
         let mut snap = SessionSnapshot::from_live(session, live, self.live_reason(id));
         if let Some(preview) = &session.live.preview {
             snap.agent_id = &preview.id;
@@ -190,30 +325,14 @@ impl Workbench {
         }
 
         let rail_items = build_rail(&snap, t);
-        // Reserve space for the unfiltered rows so typing never moves the search box.
-        let models = snap
-            .checked
-            .map(|a| a.models.len())
-            .or_else(|| snap.options.group(Kind::Model).map(|g| g.choices.len()));
-        if let Some(count) = models {
-            let controls = [Kind::Effort, Kind::Speed]
-                .into_iter()
-                .filter(|&kind| snap.options.group(kind).is_some())
-                .count();
-            let filter = if show_model_filter(count) { 32. } else { 0. };
-            let content = 44.
-                + filter
-                + count as f32 * (layout.row_height + 1.)
-                + controls as f32 * 68.
-                + if snap.running { 28. } else { 0. };
-            let rail_height = 60. + rail_items.len() as f32 * (layout.slot_size + 3.);
-            layout.height = layout.height.min(content.max(rail_height).max(220.));
-        }
         let token = session.option_state().map_or(0, |s| s.token);
         let rail_loading = snap.is_draft && snap.live_agents.is_none() && rail_items.is_empty();
 
+        let body = classify_body(&snap, t);
+        let settings_rows = self.count_settings_rows(&snap, &body);
+        let (right, flyout_items) =
+            self.render_picker_right_column(id, &snap, &body, settings_rows, token, layout, cx);
         let rail = self.render_picker_rail(id, &rail_items, rail_loading, layout, cx);
-        let right = self.render_picker_right_column(id, &snap, token, layout, cx);
 
         let surface = row()
             .id("live-models")
@@ -221,7 +340,7 @@ impl Workbench {
             .h(px(layout.height))
             .items_stretch()
             .overflow_hidden()
-            .rounded(px(12.))
+            .rounded(px(10.))
             .border_1()
             .border_color(t.c("composer-line-strong"))
             .bg(t.c("bg-surface"))
@@ -241,15 +360,48 @@ impl Workbench {
             .child(rail)
             .child(right);
 
+        let show_flyout = self.composer.model_picker.more_open
+            && flyout_items.as_ref().is_some_and(|items| !items.is_empty());
+
+        let container = div().relative().child(surface).when(show_flyout, |d| {
+            if let Some(items) = flyout_items {
+                d.child(self.render_more_flyout(id, items, layout, vp_w, cx))
+            } else {
+                d
+            }
+        });
+
         deferred(
             anchored()
                 .anchor(Anchor::BottomRight)
                 .offset(point(px(0.), px(-6.)))
                 .snap_to_window_with_margin(px(8.))
-                .child(surface),
+                .child(container),
         )
         .with_priority(100)
         .into_any_element()
+    }
+
+    fn count_settings_rows(&self, snap: &SessionSnapshot<'_>, body: &BodyView<'_>) -> usize {
+        match body {
+            BodyView::DraftModels { .. } => match snap.options {
+                OptionsView::Missing
+                | OptionsView::Loading
+                | OptionsView::Saving
+                | OptionsView::Failed(_) => 1,
+                OptionsView::Ready(_) => [Kind::Effort, Kind::Speed]
+                    .into_iter()
+                    .filter(|&k| snap.options.group(k).is_some())
+                    .count(),
+            },
+            BodyView::SessionReady {
+                has_settings: true, ..
+            } => [Kind::Effort, Kind::Speed]
+                .into_iter()
+                .filter(|&k| snap.options.group(k).is_some())
+                .count(),
+            _ => 0,
+        }
     }
 
     fn render_picker_rail(
@@ -336,9 +488,9 @@ impl Workbench {
                         d.child(
                             div()
                                 .absolute()
-                                .top(px(4.))
-                                .right(px(4.))
-                                .size(px(7.))
+                                .top(px(5.))
+                                .right(px(5.))
+                                .size(px(6.))
                                 .rounded_full()
                                 .border_1()
                                 .border_color(ring_bg)
@@ -357,11 +509,10 @@ impl Workbench {
                             d.child(
                                 div()
                                     .absolute()
-                                    .left_0()
+                                    .left(px(2.))
                                     .w(px(3.))
                                     .h(px(14.))
-                                    .rounded_tr(px(2.))
-                                    .rounded_br(px(2.))
+                                    .rounded_full()
                                     .bg(t.c("control-on")),
                             )
                         })
@@ -373,11 +524,10 @@ impl Workbench {
         let manage_label = t.tr("Manage agents…", "管理智能体…");
         let manage_btn = row()
             .w_full()
-            .py(px(6.))
+            .pt(px(2.))
+            .pb(px(6.))
             .flex_shrink_0()
             .justify_center()
-            .border_t_1()
-            .border_color(t.c("border-subtle"))
             .child(
                 row()
                     .id("live-agent-manage")
@@ -397,7 +547,7 @@ impl Workbench {
                         this.settings.open_section(SectionId::Agents);
                         this.navigate(Page::Settings, window, cx);
                     }))
-                    .child(icon("Settings02Icon", 16., t.c("text-secondary"))),
+                    .child(icon("Settings02Icon", 16., t.c("icon-default"))),
             );
 
         col()
@@ -412,54 +562,168 @@ impl Workbench {
             .child(manage_btn)
     }
 
-    fn render_picker_right_column(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn render_picker_right_column<'a>(
+        &'a self,
         id: usize,
-        snap: &SessionSnapshot<'_>,
+        snap: &SessionSnapshot<'a>,
+        body: &BodyView<'a>,
+        settings_rows: usize,
         token: u32,
         layout: PickerLayout,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> (Div, Option<FlyoutItems<'a>>) {
         let t = self.theme;
-        let header = build_header(snap, t);
-        let body = classify_body(snap, t);
-        let head = self.render_picker_head(id, snap.agent_id, &header, layout, cx);
+        let session = &self.sessions[id];
+        let plan_cards = self
+            .live_usage
+            .snapshot
+            .as_ref()
+            .map(|s| s.limits.as_slice());
+        let (plan_tier, quota_tag) = plan_header_meta(
+            snap.agent_id,
+            plan_cards,
+            session.host_info.plan.as_ref(),
+            t,
+        );
+        let header = build_header(snap, plan_tier, quota_tag, t);
 
-        let body_el = match &body {
+        let (any_rated, lit_name) = self.inspect_body_models(snap, body);
+        let pointing_rated = layout.show_bars()
+            && any_rated
+            && (self.composer.model_picker.hovered_model.is_some()
+                || self.composer.model_picker.highlighted.is_some());
+
+        let head = self.render_picker_head(id, snap.agent_id, &header, pointing_rated, layout, cx);
+
+        let mut flyout: Option<FlyoutItems<'a>> = None;
+        let body_el = match body {
             BodyView::Skeleton => skeleton_rows(t, layout.compact),
             BodyView::State(card) => self.render_state_card(id, snap.agent_id, card, layout, cx),
             BodyView::DraftModels {
                 agent_id,
                 choices,
                 selected,
-            } => self.render_draft_models(id, agent_id, choices, *selected, layout, cx),
+            } => {
+                let (el, more) = self.render_draft_models(
+                    id,
+                    agent_id,
+                    choices,
+                    *selected,
+                    settings_rows,
+                    layout,
+                    cx,
+                );
+                if !more.is_empty() {
+                    flyout = Some(FlyoutItems::Draft {
+                        agent_id,
+                        choices,
+                        selected: *selected,
+                        indices: more,
+                    });
+                }
+                el
+            }
             BodyView::SessionReady { has_models, .. } => {
                 if *has_models && let Some(group) = snap.options.group(Kind::Model) {
-                    self.render_session_models(id, group, snap.running, token, layout, cx)
+                    let (el, more) = self.render_session_models(
+                        id,
+                        snap.agent_id,
+                        group,
+                        snap.running,
+                        token,
+                        settings_rows,
+                        layout,
+                        cx,
+                    );
+                    if !more.is_empty() {
+                        flyout = Some(FlyoutItems::Session {
+                            agent_id: snap.agent_id,
+                            group,
+                            token,
+                            indices: more,
+                        });
+                    }
+                    el
                 } else {
                     self.render_fixed_model_notice(snap, layout)
                 }
             }
         };
 
-        let settings = self.render_settings_section(id, snap, &body, token, layout, cx);
+        let settings = self.render_settings_section(id, snap, body, token, layout, cx);
+        let footer = self.render_picker_footer(snap, body, lit_name, layout);
 
-        col()
+        let right = col()
             .flex_1()
             .min_w_0()
             .h_full()
             .min_h_0()
             .overflow_hidden()
-            .child(head)
             .child(
                 col()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(body_el),
+                    .pt(px(4.))
+                    .child(head)
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(body_el),
+                    )
+                    .when_some(settings, |d, section| d.child(section)),
             )
-            .when_some(settings, |d, section| d.child(section))
+            .child(footer);
+
+        (right, flyout)
+    }
+
+    fn inspect_body_models(
+        &self,
+        snap: &SessionSnapshot<'_>,
+        body: &BodyView<'_>,
+    ) -> (bool, Option<String>) {
+        let picker = &self.composer.model_picker;
+        let active_idx = picker.hovered_model.or(picker.highlighted);
+        match body {
+            BodyView::DraftModels {
+                choices, selected, ..
+            } => {
+                let any_rated = choices
+                    .iter()
+                    .any(|c| model_rating(&c.id, &c.name).is_some());
+                let lit = active_idx
+                    .and_then(|idx| choices.get(idx))
+                    .or_else(|| selected.and_then(|sel| choices.iter().find(|c| c.id == sel)))
+                    .or_else(|| choices.first())
+                    .map(|c| c.name.clone());
+                (any_rated, lit)
+            }
+            BodyView::SessionReady {
+                has_models: true, ..
+            } => {
+                if let Some(group) = snap.options.group(Kind::Model) {
+                    let any_rated = group
+                        .choices
+                        .iter()
+                        .any(|c| model_rating("", &c.name).is_some());
+                    let lit = active_idx
+                        .and_then(|idx| group.choices.get(idx))
+                        .or_else(|| group.choices.iter().find(|c| c.selected))
+                        .or_else(|| group.choices.first())
+                        .map(|c| c.name.clone());
+                    (any_rated, lit)
+                } else {
+                    (false, snap.host_model.map(str::to_owned))
+                }
+            }
+            _ => (false, snap.active_agent_name().map(str::to_owned)),
+        }
     }
 
     fn render_picker_head(
@@ -467,12 +731,14 @@ impl Workbench {
         id: usize,
         agent_id: &str,
         header: &HeaderView,
+        show_strength_cols: bool,
         layout: PickerLayout,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
         let sub_color = match header.tag_tone {
             HeaderTagTone::Muted => t.c("text-tertiary"),
+            HeaderTagTone::Accent => t.c("control-on"),
             HeaderTagTone::Attention => t.c("attention"),
             HeaderTagTone::Danger => t.c("danger"),
         };
@@ -480,37 +746,73 @@ impl Workbench {
             .min_w_0()
             .flex_1()
             .gap(px(6.))
+            .items_center()
             .child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("composer-ink"))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("text-primary"))
                     .child(header.title.clone()),
             )
             .when_some(header.subtitle.as_ref(), |d, sub| {
                 d.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(12.))
                         .text_color(sub_color)
                         .child(format!("· {sub}")),
+                )
+            })
+            .when_some(header.quota_tag.as_ref(), |d, (tag, tone)| {
+                let color = match tone {
+                    HeaderTagTone::Muted => t.c("text-tertiary"),
+                    HeaderTagTone::Accent => t.c("control-on"),
+                    HeaderTagTone::Attention => t.c("attention"),
+                    HeaderTagTone::Danger => t.c("danger"),
+                };
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color)
+                        .child(tag.clone()),
                 )
             });
 
         let mut head = row()
-            .h(px(32.))
+            .h(px(30.))
             .flex_shrink_0()
-            .px(px(10.))
-            .pt(px(2.))
+            .pl(px(12.))
+            .pr(px(12.))
+            .pb(px(2.))
             .justify_between()
             .gap(px(8.))
-            .border_b_1()
-            .border_color(t.c("border-subtle"))
+            .items_center()
             .child(left);
 
-        if header.locked_session {
+        if show_strength_cols {
+            let cols = [
+                t.tr("Speed", "速度"),
+                t.tr("Quality", "质量"),
+                t.tr("Cost", "费用"),
+            ];
+            head = head.child(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(8.))
+                    .children(cols.into_iter().map(|label| {
+                        row()
+                            .w(px(40.))
+                            .justify_center()
+                            .text_size(px(11.))
+                            .text_color(t.c("text-tertiary"))
+                            .child(label)
+                    })),
+            );
+        } else if header.locked_session {
             let lock_tip = t.tr(
                 "Agent is fixed for this conversation",
                 "当前会话无法更换智能体",
@@ -565,108 +867,155 @@ impl Workbench {
         head
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_draft_models(
         &self,
         id: usize,
         agent_id: &str,
         choices: &[Choice],
         selected: Option<&str>,
+        settings_rows: usize,
         layout: PickerLayout,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> (Div, Vec<usize>) {
         let t = self.theme;
         if choices.is_empty() {
             let agent = agent_id.to_owned();
             let preview = self.sessions[id].live.preview.is_some();
-            return col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .px(px(16.))
-                .items_center()
-                .justify_center()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-secondary"))
-                        .text_center()
-                        .child(t.tr("Using the host default model", "使用主机默认模型")),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(t.c("text-tertiary"))
-                        .text_center()
-                        .whitespace_normal()
-                        .child(t.tr(
-                            "This agent is ready to start with its default model.",
-                            "该智能体已就绪，将使用默认模型开始会话。",
-                        )),
-                )
-                .when(preview, |d| {
-                    d.child(
-                        row()
-                            .id("accept-default-model")
-                            .mt(px(6.))
-                            .px(px(10.))
-                            .py(px(5.))
-                            .rounded(px(6.))
-                            .bg(t.c("bg-selected"))
-                            .hover(|s| s.bg(t.c("bg-hover")))
-                            .cursor_pointer()
-                            .role(gpui::Role::Button)
-                            .child(t.tr("Use default model", "使用默认模型"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.active == id {
-                                    this.accept_preview(&agent, None, cx);
-                                    this.composer.open_menu = None;
-                                    this.composer.focus(window, cx);
-                                }
-                            })),
+            return (
+                col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(16.))
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-secondary"))
+                            .text_center()
+                            .child(t.tr("Using the host default model", "使用主机默认模型")),
                     )
-                });
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-tertiary"))
+                            .text_center()
+                            .whitespace_normal()
+                            .child(t.tr(
+                                "This agent is ready to start with its default model.",
+                                "该智能体已就绪，将使用默认模型开始会话。",
+                            )),
+                    )
+                    .when(preview, |d| {
+                        d.child(
+                            row()
+                                .id("accept-default-model")
+                                .mt(px(6.))
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .bg(t.c("bg-selected"))
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .cursor_pointer()
+                                .role(gpui::Role::Button)
+                                .child(t.tr("Use default model", "使用默认模型"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.active == id {
+                                        this.accept_preview(&agent, None, cx);
+                                        this.composer.open_menu = None;
+                                        this.composer.focus(window, cx);
+                                    }
+                                })),
+                        )
+                    }),
+                Vec::new(),
+            );
         }
 
-        let visible: Vec<(usize, &Choice)> = choices
-            .iter()
-            .enumerate()
-            .filter(|(index, choice)| self.model_visible(*index, &choice.name))
-            .collect();
+        let picker = &self.composer.model_picker;
+        let filtering = !picker.more_open && picker.has_filter();
+        let selected_idx = selected.and_then(|sel| choices.iter().position(|c| c.id == sel));
+        let (shown_indices, more_indices) = if filtering {
+            let matched = choices
+                .iter()
+                .enumerate()
+                .filter(|(index, choice)| self.model_visible(*index, &choice.name))
+                .map(|(index, _)| index)
+                .collect();
+            (matched, Vec::new())
+        } else {
+            partition_models(
+                choices.len(),
+                selected_idx,
+                layout.main_model_cap(settings_rows),
+            )
+        };
+
+        let pointing = picker.hovered_model.or(picker.highlighted);
+        let lit_index = pointing.or(selected_idx);
+        let show_bars = layout.show_bars();
+        let show_mark = !layout.compact;
 
         let mut list = col()
             .id("live-model-list")
-            .flex_1()
+            .flex_initial()
             .min_h_0()
             .w_full()
-            .p(px(4.))
-            .gap(px(1.))
+            .px(px(4.))
+            .gap(px(0.))
             .overflow_y_scroll()
             .track_scroll(&self.composer.model_picker.scroll);
 
-        if visible.is_empty() {
+        if shown_indices.is_empty() {
             list = list.child(empty_match_row(t));
         } else {
-            for (index, choice) in visible {
+            for index in shown_indices {
+                let choice = &choices[index];
                 let active = self.sessions[id].live.preview.is_none()
                     && selected == Some(choice.id.as_str());
                 let highlighted = self.model_highlighted(index);
+                let hovered = picker.hovered_model == Some(index);
+                let lit = lit_index == Some(index);
+                let dimmed = pointing.is_some() && pointing != Some(index);
+                let (short_title, qualifier) = split_qualifier(&choice.name);
+                let rating = model_rating(&choice.id, &choice.name);
+                let mark_name = model_mark(&choice.id, &choice.name, agent_id);
                 let key = choice.id.clone();
                 let agent = agent_id.to_owned();
                 let style = RowStyle {
                     key: "live-choice",
                     index,
-                    height: layout.row_height,
+                    min_height: layout.row_height,
+                    mark_name,
+                    show_mark,
+                    title: short_title,
+                    subtitle: qualifier,
+                    rating,
+                    show_bars,
                     selected: active,
                     highlighted,
+                    hovered,
+                    lit,
+                    dimmed,
+                    pending: false,
                     disabled: false,
                 };
                 list = list.child(
-                    model_row(t, style, &choice.name)
-                        .when(active, |d| {
-                            d.child(icon("Tick02Icon", 14., t.c("control-on")))
-                        })
+                    model_row(t, style)
+                        .on_hover(cx.listener(move |this, is_hovered, _, cx| {
+                            if *is_hovered {
+                                this.composer.model_picker.hovered_model = Some(index);
+                                this.composer.model_picker.hint = None;
+                                cx.notify();
+                            } else if this.composer.model_picker.hovered_model == Some(index) {
+                                this.composer.model_picker.hovered_model = None;
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this.active != id
                                 || !this.sessions[id].is_draft()
@@ -692,25 +1041,39 @@ impl Workbench {
             }
         }
 
-        col()
+        let more_count = more_indices.len();
+        let mount_hidden_input =
+            !picker.more_open && !filtering && show_model_filter(choices.len());
+
+        let body = col()
             .flex_1()
             .min_h_0()
             .w_full()
-            .when(show_model_filter(choices.len()), |d| {
-                d.child(self.model_filter_bar())
+            .when(filtering, |d| d.child(self.model_filter_bar()))
+            .when(mount_hidden_input, |d| {
+                d.child(self.hidden_model_filter_input())
             })
             .child(list)
+            .when(more_count > 0, |d| {
+                d.child(self.render_more_models_row(more_count, cx))
+            })
+            .child(div().flex_1().min_h_0());
+
+        (body, more_indices)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_session_models(
         &self,
         id: usize,
+        agent_id: &str,
         group: &Group,
         running: bool,
         token: u32,
+        settings_rows: usize,
         layout: PickerLayout,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> (Div, Vec<usize>) {
         let t = self.theme;
         let queued = group.choices.iter().any(|c| c.pending);
         let hint = if group.disabled {
@@ -726,60 +1089,89 @@ impl Workbench {
             None
         };
 
-        let visible: Vec<(usize, &options::Item)> = group
-            .choices
-            .iter()
-            .enumerate()
-            .filter(|(index, choice)| self.model_visible(*index, &choice.name))
-            .collect();
+        let picker = &self.composer.model_picker;
+        let filtering = !picker.more_open && picker.has_filter();
+        let selected_idx = group.choices.iter().position(|c| c.selected);
+        let (shown_indices, more_indices) = if filtering {
+            let matched = group
+                .choices
+                .iter()
+                .enumerate()
+                .filter(|(index, choice)| self.model_visible(*index, &choice.name))
+                .map(|(index, _)| index)
+                .collect();
+            (matched, Vec::new())
+        } else {
+            partition_models(
+                group.choices.len(),
+                selected_idx,
+                layout.main_model_cap(settings_rows),
+            )
+        };
+
+        let pointing = picker.hovered_model.or(picker.highlighted);
+        let lit_index = pointing.or(selected_idx);
+        let show_bars = layout.show_bars();
+        let show_mark = !layout.compact;
 
         let mut list = col()
             .id("live-model-list")
-            .flex_1()
+            .flex_initial()
             .min_h_0()
             .w_full()
-            .p(px(4.))
-            .gap(px(1.))
+            .px(px(4.))
+            .gap(px(0.))
             .overflow_y_scroll()
             .track_scroll(&self.composer.model_picker.scroll);
 
-        if visible.is_empty() {
+        if shown_indices.is_empty() {
             list = list.child(empty_match_row(t));
         } else {
-            for (index, choice) in visible {
+            for index in shown_indices {
+                let choice = &group.choices[index];
                 let pick = Pick {
                     token,
                     kind: Kind::Model,
                     index,
                 };
                 let unchanged = choice.pending || (choice.selected && !queued);
+                let highlighted = self.model_highlighted(index);
+                let hovered = picker.hovered_model == Some(index);
+                let lit = lit_index == Some(index);
+                let dimmed = pointing.is_some() && pointing != Some(index);
+                let (short_title, qualifier) = split_qualifier(&choice.name);
+                let rating = model_rating("", &choice.name);
+                let mark_name = model_mark("", &choice.name, agent_id);
                 let style = RowStyle {
                     key: "live-model",
                     index,
-                    height: layout.row_height,
+                    min_height: layout.row_height,
+                    mark_name,
+                    show_mark,
+                    title: short_title,
+                    subtitle: qualifier,
+                    rating,
+                    show_bars,
                     selected: choice.selected,
-                    highlighted: self.model_highlighted(index),
+                    highlighted,
+                    hovered,
+                    lit,
+                    dimmed,
+                    pending: choice.pending,
                     disabled: group.disabled,
                 };
                 list = list.child(
-                    model_row(t, style, &choice.name)
-                        .when(choice.pending, |d| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(t.c("control-on-tint"))
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("control-on"))
-                                    .child(t.tr("Queued", "待切换")),
-                            )
-                        })
-                        .when(choice.selected, |d| {
-                            d.child(icon("Tick02Icon", 14., t.c("control-on")))
-                        })
+                    model_row(t, style)
+                        .on_hover(cx.listener(move |this, is_hovered, _, cx| {
+                            if *is_hovered {
+                                this.composer.model_picker.hovered_model = Some(index);
+                                this.composer.model_picker.hint = None;
+                                cx.notify();
+                            } else if this.composer.model_picker.hovered_model == Some(index) {
+                                this.composer.model_picker.hovered_model = None;
+                                cx.notify();
+                            }
+                        }))
                         .when(!group.disabled, |d| {
                             d.on_click(cx.listener(move |this, _, window, cx| {
                                 if this.active != id
@@ -800,14 +1192,275 @@ impl Workbench {
             }
         }
 
-        col()
+        let more_count = more_indices.len();
+        let mount_hidden_input =
+            !picker.more_open && !filtering && show_model_filter(group.choices.len());
+
+        let body = col()
             .flex_1()
             .min_h_0()
             .w_full()
-            .when(show_model_filter(group.choices.len()), |d| {
-                d.child(self.model_filter_bar())
+            .when(filtering, |d| d.child(self.model_filter_bar()))
+            .when(mount_hidden_input, |d| {
+                d.child(self.hidden_model_filter_input())
             })
             .when_some(hint, |d, text| d.child(hint_banner(t, text)))
+            .child(list)
+            .when(more_count > 0, |d| {
+                d.child(self.render_more_models_row(more_count, cx))
+            })
+            .child(div().flex_1().min_h_0());
+
+        (body, more_indices)
+    }
+
+    fn render_more_models_row(&self, count: usize, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let open = self.composer.model_picker.more_open;
+        let label = t.tr("More models", "更多模型");
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(4.))
+            .pt(px(2.))
+            .pb(px(4.))
+            .child(
+                row()
+                    .id("live-more-models")
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                    .cursor_pointer()
+                    .when(open, |d| d.bg(t.c("bg-selected")))
+                    .hover(|s| s.bg(t.c("bg-selected")))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_more_models(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(t.ui))
+                            .text_color(if open {
+                                t.c("text-primary")
+                            } else {
+                                t.c("text-secondary")
+                            })
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(t.c("text-tertiary"))
+                            .child(count.to_string()),
+                    )
+                    .child(icon("ArrowRight01Icon", 13., t.c("text-tertiary"))),
+            )
+    }
+
+    fn render_more_flyout(
+        &self,
+        id: usize,
+        items: FlyoutItems<'_>,
+        layout: PickerLayout,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let fly_w = 260.;
+        let fits_left = viewport_w <= 0. || viewport_w >= layout.width + fly_w + 24.;
+
+        let mut list = col()
+            .id("live-more-list")
+            .max_h(px(240.))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.composer.model_picker.more_scroll);
+
+        let mut count = 0usize;
+        match items {
+            FlyoutItems::Draft {
+                agent_id,
+                choices,
+                selected,
+                indices,
+            } => {
+                for index in indices {
+                    let choice = &choices[index];
+                    if !self.model_visible(index, &choice.name) {
+                        continue;
+                    }
+                    count += 1;
+                    let active = self.sessions[id].live.preview.is_none()
+                        && selected == Some(choice.id.as_str());
+                    let mark_name = model_mark(&choice.id, &choice.name, agent_id);
+                    let key = choice.id.clone();
+                    let agent = agent_id.to_owned();
+                    list =
+                        list.child(
+                            row()
+                                .id(("live-more-choice", index))
+                                .w_full()
+                                .min_h(px(32.))
+                                .flex_shrink_0()
+                                .px(px(8.))
+                                .gap(px(10.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .role(gpui::Role::Button)
+                                .aria_label(SharedString::new(choice.name.clone()))
+                                .aria_selected(active)
+                                .hover(|s| s.bg(t.c("bg-selected")))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.active != id
+                                        || !this.sessions[id].is_draft()
+                                        || this.composer.open_menu != Some(ComposerMenu::Model)
+                                    {
+                                        return;
+                                    }
+                                    if active {
+                                        this.composer.open_menu = None;
+                                        this.composer.focus(window, cx);
+                                        cx.notify();
+                                    } else {
+                                        this.pick_draft_option(
+                                            ComposerMenu::Model,
+                                            &agent,
+                                            key.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    row().size(px(20.)).flex_shrink_0().justify_center().child(
+                                        icon(mark_name, 16., agent_mark_color(mark_name, t)),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(t.ui))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                        .child(choice.name.clone()),
+                                )
+                                .when(active, |d| {
+                                    d.child(icon("Tick02Icon", 14., t.c("control-on")))
+                                }),
+                        );
+                }
+            }
+            FlyoutItems::Session {
+                agent_id,
+                group,
+                token,
+                indices,
+            } => {
+                let queued = group.choices.iter().any(|c| c.pending);
+                for index in indices {
+                    let choice = &group.choices[index];
+                    if !self.model_visible(index, &choice.name) {
+                        continue;
+                    }
+                    count += 1;
+                    let pick = Pick {
+                        token,
+                        kind: Kind::Model,
+                        index,
+                    };
+                    let unchanged = choice.pending || (choice.selected && !queued);
+                    let mark_name = model_mark("", &choice.name, agent_id);
+                    list = list.child(
+                        row()
+                            .id(("live-more-model", index))
+                            .w_full()
+                            .min_h(px(32.))
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .gap(px(10.))
+                            .rounded(px(6.))
+                            .aria_label(SharedString::new(choice.name.clone()))
+                            .aria_selected(choice.selected)
+                            .when(group.disabled, |d| d.opacity(0.55))
+                            .when(!group.disabled, |d| {
+                                d.cursor_pointer()
+                                    .role(gpui::Role::Button)
+                                    .hover(|s| s.bg(t.c("bg-selected")))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.active != id
+                                            || this.composer.open_menu != Some(ComposerMenu::Model)
+                                        {
+                                            return;
+                                        }
+                                        if unchanged {
+                                            this.composer.open_menu = None;
+                                            this.composer.focus(window, cx);
+                                            cx.notify();
+                                        } else {
+                                            this.change_option(id, pick, false, cx);
+                                        }
+                                    }))
+                            })
+                            .child(
+                                row()
+                                    .size(px(20.))
+                                    .flex_shrink_0()
+                                    .justify_center()
+                                    .child(icon(mark_name, 16., agent_mark_color(mark_name, t))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(t.ui))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .child(choice.name.clone()),
+                            )
+                            .when(choice.selected, |d| {
+                                d.child(icon("Tick02Icon", 14., t.c("control-on")))
+                            }),
+                    );
+                }
+            }
+        }
+
+        if count == 0 {
+            list = list.child(empty_match_row(t));
+        }
+
+        col()
+            .id("live-more-flyout")
+            .absolute()
+            .bottom(px(34.))
+            .when(fits_left, |d| d.right(px(layout.width + 6.)))
+            .when(!fits_left, |d| d.right(px(6.)))
+            .w(px(fly_w))
+            .p(px(4.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(t.c("composer-line-strong"))
+            .bg(t.c("bg-surface"))
+            .text_color(t.c("text-primary"))
+            .shadow(popover_shadow(t))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(self.model_filter_bar())
             .child(list)
     }
 
@@ -972,7 +1625,7 @@ impl Workbench {
                 div()
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("composer-ink"))
+                    .text_color(t.c("text-primary"))
                     .text_center()
                     .whitespace_normal()
                     .child(card.title.clone()),
@@ -1005,34 +1658,42 @@ impl Workbench {
                 OptionsView::Missing | OptionsView::Loading => Some(
                     row()
                         .flex_shrink_0()
-                        .px(px(10.))
-                        .py(px(7.))
+                        .h(px(40.))
+                        .px(px(12.))
+                        .gap(px(10.))
                         .justify_between()
-                        .gap(px(8.))
                         .border_t_1()
                         .border_color(t.c("border-subtle"))
                         .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("text-secondary"))
-                                .child(t.tr("Effort", "思考强度")),
+                            row()
+                                .gap(px(10.))
+                                .child(row().w(px(20.)).justify_center().child(icon(
+                                    "BulbIcon",
+                                    16.,
+                                    t.c("icon-default"),
+                                )))
+                                .child(
+                                    div()
+                                        .text_size(px(t.ui))
+                                        .text_color(t.c("text-secondary"))
+                                        .child(t.tr("Thinking Level", "思考强度")),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(11.5))
                                 .text_color(t.c("text-tertiary"))
                                 .child(t.tr("Loading…", "加载中…")),
                         ),
                 ),
                 OptionsView::Saving => Some(
-                    div()
+                    row()
                         .flex_shrink_0()
-                        .px(px(10.))
-                        .py(px(7.))
+                        .h(px(40.))
+                        .px(px(12.))
                         .border_t_1()
                         .border_color(t.c("border-subtle"))
-                        .text_size(px(11.5))
+                        .text_size(px(12.))
                         .text_color(t.c("text-tertiary"))
                         .child(t.tr("Applying selection…", "正在应用所选配置…")),
                 ),
@@ -1041,8 +1702,8 @@ impl Workbench {
                     Some(
                         row()
                             .flex_shrink_0()
-                            .px(px(10.))
-                            .py(px(7.))
+                            .h(px(40.))
+                            .px(px(12.))
                             .justify_between()
                             .gap(px(8.))
                             .border_t_1()
@@ -1089,16 +1750,16 @@ impl Workbench {
                             ),
                     )
                 }
-                OptionsView::Ready(_) => self.render_segmented_groups(id, snap, token, layout, cx),
+                OptionsView::Ready(_) => self.render_settings_controls(id, snap, token, layout, cx),
             },
             BodyView::SessionReady {
                 has_settings: true, ..
-            } => self.render_segmented_groups(id, snap, token, layout, cx),
+            } => self.render_settings_controls(id, snap, token, layout, cx),
             _ => None,
         }
     }
 
-    fn render_segmented_groups(
+    fn render_settings_controls(
         &self,
         id: usize,
         snap: &SessionSnapshot<'_>,
@@ -1112,129 +1773,392 @@ impl Workbench {
             return None;
         }
         let t = self.theme;
-        let section = col()
-            .id("live-model-settings")
-            .flex_shrink_0()
-            .max_h(px((layout.height * 0.46).max(96.)))
-            .overflow_y_scroll()
-            .px(px(8.))
-            .py(px(6.))
-            .gap(px(8.))
-            .border_t_1()
-            .border_color(t.c("border-subtle"))
-            .when_some(effort, |d, group| {
-                d.child(self.render_segmented_control(id, group, "live-effort", token, layout, cx))
-            })
-            .when_some(speed, |d, group| {
-                d.child(self.render_segmented_control(id, group, "live-speed", token, layout, cx))
-            });
-
-        Some(col().flex_shrink_0().child(section))
+        Some(
+            col()
+                .flex_shrink_0()
+                .px(px(4.))
+                .py(px(4.))
+                .gap(px(2.))
+                .border_t_1()
+                .border_color(t.c("border-subtle"))
+                .when_some(effort, |d, group| {
+                    d.child(self.render_morph_effort_row(id, group, token, cx))
+                })
+                .when_some(speed, |d, group| {
+                    if let Some((off_idx, on_idx, is_on)) = is_fast_mode_toggle(group) {
+                        d.child(self.render_fast_mode_switch_row(
+                            id, group, off_idx, on_idx, is_on, token, cx,
+                        ))
+                    } else {
+                        d.child(self.render_speed_segmented_row(id, group, token, layout, cx))
+                    }
+                }),
+        )
     }
 
-    fn render_segmented_control(
+    /// Upstream MorphEffort row: collapsed `< Level` pill at rest, expanding on hover/click into
+    /// a single horizontal segmented capsule beside the lightbulb icon.
+    fn render_morph_effort_row(
         &self,
         id: usize,
         group: &Group,
-        key: &'static str,
+        token: u32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let picker = &self.composer.model_picker;
+        let expanded = picker.effort_expanded || picker.effort_pinned;
+        let queued = group.choices.iter().any(|c| c.pending);
+        let active_choice = group
+            .choices
+            .iter()
+            .find(|c| c.pending)
+            .or_else(|| group.choices.iter().find(|c| c.selected))
+            .or_else(|| group.choices.first());
+        let active_name = active_choice.map_or("", |c| c.name.as_str());
+        let active_pending = active_choice.is_some_and(|c| c.pending);
+        let active_intense = is_intense_effort(active_name);
+        let thumb_border = segment_thumb_border(t);
+
+        let bulb_color = if expanded {
+            t.c("text-primary")
+        } else {
+            t.c("icon-default")
+        };
+
+        let mut container = row()
+            .id("live-effort-row")
+            .h(px(32.))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(8.))
+            .gap(px(8.))
+            .rounded(px(6.))
+            .items_center()
+            .when(group.disabled, |d| d.opacity(0.5))
+            .on_hover(cx.listener(|this, is_hovered, _, cx| {
+                this.composer.model_picker.effort_expanded = *is_hovered;
+                if *is_hovered {
+                    this.composer.model_picker.hint = Some(PickerHint::Effort);
+                    this.composer.model_picker.hovered_model = None;
+                } else {
+                    this.composer.model_picker.effort_pinned = false;
+                    if this.composer.model_picker.hint == Some(PickerHint::Effort) {
+                        this.composer.model_picker.hint = None;
+                    }
+                }
+                cx.notify();
+            }))
+            .child(
+                row()
+                    .w(px(20.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(icon("BulbIcon", 16., bulb_color)),
+            );
+
+        if expanded {
+            let track = row()
+                .flex_1()
+                .min_w_0()
+                .h(px(24.))
+                .p(px(2.))
+                .gap(px(1.))
+                .rounded(px(6.))
+                .bg(t.c("bg-selected"))
+                .children(group.choices.iter().enumerate().map(|(index, choice)| {
+                    let pick = Pick {
+                        token,
+                        kind: Kind::Effort,
+                        index,
+                    };
+                    let unchanged = choice.pending || (choice.selected && !queued);
+                    let intense = is_intense_effort(&choice.name);
+                    let fg = if choice.pending {
+                        t.c("control-on")
+                    } else if choice.selected && intense {
+                        t.c("composer-ultra-text")
+                    } else if choice.selected {
+                        t.c("text-primary")
+                    } else {
+                        t.c("text-secondary")
+                    };
+
+                    row()
+                        .id(("live-effort", index))
+                        .flex_1()
+                        .min_w(px(24.))
+                        .h(px(20.))
+                        .px(px(3.))
+                        .justify_center()
+                        .rounded(px(4.5))
+                        .aria_label(SharedString::new(choice.name.clone()))
+                        .aria_selected(choice.selected)
+                        .when(choice.selected, |d| {
+                            d.bg(t.c("composer-thumb"))
+                                .border_1()
+                                .border_color(thumb_border)
+                        })
+                        .when(!choice.selected && choice.pending, |d| {
+                            d.bg(t.c("control-on-tint"))
+                                .border_1()
+                                .border_color(t.c("control-on").opacity(0.55))
+                        })
+                        .when(group.disabled, |d| {
+                            d.role(gpui::Role::Group).cursor_default()
+                        })
+                        .when(!group.disabled, |d| {
+                            d.role(gpui::Role::Button)
+                                .cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                                .when(!choice.selected && !choice.pending, |s| {
+                                    s.hover(|h| h.text_color(t.c("text-primary")))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.active != id
+                                        || this.composer.open_menu != Some(ComposerMenu::Model)
+                                    {
+                                        return;
+                                    }
+                                    this.composer.model_picker.effort_pinned = false;
+                                    if unchanged {
+                                        this.composer.open_menu = None;
+                                        this.composer.focus(window, cx);
+                                        cx.notify();
+                                    } else {
+                                        this.change_option(id, pick, false, cx);
+                                    }
+                                }))
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(if choice.selected || intense {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(fg)
+                                .child(choice.name.clone()),
+                        )
+                }));
+            container = container.child(track);
+        } else {
+            let pill_fg = if active_pending {
+                t.c("control-on")
+            } else if active_intense {
+                t.c("composer-ultra-text")
+            } else {
+                t.c("text-secondary")
+            };
+            let label = t.tr("Thinking Level", "思考强度");
+            container = container
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pl(px(2.))
+                        .truncate()
+                        .text_size(px(t.ui))
+                        .text_color(t.c("text-primary"))
+                        .child(label),
+                )
+                .child(
+                    row()
+                        .id("live-effort-compact")
+                        .h(px(24.))
+                        .pl(px(5.))
+                        .pr(px(8.))
+                        .gap(px(3.))
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .bg(t.c("bg-selected"))
+                        .items_center()
+                        .when(!group.disabled, |d| {
+                            d.cursor_pointer()
+                                .role(gpui::Role::Button)
+                                .aria_label(SharedString::new(format!("{label}: {active_name}")))
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.composer.model_picker.effort_pinned = true;
+                                    this.composer.model_picker.hint = Some(PickerHint::Effort);
+                                    cx.notify();
+                                }))
+                        })
+                        .child(icon("ArrowLeft01Icon", 12., t.c("text-tertiary")))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pill_fg)
+                                .child(active_name.to_owned()),
+                        ),
+                );
+        }
+
+        container
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_fast_mode_switch_row(
+        &self,
+        id: usize,
+        group: &Group,
+        off_idx: usize,
+        on_idx: usize,
+        is_on: bool,
+        token: u32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let label = t.tr("Fast mode", "快速模式");
+        let target_idx = if is_on { off_idx } else { on_idx };
+        let pick = Pick {
+            token,
+            kind: Kind::Speed,
+            index: target_idx,
+        };
+
+        row()
+            .id("live-speed-toggle")
+            .h(px(32.))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(8.))
+            .gap(px(10.))
+            .rounded(px(6.))
+            .items_center()
+            .aria_label(label)
+            .aria_selected(is_on)
+            .when(group.disabled, |d| d.role(gpui::Role::Group).opacity(0.45))
+            .when(!group.disabled, |d| {
+                d.role(gpui::Role::Button)
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                    .hover(|s| s.bg(t.c("bg-selected")))
+                    .on_hover(cx.listener(|this, is_hovered, _, cx| {
+                        if *is_hovered {
+                            this.composer.model_picker.hint = Some(PickerHint::Speed);
+                            this.composer.model_picker.hovered_model = None;
+                            cx.notify();
+                        } else if this.composer.model_picker.hint == Some(PickerHint::Speed) {
+                            this.composer.model_picker.hint = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.active != id || this.composer.open_menu != Some(ComposerMenu::Model)
+                        {
+                            return;
+                        }
+                        this.change_option(id, pick, false, cx);
+                    }))
+            })
+            .child(
+                row()
+                    .w(px(20.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(icon(
+                        "FlashIcon",
+                        16.,
+                        if is_on {
+                            t.c("control-on")
+                        } else {
+                            t.c("icon-default")
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(t.ui))
+                    .text_color(t.c("text-primary"))
+                    .child(label),
+            )
+            .child(
+                row()
+                    .w(px(26.))
+                    .h(px(16.))
+                    .p(px(2.))
+                    .flex_shrink_0()
+                    .rounded(px(5.))
+                    .bg(if is_on {
+                        t.c("control-on")
+                    } else {
+                        t.c("track")
+                    })
+                    .when(is_on, |d| d.justify_end())
+                    .when(!is_on, |d| d.justify_start())
+                    .child(div().size(px(12.)).rounded(px(3.5)).bg(t.c("switch-thumb"))),
+            )
+    }
+
+    fn render_speed_segmented_row(
+        &self,
+        id: usize,
+        group: &Group,
         token: u32,
         layout: PickerLayout,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let t = self.theme;
         let queued = group.choices.iter().any(|c| c.pending);
-        let title = match group.kind {
-            Kind::Effort => t.tr("Effort", "思考强度"),
-            Kind::Speed => t.tr("Speed", "速度"),
-            _ => t.tr("Option", "选项"),
-        };
-        let active_name = group
-            .choices
-            .iter()
-            .find(|c| c.selected)
-            .map(|c| c.name.as_str());
-        let (hint_text, hint_color): (Option<String>, Hsla) = if group.disabled {
-            (
-                Some(t.tr("Available when idle", "空闲后可选").into()),
-                t.c("text-tertiary"),
-            )
-        } else if queued {
-            (
-                Some(
-                    t.tr("Queued · click current to cancel", "待切换 · 点当前项取消")
-                        .into(),
-                ),
-                t.c("control-on"),
-            )
-        } else if group.kind == Kind::Speed {
-            (
-                Some(
-                    t.tr("Faster tiers may cost more", "更快档位可能增加费用")
-                        .into(),
-                ),
-                t.c("text-tertiary"),
-            )
-        } else if let Some(name) = active_name {
-            let color = if is_intense_effort(name) {
-                t.c("composer-ultra-text")
-            } else {
-                t.c("text-tertiary")
-            };
-            (Some(name.to_owned()), color)
-        } else {
-            (None, t.c("text-tertiary"))
-        };
-
         let thumb_border = segment_thumb_border(t);
         let wrap = group.choices.len() > 4 || (layout.compact && group.choices.len() > 3);
 
         let track = row()
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .p(px(2.))
             .gap(px(2.))
-            .rounded(px(8.))
-            .bg(t.c("segment-track"))
+            .rounded(px(6.))
+            .bg(t.c("bg-selected"))
             .when(wrap, |d| d.flex_wrap())
             .when(group.disabled, |d| d.opacity(0.5))
             .children(group.choices.iter().enumerate().map(|(index, choice)| {
                 let pick = Pick {
                     token,
-                    kind: group.kind,
+                    kind: Kind::Speed,
                     index,
                 };
                 let unchanged = choice.pending || (choice.selected && !queued);
-                let intense = match group.kind {
-                    Kind::Effort => is_intense_effort(&choice.name),
-                    Kind::Speed => speed_badge_tone(&choice.name) == Some(SpeedTone::Intense),
-                    _ => false,
-                };
+                let intense = speed_badge_tone(&choice.name) == Some(SpeedTone::Intense);
                 let fg = if choice.pending {
                     t.c("control-on")
                 } else if choice.selected && intense {
-                    if group.kind == Kind::Speed {
-                        t.c("warning")
-                    } else {
-                        t.c("composer-ultra-text")
-                    }
+                    t.c("warning")
                 } else if choice.selected {
-                    t.c("segment-text-active")
+                    t.c("text-primary")
                 } else {
-                    t.c("segment-text")
+                    t.c("text-secondary")
                 };
 
                 row()
-                    .id((key, index))
+                    .id(("live-speed", index))
                     .flex_1()
-                    .min_w(px(if wrap { 64. } else { 0. }))
-                    .h(px(24.))
+                    .min_w(px(if wrap { 54. } else { 0. }))
+                    .h(px(20.))
                     .px(px(6.))
-                    .gap(px(3.))
                     .justify_center()
-                    .rounded(px(6.))
+                    .rounded(px(4.5))
                     .aria_label(SharedString::new(choice.name.clone()))
                     .aria_selected(choice.selected)
                     .when(choice.selected, |d| {
-                        d.bg(t.c("segment-thumb"))
+                        d.bg(t.c("composer-thumb"))
                             .border_1()
                             .border_color(thumb_border)
                     })
@@ -1253,9 +2177,7 @@ impl Workbench {
                             .tab_stop(true)
                             .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
                             .when(!choice.selected && !choice.pending, |s| {
-                                s.hover(|h| {
-                                    h.bg(t.c("bg-hover")).text_color(t.c("segment-text-hover"))
-                                })
+                                s.hover(|h| h.text_color(t.c("text-primary")))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.active != id
@@ -1276,41 +2198,104 @@ impl Workbench {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(fg)
                             .child(choice.name.clone()),
                     )
             }));
 
-        col()
+        row()
+            .id("live-speed-row")
+            .min_h(px(32.))
             .w_full()
             .flex_shrink_0()
-            .gap(px(5.))
+            .px(px(8.))
+            .gap(px(8.))
+            .rounded(px(6.))
+            .items_center()
+            .on_hover(cx.listener(|this, is_hovered, _, cx| {
+                if *is_hovered {
+                    this.composer.model_picker.hint = Some(PickerHint::Speed);
+                    this.composer.model_picker.hovered_model = None;
+                    cx.notify();
+                } else if this.composer.model_picker.hint == Some(PickerHint::Speed) {
+                    this.composer.model_picker.hint = None;
+                    cx.notify();
+                }
+            }))
             .child(
                 row()
-                    .px(px(2.))
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("text-secondary"))
-                            .child(title),
-                    )
-                    .when_some(hint_text, |d, hint| {
-                        d.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(hint_color)
-                                .child(hint),
-                        )
-                    }),
+                    .w(px(20.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(icon("FlashIcon", 16., t.c("icon-default"))),
             )
             .child(track)
+    }
+
+    fn render_picker_footer(
+        &self,
+        snap: &SessionSnapshot<'_>,
+        body: &BodyView<'_>,
+        lit_name: Option<String>,
+        layout: PickerLayout,
+    ) -> Div {
+        let t = self.theme;
+        let caption: String = match self.composer.model_picker.hint {
+            Some(PickerHint::Effort) => t
+                .tr(
+                    "Higher thinks longer and uses more of your plan · Alt+E",
+                    "强度越高，思考越久，消耗的套餐额度也越多 · Alt+E",
+                )
+                .into(),
+            Some(PickerHint::Speed) => t
+                .tr(
+                    "Faster responses, uses more of your plan",
+                    "更快返回结果，消耗更多套餐额度",
+                )
+                .into(),
+            None => match body {
+                BodyView::Skeleton => t
+                    .tr("Reading available models…", "正在读取可用模型…")
+                    .into(),
+                _ if snap.running => t
+                    .tr("Changes apply after this turn", "本轮结束后应用更改")
+                    .into(),
+                _ => lit_name
+                    .or_else(|| snap.active_agent_name().map(str::to_owned))
+                    .unwrap_or_default(),
+            },
+        };
+
+        row()
+            .h(px(34.))
+            .flex_shrink_0()
+            .pl(px(12.))
+            .pr(px(8.))
+            .gap(px(8.))
+            .items_center()
+            .justify_between()
+            .border_t_1()
+            .border_color(t.c("border-subtle"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(caption),
+            )
+            .when(!layout.compact, |d| {
+                d.child(
+                    row()
+                        .flex_shrink_0()
+                        .gap(px(2.))
+                        .child(kbd_cap(t, "↑↓", false))
+                        .child(kbd_cap(t, "↵", true)),
+                )
+            })
     }
 }
