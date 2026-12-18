@@ -1381,12 +1381,14 @@ mod tests {
 
     #[test]
     fn validates_token_and_row_and_ignores_stale_row_writes() {
-        let mut state = State::default();
-        state.list_in_flight = Some(PendingList {
-            id: 2,
-            token: 10,
-            manual: false,
-        });
+        let mut state = State {
+            list_in_flight: Some(PendingList {
+                id: 2,
+                token: 10,
+                manual: false,
+            }),
+            ..State::default()
+        };
 
         // Wrong token is ignored.
         assert_eq!(
@@ -1457,12 +1459,14 @@ mod tests {
 
     #[test]
     fn stale_answer_error_triggers_reload_and_primary_resolution_tracks_options() {
-        let mut state = State::default();
-        state.list_in_flight = Some(PendingList {
-            id: 0,
-            token: 1,
-            manual: false,
-        });
+        let mut state = State {
+            list_in_flight: Some(PendingList {
+                id: 0,
+                token: 1,
+                manual: false,
+            }),
+            ..State::default()
+        };
         state.apply_response(
             0,
             1,
@@ -1515,12 +1519,14 @@ mod tests {
 
     #[test]
     fn open_items_order_deferred_last_and_resolve_task_navigation_guards_stale_targets() {
-        let mut state = State::default();
-        state.list_in_flight = Some(PendingList {
-            id: 0,
-            token: 1,
-            manual: false,
-        });
+        let mut state = State {
+            list_in_flight: Some(PendingList {
+                id: 0,
+                token: 1,
+                manual: false,
+            }),
+            ..State::default()
+        };
         let mut deferred = sample_item("ibx-later", "open", 5000);
         deferred["createdAt"] = json!(9000);
         deferred["laterAt"] = json!(50_000);

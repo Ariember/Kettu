@@ -78,6 +78,88 @@ fn item_filter_bucket(item: &InboxItem) -> LiveFilter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopbarMode {
+    CenteredRow,
+    CompactRow,
+    Stacked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TopbarLayout {
+    mode: TopbarMode,
+    bulk_in_topbar: bool,
+}
+
+impl TopbarLayout {
+    fn height(self) -> f32 {
+        match self.mode {
+            TopbarMode::CenteredRow | TopbarMode::CompactRow => 44.0,
+            TopbarMode::Stacked => 78.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DeskViewport {
+    width: f32,
+    body_height: f32,
+    show_queue_bulk: bool,
+}
+
+fn resolve_topbar_layout(
+    width: f32,
+    zh: bool,
+    review_tab: bool,
+    bulk_count: usize,
+) -> TopbarLayout {
+    let tabs_w: f32 = if zh { 228.0 } else { 316.0 };
+    let title_w: f32 = if zh { 38.0 } else { 74.0 };
+    let base_right_w: f32 = if zh { 98.0 } else { 116.0 };
+    let bulk_w: f32 = bulk_count as f32 * if zh { 94.0 } else { 126.0 };
+    let chrome: f32 = 68.0;
+
+    let centered_need = |right_w: f32| -> f32 { 2.0 * title_w.max(right_w) + tabs_w + chrome };
+    let compact_need = |right_w: f32| -> f32 { title_w + tabs_w + right_w + chrome };
+
+    if review_tab && bulk_count > 0 {
+        let full_right_w = base_right_w + bulk_w;
+        if width >= centered_need(full_right_w) {
+            return TopbarLayout {
+                mode: TopbarMode::CenteredRow,
+                bulk_in_topbar: true,
+            };
+        }
+        if width >= compact_need(full_right_w) {
+            return TopbarLayout {
+                mode: TopbarMode::CompactRow,
+                bulk_in_topbar: true,
+            };
+        }
+    }
+
+    if width >= centered_need(base_right_w) {
+        TopbarLayout {
+            mode: TopbarMode::CenteredRow,
+            bulk_in_topbar: false,
+        }
+    } else if width >= compact_need(base_right_w) {
+        TopbarLayout {
+            mode: TopbarMode::CompactRow,
+            bulk_in_topbar: false,
+        }
+    } else {
+        TopbarLayout {
+            mode: TopbarMode::Stacked,
+            bulk_in_topbar: false,
+        }
+    }
+}
+
+fn compact_queue_max_h(body_height: f32) -> f32 {
+    (body_height * 0.42).clamp(168.0, 252.0)
+}
+
 #[derive(Default)]
 pub(super) struct LiveOverviewUi {
     filter: LiveFilter,
@@ -117,7 +199,7 @@ fn inbox_agent_mark(item: &InboxItem) -> &'static str {
     "Layers01Icon"
 }
 
-fn inbox_agent_label<'a>(item: &'a InboxItem, t: Theme) -> &'a str {
+fn inbox_agent_label(item: &InboxItem, t: Theme) -> &str {
     if let Some(name) = item.agent_name.as_deref().filter(|s| !s.trim().is_empty()) {
         return name;
     }
@@ -422,12 +504,35 @@ impl Workbench {
             self.ensure_live_inbox_input(&item.id, item.view_mode(), window, cx);
         }
 
-        let topbar =
-            self.render_live_overview_topbar(active_tab, pending_count, resolved_count, width, cx);
+        let ready = self.services_ready();
+        let busy = self.live_inbox.bulk_busy();
+        let bulk_count = if ready && !busy {
+            usize::from(self.live_inbox.unread_open_count() > 0)
+                + usize::from(self.live_inbox.archivable_reports_count() > 0)
+        } else {
+            0
+        };
+        let topbar_layout =
+            resolve_topbar_layout(width, t.zh, active_tab == OverviewTab::Review, bulk_count);
+        let body_height = (height - topbar_layout.height()).max(0.0);
+
+        let topbar = self.render_live_overview_topbar(
+            active_tab,
+            pending_count,
+            resolved_count,
+            topbar_layout,
+            cx,
+        );
+
+        let viewport = DeskViewport {
+            width,
+            body_height,
+            show_queue_bulk: !topbar_layout.bulk_in_topbar,
+        };
 
         let body = match active_tab {
             OverviewTab::Review => {
-                self.render_live_review_desk(&permissions, &open_inbox, now_ms, width, cx)
+                self.render_live_review_desk(&permissions, &open_inbox, now_ms, viewport, cx)
             }
             OverviewTab::Panorama => {
                 self.render_live_panorama(&permissions, &open_inbox, &done_inbox, width, cx)
@@ -450,17 +555,17 @@ impl Workbench {
         active_tab: OverviewTab,
         pending_count: usize,
         resolved_count: usize,
-        width: f32,
+        layout: TopbarLayout,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let tight = width < 620.0;
         let ready = self.services_ready();
         let unread_count = self.live_inbox.unread_open_count();
         let reports_count = self.live_inbox.archivable_reports_count();
         let busy = self.live_inbox.bulk_busy();
 
         let tabs = seg_track(t)
+            .flex_none()
             .child(
                 seg_btn(
                     "ov-tab-review",
@@ -469,6 +574,7 @@ impl Workbench {
                     active_tab == OverviewTab::Review,
                     t,
                 )
+                .flex_none()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.pages.overview.tab = Some(OverviewTab::Review);
                     cx.notify();
@@ -482,6 +588,7 @@ impl Workbench {
                     active_tab == OverviewTab::Panorama,
                     t,
                 )
+                .flex_none()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.pages.overview.tab = Some(OverviewTab::Panorama);
                     cx.notify();
@@ -495,13 +602,27 @@ impl Workbench {
                     active_tab == OverviewTab::Done,
                     t,
                 )
+                .flex_none()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.pages.overview.tab = Some(OverviewTab::Done);
                     cx.notify();
                 })),
             );
 
-        let mut right = row().flex_1().min_w_0().justify_end().gap(px(6.0));
+        let title = div()
+            .truncate()
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.c("fill-ink"))
+            .child(t.tr("Overview", "总览"));
+
+        let mut right = match layout.mode {
+            TopbarMode::CenteredRow => row().flex_1().min_w_0().justify_end().gap(px(6.0)),
+            TopbarMode::CompactRow | TopbarMode::Stacked => {
+                row().flex_none().justify_end().gap(px(6.0))
+            }
+        };
         right = right.child(
             action_btn(
                 "ov-live-open-tasks",
@@ -510,13 +631,14 @@ impl Workbench {
                 false,
                 t,
             )
+            .flex_none()
             .h(px(26.0))
             .text_size(px(11.5))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_live_tasks(None, window, cx);
             })),
         );
-        if active_tab == OverviewTab::Review && !tight && ready && !busy {
+        if active_tab == OverviewTab::Review && layout.bulk_in_topbar && ready && !busy {
             if unread_count > 0 {
                 right = right.child(
                     action_btn(
@@ -526,6 +648,7 @@ impl Workbench {
                         false,
                         t,
                     )
+                    .flex_none()
                     .h(px(26.0))
                     .text_size(px(11.5))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -542,6 +665,7 @@ impl Workbench {
                         false,
                         t,
                     )
+                    .flex_none()
                     .h(px(26.0))
                     .text_size(px(11.5))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -555,6 +679,7 @@ impl Workbench {
         right = right.child(
             row()
                 .id("ov-refresh-btn")
+                .flex_none()
                 .justify_center()
                 .w(px(28.0))
                 .h(px(28.0))
@@ -575,29 +700,52 @@ impl Workbench {
                 )),
         );
 
-        row()
-            .flex_none()
-            .justify_between()
-            .w_full()
-            .h(px(44.0))
-            .px(px(if tight { 12.0 } else { 16.0 }))
-            .gap(px(8.0))
-            .border_b_1()
-            .border_color(t.c("border-subtle"))
-            .bg(t.c("bg-app"))
-            .child(
-                row().flex_1().min_w_0().child(
-                    div()
-                        .truncate()
-                        .text_size(px(14.0))
-                        .line_height(px(20.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("fill-ink"))
-                        .child(t.tr("Overview", "总览")),
-                ),
-            )
-            .child(tabs)
-            .child(right)
+        match layout.mode {
+            TopbarMode::CenteredRow => row()
+                .flex_none()
+                .justify_between()
+                .w_full()
+                .h(px(44.0))
+                .px(px(16.0))
+                .gap(px(8.0))
+                .border_b_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-app"))
+                .child(row().flex_1().min_w_0().child(title))
+                .child(tabs)
+                .child(right),
+            TopbarMode::CompactRow => row()
+                .flex_none()
+                .justify_between()
+                .w_full()
+                .h(px(44.0))
+                .px(px(16.0))
+                .gap(px(8.0))
+                .border_b_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-app"))
+                .child(row().flex_none().child(title))
+                .child(tabs)
+                .child(right),
+            TopbarMode::Stacked => col()
+                .flex_none()
+                .w_full()
+                .px(px(12.0))
+                .py(px(7.0))
+                .gap(px(6.0))
+                .border_b_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-app"))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(row().flex_1().min_w_0().child(title))
+                        .child(right),
+                )
+                .child(row().w_full().justify_center().child(tabs)),
+        }
     }
 
     fn render_live_status_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -606,23 +754,26 @@ impl Workbench {
             return Some(
                 row()
                     .flex_none()
+                    .flex_wrap()
                     .justify_between()
                     .w_full()
-                    .px(px(16.0))
+                    .px(px(14.0))
                     .py(px(8.0))
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .border_b_1()
                     .border_color(t.c("border-subtle"))
                     .bg(t.c("warning-tint"))
                     .child(
                         row()
                             .min_w_0()
+                            .flex_1()
                             .gap(px(8.0))
                             .child(icon("Alert02Icon", 14.0, t.c("warning")))
                             .child(
                                 div()
                                     .min_w_0()
-                                    .truncate()
+                                    .flex_1()
+                                    .whitespace_normal()
                                     .text_size(px(12.0))
                                     .text_color(t.c("warning"))
                                     .child(t.tr(
@@ -637,11 +788,12 @@ impl Workbench {
         Some(
             row()
                 .flex_none()
+                .flex_wrap()
                 .justify_between()
                 .w_full()
-                .px(px(16.0))
+                .px(px(14.0))
                 .py(px(8.0))
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .border_b_1()
                 .border_color(t.c("border-subtle"))
                 .bg(t.c("danger-tint"))
@@ -654,7 +806,8 @@ impl Workbench {
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .flex_1()
+                                .whitespace_normal()
                                 .text_size(px(12.0))
                                 .text_color(t.c("danger"))
                                 .child(error_label(code, t)),
@@ -702,7 +855,7 @@ impl Workbench {
         permissions: &[LiveReviewItem],
         open_inbox: &[InboxItem],
         now_ms: i64,
-        width: f32,
+        viewport: DeskViewport,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
@@ -811,12 +964,12 @@ impl Workbench {
             entries.iter().filter(|e| e.matches(filter)).collect();
 
         let sel_idx = self.pages.overview.live.selected_index();
-        let compact = width < 820.0;
+        let compact = viewport.width < 820.0;
         let drawer_open = self.pages.overview.drawer_open;
-        let side_drawer = drawer_open && width >= 960.0;
+        let side_drawer = drawer_open && viewport.width >= 960.0;
         let inline_drawer = drawer_open && !side_drawer;
 
-        let queue_col = self.render_live_queue(&filtered, sel_idx, now_ms, compact, cx);
+        let queue_col = self.render_live_queue(&filtered, sel_idx, now_ms, viewport, cx);
 
         let batch_perm_refs: Vec<&LiveReviewItem> = permissions.iter().collect();
         let selected_entry = filtered.get(sel_idx).copied();
@@ -891,10 +1044,11 @@ impl Workbench {
         filtered: &[&LiveQueueEntry<'_>],
         sel_idx: usize,
         now_ms: i64,
-        compact: bool,
+        viewport: DeskViewport,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let compact = viewport.width < 820.0;
         let filter = self.pages.overview.live.filter;
         let batch_count = self
             .pages
@@ -906,8 +1060,8 @@ impl Workbench {
 
         let filter_row = row()
             .flex_wrap()
-            .px(px(14.0))
-            .py(px(10.0))
+            .px(px(if compact { 12.0 } else { 14.0 }))
+            .py(px(if compact { 7.0 } else { 10.0 }))
             .gap(px(6.0))
             .border_b_1()
             .border_color(t.c("border-subtle"))
@@ -1190,20 +1344,23 @@ impl Workbench {
                 })
                 .when(compact, |el| {
                     el.w_full()
-                        .max_h(px(210.0))
+                        .max_h(px(compact_queue_max_h(viewport.body_height)))
                         .border_b_1()
                         .border_color(t.c("border-subtle"))
                 })
                 .bg(mix(t.c("bg-app"), t.c("bg-subtle"), 0.45))
                 .child(filter_row)
                 .when(
-                    compact && ready && !busy && (unread_count > 0 || reports_count > 0),
+                    viewport.show_queue_bulk
+                        && ready
+                        && !busy
+                        && (unread_count > 0 || reports_count > 0),
                     |el| {
                         el.child(
                             row()
                                 .flex_wrap()
-                                .px(px(14.0))
-                                .py(px(6.0))
+                                .px(px(if compact { 12.0 } else { 14.0 }))
+                                .py(px(5.0))
                                 .gap(px(6.0))
                                 .border_b_1()
                                 .border_color(t.c("border-subtle"))
@@ -1216,6 +1373,7 @@ impl Workbench {
                                             false,
                                             t,
                                         )
+                                        .flex_none()
                                         .h(px(24.0))
                                         .text_size(px(11.5))
                                         .on_click(
@@ -1234,6 +1392,7 @@ impl Workbench {
                                             false,
                                             t,
                                         )
+                                        .flex_none()
                                         .h(px(24.0))
                                         .text_size(px(11.5))
                                         .on_click(
@@ -1254,7 +1413,9 @@ impl Workbench {
             let keys = self.pages.overview.batch_selected.clone();
             rail = rail.child(
                 row()
+                    .flex_wrap()
                     .justify_between()
+                    .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(8.0))
                     .border_t_1()
@@ -1274,6 +1435,7 @@ impl Workbench {
                             false,
                             t,
                         )
+                        .flex_none()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.pages.overview.batch_selected == keys {
                                 this.pages.overview.batch_selected.clear();
@@ -1335,6 +1497,7 @@ impl Workbench {
                     false,
                     t,
                 )
+                .flex_none()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_inbox_task(&task_id, &task_session, window, cx);
                 })),
@@ -1353,6 +1516,7 @@ impl Workbench {
                     false,
                     t,
                 )
+                .flex_none()
                 .when(!ready || mark_busy, |el| el.opacity(0.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.services_ready() && !this.live_inbox.mark_read_busy(&read_id) {
@@ -1368,6 +1532,7 @@ impl Workbench {
                     false,
                     t,
                 )
+                .flex_none()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_inbox_session(&sess_id_open, window, cx);
                 })),
@@ -1423,6 +1588,7 @@ impl Workbench {
             .child(title_row)
             .child(
                 div()
+                    .whitespace_normal()
                     .font_family("Manrope")
                     .text_size(px(19.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1777,6 +1943,7 @@ impl Workbench {
                 false,
                 t,
             )
+            .flex_none()
             .when(!ready || busy, |el| el.opacity(0.5))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.later_live_inbox(later_id.clone(), cx);
@@ -1792,6 +1959,7 @@ impl Workbench {
                     false,
                     t,
                 )
+                .flex_none()
                 .when(!ready || busy, |el| el.opacity(0.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.answer_live_inbox(
@@ -1810,6 +1978,7 @@ impl Workbench {
                     false,
                     t,
                 )
+                .flex_none()
                 .when(!ready || busy, |el| el.opacity(0.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.archive_live_inbox(archive_id.clone(), cx);
@@ -1825,6 +1994,7 @@ impl Workbench {
         let primary_ready = ready && !busy && primary.answer.is_some();
 
         let right_actions = row()
+            .flex_none()
             .gap(px(8.0))
             .when(!compact, |el| {
                 el.child(kbd_cap(
@@ -1844,6 +2014,7 @@ impl Workbench {
                     true,
                     t,
                 )
+                .flex_none()
                 .when(!primary_ready, |el| el.opacity(0.55))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.submit_live_inbox_primary(&submit_id, window, cx);
@@ -2425,6 +2596,7 @@ impl Workbench {
                                         false,
                                         t,
                                     )
+                                    .flex_none()
                                     .when(!ready || busy, |el| el.opacity(0.5))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
@@ -2440,6 +2612,7 @@ impl Workbench {
                                         false,
                                         t,
                                     )
+                                    .flex_none()
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             this.open_inbox_session(&sess_id, window, cx);
@@ -2512,20 +2685,25 @@ impl Workbench {
                                 ),
                         )
                         .child(
-                            row().gap(px(10.0)).child(pill_badge(lbl, bg, fg)).child(
-                                action_btn(
-                                    ("ov-res-perm-open", i),
-                                    None,
-                                    t.tr("View session", "查看会话"),
-                                    false,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.open_session(s_idx, window, cx);
-                                    },
-                                )),
-                            ),
+                            row()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(pill_badge(lbl, bg, fg))
+                                .child(
+                                    action_btn(
+                                        ("ov-res-perm-open", i),
+                                        None,
+                                        t.tr("View session", "查看会话"),
+                                        false,
+                                        t,
+                                    )
+                                    .flex_none()
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_session(s_idx, window, cx);
+                                        },
+                                    )),
+                                ),
                         ),
                 );
                 row_count += 1;
@@ -2769,5 +2947,64 @@ mod tests {
 
         let hand_off = make_inbox_item(InboxKind::HandOff, InboxRenderKind::Question, false);
         assert_eq!(item_filter_bucket(&hand_off), LiveFilter::Decision);
+    }
+
+    #[test]
+    fn topbar_layout_stacks_on_narrow_and_preserves_centered_wide_without_overlap() {
+        // 760x680 EN (~478px content) and 640x600 EN (~358px content) must stack so Tasks
+        // never crowds or overlaps Resolved, moving bulk actions into the queue rail.
+        assert_eq!(
+            resolve_topbar_layout(478.0, false, true, 2),
+            TopbarLayout {
+                mode: TopbarMode::Stacked,
+                bulk_in_topbar: false,
+            }
+        );
+        assert_eq!(
+            resolve_topbar_layout(358.0, false, true, 2),
+            TopbarLayout {
+                mode: TopbarMode::Stacked,
+                bulk_in_topbar: false,
+            }
+        );
+        // 640x600 ZH (~358px content) also stacks cleanly without clipping.
+        assert_eq!(
+            resolve_topbar_layout(358.0, true, true, 2),
+            TopbarLayout {
+                mode: TopbarMode::Stacked,
+                bulk_in_topbar: false,
+            }
+        );
+        // Wide ZH (~1020px content, 1280x820 window) stays on a single centered 44px row
+        // with both bulk actions in the topbar.
+        assert_eq!(
+            resolve_topbar_layout(1020.0, true, true, 2),
+            TopbarLayout {
+                mode: TopbarMode::CenteredRow,
+                bulk_in_topbar: true,
+            }
+        );
+        // Wide EN (~1020px content) with both bulk actions stays on a single 44px row using
+        // natural-width wings instead of squeezing flex_1 into the segmented control.
+        assert_eq!(
+            resolve_topbar_layout(1020.0, false, true, 2),
+            TopbarLayout {
+                mode: TopbarMode::CompactRow,
+                bulk_in_topbar: true,
+            }
+        );
+        // Mid-width EN (~700px content) keeps the topbar centered with Tasks + Refresh and
+        // hands bulk actions exclusively to the queue rail.
+        assert_eq!(
+            resolve_topbar_layout(700.0, false, true, 2),
+            TopbarLayout {
+                mode: TopbarMode::CenteredRow,
+                bulk_in_topbar: false,
+            }
+        );
+        // Compact queue height stays bounded so both queue list and detail stage remain usable.
+        assert!((compact_queue_max_h(484.0) - 203.28).abs() < 0.05);
+        assert_eq!(compact_queue_max_h(200.0), 168.0);
+        assert_eq!(compact_queue_max_h(900.0), 252.0);
     }
 }
