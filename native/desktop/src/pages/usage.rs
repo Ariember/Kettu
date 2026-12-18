@@ -83,6 +83,20 @@ pub(crate) struct UsageState {
     selected_heat_day: Option<(usize, usize)>,
 }
 
+impl UsageState {
+    pub(crate) fn is_left_view(&self) -> bool {
+        self.limit_view == LimitView::Left
+    }
+
+    pub(crate) fn set_left_view(&mut self, left: bool) {
+        self.limit_view = if left {
+            LimitView::Left
+        } else {
+            LimitView::Used
+        };
+    }
+}
+
 struct LimitGaugeSpec {
     mark: &'static str,
     provider_name: &'static str,
@@ -577,6 +591,7 @@ impl Workbench {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pages.usage.limit_view = LimitView::Used;
+                            this.set_limit_display(false);
                             cx.notify();
                         })),
                     )
@@ -590,6 +605,7 @@ impl Workbench {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pages.usage.limit_view = LimitView::Left;
+                            this.set_limit_display(true);
                             cx.notify();
                         })),
                     ),

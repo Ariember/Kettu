@@ -204,6 +204,8 @@ export async function verifyLiveUsage(UsageService) {
             return
           case 'agents.list':
             return rawAgents
+          case 'agents.refreshLimits':
+            return
           default:
             throw new Error('Unexpected method ' + method)
         }
@@ -238,6 +240,9 @@ export async function verifyLiveUsage(UsageService) {
     [{ action: 'clearRecord' }, 'unsupported_op'],
     [{ action: 'reimport' }, 'unsupported_op'],
     [{ action: 'status', extra: 1 }, 'unexpected_field'],
+    [{ action: 'limits', extra: 1 }, 'unexpected_field'],
+    [{ action: 'limits', refresh: 'yes' }, 'invalid_request'],
+    [{ action: 'limits', agentId: 'fake-agent' }, 'invalid_request'],
     [{ action: 'load' }, 'invalid_request'],
     [{ action: 'load', range: '14' }, 'invalid_request'],
     [{ action: 'load', range: '7', scope: 'all' }, 'invalid_request'],
@@ -379,7 +384,51 @@ export async function verifyLiveUsage(UsageService) {
   )
   failSync = false
 
-  // 8. Host events emit sanitized payloads and stop after close().
+  // 8. Lightweight limits action returns cards without touching usage.summary and supports refresh.
+  calls.length = 0
+  const limitsRes = await service.handle(0, 12, { action: 'limits' })
+  assert.equal(limitsRes.action, 'limits')
+  assert.equal(
+    calls.some(([m]) => m === 'usage.summary'),
+    false,
+    'Lightweight limits load must not query usage.summary',
+  )
+  assert.equal(limitsRes.limits.length, 2)
+  assert.equal(limitsRes.limits[0].agentName, 'Codex')
+  assert.equal(limitsRes.limits[1].limits[0].kind, 'five_hour')
+  assert.equal(limitsRes.limits[1].limits[0].scope, 'Gemini Models')
+
+  calls.length = 0
+  await service.handle(0, 13, { action: 'limits', refresh: true, agentId: 'antigravity' })
+  assert.ok(
+    calls.some(([m, p]) => m === 'agents.refreshLimits' && p?.agentId === 'antigravity'),
+    'refresh:true with agentId should trigger agents.refreshLimits for that agent',
+  )
+
+  // Balance-only agent emits a plan card for the sidebar balance display.
+  emitted.length = 0
+  service.receive({
+    type: 'agent.status',
+    status: {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      harnessId: 'deepseek',
+      harnessName: 'DeepSeek',
+      isDefault: true,
+      registered: true,
+      hidden: false,
+      disabled: false,
+      state: 'ready',
+      limits: [],
+      balances: [{ label: 'Top-up', amount: 12.5, currency: 'CNY' }],
+    },
+  })
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0].data.event, 'limits')
+  assert.equal(emitted[0].data.cards.length, 1)
+  assert.equal(emitted[0].data.cards[0].balances[0].amount, 12.5)
+
+  // 9. Host events emit sanitized payloads and stop after close().
   emitted.length = 0
   service.receive({ type: 'usage.changed' })
   service.receive({ type: 'usage.status', status: rawStatus })

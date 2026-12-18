@@ -224,6 +224,36 @@ impl Session {
             .find(|c| c.selected)
             .map(|c| c.name.as_str())
     }
+
+    pub(crate) fn active_model_name(&self) -> Option<&str> {
+        if self.is_draft() {
+            return self
+                .live
+                .checked
+                .as_deref()
+                .and_then(|agent| agent.model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(Phase::Ready(menu)) = self.option_state().map(|s| &s.phase)
+            && let Some(group) = menu.groups.iter().find(|g| g.kind == Kind::Model)
+            && let Some(choice) = group
+                .choices
+                .iter()
+                .find(|c| c.pending)
+                .or_else(|| group.choices.iter().find(|c| c.selected))
+        {
+            let name = choice.name.trim();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        self.host_info
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 impl Slot {

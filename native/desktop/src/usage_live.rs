@@ -278,7 +278,7 @@ pub(crate) struct UsageStatus {
     pub(crate) log_earliest: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanAmount {
     pub(crate) used: f64,
@@ -286,7 +286,7 @@ pub(crate) struct PlanAmount {
     pub(crate) unit: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanBalance {
     pub(crate) label: String,
@@ -310,19 +310,59 @@ pub(crate) struct PlanLimit {
     pub(crate) pool: Option<String>,
     #[serde(default)]
     pub(crate) amount: Option<PlanAmount>,
+    #[serde(default)]
+    pub(crate) models: Vec<String>,
+    #[serde(default)]
+    pub(crate) extra_usage: bool,
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    #[serde(default)]
+    pub(crate) count: Option<u64>,
+    #[serde(default)]
+    pub(crate) scope: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanCard {
+    #[serde(default)]
+    pub(crate) id: String,
     pub(crate) agent_id: String,
     pub(crate) harness_id: String,
+    #[serde(default)]
+    pub(crate) agent_name: Option<String>,
     pub(crate) name: String,
     pub(crate) tier: Option<String>,
     #[serde(default)]
     pub(crate) limits: Vec<PlanLimit>,
     #[serde(default)]
     pub(crate) balances: Vec<PlanBalance>,
+}
+
+impl PlanCard {
+    pub(crate) fn card_key(&self) -> &str {
+        if self.id.is_empty() {
+            &self.agent_id
+        } else {
+            &self.id
+        }
+    }
+
+    pub(crate) fn display_agent_name(&self) -> &str {
+        self.agent_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LimitsResponse {
+    #[serde(default)]
+    limits: Vec<PlanCard>,
+    #[serde(default)]
+    agent_names: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -418,6 +458,11 @@ pub(crate) struct State {
     /// The open header menu and where it was opened.
     pub(crate) picker: Option<(UsagePicker, gpui::Point<gpui::Pixels>)>,
     pub(crate) snapshot: Option<UsageSnapshot>,
+    pub(crate) plan_cards: Vec<PlanCard>,
+    pub(crate) plan_agent_names: BTreeMap<String, String>,
+    pub(crate) limits_in_flight: Option<(u32, usize)>,
+    pub(crate) limits_loaded: bool,
+    pub(crate) last_expired_refresh: Option<String>,
     pub(crate) status_override: Option<UsageStatus>,
     pub(crate) error: Option<String>,
     pub(crate) dirty: bool,
@@ -427,6 +472,12 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn plan_cards(&self) -> &[PlanCard] {
+        self.snapshot
+            .as_ref()
+            .map_or(self.plan_cards.as_slice(), |s| s.limits.as_slice())
+    }
+
     pub(crate) fn current_query(&self) -> UsageQuery {
         UsageQuery {
             range: self.range,
@@ -471,6 +522,25 @@ impl State {
             return self.apply_push_event(value);
         }
 
+        if self.limits_in_flight == Some((token, id)) {
+            self.limits_in_flight = None;
+            if let Ok(value) = result
+                && let Ok(parsed) = serde_json::from_value::<LimitsResponse>(value)
+            {
+                self.plan_cards = parsed.limits.clone();
+                self.plan_agent_names = parsed.agent_names.clone();
+                self.limits_loaded = true;
+                if let Some(snap) = &mut self.snapshot {
+                    snap.limits = parsed.limits;
+                    for (k, v) in parsed.agent_names {
+                        snap.agent_names.insert(k, v);
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+
         let Some(pending) = &self.in_flight else {
             return false;
         };
@@ -489,6 +559,9 @@ impl State {
                         self.agent_filter = None;
                     }
                     self.status_override = Some(snapshot.status.clone());
+                    self.plan_cards = snapshot.limits.clone();
+                    self.plan_agent_names = snapshot.agent_names.clone();
+                    self.limits_loaded = true;
                     self.snapshot = Some(snapshot);
                     self.loaded_query = Some(query);
                     self.failed_query = None;
@@ -537,21 +610,64 @@ impl State {
                 name,
                 cards,
             } => {
+                if let Some(display) = &name {
+                    self.plan_agent_names
+                        .insert(agent_id.clone(), display.clone());
+                }
+                self.plan_cards.retain(|c| c.agent_id != agent_id);
+                self.plan_cards.extend(cards.iter().cloned());
+                self.limits_loaded = true;
                 if let Some(snap) = &mut self.snapshot {
                     if let Some(display) = name {
                         snap.agent_names.insert(agent_id.clone(), display);
                     }
                     snap.limits.retain(|c| c.agent_id != agent_id);
                     snap.limits.extend(cards);
-                    return true;
                 }
-                false
+                true
             }
         }
     }
 }
 
 impl Workbench {
+    /// Lightweight read of every agent's plan limits and balances without querying usage history.
+    /// Also initializes the host's UsageService so `agent.status` limit updates push live.
+    pub(crate) fn ensure_live_plan_limits_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_usage.limits_loaded
+            || self.live_usage.limits_in_flight.is_some()
+        {
+            return;
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service("usage", id, json!({ "action": "limits" }), cx) {
+            self.live_usage.limits_in_flight = Some((token, id));
+        }
+    }
+
+    /// Reads plan limits and asks eligible agents to refresh (throttled by the host).
+    pub(crate) fn refresh_live_plan_limits(
+        &mut self,
+        agent_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("limits"));
+        payload.insert("refresh".into(), json!(true));
+        if let Some(agent_id) = agent_id.filter(|s| !s.is_empty()) {
+            payload.insert("agentId".into(), json!(agent_id));
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service("usage", id, Value::Object(payload), cx) {
+            self.live_usage.limits_in_flight = Some((token, id));
+        }
+    }
+
     /// Idempotent on-demand load invoked from the Usage page render path.
     /// Never runs write operations (`usage.sync`) automatically.
     pub(crate) fn ensure_live_usage_loaded(&mut self, cx: &mut Context<Self>) {

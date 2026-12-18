@@ -104,6 +104,14 @@ pub(super) async fn exercise(
                         "agents":[{"id":"codex","name":"Codex","state":"available"}]
                     })),window,cx),
                     ("usage","load") => app.receive_usage(id,token,Ok(crate::usage_live::fixture::sample_snapshot_json()),window,cx),
+                    ("usage","limits") => {
+                        let snap = crate::usage_live::fixture::sample_snapshot_json();
+                        app.receive_usage(id,token,Ok(json!({
+                            "action":"limits",
+                            "limits":snap["limits"],
+                            "agentNames":snap["agentNames"]
+                        })),window,cx);
+                    }
                     ("files","list") => app.receive_files(id,token,Ok(json!({
                         "paths":["src/main.rs","src/lib.rs","Cargo.toml","README.md"], "folders":["src"],
                         "ignored":[], "ignoredFolders":[], "externalSymlinks":[], "truncated":false
@@ -190,13 +198,16 @@ pub(super) async fn exercise(
                         observed_at: 0,
                         pool: Some(pool.into()),
                         amount: None,
+                        ..Default::default()
                     }
                 };
                 snapshot.limits.insert(
                     0,
                     crate::usage_live::PlanCard {
+                        id: "antigravity".into(),
                         agent_id: "antigravity".into(),
                         harness_id: "antigravity".into(),
+                        agent_name: Some("Google Antigravity".into()),
                         name: "Google Antigravity".into(),
                         tier: Some("AI Ultra".into()),
                         limits: vec![

@@ -14,7 +14,7 @@ use crate::{Page, Workbench};
 pub(crate) struct Pages {
     overview: overview::OverviewState,
     artifacts: artifacts::ArtifactsState,
-    usage: usage::UsageState,
+    pub(crate) usage: usage::UsageState,
     bots: bots::BotsState,
     remote_desktop: remote_desktop::RemoteDesktopState,
     subscriptions: Vec<gpui::Subscription>,

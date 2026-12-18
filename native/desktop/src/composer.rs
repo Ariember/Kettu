@@ -5,7 +5,7 @@ mod live;
 mod models;
 mod panes;
 pub(crate) mod stash;
-mod usage;
+pub(crate) mod usage;
 pub(crate) use usage::token_count as format_live_tokens;
 mod workflow;
 

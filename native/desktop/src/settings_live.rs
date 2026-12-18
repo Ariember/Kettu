@@ -1219,6 +1219,7 @@ impl Workbench {
                 self.sync_live_settings(cx);
                 self.restore_live_selection(&saved, window, cx);
                 self.load_live_account(cx);
+                self.ensure_live_plan_limits_loaded(cx);
                 self.refresh_today(cx);
                 self.refresh_live_agents_overview(cx);
             }

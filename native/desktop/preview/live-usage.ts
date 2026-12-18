@@ -35,6 +35,7 @@ type RangeKind = '1' | '7' | '30' | '90' | '365' | 'all'
 
 const LOAD_KEYS = new Set(['action', 'range', 'scope', 'model', 'project', 'firstDay'])
 const STATUS_KEYS = new Set(['action'])
+const LIMITS_KEYS = new Set(['action', 'refresh', 'agentId'])
 
 interface DayRange {
   from: number
@@ -50,7 +51,13 @@ interface ParsedLoadRequest {
   firstDay: number
 }
 
-type ParsedRequest = { action: 'status' } | ParsedLoadRequest
+type ParsedLimitsRequest = {
+  action: 'limits'
+  refresh?: boolean
+  agentId?: string
+}
+
+type ParsedRequest = { action: 'status' } | ParsedLimitsRequest | ParsedLoadRequest
 
 export interface WireTokenParts {
   input: number
@@ -138,12 +145,18 @@ export interface WirePlanLimit {
   /** The model pool column the window shows in, such as Antigravity's "Gemini"; null for one ring. */
   pool: string | null
   amount?: WirePlanAmount | null
+  models?: string[]
+  extraUsage?: boolean
+  kind?: string | null
+  count?: number | null
+  scope?: string | null
 }
 
 export interface WirePlanCard {
   id: string
   agentId: string
   harnessId: string
+  agentName?: string
   name: string
   tier: string | null
   limits: WirePlanLimit[]
@@ -396,6 +409,14 @@ function sanitizeLimit(limit: PlanLimit): WirePlanLimit | null {
     rawAmt.total > 0
       ? { used: rawAmt.used, total: rawAmt.total, unit }
       : null
+  const models = Array.isArray(limit.models)
+    ? limit.models
+        .map((m) => safeDisplayLabel(m, 80))
+        .filter((m): m is string => m !== null)
+        .slice(0, 32)
+    : []
+  const parts = windowParts(limit)
+  const scope = parts.scope ? safeDisplayLabel(parts.scope, 80) : null
   return {
     window,
     label,
@@ -405,6 +426,13 @@ function sanitizeLimit(limit: PlanLimit): WirePlanLimit | null {
     observedAt: nonNegInt(limit.observedAt),
     pool: null,
     ...(amount ? { amount } : {}),
+    ...(models.length > 0 ? { models } : {}),
+    ...(limit.extraUsage === true ? { extraUsage: true } : {}),
+    ...(parts.kind ? { kind: parts.kind } : {}),
+    ...(typeof parts.count === 'number' && Number.isSafeInteger(parts.count) && parts.count >= 0
+      ? { count: parts.count }
+      : {}),
+    ...(scope ? { scope } : {}),
   }
 }
 
@@ -486,6 +514,7 @@ function sanitizeAgentLimits(status: AgentStatus): WirePlanCard[] {
         id: `${status.id}:${provId}`,
         agentId: status.id,
         harnessId: status.harnessId,
+        agentName,
         name: provName,
         tier: null,
         limits,
@@ -501,11 +530,12 @@ function sanitizeAgentLimits(status: AgentStatus): WirePlanCard[] {
     .filter((item): item is WirePlanLimit => item !== null)
     .sort((a, b) => windowSortRank(a.window) - windowSortRank(b.window))
   const balances = sanitizeBalances(status.balances)
-  if (limits.length > 0) {
+  if (limits.length > 0 || (balances && balances.length > 0)) {
     cards.push({
       id: status.id,
       agentId: status.id,
       harnessId: status.harnessId,
+      agentName,
       name: agentName,
       tier: sanitizeTier(status),
       limits: withPools(limits),
@@ -679,6 +709,23 @@ export class UsageService {
         if (!STATUS_KEYS.has(key)) throw new PreviewError('unexpected_field')
       }
       return { action: 'status' }
+    }
+
+    if (action === 'limits') {
+      for (const key of Object.keys(data)) {
+        if (!LIMITS_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      let refresh: boolean | undefined
+      if (data.refresh !== undefined) {
+        if (typeof data.refresh !== 'boolean') throw new PreviewError('invalid_request')
+        refresh = data.refresh
+      }
+      let agentId: string | undefined
+      if (data.agentId !== undefined) {
+        if (!isRealAgent(data.agentId)) throw new PreviewError('invalid_request')
+        agentId = data.agentId
+      }
+      return { action: 'limits', refresh, agentId }
     }
 
     if (action !== 'load' && action !== 'sync') {
@@ -867,6 +914,56 @@ export class UsageService {
     throw new PreviewError('request_failed')
   }
 
+  private async loadLimits(req: ParsedLimitsRequest): Promise<{
+    action: 'limits'
+    limits: WirePlanCard[]
+    agentNames: Record<string, string>
+  }> {
+    const rawAgents = await this.ctx.port.request('agents.list', undefined)
+    const agentNames: Record<string, string> = {}
+    const limits: WirePlanCard[] = []
+    for (const agent of rawAgents) {
+      if (isRealAgent(agent.id)) {
+        const display = safeDisplayLabel(agent.name, 80)
+        if (display) agentNames[agent.id] = display
+      }
+      limits.push(...sanitizeAgentLimits(agent))
+    }
+    if (req.refresh) {
+      for (const agent of rawAgents) {
+        if (
+          !isRealAgent(agent.id) ||
+          agent.disabled ||
+          agent.registered === false ||
+          agent.uninstalled ||
+          agent.signIn === 'required'
+        ) {
+          continue
+        }
+        if (req.agentId && agent.id !== req.agentId) continue
+        const canRefresh =
+          agent.state === 'ready' ||
+          (agent.state === 'available' &&
+            (agent.harnessId === 'antigravity' ||
+              !req.agentId ||
+              agent.limits.length > 0 ||
+              agent.capabilities?.reports === true ||
+              agent.providers !== undefined))
+        if (!canRefresh) continue
+        if (
+          !req.agentId &&
+          agent.limits.length === 0 &&
+          !agent.capabilities?.reports &&
+          agent.providers === undefined
+        ) {
+          continue
+        }
+        void this.ctx.port.request('agents.refreshLimits', { agentId: agent.id }).catch(() => {})
+      }
+    }
+    return { action: 'limits', limits, agentNames }
+  }
+
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
     if (this.closing) throw new PreviewError('request_failed')
     const req = this.parseRequest(data)
@@ -874,6 +971,9 @@ export class UsageService {
       if (req.action === 'status') {
         const status = await this.ctx.port.request('usage.status', undefined)
         return { action: 'status', status: sanitizeStatus(status) }
+      }
+      if (req.action === 'limits') {
+        return await this.loadLimits(req)
       }
       if (req.action === 'sync') {
         await this.ctx.port.request('usage.sync', undefined)

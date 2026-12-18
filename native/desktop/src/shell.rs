@@ -61,6 +61,7 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "visual-tests")]
         crate::visual_tests::clear_targets();
+        self.maybe_refresh_expired_plan_ring(cx);
         let viewport = window.viewport_size();
         let (w, h) = (viewport.width.as_f32(), viewport.height.as_f32());
         let t = self.theme;

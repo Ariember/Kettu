@@ -1,7 +1,8 @@
 mod archives;
 mod peek;
+pub(crate) mod plan_ring;
 mod rows;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -163,6 +164,8 @@ pub(crate) struct SidebarState {
     hovered: Option<HoveredItem>,
     popup: Option<SidebarPopup>,
     pending_scroll_active: Cell<bool>,
+    pub(super) kept_plan_card: RefCell<Option<plan_ring::RingCardRef>>,
+    pub(super) plan_ring_hovered: bool,
 }
 
 impl Default for SidebarState {
@@ -190,6 +193,8 @@ impl Default for SidebarState {
             hovered: None,
             popup: None,
             pending_scroll_active: Cell::new(false),
+            kept_plan_card: RefCell::new(None),
+            plan_ring_hovered: false,
         }
     }
 }
@@ -200,6 +205,7 @@ impl SidebarState {
     }
 
     pub(crate) fn close_popups(&mut self) -> bool {
+        self.plan_ring_hovered = false;
         self.popup.take().is_some()
     }
 
@@ -379,7 +385,7 @@ fn menu_divider(t: Theme) -> Div {
     div().w_full().h(px(1.)).my(px(4.)).bg(t.c("border-subtle"))
 }
 
-fn popover_shadows(t: Theme) -> Vec<BoxShadow> {
+pub(super) fn popover_shadows(t: Theme) -> Vec<BoxShadow> {
     let (a1, a2) = if t.dark { (0.42, 0.24) } else { (0.16, 0.06) };
     let shadow = |y: f32, blur: f32, spread: f32, a: f32| BoxShadow {
         color: Hsla {
@@ -547,42 +553,6 @@ fn render_task_progress_ring(
         },
     )
     .size(px(14.))
-    .flex_shrink_0()
-}
-
-fn render_plan_rings_glyph(t: Theme) -> impl IntoElement {
-    let ring_color = t.c("limit-ok");
-    let track_color = ring_color.opacity(0.18);
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let center = point(
-                bounds.origin.x + bounds.size.width * 0.5,
-                bounds.origin.y + bounds.size.height * 0.5,
-            );
-            for (r, share) in [(6.7_f32, 0.54_f32), (4.5, 0.36), (2.3, 0.22)] {
-                paint_ring_arc(
-                    window,
-                    center,
-                    r,
-                    1.45,
-                    0.0,
-                    std::f32::consts::TAU,
-                    track_color,
-                );
-                paint_ring_arc(
-                    window,
-                    center,
-                    r,
-                    1.45,
-                    -std::f32::consts::FRAC_PI_2,
-                    std::f32::consts::TAU * share,
-                    ring_color,
-                );
-            }
-        },
-    )
-    .size(px(16.))
     .flex_shrink_0()
 }
 
@@ -855,6 +825,14 @@ impl Workbench {
             )
         };
 
+        let resolved_plan_ring = self.resolve_sidebar_plan_ring(demo_signed_in);
+        let current_plan_key = resolved_plan_ring
+            .as_ref()
+            .map(|r| r.card.card_key().to_owned());
+        let plan_hover_card = resolved_plan_ring
+            .as_ref()
+            .and_then(|r| self.render_plan_ring_hover_card(r));
+
         col()
             .id("sidebar-root")
             .size_full()
@@ -867,8 +845,15 @@ impl Workbench {
             })
             .child(self.render_host_switcher(m, cx))
             .child(scroller)
-            .child(self.render_user_footer(signed_in, m, cx))
-            .children(self.render_active_popup(signed_in, real_indices.len(), cx))
+            .child(self.render_user_footer(signed_in, resolved_plan_ring.as_ref(), m, cx))
+            .children(plan_hover_card)
+            .children(self.render_active_popup(
+                signed_in,
+                demo_signed_in,
+                current_plan_key.as_deref(),
+                real_indices.len(),
+                cx,
+            ))
     }
 
     fn set_hovered(&mut self, item: HoveredItem, hovered: bool, cx: &mut Context<Self>) {
@@ -2328,11 +2313,15 @@ impl Workbench {
         cx.notify();
     }
 
-    fn render_user_footer(&self, signed_in: bool, m: Metrics, cx: &mut Context<Self>) -> Div {
+    fn render_user_footer(
+        &self,
+        signed_in: bool,
+        resolved_plan_ring: Option<&plan_ring::ResolvedPlanRing>,
+        m: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.theme;
         let account_open = matches!(self.sidebar.popup, Some(SidebarPopup::Account));
-        let usage_active = self.page == Page::Usage
-            || matches!(self.sidebar.popup, Some(SidebarPopup::PlanLimits));
         let settings_active =
             self.page == Page::Settings || matches!(self.overlay, Some(Overlay::Settings));
         let hover_bg = t.c("shell-hover");
@@ -2435,35 +2424,8 @@ impl Workbench {
             .gap(px(2.))
             .flex_shrink_0()
             .child(user_trigger)
-            .when(signed_in, |el| {
-                let label = t.tr("Plan usage", "套餐用量");
-                el.child(
-                    row()
-                        .id("sidebar-plan-rings")
-                        .role(Role::Button)
-                        .aria_label(label)
-                        .size(px(28.))
-                        .rounded(px(8.))
-                        .justify_center()
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                        .when(usage_active, |b| b.bg(t.c("shell-select")))
-                        .hover(move |s| s.bg(hover_bg))
-                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if matches!(this.sidebar.popup, Some(SidebarPopup::PlanLimits)) {
-                                this.sidebar.popup = None;
-                            } else {
-                                this.sidebar.popup = Some(SidebarPopup::PlanLimits);
-                                this.ensure_live_usage_loaded(cx);
-                            }
-                            cx.notify();
-                        }))
-                        .child(render_plan_rings_glyph(t)),
-                )
+            .when_some(resolved_plan_ring, |el, resolved| {
+                el.child(self.render_plan_ring_button(resolved, cx))
             })
             .when(self.live.is_none(), |el| el.child(remote_btn))
             .child(
@@ -2493,6 +2455,8 @@ impl Workbench {
     fn render_active_popup(
         &self,
         signed_in: bool,
+        demo_signed_in: bool,
+        current_plan_key: Option<&str>,
         real_session_count: usize,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -2714,8 +2678,14 @@ impl Workbench {
                 .anchor(Anchor::BottomLeft)
                 .snap_to_window_with_margin(px(52.))
                 .child(
-                    card_shell("popup-plan-limits", Self::PLAN_POPOVER_W, cx)
-                        .child(self.render_plan_popover(self.sidebar.host_name.clone().into(), cx)),
+                    card_shell("popup-plan-limits", Self::PLAN_POPOVER_W, cx).child(
+                        self.render_plan_popover(
+                            self.sidebar.host_name.clone().into(),
+                            current_plan_key,
+                            demo_signed_in,
+                            cx,
+                        ),
+                    ),
                 ),
             SidebarPopup::Project { project, pos } => {
                 let pin = self.render_project_pin(&project, cx);

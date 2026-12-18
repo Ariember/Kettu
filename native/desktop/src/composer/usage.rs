@@ -1183,55 +1183,78 @@ impl Workbench {
         if let Some(title) = plan.label.as_ref().filter(|s| !s.is_empty()) {
             head = head.child(badge(title.clone(), None, t));
         }
-        let mut section = section(t).pt(px(10.)).pb(px(12.)).gap(px(9.)).child(head);
-        let groups = groups(&plan.limits);
-        for (index, group) in groups.iter().enumerate() {
-            let scoped = matches!(group.pool, Pool::PerModel(_));
-            let mut block = col().gap(px(6.));
-            if let Some(title) = group.heading(groups.len() == 1, t) {
-                let mut models = Vec::new();
-                for model in group.limits.iter().flat_map(|limit| &limit.models) {
-                    if !models.contains(model) {
-                        models.push(model.clone());
-                    }
-                }
-                let heading = row()
-                    .id(("composer-plan-group", index))
-                    .h(px(16.))
-                    .gap(px(6.))
-                    .text_size(px(11.5))
-                    .text_color(t.c("composer-muted"))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(div().min_w_0().truncate().child(title))
-                    .when(group.current, |d| {
-                        d.child(div().ml_auto().child(t.tr("Current", "当前")))
-                    })
-                    .when(!models.is_empty(), |d| {
-                        let names = models.join(" · ");
-                        d.tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
-                    });
-                block = block.child(heading);
-            }
-            let meta = group
-                .limits
-                .iter()
-                .any(|l| l.amount.is_some() || l.resets_at.is_some_and(|at| at > now));
-            for chunk in group.limits.chunks(if width >= 275. { 2 } else { 1 }) {
-                let mut tiles = row().gap(px(6.));
-                for limit in chunk {
-                    let name = if scoped {
-                        limit.scope.clone().unwrap_or_else(|| limit.label.clone())
-                    } else {
-                        window_name(limit, false, t)
-                    };
-                    tiles = tiles.child(limit_tile(limit, name, remaining, meta, now, t));
-                }
-                block = block.child(tiles);
-            }
-            section = section.child(block);
-        }
-        section
+        section(t)
+            .pt(px(10.))
+            .pb(px(12.))
+            .gap(px(9.))
+            .child(head)
+            .child(render_plan_limit_groups(
+                "composer",
+                &plan.limits,
+                remaining,
+                now,
+                width,
+                t,
+            ))
     }
+}
+
+pub(crate) fn render_plan_limit_groups(
+    id_prefix: &'static str,
+    limits: &[PlanLimit],
+    remaining: bool,
+    now: i64,
+    width: f32,
+    t: Theme,
+) -> Div {
+    let mut container = col().gap(px(9.));
+    let groups = groups(limits);
+    for (index, group) in groups.iter().enumerate() {
+        let scoped = matches!(group.pool, Pool::PerModel(_));
+        let mut block = col().gap(px(6.));
+        if let Some(title) = group.heading(groups.len() == 1, t) {
+            let mut models = Vec::new();
+            for model in group.limits.iter().flat_map(|limit| &limit.models) {
+                if !models.contains(model) {
+                    models.push(model.clone());
+                }
+            }
+            let heading = row()
+                .id((id_prefix, index))
+                .h(px(16.))
+                .gap(px(6.))
+                .text_size(px(11.5))
+                .text_color(t.c("composer-muted"))
+                .font_weight(FontWeight::MEDIUM)
+                .child(div().min_w_0().truncate().child(title))
+                .when(group.current, |d| {
+                    d.child(div().ml_auto().child(t.tr("Current", "当前")))
+                })
+                .when(!models.is_empty(), |d| {
+                    let names = models.join(" · ");
+                    d.tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
+                });
+            block = block.child(heading);
+        }
+        let meta = group
+            .limits
+            .iter()
+            .any(|l| l.amount.is_some() || l.resets_at.is_some_and(|at| at > now));
+        for chunk in group.limits.chunks(if width >= 275. { 2 } else { 1 }) {
+            let mut tiles = row().gap(px(6.));
+            for limit in chunk {
+                let name = if scoped {
+                    limit.scope.clone().unwrap_or_else(|| limit.label.clone())
+                } else {
+                    window_name(limit, false, t)
+                };
+                tiles = tiles.child(limit_tile(id_prefix, limit, name, remaining, meta, now, t));
+            }
+            block = block.child(tiles);
+        }
+        container = container.child(block);
+    }
+    container
 }
 
 // Matches context-bar.ts. Source colors have stable meanings, independent of
@@ -1690,6 +1713,7 @@ impl Workbench {
 }
 
 fn limit_tile(
+    id_prefix: &'static str,
     limit: &PlanLimit,
     name: String,
     remaining: bool,
@@ -1742,7 +1766,7 @@ fn limit_tile(
         );
     col()
         .id(SharedString::new(format!(
-            "composer-limit-{}",
+            "{id_prefix}-limit-{}",
             limit.window
         )))
         .relative()

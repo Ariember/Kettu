@@ -2321,12 +2321,6 @@ fn level_color(level: u8, t: Theme) -> Hsla {
     }
 }
 
-/// Concentric rings, first window innermost.
-fn plan_ring(windows: &[(f32, u8)], size: f32, t: Theme) -> Div {
-    let items: Vec<(f32, u8, Option<f32>)> = windows.iter().map(|&(v, l)| (v, l, None)).collect();
-    plan_ring_with_pace(&items, size, t)
-}
-
 /// Concentric rings with optional elapsed-time track segment (`passed`), first window innermost.
 fn plan_ring_with_pace(windows: &[(f32, u8, Option<f32>)], size: f32, t: Theme) -> Div {
     // The first stroke/gap that keeps the hole open.
@@ -2745,21 +2739,28 @@ impl Workbench {
     pub(crate) fn render_plan_popover(
         &self,
         host: SharedString,
+        current_key: Option<&str>,
+        demo_signed_in: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let view = if self.settings.usage_show_left {
+        let show_left = self.show_plan_limit_left();
+        let view = if show_left {
             LimitView::Left
         } else {
             LimitView::Used
         };
         let now = now_ms();
-        let cards: Vec<&PlanCard> = self
-            .live_usage
-            .snapshot
-            .as_ref()
-            .map(|s| s.limits.iter().filter(|c| !c.limits.is_empty()).collect())
-            .unwrap_or_default();
+        let demo_cards: Vec<PlanCard>;
+        let raw_cards: &[PlanCard] = if self.live.is_some() {
+            self.live_usage.plan_cards()
+        } else if demo_signed_in {
+            demo_cards = crate::sidebar::plan_ring::demo_plan_cards(t);
+            &demo_cards
+        } else {
+            &[]
+        };
+        let cards = crate::sidebar::plan_ring::popover_cards(raw_cards, current_key, now);
         // Shell padding and border, then the well's padding.
         let inner = Self::PLAN_POPOVER_W - 12.0 - 8.0;
         let half = (inner - 4.0) / 2.0;
@@ -2800,6 +2801,7 @@ impl Workbench {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_limit_display(false);
+                            this.pages.usage.set_left_view(false);
                             this.sync_live_settings(cx);
                             cx.notify();
                         })),
@@ -2814,6 +2816,7 @@ impl Workbench {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_limit_display(true);
+                            this.pages.usage.set_left_view(true);
                             this.sync_live_settings(cx);
                             cx.notify();
                         })),
@@ -2827,19 +2830,21 @@ impl Workbench {
                 .line_height(px(17.0))
                 .text_color(t.c("text-tertiary"))
                 .whitespace_normal()
-                .child(if self.live_usage.is_loading() {
-                    t.tr("Reading plan limits…", "正在读取套餐限额…")
-                } else {
-                    t.tr(
-                        "No agent has reported plan limits yet.",
-                        "还没有智能体报告套餐限额。",
-                    )
-                })
+                .child(
+                    if self.live_usage.is_loading() || self.live_usage.limits_in_flight.is_some() {
+                        t.tr("Reading plan limits…", "正在读取套餐限额…")
+                    } else {
+                        t.tr(
+                            "No agent has reported plan limits yet.",
+                            "还没有智能体报告套餐限额。",
+                        )
+                    },
+                )
         } else {
             row().flex_wrap().items_start().gap(px(4.0)).children(
                 cards.into_iter().enumerate().map(|(i, card)| {
                     let full = wide[i];
-                    render_popover_plan_card(card, view, now, t)
+                    render_popover_plan_card(card, show_left, now, t)
                         .id(("plan-pop-card", i))
                         .w(px(if full { inner } else { half }))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2894,48 +2899,46 @@ impl Workbench {
     }
 }
 
-fn render_popover_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -> Div {
-    let windows = plan_windows(card, view, now);
+fn render_popover_plan_card(card: &PlanCard, show_left: bool, now: i64, t: Theme) -> Div {
+    use crate::sidebar::plan_ring::{
+        LimitLevel, card_ring_sizes, card_windows, format_balance_amount, render_plan_rings,
+        shown_percent,
+    };
+
+    let ordered_windows = card_windows(&card.limits, now);
     let mark = live_agent_mark(&card.harness_id);
-    col()
-        .min_w_0()
-        .p(px(8.0))
-        .gap(px(8.0))
-        .rounded(px(9.0))
-        .bg(t.c("bg-surface"))
-        .border_1()
-        .border_color(t.c("border-subtle"))
-        .cursor_pointer()
-        .hover(|s| s.border_color(t.c("focus-ring-color")))
-        .child(
-            row()
-                .gap(px(6.0))
-                .child(icon(mark, 15.0, agent_mark_color(mark, t)))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("text-primary"))
-                        .child(card.name.clone()),
-                )
-                .when_some(card.tier.clone(), |el, tier| {
-                    el.child(
-                        div()
-                            .ml_auto()
-                            .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-tertiary"))
-                            .child(tier),
-                    )
-                }),
-        )
-        .child(match plan_pools(card) {
+    let amounts: Vec<String> = ordered_windows
+        .iter()
+        .filter_map(|w| {
+            let amt = w.amount.as_ref()?;
+            let unit = match amt.unit.as_str() {
+                "credits" => t.tr("credits", "积分"),
+                "requests" => t.tr("premium requests", "高级请求"),
+                other => other,
+            };
+            Some(format!("{:.0} / {:.0} {unit}", amt.used, amt.total))
+        })
+        .collect();
+    let has_footer = !amounts.is_empty() || !card.balances.is_empty();
+
+    let body =
+        match plan_pools(card) {
             Some(pools) => row().children(pools.into_iter().enumerate().map(|(i, (name, idx))| {
-                // Longest window first, as the web popover lists a pool.
-                let shown: Vec<usize> = idx.into_iter().rev().collect();
-                let rings: Vec<(f32, u8)> = shown.iter().map(|&k| windows[k]).collect();
+                // Longest window first (outermost first) for lines, reversed (innermost first) for rings.
+                let mut pool_windows: Vec<_> = idx
+                    .into_iter()
+                    .filter_map(|k| {
+                        let raw = &card.limits[k];
+                        ordered_windows.iter().find(|w| w.id == raw.window).cloned()
+                    })
+                    .collect();
+                pool_windows.sort_by_key(|a| std::cmp::Reverse(a.window.duration_index()));
+                let rings: Vec<(u8, LimitLevel)> = pool_windows
+                    .iter()
+                    .rev()
+                    .map(|w| (shown_percent(w.percent, show_left), w.level))
+                    .collect();
+                let (stroke, gap) = card_ring_sizes(rings.len(), 32.0);
                 col()
                     .flex_1()
                     .min_w_0()
@@ -2955,50 +2958,154 @@ fn render_popover_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme
                             .text_color(t.c("text-secondary"))
                             .child(name),
                     )
-                    .child(row().gap(px(7.0)).child(plan_ring(&rings, 32.0, t)).child(
-                        col().flex_1().min_w_0().children(shown.iter().map(|&k| {
-                            popover_window_line(window_short(&card.limits[k], t), windows[k], t)
-                        })),
-                    ))
+                    .child(
+                        row()
+                            .gap(px(7.0))
+                            .child(render_plan_rings(&rings, 32.0, stroke, gap, true, t))
+                            .child(col().flex_1().min_w_0().children(pool_windows.iter().map(
+                                |w| {
+                                    popover_window_line(
+                                        w.window.short_label(t).into(),
+                                        shown_percent(w.percent, show_left),
+                                        w.level,
+                                        t,
+                                    )
+                                },
+                            ))),
+                    )
             })),
-            None => row()
-                .gap(px(10.0))
-                .child(plan_ring(&windows, 40.0, t))
+            None => {
+                let count = ordered_windows.len();
+                let ring_el = if count > 0 {
+                    let rings: Vec<(u8, LimitLevel)> = ordered_windows
+                        .iter()
+                        .rev()
+                        .map(|w| (shown_percent(w.percent, show_left), w.level))
+                        .collect();
+                    let (stroke, gap) = card_ring_sizes(count, 36.0);
+                    render_plan_rings(&rings, 36.0, stroke, gap, true, t)
+                } else {
+                    div()
+                        .flex_none()
+                        .size(px(36.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                };
+                row()
+                    .gap(px(9.0))
+                    .child(ring_el)
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .children(ordered_windows.iter().map(|w| {
+                                let label: SharedString = match &w.model {
+                                    Some(model) => model.clone().into(),
+                                    None => w.window.short_label(t).into(),
+                                };
+                                popover_window_line(
+                                    label,
+                                    shown_percent(w.percent, show_left),
+                                    w.level,
+                                    t,
+                                )
+                            })),
+                    )
+            }
+        };
+
+    col()
+        .min_w_0()
+        .p(px(8.0))
+        .gap(px(7.0))
+        .rounded(px(9.0))
+        .bg(t.c("bg-surface"))
+        .border_1()
+        .border_color(t.c("border-subtle"))
+        .cursor_pointer()
+        .hover(|s| s.border_color(t.c("focus-ring-color")))
+        .child(
+            row()
+                .gap(px(5.0))
+                .child(icon(mark, 14.0, agent_mark_color(mark, t)))
                 .child(
-                    col().flex_1().min_w_0().children(
-                        card.limits
-                            .iter()
-                            .zip(&windows)
-                            .map(|(lim, w)| popover_window_line(lim.label.clone().into(), *w, t)),
-                    ),
-                ),
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-primary"))
+                        .child(card.name.clone()),
+                )
+                .when_some(card.tier.clone(), |el, tier| {
+                    el.child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-tertiary"))
+                            .child(tier),
+                    )
+                }),
+        )
+        .child(body)
+        .when(has_footer, |el| {
+            el.child(
+                col()
+                    .gap(px(2.0))
+                    .children(amounts.into_iter().map(|amount| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .line_height(px(13.0))
+                            .text_color(t.c("text-tertiary"))
+                            .child(amount)
+                    }))
+                    .children(card.balances.iter().map(|bal| {
+                        row()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .text_size(px(10.5))
+                            .line_height(px(13.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(bal.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(t.c("text-primary"))
+                                    .child(format_balance_amount(bal.amount, &bal.currency, t)),
+                            )
+                    })),
+            )
         })
 }
 
-fn popover_window_line(label: SharedString, (v, l): (f32, u8), t: Theme) -> Div {
+fn popover_window_line(
+    label: SharedString,
+    shown: u8,
+    level: crate::sidebar::plan_ring::LimitLevel,
+    t: Theme,
+) -> Div {
     row()
-        .text_size(px(12.0))
-        .line_height(px(17.0))
-        .text_color(t.c("text-secondary"))
+        .text_size(px(11.5))
+        .line_height(px(15.0))
+        .text_color(t.c("text-tertiary"))
         .child(div().flex_1().min_w_0().truncate().child(label))
         .child(
             div()
-                .ml(px(6.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(percent_color(l, t))
-                .child(format!("{:.0}%", v * 100.0)),
+                .ml(px(4.0))
+                .flex_none()
+                .text_color(level.text_color(t))
+                .child(format!("{shown}%")),
         )
-}
-
-/// "5 hours" or "7 days" for a pooled window, whose pool already names the models.
-fn window_short(lim: &crate::usage_live::PlanLimit, t: Theme) -> SharedString {
-    if lim.window.starts_with("five_hour") {
-        t.tr("5 hours", "5 小时").into()
-    } else if lim.window.starts_with("seven_day") {
-        t.tr("7 days", "7 天").into()
-    } else {
-        lim.label.clone().into()
-    }
 }
 
 /// The card's pools in first-seen order with their windows' indexes; none unless every window
@@ -4593,8 +4700,10 @@ mod usage_view_tests {
 
     fn card(pools: &[Option<&str>]) -> PlanCard {
         PlanCard {
+            id: "a".into(),
             agent_id: "a".into(),
             harness_id: "antigravity".into(),
+            agent_name: Some("A".into()),
             name: "A".into(),
             tier: None,
             limits: pools
@@ -4608,6 +4717,7 @@ mod usage_view_tests {
                     observed_at: 0,
                     pool: p.map(str::to_owned),
                     amount: None,
+                    ..Default::default()
                 })
                 .collect(),
             balances: Vec::new(),
