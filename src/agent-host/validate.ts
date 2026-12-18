@@ -251,6 +251,7 @@ import {
 } from '@shared/thread'
 import { FORM_FIELDS, FORM_KEY_CHARS } from './elicitation'
 import { invalidParams } from './errors'
+import { parsePullRequestExpectedTarget } from './git/pull-request-target'
 import { t } from './i18n'
 import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
 import { bundleToken } from './marketplace/bundles'
@@ -5952,12 +5953,15 @@ export function createValidators(platform: Platform): Validators {
       const body = o.body === '' ? '' : string(o, 'body', 65_536)
       const base = refName(o, 'base')
       if (typeof o.draft !== 'boolean') throw invalidParams('draft must be a boolean')
+      const expected =
+        o.expected === undefined ? undefined : parsePullRequestExpectedTarget(o.expected)
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
         title,
         body,
         base,
         draft: o.draft,
+        ...(expected === undefined ? {} : { expected }),
       }
     },
     'git.commit': (params) => {

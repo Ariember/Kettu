@@ -95,6 +95,7 @@ import {
   push,
   switchBranch,
 } from './operations'
+import { assertPullRequestTarget } from './pull-request-target'
 import { readUnpushedTags } from './push-tags'
 import { readStashes, stashApply, stashDrop, stashPop, stashPush } from './stash'
 import { createReferenceWatcher, REFERENCE_REFRESH_MS } from './references'
@@ -2348,18 +2349,43 @@ export function createGitService(
     },
 
     async createPullRequest(projectPath, draft) {
+      const { title, body, base: baseBranch, draft: isDraft, expected } = draft
       const { value } = await locked(projectPath, async (status) => {
-        await requireGh()
-        checkBranch(status)
-        const base = status.remote?.github
-        const to = status.push
-        if (!base || to?.kind !== 'remote' || to.setUpstream || !to.github) {
-          throw new Error(t('git.notOnGithub'))
+        let base: { owner: string; repo: string }
+        let to: Extract<PushTarget, { kind: 'remote' }> & {
+          github: { owner: string; repo: string }
         }
-        const sameRepo = to.github.owner === base.owner && to.github.repo === base.repo
-        if (sameRepo && to.branch === draft.base) throw new Error(t('git.sameBranch'))
+        let sameRepo: boolean
+        if (expected !== undefined) {
+          ;({ base, to } = assertPullRequestTarget(status, expected))
+          sameRepo =
+            to.github.owner.toLowerCase() === base.owner.toLowerCase() &&
+            to.github.repo.toLowerCase() === base.repo.toLowerCase()
+          if (sameRepo && to.branch === baseBranch) throw new Error(t('git.sameBranch'))
+          await requireGh()
+        } else {
+          await requireGh()
+          checkBranch(status)
+          const remoteGithub = status.remote?.github
+          const pushTarget = status.push
+          if (
+            !remoteGithub ||
+            pushTarget?.kind !== 'remote' ||
+            pushTarget.setUpstream ||
+            !pushTarget.github
+          ) {
+            throw new Error(t('git.notOnGithub'))
+          }
+          base = remoteGithub
+          to = { ...pushTarget, github: pushTarget.github }
+          sameRepo = to.github.owner === base.owner && to.github.repo === base.repo
+          if (sameRepo && to.branch === baseBranch) throw new Error(t('git.sameBranch'))
+        }
         const created = await createPullRequest(exec, status.repo!.root, {
-          ...draft,
+          title,
+          body,
+          base: baseBranch,
+          draft: isDraft,
           repo: `${base.owner}/${base.repo}`,
           head: sameRepo ? to.branch : `${to.github.owner}:${to.branch}`,
         })
@@ -2375,7 +2401,12 @@ export function createGitService(
         } else {
           log('warn', `${projectPath}: gh pr view failed: ${messageOf(error)}`)
         }
-        return createdPullRequest(value.url, value.head, draft, now())
+        return createdPullRequest(
+          value.url,
+          value.head,
+          { title, base: baseBranch, draft: isDraft },
+          now(),
+        )
       }
     },
 

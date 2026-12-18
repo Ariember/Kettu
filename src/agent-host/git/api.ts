@@ -1,5 +1,6 @@
 // The git service's interface, as the rest of the agent host uses it.
 
+import type { PullRequestExpectedTarget } from '@shared/agent-host'
 import type { AutoFixContext } from '@shared/autofix'
 import type {
   BranchGraphPage,
@@ -114,7 +115,13 @@ export interface GitServiceApi {
   stashDrop(projectPath: string, ref: string, oid?: string): Promise<GitOperation>
   createPullRequest(
     projectPath: string,
-    draft: { title: string; body: string; base: string; draft: boolean },
+    draft: {
+      title: string
+      body: string
+      base: string
+      draft: boolean
+      expected?: PullRequestExpectedTarget
+    },
   ): Promise<PullRequest>
   commit(projectPath: string, oid: string): Promise<CommitDetails>
   changes(projectPath: string): Promise<ChangedFile[]>

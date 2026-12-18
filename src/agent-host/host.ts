@@ -10889,9 +10889,15 @@ export class AgentHost {
         this.gitProjectCall(projectPath, (g, p) => g.pushTags(p, remote, branch)),
       'git.publish': ({ projectPath, name, visibility }) =>
         this.gitProjectCall(projectPath, (g, p) => g.publish(p, name, visibility)),
-      'git.createPullRequest': ({ projectPath, title, body, base, draft }) =>
+      'git.createPullRequest': ({ projectPath, title, body, base, draft, expected }) =>
         this.gitProjectCall(projectPath, (g, p) =>
-          g.createPullRequest(p, { title, body, base, draft }),
+          g.createPullRequest(p, {
+            title,
+            body,
+            base,
+            draft,
+            ...(expected === undefined ? {} : { expected }),
+          }),
         ),
       'git.commit': ({ projectPath, oid }) =>
         this.gitProjectCall(projectPath, (g, p) => g.commit(p, oid)),

@@ -1948,6 +1948,15 @@ export interface RetrySwitchAgentParams {
   language?: string
 }
 
+/** Confirmed pull request target validated against refreshed repository status before creation. */
+export interface PullRequestExpectedTarget {
+  headBranch: string
+  headOid: string
+  baseRepo: string
+  headRepo: string
+  headRef: string
+}
+
 /** Every request the agent host accepts, keyed by method name. */
 export interface HostContract {
   'agents.list': { params: void; result: AgentStatus[] }
@@ -3585,7 +3594,14 @@ export interface HostContract {
     result: GitOperation
   }
   'git.createPullRequest': {
-    params: { projectPath: string; title: string; body: string; base: string; draft: boolean }
+    params: {
+      projectPath: string
+      title: string
+      body: string
+      base: string
+      draft: boolean
+      expected?: PullRequestExpectedTarget
+    }
     result: PullRequest
   }
   'git.commit': { params: { projectPath: string; oid: string }; result: CommitDetails }
