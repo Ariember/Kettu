@@ -6,12 +6,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::{Page, Workbench, ui::Theme};
+use crate::{Page, Workbench, settings::TokenUnit, ui::Theme};
 
 const DAY_MS: i64 = 86_400_000;
+const HOUR_MS: i64 = 3_600_000;
+const MINUTE_MS: i64 = 60_000;
 const DAILY_BARS_LIMIT: usize = 92;
 const WEEKLY_DAYS_LIMIT: usize = 731;
 const BREAKDOWN_FOLD_ROWS: usize = 5;
+const PACE_FROM: f64 = 0.05;
+const RESETS_AHEAD_MS: i64 = 7 * DAY_MS;
+const RESETS_AHEAD_MAX: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LiveRange {
@@ -275,6 +280,22 @@ pub(crate) struct UsageStatus {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct PlanAmount {
+    pub(crate) used: f64,
+    pub(crate) total: f64,
+    pub(crate) unit: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlanBalance {
+    pub(crate) label: String,
+    pub(crate) amount: f64,
+    pub(crate) currency: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PlanLimit {
     #[serde(default)]
     pub(crate) window: String,
@@ -282,12 +303,16 @@ pub(crate) struct PlanLimit {
     pub(crate) state: String,
     pub(crate) used_percent: Option<f64>,
     pub(crate) resets_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) observed_at: i64,
     /// The model pool column, such as Antigravity's "Gemini"; none for a single-ring card.
     #[serde(default)]
     pub(crate) pool: Option<String>,
+    #[serde(default)]
+    pub(crate) amount: Option<PlanAmount>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanCard {
     pub(crate) agent_id: String,
@@ -296,6 +321,8 @@ pub(crate) struct PlanCard {
     pub(crate) tier: Option<String>,
     #[serde(default)]
     pub(crate) limits: Vec<PlanLimit>,
+    #[serde(default)]
+    pub(crate) balances: Vec<PlanBalance>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -305,6 +332,10 @@ pub(crate) struct UsageSnapshot {
     pub(crate) today: i64,
     pub(crate) range_from: i64,
     pub(crate) range_to: i64,
+    #[serde(default)]
+    pub(crate) clock_from: i64,
+    #[serde(default)]
+    pub(crate) clock_to: i64,
     pub(crate) compare_kind: String,
     pub(crate) compare_from: i64,
     pub(crate) compare_to: i64,
@@ -321,7 +352,24 @@ pub(crate) struct UsageSnapshot {
     #[serde(default)]
     pub(crate) limits: Vec<PlanCard>,
     #[serde(default)]
+    pub(crate) unreported_agents: Vec<String>,
+    #[serde(default)]
     pub(crate) agent_names: BTreeMap<String, String>,
+}
+
+impl UsageSnapshot {
+    pub(crate) fn clock_span(&self) -> (i64, i64) {
+        if self.clock_to > self.clock_from {
+            (self.clock_from, self.clock_to)
+        } else {
+            (self.range_from, self.range_to)
+        }
+    }
+
+    pub(crate) fn clock_days(&self) -> usize {
+        let (from, to) = self.clock_span();
+        ((to - from) as f64 / DAY_MS as f64).round().max(1.0) as usize
+    }
 }
 
 #[derive(Deserialize)]
@@ -364,6 +412,9 @@ pub(crate) struct State {
     pub(crate) model_filter: Option<String>,
     pub(crate) project_filter: Option<String>,
     pub(crate) selected_day_ms: Option<i64>,
+    pub(crate) breakdown_expanded: bool,
+    pub(crate) plan_limits_expanded: bool,
+    pub(crate) hidden_trend_agents: Vec<String>,
     /// The open header menu and where it was opened.
     pub(crate) picker: Option<(UsagePicker, gpui::Point<gpui::Pixels>)>,
     pub(crate) snapshot: Option<UsageSnapshot>,
@@ -468,6 +519,13 @@ impl State {
                 true
             }
             PushEvent::Status { status } => {
+                let prev = self.status();
+                let from_changed = prev.is_some_and(|p| p.from_computer != status.from_computer);
+                let scan_finished =
+                    prev.is_some_and(|p| p.scanning.is_some()) && status.scanning.is_none();
+                if from_changed || scan_finished {
+                    self.dirty = true;
+                }
                 if let Some(snap) = &mut self.snapshot {
                     snap.status = status.clone();
                 }
@@ -551,6 +609,18 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn enable_usage_from_computer(&mut self, cx: &mut Context<Self>) {
+        if !self.live_settings.loaded() || !self.services_ready() {
+            return;
+        }
+        if !self.settings.usage_local_scan {
+            self.settings.usage_local_scan = true;
+            self.sync_live_settings(cx);
+        }
+        self.live_usage.dirty = true;
+        cx.notify();
+    }
+
     pub(crate) fn receive_usage(
         &mut self,
         id: usize,
@@ -623,7 +693,6 @@ pub(crate) struct FiguresSummary {
     pub(crate) days_in_range: usize,
     pub(crate) active_days: usize,
     pub(crate) cache_share: Option<f64>,
-    pub(crate) priced: bool,
 }
 
 pub(crate) fn compute_figures(days: &[DayAggregate], from: i64, to: i64) -> FiguresSummary {
@@ -631,7 +700,6 @@ pub(crate) fn compute_figures(days: &[DayAggregate], from: i64, to: i64) -> Figu
     let mut total_tokens = 0.0;
     let mut days_in_range = 0;
     let mut active_days = 0;
-    let mut priced = false;
     for day in days {
         if day.day_ms < from || day.day_ms >= to {
             continue;
@@ -643,9 +711,6 @@ pub(crate) fn compute_figures(days: &[DayAggregate], from: i64, to: i64) -> Figu
         active_days += 1;
         total_tokens += day.total_tokens;
         parts.add_assign(&day.parts);
-        if day.parts.cost.is_some() {
-            priced = true;
-        }
     }
     let cache_share = if total_tokens > 0.0 {
         Some((parts.cache_read / total_tokens).clamp(0.0, 1.0))
@@ -658,17 +723,43 @@ pub(crate) fn compute_figures(days: &[DayAggregate], from: i64, to: i64) -> Figu
         days_in_range,
         active_days,
         cache_share,
-        priced,
     }
+}
+
+/// Hourly figures for Today up to the end of the current local hour.
+pub(crate) fn compute_hourly_figures_so_far(
+    snapshot: &UsageSnapshot,
+    agent_filter: Option<&str>,
+    now_ms: i64,
+) -> Option<FiguresSummary> {
+    let hour_starts = snapshot.hour_starts.as_ref()?;
+    let hours_summary = snapshot.hours_summary.as_ref()?;
+    if hour_starts.len() < 2 {
+        return None;
+    }
+    let begun = hour_starts
+        .iter()
+        .skip(1)
+        .copied()
+        .find(|&s| s > now_ms)
+        .unwrap_or_else(|| *hour_starts.last().unwrap());
+    let hours = aggregate_days(hours_summary, hour_starts, agent_filter);
+    Some(compute_figures(&hours, hour_starts[0], begun))
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct TrendBucket {
+    pub(crate) from_ms: i64,
+    pub(crate) to_ms: i64,
     pub(crate) label: String,
     pub(crate) total: f64,
     pub(crate) by_agent: BTreeMap<String, f64>,
     /// A Saturday or Sunday in a chart of days, shaded behind its bar.
     pub(crate) weekend: bool,
+    /// An hour later today that has not begun yet.
+    pub(crate) future: bool,
+    /// For Today, this local hour's daily average over the clock span (30 days).
+    pub(crate) hour_avg: Option<f64>,
 }
 
 pub(crate) fn compute_trend(
@@ -677,13 +768,22 @@ pub(crate) fn compute_trend(
     agent_filter: Option<&str>,
     metric: LiveMetric,
     scope: LiveScope,
+    now_ms: i64,
 ) -> (TrendUnit, Vec<TrendBucket>, f64) {
     if let (Some(hour_starts), Some(hours_summary)) =
         (&snapshot.hour_starts, &snapshot.hours_summary)
     {
         let hour_aggs = aggregate_days(hours_summary, hour_starts, agent_filter);
+        let begun = hour_starts
+            .iter()
+            .skip(1)
+            .copied()
+            .find(|&s| s > now_ms)
+            .unwrap_or_else(|| *hour_starts.last().unwrap_or(&snapshot.range_to));
+        let tod = compute_time_of_day(&snapshot.summary, agent_filter, metric, scope);
+        let span_days = snapshot.clock_days().max(1) as f64;
         let mut buckets = Vec::with_capacity(hour_aggs.len());
-        for h in &hour_aggs {
+        for (i, h) in hour_aggs.iter().enumerate() {
             let total = h.parts.metric_value(metric, scope).unwrap_or(0.0);
             let mut by_agent = BTreeMap::new();
             for (agent_id, parts) in &h.by_agent {
@@ -692,11 +792,20 @@ pub(crate) fn compute_trend(
                     by_agent.insert(agent_id.clone(), v);
                 }
             }
+            let hour = local_datetime(h.day_ms).hour() as usize;
+            let to_ms = hour_starts
+                .get(i + 1)
+                .copied()
+                .unwrap_or(h.day_ms + HOUR_MS);
             buckets.push(TrendBucket {
+                from_ms: h.day_ms,
+                to_ms,
                 label: format_local_hour(h.day_ms),
                 total,
                 by_agent,
                 weekend: false,
+                future: h.day_ms >= begun,
+                hour_avg: Some(tod.hours[hour.min(23)] / span_days),
             });
         }
         let avg = active_average(&buckets);
@@ -733,14 +842,19 @@ pub(crate) fn compute_trend(
             buckets.push((
                 bucket_key,
                 TrendBucket {
+                    from_ms: day.day_ms,
+                    to_ms: day.day_ms + DAY_MS,
                     label,
                     total: 0.0,
                     by_agent: BTreeMap::new(),
                     weekend: unit == TrendUnit::Day && local_weekday_mon0(day.day_ms) >= 5,
+                    future: false,
+                    hour_avg: None,
                 },
             ));
         }
         let entry = &mut buckets.last_mut().unwrap().1;
+        entry.to_ms = day.day_ms + DAY_MS;
         entry.total += day.parts.metric_value(metric, scope).unwrap_or(0.0);
         for (agent_id, parts) in &day.by_agent {
             let v = parts.metric_value(metric, scope).unwrap_or(0.0);
@@ -759,7 +873,7 @@ fn active_average(buckets: &[TrendBucket]) -> f64 {
     let mut sum = 0.0;
     let mut count = 0usize;
     for b in buckets {
-        if b.total > 0.0 {
+        if !b.future && b.total > 0.0 {
             sum += b.total;
             count += 1;
         }
@@ -772,9 +886,21 @@ pub(crate) struct BreakdownSlice {
     pub(crate) key: String,
     pub(crate) label: String,
     pub(crate) value: f64,
+    /// Third column: cost when metric is Tokens/Requests, tokens when metric is Cost.
+    pub(crate) side_value: Option<f64>,
     pub(crate) share: f64,
     pub(crate) priced: bool,
     pub(crate) drillable: bool,
+    pub(crate) in_rest: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BreakdownData {
+    pub(crate) donut_slices: Vec<BreakdownSlice>,
+    pub(crate) all_slices: Vec<BreakdownSlice>,
+    pub(crate) total_count: usize,
+    pub(crate) total_value: f64,
+    pub(crate) can_expand: bool,
 }
 
 pub(crate) fn compute_breakdown(
@@ -785,42 +911,60 @@ pub(crate) fn compute_breakdown(
     metric: LiveMetric,
     scope: LiveScope,
     t: Theme,
-) -> Vec<BreakdownSlice> {
+) -> BreakdownData {
+    let empty = BreakdownData {
+        donut_slices: Vec::new(),
+        all_slices: Vec::new(),
+        total_count: 0,
+        total_value: 0.0,
+        can_expand: false,
+    };
     if dim == LiveBreakdownDim::TokenType {
         if metric == LiveMetric::Requests {
-            return Vec::new();
+            return empty;
         }
         let p = &figures.parts;
         let total = p.total_tokens();
         if total <= 0.0 {
-            return Vec::new();
+            return empty;
         }
         let mut items = vec![
             ("cacheRead", t.tr("Cache read", "缓存读取"), p.cache_read),
-            ("input", t.tr("Input", "输入"), p.input),
             ("cacheWrite", t.tr("Cache write", "缓存写入"), p.cache_write),
+            ("input", t.tr("Input", "输入"), p.input),
             ("output", t.tr("Output", "输出"), p.output),
         ];
         if p.reasoning > 0.0 {
             items.push(("reasoning", t.tr("Reasoning", "推理"), p.reasoning));
         }
-        return items
+        let slices: Vec<BreakdownSlice> = items
             .into_iter()
             .filter(|(_, _, v)| *v > 0.0)
             .map(|(key, label, v)| BreakdownSlice {
                 key: key.into(),
                 label: label.into(),
                 value: v,
+                side_value: None,
                 share: (v / total).clamp(0.0, 1.0),
                 priced: true,
                 drillable: false,
+                in_rest: false,
             })
             .collect();
+        let total_count = slices.len();
+        return BreakdownData {
+            donut_slices: slices.clone(),
+            all_slices: slices,
+            total_count,
+            total_value: total,
+            can_expand: false,
+        };
     }
 
     struct Acc {
         label: String,
         tokens: f64,
+        cost: Option<f64>,
         value: Option<f64>,
     }
     let mut map: BTreeMap<String, Acc> = BTreeMap::new();
@@ -833,6 +977,7 @@ pub(crate) fn compute_breakdown(
             let entry = map.entry(key).or_insert_with(|| Acc {
                 label,
                 tokens: 0.0,
+                cost: None,
                 value: if metric == LiveMetric::Cost {
                     None
                 } else {
@@ -840,6 +985,9 @@ pub(crate) fn compute_breakdown(
                 },
             });
             entry.tokens += tok;
+            if let Some(c) = parts.cost {
+                entry.cost = Some(entry.cost.unwrap_or(0.0) + c);
+            }
             if let Some(mv) = parts.metric_value(metric, scope) {
                 entry.value = Some(entry.value.unwrap_or(0.0) + mv);
             }
@@ -917,10 +1065,9 @@ pub(crate) fn compute_breakdown(
     let token_sum: f64 = ranked.iter().map(|(_, acc)| acc.tokens).sum();
     let denom = if sum_base > 0.0 { sum_base } else { token_sum };
     if denom <= 0.0 {
-        return Vec::new();
+        return empty;
     }
 
-    let mut out = Vec::new();
     let fold = ranked.len() > BREAKDOWN_FOLD_ROWS + 1;
     let take_n = if fold {
         BREAKDOWN_FOLD_ROWS
@@ -928,23 +1075,37 @@ pub(crate) fn compute_breakdown(
         ranked.len()
     };
 
-    for (key, acc) in ranked.iter().take(take_n) {
+    let make_slice = |key: &String, acc: &Acc, in_rest: bool| -> BreakdownSlice {
         let priced = metric != LiveMetric::Cost || acc.value.is_some();
         let val = if metric == LiveMetric::Cost {
             acc.value.unwrap_or(0.0)
         } else {
             acc.value.unwrap_or(acc.tokens)
         };
+        let side_value = if metric == LiveMetric::Cost {
+            Some(acc.tokens)
+        } else {
+            acc.cost
+        };
         let share_num = if sum_base > 0.0 { val } else { acc.tokens };
-        out.push(BreakdownSlice {
+        BreakdownSlice {
             key: key.clone(),
             label: acc.label.clone(),
             value: val,
+            side_value,
             share: (share_num / denom).clamp(0.0, 1.0),
             priced,
             drillable: true,
-        });
-    }
+            in_rest,
+        }
+    };
+
+    let all_slices: Vec<BreakdownSlice> = ranked
+        .iter()
+        .enumerate()
+        .map(|(i, (key, acc))| make_slice(key, acc, fold && i >= take_n))
+        .collect();
+    let mut donut_slices: Vec<BreakdownSlice> = all_slices.iter().take(take_n).cloned().collect();
 
     if fold {
         let rest = &ranked[take_n..];
@@ -961,6 +1122,12 @@ pub(crate) fn compute_breakdown(
                 }
             })
             .sum();
+        let rest_side = if metric == LiveMetric::Cost {
+            Some(rest_tokens)
+        } else {
+            let priced_costs: Vec<f64> = rest.iter().filter_map(|(_, a)| a.cost).collect();
+            (!priced_costs.is_empty()).then(|| priced_costs.into_iter().sum())
+        };
         let share_num = if sum_base > 0.0 {
             rest_val
         } else {
@@ -990,30 +1157,37 @@ pub(crate) fn compute_breakdown(
             }
             LiveBreakdownDim::TokenType => String::new(),
         };
-        out.push(BreakdownSlice {
+        donut_slices.push(BreakdownSlice {
             key: "__rest__".into(),
             label,
             value: rest_val,
+            side_value: rest_side,
             share: (share_num / denom).clamp(0.0, 1.0),
             priced: rest_priced,
             drillable: false,
+            in_rest: true,
         });
     }
 
-    out
+    BreakdownData {
+        donut_slices,
+        all_slices,
+        total_count: ranked.len(),
+        total_value: sum_base,
+        can_expand: fold,
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct HeatmapCell {
     pub(crate) day_ms: i64,
+    pub(crate) value: f64,
     pub(crate) tokens: f64,
     pub(crate) requests: u64,
     pub(crate) cost: Option<f64>,
     pub(crate) level: u8,
     pub(crate) in_range: bool,
     pub(crate) future: bool,
-    /// 0 is Monday.
-    pub(crate) weekday: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1023,25 +1197,52 @@ pub(crate) struct HeatmapData {
     pub(crate) total_days: usize,
     pub(crate) current_streak: usize,
     pub(crate) longest_streak: usize,
+    pub(crate) longest_streak_range: Option<(i64, i64)>,
+    pub(crate) has_out_of_range: bool,
+    pub(crate) total_value: f64,
+    pub(crate) weekday_totals: [f64; 7],
 }
 
 pub(crate) fn compute_heatmap(
     snapshot: &UsageSnapshot,
     days: &[DayAggregate],
     max_weeks: usize,
+    metric: LiveMetric,
+    scope: LiveScope,
 ) -> HeatmapData {
-    let mut totals: Vec<f64> = days
+    // A fixed grid of `max_weeks` Monday-first weeks ending with this week, as on the web page;
+    // days without a record are empty cells, days after today are placeholders.
+    let by_date: BTreeMap<time::Date, &DayAggregate> = days
         .iter()
-        .filter(|d| d.total_tokens > 0.0)
-        .map(|d| d.total_tokens)
+        .map(|d| (local_datetime(d.day_ms).date(), d))
         .collect();
-    totals.sort_by(|a, b| a.total_cmp(b));
+    let today = local_datetime(snapshot.today).date();
+    let back = i64::from(today.weekday().number_days_from_monday()) + (max_weeks as i64 - 1) * 7;
+    let first = today - time::Duration::days(back);
+
+    let mut values_for_q: Vec<f64> = Vec::new();
+    for w in 0..max_weeks {
+        for d in 0..7 {
+            let date = first + time::Duration::days((w * 7 + d) as i64);
+            if date > today {
+                continue;
+            }
+            if let Some(rec) = by_date.get(&date) {
+                let v = rec.parts.metric_value(metric, scope).unwrap_or(0.0);
+                if v > 0.0 {
+                    values_for_q.push(v);
+                }
+            }
+        }
+    }
+    values_for_q.sort_by(|a, b| a.total_cmp(b));
     let q = |p: f64| -> f64 {
-        if totals.is_empty() {
+        if values_for_q.is_empty() {
             0.0
         } else {
-            let idx = ((totals.len() as f64 * p).floor() as usize).min(totals.len() - 1);
-            totals[idx]
+            let idx =
+                ((values_for_q.len() as f64 * p).floor() as usize).min(values_for_q.len() - 1);
+            values_for_q[idx]
         }
     };
     let (q1, q2, q3) = (q(0.25), q(0.5), q(0.75));
@@ -1059,25 +1260,20 @@ pub(crate) fn compute_heatmap(
         }
     };
 
-    // A fixed grid of `max_weeks` Monday-first weeks ending with this week, as on the web page;
-    // days without a record are empty cells, days after today are placeholders.
-    let by_date: BTreeMap<time::Date, &DayAggregate> = days
-        .iter()
-        .map(|d| (local_datetime(d.day_ms).date(), d))
-        .collect();
-    let today = local_datetime(snapshot.today).date();
-    let back = i64::from(today.weekday().number_days_from_monday()) + (max_weeks as i64 - 1) * 7;
-    let first = today - time::Duration::days(back);
-
     let mut columns: Vec<Vec<Option<HeatmapCell>>> = Vec::with_capacity(max_weeks);
     let mut active_days = 0usize;
     let mut total_days = 0usize;
     let mut longest_streak = 0usize;
+    let mut longest_streak_range: Option<(i64, i64)> = None;
     let mut run = 0usize;
-    let mut past: Vec<f64> = Vec::new();
+    let mut run_start = 0i64;
+    let mut past_tokens: Vec<f64> = Vec::new();
+    let mut has_out_of_range = false;
+    let mut total_value = 0.0_f64;
+    let mut weekday_totals = [0.0_f64; 7];
     for w in 0..max_weeks {
         let mut column = Vec::with_capacity(7);
-        for d in 0..7 {
+        for (d, wd_total) in weekday_totals.iter_mut().enumerate() {
             let date = first + time::Duration::days((w * 7 + d) as i64);
             let rec = by_date.get(&date);
             // Prefer the host's own day starts so range and today checks match its boundaries.
@@ -1087,38 +1283,59 @@ pub(crate) fn compute_heatmap(
                 None => local_midnight_ms(date),
             };
             let tokens = rec.map_or(0.0, |r| r.total_tokens);
+            let value = rec
+                .and_then(|r| r.parts.metric_value(metric, scope))
+                .unwrap_or(0.0);
+            let in_range = day_ms >= snapshot.range_from && day_ms < snapshot.range_to;
             let future = date > today;
             if !future {
                 total_days += 1;
-                past.push(tokens);
+                past_tokens.push(tokens);
+                total_value += value;
+                *wd_total += value;
+                if value > 0.0 && !in_range {
+                    has_out_of_range = true;
+                }
                 if tokens > 0.0 {
                     active_days += 1;
+                    if run == 0 {
+                        run_start = day_ms;
+                    }
                     run += 1;
-                    longest_streak = longest_streak.max(run);
+                    if run > longest_streak {
+                        longest_streak = run;
+                        longest_streak_range = Some((run_start, day_ms));
+                    }
                 } else {
                     run = 0;
                 }
             }
             column.push(Some(HeatmapCell {
                 day_ms,
+                value,
                 tokens,
-                requests: rec.map_or(0, |r| r.parts.requests),
+                requests: rec.map_or(0, |r| {
+                    if scope == LiveScope::Kettu {
+                        r.parts.turns
+                    } else {
+                        r.parts.requests
+                    }
+                }),
                 cost: rec.and_then(|r| r.parts.cost),
-                level: level_of(tokens),
-                in_range: day_ms >= snapshot.range_from && day_ms < snapshot.range_to,
+                level: level_of(value),
+                in_range,
                 future,
-                weekday: d,
             }));
         }
         columns.push(column);
     }
     // Today without usage yet does not break the streak.
-    let mut tail = past.len();
-    if tail > 0 && past[tail - 1] <= 0.0 {
+    let mut tail = past_tokens.len();
+    if tail > 0 && past_tokens[tail - 1] <= 0.0 {
         tail -= 1;
     }
     let mut current_streak = 0usize;
-    while tail > 0 && past[tail - 1] > 0.0 {
+    while tail > 0 && past_tokens[tail - 1] > 0.0 {
         current_streak += 1;
         tail -= 1;
     }
@@ -1129,6 +1346,10 @@ pub(crate) fn compute_heatmap(
         total_days,
         current_streak,
         longest_streak,
+        longest_streak_range,
+        has_out_of_range,
+        total_value,
+        weekday_totals,
     }
 }
 
@@ -1197,8 +1418,196 @@ fn local_weekday_mon0(ms: i64) -> usize {
 }
 
 fn local_week_key(ms: i64) -> i64 {
-    let wd = local_weekday_mon0(ms) as i64;
-    ms - wd * DAY_MS
+    let dt = local_datetime(ms).date();
+    i64::from(dt.to_julian_day()) - i64::from(dt.weekday().number_days_from_monday())
+}
+
+pub(crate) fn format_tokens_unit(value: f64, zh: bool, unit: TokenUnit) -> String {
+    crate::composer::format_live_tokens(value.round().max(0.0) as u64, zh, unit)
+}
+
+pub(crate) fn format_local_month_day(ms: i64, t: Theme) -> String {
+    let dt = local_datetime(ms);
+    let m = dt.month() as u8;
+    let d = dt.day();
+    if t.zh {
+        format!("{m}月{d}日")
+    } else {
+        const EN: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        format!("{} {d}", EN[usize::from(m.clamp(1, 12) - 1)])
+    }
+}
+
+pub(crate) fn local_utc_offset_label(ms: i64) -> String {
+    let offset = local_datetime(ms).offset();
+    let total_min = offset.whole_minutes();
+    if total_min == 0 {
+        return "UTC".into();
+    }
+    let sign = if total_min > 0 { '+' } else { '-' };
+    let abs = total_min.abs();
+    let h = abs / 60;
+    let m = abs % 60;
+    if m == 0 {
+        format!("GMT{sign}{h}")
+    } else {
+        format!("GMT{sign}{h}:{m:02}")
+    }
+}
+
+pub(crate) fn format_relative_ago(at_ms: i64, now_ms: i64, t: Theme) -> String {
+    let diff = now_ms.saturating_sub(at_ms);
+    if diff < MINUTE_MS {
+        return t.tr("just now", "刚刚").into();
+    }
+    let mins = diff / MINUTE_MS;
+    if mins < 60 {
+        return if t.zh {
+            format!("{mins} 分钟前")
+        } else {
+            format!("{mins}m ago")
+        };
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return if t.zh {
+            format!("{hours} 小时前")
+        } else {
+            format!("{hours}h ago")
+        };
+    }
+    let days = hours / 24;
+    if t.zh {
+        format!("{days} 天前")
+    } else {
+        format!("{days}d ago")
+    }
+}
+
+pub(crate) fn format_reset_short(resets_at_ms: i64, now_ms: i64, t: Theme) -> String {
+    let left = resets_at_ms.saturating_sub(now_ms);
+    if left <= 0 {
+        return t.tr("now", "现在").into();
+    }
+    let mins = (left / MINUTE_MS).max(1);
+    let hours = mins / 60;
+    let days = hours / 24;
+    if t.zh {
+        match (days, hours % 24, mins % 60) {
+            (0, 0, m) => format!("{m}分"),
+            (0, h, 0) => format!("{h}小时"),
+            (0, h, m) => format!("{h}小时{m}分"),
+            (d, 0, _) => format!("{d}天"),
+            (d, h, _) => format!("{d}天{h}小时"),
+        }
+    } else {
+        match (days, hours % 24, mins % 60) {
+            (0, 0, m) => format!("{m}m"),
+            (0, h, 0) => format!("{h}h"),
+            (0, h, m) => format!("{h}h {m}m"),
+            (d, 0, _) => format!("{d}d"),
+            (d, h, _) => format!("{d}d {h}h"),
+        }
+    }
+}
+
+pub(crate) fn window_length_ms(window: &str) -> Option<i64> {
+    if window == "five_hour" || window == "rolling" || window.starts_with("five_hour_") {
+        return Some(5 * HOUR_MS);
+    }
+    if window == "seven_day" || window == "weekly" || window.starts_with("seven_day_") {
+        return Some(7 * DAY_MS);
+    }
+    if window == "monthly" {
+        return Some(30 * DAY_MS);
+    }
+    if window == "annual" {
+        return Some(365 * DAY_MS);
+    }
+    let (num_s, unit) = window.split_once('_')?;
+    let n: i64 = num_s.parse().ok()?;
+    match unit {
+        "minute" => Some(n * MINUTE_MS),
+        "hour" => Some(n * HOUR_MS),
+        "day" => Some(n * DAY_MS),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowPace {
+    /// Share of the window elapsed, 0.0..=1.0.
+    pub(crate) passed: f32,
+    /// Projected exhaustion timestamp if burning faster than the window, before resets_at.
+    pub(crate) out_at: Option<i64>,
+}
+
+pub(crate) fn compute_window_pace(limit: &PlanLimit, now_ms: i64) -> Option<WindowPace> {
+    if limit.amount.is_some() {
+        return None;
+    }
+    let used = limit.used_percent?;
+    let resets_at = limit.resets_at?;
+    if resets_at <= now_ms {
+        return None;
+    }
+    let length = window_length_ms(&limit.window)? as f64;
+    let left = (resets_at - now_ms) as f64;
+    let elapsed = length - left.min(length);
+    let passed = (elapsed / length).clamp(0.0, 1.0);
+    if passed < PACE_FROM {
+        return Some(WindowPace {
+            passed: passed as f32,
+            out_at: None,
+        });
+    }
+    let used_clamped = used.clamp(0.0, 100.0);
+    let projected = used_clamped / passed;
+    let out_at = if used_clamped > 0.0 && used_clamped < 100.0 && projected > 100.0 {
+        let eta = now_ms + (((100.0 - used_clamped) / used_clamped) * elapsed).round() as i64;
+        (eta < resets_at).then_some(eta)
+    } else {
+        None
+    };
+    Some(WindowPace {
+        passed: passed as f32,
+        out_at,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResetAheadEntry<'a> {
+    pub(crate) card: &'a PlanCard,
+    pub(crate) limit: &'a PlanLimit,
+    pub(crate) at_ms: i64,
+}
+
+pub(crate) fn compute_resets_ahead<'a>(
+    cards: &[&'a PlanCard],
+    now_ms: i64,
+) -> Vec<ResetAheadEntry<'a>> {
+    let mut entries: Vec<ResetAheadEntry<'a>> = cards
+        .iter()
+        .flat_map(|card| {
+            card.limits.iter().filter_map(move |lim| {
+                let at = lim.resets_at?;
+                if at > now_ms && at <= now_ms + RESETS_AHEAD_MS {
+                    Some(ResetAheadEntry {
+                        card,
+                        limit: lim,
+                        at_ms: at,
+                    })
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    entries.sort_by_key(|e| e.at_ms);
+    entries.truncate(RESETS_AHEAD_MAX);
+    entries
 }
 
 fn local_month_key(ms: i64) -> i64 {
@@ -1230,23 +1639,6 @@ fn format_local_month(ms: i64) -> String {
 fn format_local_hour(ms: i64) -> String {
     let dt = local_datetime(ms);
     format!("{:02}h", dt.hour())
-}
-
-pub(crate) fn format_tokens_compact(value: f64) -> String {
-    if value >= 1_000_000_000.0 {
-        format!("{:.2}B", value / 1_000_000_000.0)
-    } else if value >= 1_000_000.0 {
-        format!("{:.2}M", value / 1_000_000.0)
-    } else if value >= 1_000.0 {
-        let k = value / 1_000.0;
-        if k >= 100.0 {
-            format!("{k:.0}K")
-        } else {
-            format!("{k:.1}K")
-        }
-    } else {
-        format!("{:.0}", value.max(0.0))
-    }
 }
 
 pub(crate) fn format_count_compact(value: u64) -> String {
@@ -1603,16 +1995,43 @@ mod tests {
         assert_eq!(figs_codex.active_days, 1);
         assert_eq!(figs_codex.total_tokens, 3_600.0);
 
-        let (unit, bars, avg) =
-            compute_trend(&snap, &days, None, LiveMetric::Tokens, LiveScope::Computer);
+        let (unit, bars, avg) = compute_trend(
+            &snap,
+            &days,
+            None,
+            LiveMetric::Tokens,
+            LiveScope::Computer,
+            snap.generated_at,
+        );
         assert_eq!(unit, TrendUnit::Day);
         assert_eq!(bars.len(), 3);
         assert!((avg - 5_400.0).abs() < 1e-6);
 
-        let heat = compute_heatmap(&snap, &days, 10);
+        let bd = compute_breakdown(
+            &snap,
+            &figs,
+            LiveBreakdownDim::Model,
+            None,
+            LiveMetric::Tokens,
+            LiveScope::Computer,
+            Theme {
+                dark: false,
+                zh: false,
+                ui: 13.,
+                prose: 14.,
+                reduce_motion: false,
+                reduce_transparency: false,
+            },
+        );
+        assert_eq!(bd.total_count, 2);
+        assert_eq!(bd.all_slices.len(), 2);
+        assert!((bd.all_slices[0].side_value.unwrap() - 0.30).abs() < 1e-6);
+
+        let heat = compute_heatmap(&snap, &days, 10, LiveMetric::Tokens, LiveScope::Computer);
         assert_eq!(heat.active_days, 2);
         assert_eq!(heat.current_streak, 1);
         assert_eq!(heat.longest_streak, 1);
+        assert!(heat.longest_streak_range.is_some());
         // A fixed grid of whole weeks ending with today's week; later days are placeholders.
         assert_eq!(heat.columns.len(), 10);
         let cells: Vec<&HeatmapCell> = heat.columns.iter().flatten().flatten().collect();
@@ -1626,5 +2045,11 @@ mod tests {
         let tod = compute_time_of_day(&snap.summary, None, LiveMetric::Tokens, LiveScope::Computer);
         assert_eq!(tod.hours[14], 3_600.0);
         assert!(tod.peak_window.is_some());
+
+        let cards: Vec<&PlanCard> = snap.limits.iter().collect();
+        let ahead = compute_resets_ahead(&cards, snap.today);
+        assert_eq!(ahead.len(), 1);
+        let pace = compute_window_pace(&snap.limits[0].limits[0], snap.today).unwrap();
+        assert!(pace.passed > 0.5 && pace.passed < 0.7);
     }
 }

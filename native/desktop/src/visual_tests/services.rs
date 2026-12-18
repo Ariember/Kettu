@@ -185,7 +185,9 @@ pub(super) async fn exercise(
                         state: "ok".into(),
                         used_percent: Some(used),
                         resets_at: None,
+                        observed_at: 0,
                         pool: Some(pool.into()),
+                        amount: None,
                     }
                 };
                 snapshot.limits.insert(
@@ -211,6 +213,7 @@ pub(super) async fn exercise(
                                 "Claude & GPT",
                             ),
                         ],
+                        balances: Vec::new(),
                     },
                 );
             }

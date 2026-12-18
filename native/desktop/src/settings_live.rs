@@ -676,6 +676,9 @@ impl Workbench {
                 // Edits made during the write form the next patch.
                 self.sync_live_settings(cx);
                 self.remember_live_selection(cx);
+                if self.page == Page::Usage && self.live_usage.dirty {
+                    self.ensure_live_usage_loaded(cx);
+                }
             }
             (_, None) => {
                 let changed = self.live_settings.baseline.take();

@@ -116,6 +116,18 @@ export interface WireUsageStatus {
   hasLogError: boolean
 }
 
+export interface WirePlanAmount {
+  used: number
+  total: number
+  unit: string
+}
+
+export interface WirePlanBalance {
+  label: string
+  amount: number
+  currency: string
+}
+
 export interface WirePlanLimit {
   window: string
   label: string
@@ -125,6 +137,7 @@ export interface WirePlanLimit {
   observedAt: number
   /** The model pool column the window shows in, such as Antigravity's "Gemini"; null for one ring. */
   pool: string | null
+  amount?: WirePlanAmount | null
 }
 
 export interface WirePlanCard {
@@ -134,6 +147,7 @@ export interface WirePlanCard {
   name: string
   tier: string | null
   limits: WirePlanLimit[]
+  balances?: WirePlanBalance[]
 }
 
 export interface WireUsageSnapshot {
@@ -144,6 +158,8 @@ export interface WireUsageSnapshot {
   scope: UsageScope
   rangeFrom: number
   rangeTo: number
+  clockFrom: number
+  clockTo: number
   compareKind: 'before' | 'sameTime' | 'since'
   compareFrom: number
   compareTo: number
@@ -154,6 +170,7 @@ export interface WireUsageSnapshot {
   sameTimeSummary: WireUsageSummary | null
   status: WireUsageStatus
   limits: WirePlanCard[]
+  unreportedAgents: string[]
   agentNames: Record<string, string>
 }
 
@@ -366,6 +383,19 @@ function sanitizeLimit(limit: PlanLimit): WirePlanLimit | null {
       ? Math.min(100, limit.usedPercent)
       : null
   if (usedPercent === null) return null
+  const rawAmt = limit.amount
+  const unit = rawAmt ? safeDisplayLabel(rawAmt.unit, 40) : null
+  const amount: WirePlanAmount | null =
+    rawAmt &&
+    unit &&
+    typeof rawAmt.used === 'number' &&
+    Number.isFinite(rawAmt.used) &&
+    rawAmt.used >= 0 &&
+    typeof rawAmt.total === 'number' &&
+    Number.isFinite(rawAmt.total) &&
+    rawAmt.total > 0
+      ? { used: rawAmt.used, total: rawAmt.total, unit }
+      : null
   return {
     window,
     label,
@@ -374,7 +404,21 @@ function sanitizeLimit(limit: PlanLimit): WirePlanLimit | null {
     resetsAt: optTimestamp(limit.resetsAt),
     observedAt: nonNegInt(limit.observedAt),
     pool: null,
+    ...(amount ? { amount } : {}),
   }
+}
+
+function sanitizeBalances(raw: AgentStatus['balances'] | undefined): WirePlanBalance[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: WirePlanBalance[] = []
+  for (const b of raw.slice(0, 12)) {
+    const label = safeDisplayLabel(b.label, 60)
+    const currency = safeDisplayLabel(b.currency, 24)
+    if (!label || !currency) continue
+    if (typeof b.amount !== 'number' || !Number.isFinite(b.amount)) continue
+    out.push({ label, amount: b.amount, currency })
+  }
+  return out.length > 0 ? out : undefined
 }
 
 /** Names each window's pool when the card splits into model pools, as the web popover does. */
@@ -437,6 +481,7 @@ function sanitizeAgentLimits(status: AgentStatus): WirePlanCard[] {
       if (limits.length === 0) continue
       const provId = safeDisplayLabel(provider.id, 64) ?? 'provider'
       const provName = safeDisplayLabel(provider.name, 80) ?? agentName
+      const balances = sanitizeBalances(provider.usage?.balances)
       cards.push({
         id: `${status.id}:${provId}`,
         agentId: status.id,
@@ -444,6 +489,7 @@ function sanitizeAgentLimits(status: AgentStatus): WirePlanCard[] {
         name: provName,
         tier: null,
         limits,
+        ...(balances ? { balances } : {}),
       })
     }
     if (cards.length > 0) return cards
@@ -454,6 +500,7 @@ function sanitizeAgentLimits(status: AgentStatus): WirePlanCard[] {
     .map(sanitizeLimit)
     .filter((item): item is WirePlanLimit => item !== null)
     .sort((a, b) => windowSortRank(a.window) - windowSortRank(b.window))
+  const balances = sanitizeBalances(status.balances)
   if (limits.length > 0) {
     cards.push({
       id: status.id,
@@ -462,6 +509,7 @@ function sanitizeAgentLimits(status: AgentStatus): WirePlanCard[] {
       name: agentName,
       tier: sanitizeTier(status),
       limits: withPools(limits),
+      ...(balances ? { balances } : {}),
     })
   }
   return cards
@@ -772,6 +820,24 @@ export class UsageService {
 
       const hoursSummary = rawHours ? sanitizeSummary(rawHours, this.knownProjects) : null
       const sameTimeSummary = rawSameTime ? sanitizeSummary(rawSameTime, this.knownProjects) : null
+      const reportedAgents = new Set(limits.map((card) => card.agentId))
+      const unreportedAgents: string[] = []
+      for (const agent of rawAgents) {
+        if (
+          !isRealAgent(agent.id) ||
+          agent.disabled ||
+          agent.registered === false ||
+          agent.uninstalled ||
+          reportedAgents.has(agent.id) ||
+          !summary.agents.includes(agent.id)
+        ) {
+          continue
+        }
+        const perRequest = agent.account?.kind === 'api_key' || agent.account?.kind === 'gateway'
+        if (perRequest || agent.capabilities?.reports === false) {
+          unreportedAgents.push(agent.id)
+        }
+      }
 
       return {
         action: req.action,
@@ -781,6 +847,8 @@ export class UsageService {
         scope: req.scope,
         rangeFrom: range.from,
         rangeTo: range.to,
+        clockFrom: clockRange.from,
+        clockTo: clockRange.to,
         compareKind: cmp.kind,
         compareFrom: cmp.from,
         compareTo: cmp.to,
@@ -791,6 +859,7 @@ export class UsageService {
         sameTimeSummary,
         status,
         limits,
+        unreportedAgents,
         agentNames,
       }
     }

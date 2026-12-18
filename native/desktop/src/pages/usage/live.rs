@@ -16,15 +16,18 @@ use crate::{
     pages::kit::{
         action_btn, card_shadow, mix, pill_badge, px_val, seg_btn, seg_track, stroke_arc_path,
     },
+    settings::TokenUnit,
     sidebar::agent_mark_color,
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row},
     usage_live::{
         DayAggregate, FiguresSummary, LiveBreakdownDim, LiveMetric, LiveRange, LiveScope, PlanCard,
-        ScanProgress, TrendBucket, TrendUnit, UsagePicker, UsageSnapshot, aggregate_days,
-        compute_breakdown, compute_figures, compute_heatmap, compute_time_of_day, compute_trend,
-        display_agent_name, format_bytes_compact, format_cost, format_count_compact,
-        format_delta_pct, format_local_date, format_reset_relative, format_tokens_compact,
-        live_agent_mark, local_date_parts, usage_error_label,
+        ResetAheadEntry, ScanProgress, TrendBucket, TrendUnit, UsagePicker, UsageSnapshot,
+        UsageStatus, aggregate_days, compute_breakdown, compute_figures, compute_heatmap,
+        compute_hourly_figures_so_far, compute_resets_ahead, compute_time_of_day, compute_trend,
+        compute_window_pace, display_agent_name, format_bytes_compact, format_cost,
+        format_count_compact, format_delta_pct, format_local_date, format_local_month_day,
+        format_relative_ago, format_reset_relative, format_reset_short, format_tokens_unit,
+        live_agent_mark, local_date_parts, local_utc_offset_label, usage_error_label,
     },
 };
 
@@ -127,7 +130,7 @@ impl Workbench {
                 .mx_auto()
                 .gap(px(12.0))
                 .child(self.render_live_bare_header(false, cx))
-                .child(self.render_live_plan_limits(&[], inner, cx))
+                .child(self.render_live_plan_limits(&[], &[], inner, cx))
                 .child(self.render_live_notice_card(
                     t.tr("The usage could not be read", "无法读取用量"),
                     t.tr(
@@ -177,7 +180,7 @@ impl Workbench {
         let empty = snapshot.summary.first.is_none() && !self.live_usage.is_narrowed();
 
         if empty {
-            let empty_body = if let Some(scan) = active_scan {
+            let empty_body = if let Some(scan) = status.scanning.as_ref() {
                 render_live_import_progress(
                     scan,
                     &status.found_agents,
@@ -187,7 +190,7 @@ impl Workbench {
                     t,
                 )
             } else {
-                render_live_first_run(status.from_computer, t)
+                self.render_live_first_run(status.from_computer, cx)
             };
             let content = col()
                 .w_full()
@@ -203,7 +206,12 @@ impl Workbench {
                         cx,
                     ))
                 })
-                .child(self.render_live_plan_limits(&snapshot.limits, inner, cx))
+                .child(self.render_live_plan_limits(
+                    &snapshot.limits,
+                    &snapshot.unreported_agents,
+                    inner,
+                    cx,
+                ))
                 .child(empty_body);
             return page
                 .id("live-usage-empty")
@@ -215,20 +223,26 @@ impl Workbench {
         let agent_flt = self.live_usage.agent_filter.as_deref();
         let metric = self.live_usage.metric;
         let scope = self.live_usage.scope;
+        let unit = self.settings.usage_token_unit;
+        let now = now_ms();
         let days = aggregate_days(&snapshot.summary, &snapshot.starts, agent_flt);
         let figures = compute_figures(&days, snapshot.range_from, snapshot.range_to);
+        let hourly_span = compute_hourly_figures_so_far(snapshot, agent_flt, now);
         let before_figures = compute_previous_figures(snapshot, &days, agent_flt);
         let (trend_unit, trend_bars, trend_avg) =
-            compute_trend(snapshot, &days, agent_flt, metric, scope);
+            compute_trend(snapshot, &days, agent_flt, metric, scope, now);
 
-        let header = self.render_live_header(snapshot, status.from_computer, cx);
-        let plan_limits = self.render_live_plan_limits(&snapshot.limits, inner, cx);
+        let header = self.render_live_header(snapshot, status, now, cx);
+        let plan_limits =
+            self.render_live_plan_limits(&snapshot.limits, &snapshot.unreported_agents, inner, cx);
         let figures_grid = render_live_figures(
             snapshot,
             &figures,
+            hourly_span.as_ref(),
             before_figures.as_ref(),
             &days,
             scope,
+            unit,
             narrow,
             t,
         );
@@ -239,9 +253,12 @@ impl Workbench {
             trend_avg,
             metric,
             scope,
+            unit,
+            now,
             cx,
         );
-        let breakdown_card = self.render_live_breakdown_card(snapshot, &figures, metric, scope, cx);
+        let breakdown_card =
+            self.render_live_breakdown_card(snapshot, &figures, metric, scope, unit, cx);
         let charts_row = if narrow {
             col().gap(px(12.0)).child(trend_card).child(breakdown_card)
         } else {
@@ -253,8 +270,9 @@ impl Workbench {
         };
 
         let activity_w = if narrow { inner } else { inner - side_w - 12.0 };
-        let activity_card = self.render_live_activity_card(snapshot, &days, activity_w, cx);
-        let tod_card = render_live_time_of_day_card(snapshot, agent_flt, metric, scope, t);
+        let activity_card =
+            self.render_live_activity_card(snapshot, &days, metric, scope, unit, activity_w, cx);
+        let tod_card = render_live_time_of_day_card(snapshot, agent_flt, metric, scope, unit, t);
         let activity_row = if narrow {
             col().gap(px(12.0)).child(activity_card).child(tod_card)
         } else {
@@ -265,7 +283,7 @@ impl Workbench {
                 .child(div().w(px(side_w)).flex_none().child(tod_card))
         };
 
-        let footnote = render_live_footnote(snapshot, &figures, t);
+        let footnote = render_live_footnote(snapshot, &figures, unit, t);
 
         let mut stack = col()
             .w_full()
@@ -284,6 +302,9 @@ impl Workbench {
                 Some(("live-usage-retry-kept", t.tr("Retry", "重试"), false)),
                 cx,
             ));
+        }
+        if !status.from_computer {
+            stack = stack.child(self.render_live_computer_banner(cx));
         }
         if let Some(scan) = active_scan {
             stack = stack.child(render_live_import_progress(
@@ -424,6 +445,66 @@ impl Workbench {
             })
     }
 
+    fn render_live_computer_banner(&self, cx: &mut gpui::Context<Self>) -> Div {
+        let t = self.theme;
+        row()
+            .w_full()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(12.0))
+            .px(px(14.0))
+            .py(px(11.0))
+            .rounded(px(12.0))
+            .bg(t.c("usage-well"))
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(10.0))
+                    .child(icon("DatabaseIcon", 16.0, t.c("text-secondary")))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(17.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .child(t.tr(
+                                        "Only counting Kettu sessions right now",
+                                        "当前仅统计 Kettu 内的用量记录",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_size(px(12.0))
+                                    .line_height(px(17.0))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(t.tr(
+                                        "To include earlier history and CLI usage from Claude Code, Codex, Antigravity, OpenCode and Pi, count usage from this computer’s logs.",
+                                        "要算上安装前和在终端里的历史用量（Claude Code、Codex、Antigravity、OpenCode、Pi 等），请开启从本机智能体日志统计。",
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                action_btn(
+                    "live-usage-enable-computer",
+                    Some("DatabaseIcon"),
+                    t.tr("Count usage on this computer", "统计本机用量"),
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.enable_usage_from_computer(cx);
+                })),
+            )
+    }
+
     fn toggle_usage_picker(
         &mut self,
         kind: UsagePicker,
@@ -445,44 +526,63 @@ impl Workbench {
     ) -> Option<AnyElement> {
         let t = self.theme;
         let (kind, at) = self.live_usage.picker?;
-        // (label, selected, value): `None` value means all agents.
-        let items: Vec<(SharedString, bool, Option<String>)> = match kind {
+        struct PickerItem {
+            label: SharedString,
+            desc: Option<&'static str>,
+            mark: Option<&'static str>,
+            selected: bool,
+            value: Option<String>,
+        }
+        let items: Vec<PickerItem> = match kind {
             UsagePicker::Agent => {
                 let current = self.live_usage.agent_filter.as_deref();
-                std::iter::once((
-                    t.tr("All agents", "全部智能体").into(),
-                    current.is_none(),
-                    None,
-                ))
-                .chain(snapshot.summary.agents.iter().map(|a| {
-                    (
-                        display_agent_name(a, &snapshot.agent_names).into(),
-                        current == Some(a.as_str()),
-                        Some(a.clone()),
-                    )
+                std::iter::once(PickerItem {
+                    label: t.tr("All agents", "全部智能体").into(),
+                    desc: None,
+                    mark: None,
+                    selected: current.is_none(),
+                    value: None,
+                })
+                .chain(snapshot.summary.agents.iter().map(|a| PickerItem {
+                    label: display_agent_name(a, &snapshot.agent_names).into(),
+                    desc: None,
+                    mark: Some(live_agent_mark(a)),
+                    selected: current == Some(a.as_str()),
+                    value: Some(a.clone()),
                 }))
                 .collect()
             }
             UsagePicker::Source => {
                 let scope = self.live_usage.scope;
                 vec![
-                    (
-                        t.tr("Logs + Kettu", "日志 + Kettu").into(),
-                        scope == LiveScope::Computer,
-                        Some("computer".into()),
-                    ),
-                    (
-                        t.tr("Kettu only", "仅 Kettu").into(),
-                        scope == LiveScope::Kettu,
-                        Some("kettu".into()),
-                    ),
+                    PickerItem {
+                        label: t.tr("Logs + Kettu", "日志 + Kettu").into(),
+                        desc: Some(t.tr(
+                            "Kettu and each agent’s own logs",
+                            "Kettu 和各智能体自己的日志",
+                        )),
+                        mark: None,
+                        selected: scope == LiveScope::Computer,
+                        value: Some("computer".into()),
+                    },
+                    PickerItem {
+                        label: t.tr("Kettu only", "仅 Kettu").into(),
+                        desc: Some(t.tr("Only turns run in Kettu", "只算 Kettu 运行的轮次")),
+                        mark: None,
+                        selected: scope == LiveScope::Kettu,
+                        value: Some("kettu".into()),
+                    },
                 ]
             }
         };
         let mut panel = col()
             .id("live-usg-picker")
             .occlude()
-            .min_w(px(180.0))
+            .min_w(px(if kind == UsagePicker::Source {
+                232.0
+            } else {
+                180.0
+            }))
             .p(px(4.0))
             .gap(px(2.0))
             .rounded(px(10.0))
@@ -494,20 +594,52 @@ impl Workbench {
                 this.live_usage.picker = None;
                 cx.notify();
             }));
-        for (i, (label, selected, value)) in items.into_iter().enumerate() {
+        for (
+            i,
+            PickerItem {
+                label,
+                desc,
+                mark,
+                selected,
+                value,
+            },
+        ) in items.into_iter().enumerate()
+        {
             panel = panel.child(
                 row()
                     .id(("live-usg-picker-item", i))
                     .role(gpui::Role::MenuItem)
-                    .h(px(30.0))
+                    .min_h(px(if desc.is_some() { 42.0 } else { 30.0 }))
                     .px(px(8.0))
+                    .py(px(if desc.is_some() { 5.0 } else { 0.0 }))
                     .gap(px(8.0))
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.c("bg-hover")))
-                    .text_size(px(12.5))
-                    .text_color(t.c("text-primary"))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when_some(mark, |el, m| {
+                        el.child(icon(m, 15.0, agent_mark_color(m, t)))
+                    })
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(t.c("text-primary"))
+                                    .child(label),
+                            )
+                            .when_some(desc, |el, d| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(d),
+                                )
+                            }),
+                    )
                     .when(selected, |el| {
                         el.child(icon("Tick02Icon", 14.0, t.c("control-on")))
                     })
@@ -516,6 +648,7 @@ impl Workbench {
                         match kind {
                             UsagePicker::Agent => {
                                 this.live_usage.agent_filter = value.clone();
+                                this.live_usage.breakdown_expanded = false;
                                 cx.notify();
                             }
                             UsagePicker::Source => {
@@ -526,6 +659,7 @@ impl Workbench {
                                 };
                                 if this.live_usage.scope != next {
                                     this.live_usage.scope = next;
+                                    this.live_usage.breakdown_expanded = false;
                                     this.request_live_usage(false, cx);
                                 } else {
                                     cx.notify();
@@ -551,28 +685,35 @@ impl Workbench {
     fn render_live_header(
         &self,
         snapshot: &UsageSnapshot,
-        from_computer: bool,
+        status: &UsageStatus,
+        now: i64,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
+        let from_computer = status.from_computer;
         let range = self.live_usage.range;
         let metric = self.live_usage.metric;
         let scope = self.live_usage.scope;
         let loading = self.live_usage.is_loading();
-        let syncing = self.live_usage.is_syncing();
+        let syncing = self.live_usage.is_syncing() || status.scanning.is_some();
         let agent_flt = self.live_usage.agent_filter.as_deref();
         let model_flt = self.live_usage.model_filter.as_deref();
         let proj_flt = self.live_usage.project_filter.as_deref();
 
-        let agent_label: SharedString = match agent_flt {
-            Some(a) => display_agent_name(a, &snapshot.agent_names).into(),
-            None => t.tr("All agents", "全部智能体").into(),
-        };
-        let mut top_right = row().flex_wrap().gap(px(8.0)).child(
-            picker_btn("live-usg-pick-agent", "CpuIcon", agent_label, t).on_click(cx.listener(
-                |this, _, window, cx| this.toggle_usage_picker(UsagePicker::Agent, window, cx),
-            )),
-        );
+        let mut top_right = row().flex_wrap().gap(px(8.0));
+        if snapshot.summary.agents.len() > 1 || agent_flt.is_some() {
+            let agent_label: SharedString = match agent_flt {
+                Some(a) => display_agent_name(a, &snapshot.agent_names).into(),
+                None => t.tr("All agents", "全部智能体").into(),
+            };
+            top_right = top_right.child(
+                picker_btn("live-usg-pick-agent", "FilterIcon", agent_label, t).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_usage_picker(UsagePicker::Agent, window, cx)
+                    }),
+                ),
+            );
+        }
         if from_computer {
             let source_label = match scope {
                 LiveScope::Computer => t.tr("Logs + Kettu", "日志 + Kettu"),
@@ -592,7 +733,14 @@ impl Workbench {
         }
 
         let sync_tip: SharedString = if syncing {
-            t.tr("Syncing…", "同步中…").into()
+            t.tr("Reading logs…", "正在读取日志…").into()
+        } else if let Some(synced) = status.latest_synced_at {
+            let ago = format_relative_ago(synced, now, t);
+            if t.zh {
+                format!("立即同步 · {ago}同步").into()
+            } else {
+                format!("Sync now · Synced {ago}").into()
+            }
         } else if from_computer {
             t.tr("Sync now", "立即同步").into()
         } else {
@@ -647,12 +795,16 @@ impl Workbench {
                             .text_color(t.c("fill-ink"))
                             .child(t.tr("Usage", "用量")),
                     )
-                    .when(loading, |el| {
+                    .when(loading || syncing, |el| {
                         el.child(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(t.c("text-tertiary"))
-                                .child(t.tr("Updating…", "更新中…")),
+                                .child(if syncing {
+                                    t.tr("Reading logs…", "正在读取日志…")
+                                } else {
+                                    t.tr("Updating…", "更新中…")
+                                }),
                         )
                     }),
             )
@@ -693,7 +845,7 @@ impl Workbench {
             .child(
                 seg_btn(
                     "live-usg-met-cost",
-                    t.tr("Est. cost", "估算费用"),
+                    t.tr("Cost", "费用"),
                     None,
                     metric == LiveMetric::Cost,
                     t,
@@ -712,6 +864,7 @@ impl Workbench {
                         if this.live_usage.range != r {
                             this.live_usage.range = r;
                             this.live_usage.selected_day_ms = None;
+                            this.live_usage.breakdown_expanded = false;
                             this.request_live_usage(false, cx);
                         }
                     }),
@@ -817,6 +970,7 @@ impl Workbench {
     fn render_live_plan_limits(
         &self,
         cards: &[PlanCard],
+        unreported_agents: &[String],
         width: f32,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
@@ -862,13 +1016,105 @@ impl Workbench {
             LimitView::Used
         };
         let now = now_ms();
-        let count_note: SharedString = if t.zh {
-            format!("{} 个账号", valid_cards.len()).into()
+        let latest_read = valid_cards
+            .iter()
+            .flat_map(|c| c.limits.iter().map(|l| l.observed_at))
+            .filter(|&ts| ts > 0)
+            .max();
+        let mut meta_parts: Vec<String> = Vec::new();
+        meta_parts.push(if t.zh {
+            format!("{} 个账号", valid_cards.len())
         } else if valid_cards.len() == 1 {
             "1 account".into()
         } else {
-            format!("{} accounts", valid_cards.len()).into()
-        };
+            format!("{} accounts", valid_cards.len())
+        });
+        if let Some(read_at) = latest_read {
+            let ago = format_relative_ago(read_at, now, t);
+            if t.zh {
+                meta_parts.push(format!("{ago}读取"));
+            } else {
+                meta_parts.push(format!("read {ago}"));
+            }
+        }
+        let count_note: SharedString = meta_parts.join(" · ").into();
+
+        let paced = view == LimitView::Used
+            && valid_cards.iter().any(|c| {
+                c.limits
+                    .iter()
+                    .any(|l| compute_window_pace(l, now).is_some())
+            });
+
+        let agent_names = self.live_usage.snapshot.as_ref().map(|s| &s.agent_names);
+        let unreported_note: Option<SharedString> = (!unreported_agents.is_empty()).then(|| {
+            let names: Vec<String> = unreported_agents
+                .iter()
+                .map(|id| match agent_names {
+                    Some(map) => display_agent_name(id, map),
+                    None => id.clone(),
+                })
+                .collect();
+            let joined = names.join(if t.zh { "、" } else { ", " });
+            if t.zh {
+                format!("{joined} 不提供套餐用量。").into()
+            } else {
+                format!("{joined} doesn’t report plan limits.").into()
+            }
+        });
+
+        let mut right_keys = row().flex_wrap().gap(px(10.0));
+        if paced {
+            right_keys = right_keys.child(
+                row()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(plan_ring_with_pace(&[(0.25, 0, Some(0.62))], 13.0, t))
+                    .child(t.tr("Darker track: time elapsed", "较深的轨道：已过去的时间")),
+            );
+        }
+        if let Some(note) = unreported_note {
+            right_keys = right_keys.child(
+                row()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(icon("InformationCircleIcon", 13.0, t.c("text-tertiary")))
+                    .child(div().max_w(px(220.0)).truncate().child(note)),
+            );
+        }
+        right_keys = right_keys.child(
+            seg_track(t)
+                .child(
+                    seg_btn(
+                        "live-usg-lim-used",
+                        t.tr("Used", "已用"),
+                        None,
+                        view == LimitView::Used,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_limit_display(false);
+                        this.sync_live_settings(cx);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    seg_btn(
+                        "live-usg-lim-left",
+                        t.tr("Left", "剩余"),
+                        None,
+                        view == LimitView::Left,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_limit_display(true);
+                        this.sync_live_settings(cx);
+                        cx.notify();
+                    })),
+                ),
+        );
 
         let head = row()
             .flex_wrap()
@@ -894,56 +1140,70 @@ impl Workbench {
                             .child(count_note),
                     ),
             )
-            .child(
-                seg_track(t)
-                    .child(
-                        seg_btn(
-                            "live-usg-lim-used",
-                            t.tr("Used", "已用"),
-                            None,
-                            view == LimitView::Used,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_limit_display(false);
-                            this.sync_live_settings(cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        seg_btn(
-                            "live-usg-lim-left",
-                            t.tr("Left", "剩余"),
-                            None,
-                            view == LimitView::Left,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_limit_display(true);
-                            this.sync_live_settings(cx);
-                            cx.notify();
-                        })),
-                    ),
-            );
+            .child(right_keys);
 
-        let n = valid_cards.len();
-        let cols = if narrow {
+        let resets = compute_resets_ahead(&valid_cards, now);
+        let total_cards = valid_cards.len() + 1;
+        let cols: usize = if narrow {
             1
-        } else if n <= 2 || width <= 1080.0 {
+        } else if total_cards <= 2 || width <= 1080.0 {
             2
+        } else if total_cards <= 4 {
+            total_cards
         } else {
-            n.min(4) as u16
+            let empty = |c: usize| (c - (total_cards % c)) % c;
+            if empty(3) < empty(4) { 3 } else { 4 }
         };
-        let grid = div().grid().grid_cols(cols).gap(px(12.0)).children(
-            valid_cards
-                .into_iter()
-                .map(|card| render_live_plan_card(card, view, now, t)),
-        );
+        let fold = (cols * 2).saturating_sub(1).max(1);
+        let expanded = self.live_usage.plan_limits_expanded;
+        let hidden_count = valid_cards.len().saturating_sub(fold);
+        let shown_cards: Vec<&PlanCard> = if expanded || hidden_count == 0 {
+            valid_cards.clone()
+        } else {
+            valid_cards.iter().take(fold).copied().collect()
+        };
 
-        col()
+        let mut grid = div().grid().grid_cols(cols as u16).gap(px(12.0));
+        for card in shown_cards {
+            grid = grid.child(render_live_plan_card(card, view, now, t));
+        }
+        grid = grid.child(render_resets_ahead_card(&resets, view, now, t));
+
+        let mut section = col()
             .w_full()
-            .child(head.h(px(24.0)).mt(px(2.0)).mb(px(8.0)))
-            .child(grid)
+            .child(head.min_h(px(24.0)).mt(px(2.0)).mb(px(8.0)))
+            .child(grid);
+
+        if hidden_count > 0 {
+            let toggle_label: SharedString = if expanded {
+                t.tr("Show fewer", "收起").into()
+            } else if t.zh {
+                format!("再显示 {hidden_count} 个").into()
+            } else {
+                format!("Show {hidden_count} more").into()
+            };
+            section = section.child(
+                row()
+                    .id("live-usg-lim-more")
+                    .mt(px(8.0))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .text_size(px(12.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(toggle_label)
+                    .child(icon("ArrowDown01Icon", 13.0, t.c("text-tertiary")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.live_usage.plan_limits_expanded =
+                            !this.live_usage.plan_limits_expanded;
+                        cx.notify();
+                    })),
+            );
+        }
+        section
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -955,10 +1215,11 @@ impl Workbench {
         avg: f64,
         metric: LiveMetric,
         scope: LiveScope,
+        token_unit: TokenUnit,
+        now: i64,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let agent_flt = self.live_usage.agent_filter.as_deref();
         let title = match (metric, metric.is_turns(scope), unit) {
             (LiveMetric::Tokens, _, TrendUnit::Hour) => t.tr("Tokens per hour", "每小时用量"),
             (LiveMetric::Tokens, _, TrendUnit::Day) => t.tr("Tokens per day", "每日用量"),
@@ -990,39 +1251,70 @@ impl Workbench {
             .iter()
             .filter(|id| {
                 bars.iter()
-                    .any(|b| b.by_agent.get(*id).copied().unwrap_or(0.0) > 0.0)
+                    .any(|b| !b.future && b.by_agent.get(*id).copied().unwrap_or(0.0) > 0.0)
             })
             .cloned()
             .collect();
+        let shown_agents: Vec<String> = {
+            let kept: Vec<String> = active_agents
+                .iter()
+                .filter(|id| !self.live_usage.hidden_trend_agents.contains(*id))
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                active_agents.clone()
+            } else {
+                kept
+            }
+        };
+        let multi_series = active_agents.len() > 1;
 
         let legend = row().flex_wrap().gap_x(px(10.0)).gap_y(px(2.0)).children(
             active_agents.iter().enumerate().map(|(leg_i, agent_id)| {
                 let id_owned = agent_id.clone();
+                let all_active = active_agents.clone();
                 let color = agent_series_color(agent_id, &snapshot.summary.agents, t);
                 let lbl = display_agent_name(agent_id, &snapshot.agent_names);
                 let total: f64 = bars
                     .iter()
+                    .filter(|b| !b.future)
                     .map(|b| b.by_agent.get(agent_id).copied().unwrap_or(0.0))
                     .sum();
-                let dimmed = agent_flt.is_some_and(|f| f != agent_id.as_str());
+                let on = shown_agents.contains(agent_id);
                 row()
                     .id(("live-usg-trd-leg", leg_i))
                     .h(px(22.0))
                     .px(px(4.0))
                     .gap(px(6.0))
                     .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.c("bg-hover")))
-                    .opacity(if dimmed { 0.45 } else { 1.0 })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.live_usage.agent_filter =
-                            if this.live_usage.agent_filter.as_deref() == Some(id_owned.as_str()) {
-                                None
+                    .when(multi_series, |el| {
+                        el.cursor_pointer().hover(|s| s.bg(t.c("bg-hover")))
+                    })
+                    .opacity(if on { 1.0 } else { 0.4 })
+                    .when(multi_series, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(pos) = this
+                                .live_usage
+                                .hidden_trend_agents
+                                .iter()
+                                .position(|x| x == &id_owned)
+                            {
+                                this.live_usage.hidden_trend_agents.remove(pos);
                             } else {
-                                Some(id_owned.clone())
-                            };
-                        cx.notify();
-                    }))
+                                let remaining = all_active
+                                    .iter()
+                                    .filter(|a| {
+                                        *a != &id_owned
+                                            && !this.live_usage.hidden_trend_agents.contains(*a)
+                                    })
+                                    .count();
+                                if remaining > 0 {
+                                    this.live_usage.hidden_trend_agents.push(id_owned.clone());
+                                }
+                            }
+                            cx.notify();
+                        }))
+                    })
                     .child(div().size(px(8.0)).rounded(px(2.5)).bg(color))
                     .child(
                         div()
@@ -1035,13 +1327,27 @@ impl Workbench {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.c("fill-ink"))
-                            .child(format_metric_value(total, metric)),
+                            .child(format_metric(total, metric, t.zh, token_unit)),
                     )
             }),
         );
 
-        let max_val = bars.iter().map(|b| b.total).fold(0.0_f64, f64::max);
-        let body = if bars.is_empty() || max_val <= 0.0 {
+        let has_hour_avg = unit == TrendUnit::Hour && bars.iter().any(|b| b.hour_avg.is_some());
+        let max_bar = bars
+            .iter()
+            .filter(|b| !b.future)
+            .map(|b| b.total)
+            .fold(0.0_f64, f64::max);
+        let max_avg = if has_hour_avg {
+            bars.iter()
+                .filter_map(|b| b.hour_avg)
+                .fold(0.0_f64, f64::max)
+        } else {
+            avg
+        };
+        let empty = bars.iter().all(|b| b.future || b.total <= 0.0);
+        let max_val = max_bar.max(max_avg);
+        let body = if bars.is_empty() || empty {
             let empty_msg = if metric == LiveMetric::Cost {
                 t.tr("No cost in this range.", "这段时间没有费用。")
             } else {
@@ -1055,18 +1361,36 @@ impl Workbench {
                 .text_color(t.c("text-tertiary"))
                 .child(empty_msg)
         } else {
-            render_trend_plot(snapshot, bars, max_val, avg, metric, unit, t)
+            render_trend_plot(
+                snapshot,
+                bars,
+                &shown_agents,
+                max_val,
+                avg,
+                has_hour_avg,
+                metric,
+                unit,
+                token_unit,
+                now,
+                t,
+            )
         };
 
-        let avg_label: Option<SharedString> = (avg > 0.0).then(|| {
-            let val = format_metric_value(avg, metric);
-            let kind = match unit {
-                TrendUnit::Hour => t.tr("Hourly avg", "时均"),
-                TrendUnit::Day => t.tr("Daily avg", "日均"),
-                TrendUnit::Week => t.tr("Weekly avg", "周均"),
-                TrendUnit::Month => t.tr("Monthly avg", "月均"),
-            };
-            format!("{kind} {val}").into()
+        let avg_label: Option<SharedString> = (!empty).then(|| {
+            if has_hour_avg {
+                t.tr("30d avg", "30 天平均").into()
+            } else if avg > 0.0 {
+                let val = format_metric(avg, metric, t.zh, token_unit);
+                let kind = match unit {
+                    TrendUnit::Hour => t.tr("Hourly avg", "时均"),
+                    TrendUnit::Day => t.tr("Daily avg", "日均"),
+                    TrendUnit::Week => t.tr("Weekly avg", "周均"),
+                    TrendUnit::Month => t.tr("Monthly avg", "月均"),
+                };
+                format!("{kind} {val}").into()
+            } else {
+                String::new().into()
+            }
         });
 
         well(t)
@@ -1087,20 +1411,25 @@ impl Workbench {
                             .text_color(t.c("fill-ink"))
                             .child(title),
                     )
-                    .child(legend.when_some(avg_label, |el, lbl| {
-                        el.child(
-                            row()
-                                .h(px(22.0))
-                                .gap(px(6.0))
-                                .text_size(px(12.0))
-                                .text_color(t.c("text-secondary"))
-                                .child(dash_key(t))
-                                .child(lbl),
-                        )
-                    })),
+                    .child(
+                        legend.when_some(avg_label.filter(|s| !s.is_empty()), |el, lbl| {
+                            el.child(
+                                row()
+                                    .h(px(22.0))
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(dash_key(t))
+                                    .child(lbl),
+                            )
+                        }),
+                    ),
             )
             .child(body)
-            .when_some(trend_footer(bars, metric, unit, t), |el, f| el.child(f))
+            .when_some(
+                trend_footer(bars, avg, has_hour_avg, metric, unit, token_unit, t),
+                |el, f| el.child(f),
+            )
     }
 
     fn render_live_breakdown_card(
@@ -1109,27 +1438,27 @@ impl Workbench {
         figures: &FiguresSummary,
         metric: LiveMetric,
         scope: LiveScope,
+        token_unit: TokenUnit,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let dim = self.pages.usage.breakdown_dim;
+        let agent_flt = self.live_usage.agent_filter.as_deref();
+        let raw_dim = self.pages.usage.breakdown_dim;
+        let dim = if agent_flt.is_some() && raw_dim == BreakdownDim::Agent {
+            BreakdownDim::Model
+        } else {
+            raw_dim
+        };
         let live_dim = match dim {
             BreakdownDim::Model => LiveBreakdownDim::Model,
             BreakdownDim::Project => LiveBreakdownDim::Project,
             BreakdownDim::Agent => LiveBreakdownDim::Agent,
             BreakdownDim::TokenType => LiveBreakdownDim::TokenType,
         };
-        let slices = compute_breakdown(
-            snapshot,
-            figures,
-            live_dim,
-            self.live_usage.agent_filter.as_deref(),
-            metric,
-            scope,
-            t,
-        );
+        let bd = compute_breakdown(snapshot, figures, live_dim, agent_flt, metric, scope, t);
+        let expanded = self.live_usage.breakdown_expanded && bd.can_expand;
 
-        let tabs = seg_track(t)
+        let mut tabs = seg_track(t)
             .child(
                 seg_btn(
                     "live-usg-bd-mod",
@@ -1140,6 +1469,7 @@ impl Workbench {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.pages.usage.breakdown_dim = BreakdownDim::Model;
+                    this.live_usage.breakdown_expanded = false;
                     cx.notify();
                 })),
             )
@@ -1153,10 +1483,12 @@ impl Workbench {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.pages.usage.breakdown_dim = BreakdownDim::Project;
+                    this.live_usage.breakdown_expanded = false;
                     cx.notify();
                 })),
-            )
-            .child(
+            );
+        if agent_flt.is_none() {
+            tabs = tabs.child(
                 seg_btn(
                     "live-usg-bd-ag",
                     t.tr("Agent", "智能体"),
@@ -1166,22 +1498,44 @@ impl Workbench {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.pages.usage.breakdown_dim = BreakdownDim::Agent;
-                    cx.notify();
-                })),
-            )
-            .child(
-                seg_btn(
-                    "live-usg-bd-type",
-                    t.tr("Type", "类型"),
-                    None,
-                    dim == BreakdownDim::TokenType,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pages.usage.breakdown_dim = BreakdownDim::TokenType;
+                    this.live_usage.breakdown_expanded = false;
                     cx.notify();
                 })),
             );
+        }
+        tabs = tabs.child(
+            seg_btn(
+                "live-usg-bd-type",
+                t.tr("Type", "类型"),
+                None,
+                dim == BreakdownDim::TokenType,
+                t,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.pages.usage.breakdown_dim = BreakdownDim::TokenType;
+                this.live_usage.breakdown_expanded = false;
+                cx.notify();
+            })),
+        );
+
+        let slice_color = |i: usize, s: &crate::usage_live::BreakdownSlice| -> Hsla {
+            if dim == BreakdownDim::Agent && s.drillable {
+                agent_series_color(&s.key, &snapshot.summary.agents, t)
+            } else if dim == BreakdownDim::TokenType {
+                match s.key.as_str() {
+                    "cacheRead" => t.c("part-cache-read"),
+                    "cacheWrite" => t.c("part-cache-write"),
+                    "input" => t.c("part-input"),
+                    "output" => t.c("part-output"),
+                    "reasoning" => t.c("part-reasoning"),
+                    _ => series_color(i, t),
+                }
+            } else if s.in_rest {
+                t.c("usage-ghost")
+            } else {
+                series_color(i, t)
+            }
+        };
 
         let body = if dim == BreakdownDim::TokenType && metric == LiveMetric::Requests {
             let msg = if scope == LiveScope::Kettu {
@@ -1205,29 +1559,26 @@ impl Workbench {
                 .line_height(px(18.0))
                 .text_color(t.c("text-tertiary"))
                 .child(msg)
-        } else if slices.is_empty() {
+        } else if bd.donut_slices.is_empty() {
             row()
                 .h(px(140.0))
                 .justify_center()
                 .text_size(px(12.5))
                 .text_color(t.c("text-tertiary"))
-                .child(t.tr("No usage in this range.", "这段时间没有用量。"))
+                .child(
+                    if metric == LiveMetric::Cost && figures.total_tokens > 0.0 {
+                        t.tr("No cost in this range.", "这段时间没有费用。")
+                    } else {
+                        t.tr("No usage in this range.", "这段时间没有用量。")
+                    },
+                )
         } else {
-            let colored: Vec<(Hsla, &crate::usage_live::BreakdownSlice)> = slices
+            let arc_data: Vec<(f32, Hsla)> = bd
+                .donut_slices
                 .iter()
                 .enumerate()
-                .map(|(i, s)| {
-                    let c = if dim == BreakdownDim::Agent && s.drillable {
-                        agent_series_color(&s.key, &snapshot.summary.agents, t)
-                    } else {
-                        series_color(i, t)
-                    };
-                    (c, s)
-                })
+                .map(|(i, s)| (s.share as f32, slice_color(i, s)))
                 .collect();
-
-            let arc_data: Vec<(f32, Hsla)> =
-                colored.iter().map(|(c, s)| (s.share as f32, *c)).collect();
             let donut = div().flex_none().size(px(92.0)).child(
                 gpui::canvas(
                     move |_, _, _| (),
@@ -1238,7 +1589,6 @@ impl Workbench {
                         );
                         let radius = 39.5;
                         let mut cursor = -FRAC_PI_2;
-                        // 1.5px between segments, as an angle on this radius.
                         let gap = if arc_data.len() > 1 {
                             1.5 / radius
                         } else {
@@ -1258,146 +1608,247 @@ impl Workbench {
                 .size_full(),
             );
 
-            let sum: f64 = colored.iter().map(|(_, s)| s.value).sum();
-            let count = colored.len();
-            let mut table = col().mx(px(-6.0)).child(
+            let visible_slices = if expanded {
+                &bd.all_slices
+            } else {
+                &bd.donut_slices
+            };
+            let show_side = dim != BreakdownDim::TokenType;
+            let header_row =
                 row()
                     .h(px(22.0))
                     .px(px(6.0))
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .text_size(px(11.5))
                     .text_color(t.c("text-tertiary"))
-                    .child(div().flex_1().child(match dim {
+                    .child(div().flex_1().min_w_0().child(match dim {
                         BreakdownDim::Model => t.tr("Model", "模型"),
                         BreakdownDim::Project => t.tr("Project", "项目"),
                         BreakdownDim::Agent => t.tr("Agent", "智能体"),
                         BreakdownDim::TokenType => t.tr("Type", "类型"),
                     }))
-                    .child(div().w(px(64.0)).text_right().child(match metric {
+                    .child(div().w(px(58.0)).text_right().child(match metric {
                         _ if dim == BreakdownDim::TokenType => t.tr("Tokens", "Token"),
                         LiveMetric::Tokens => t.tr("Tokens", "Token"),
+                        LiveMetric::Requests if scope == LiveScope::Kettu => t.tr("Turns", "轮数"),
                         LiveMetric::Requests => t.tr("Requests", "请求数"),
                         LiveMetric::Cost => t.tr("Cost", "费用"),
                     }))
-                    .child(div().w(px(40.0)).text_right().child(t.tr("Share", "占比"))),
-            );
-            for (i, (color, slice)) in colored.into_iter().enumerate() {
+                    .when(show_side, |el| {
+                        el.child(div().w(px(54.0)).text_right().child(
+                            if metric == LiveMetric::Cost {
+                                t.tr("Tokens", "Token")
+                            } else {
+                                t.tr("Cost", "费用")
+                            },
+                        ))
+                    })
+                    .child(div().w(px(34.0)).text_right().child(t.tr("Share", "占比")));
+
+            let mut rows_col = col();
+            for (i, slice) in visible_slices.iter().enumerate() {
+                let color = slice_color(i, slice);
                 let val_str = if !slice.priced {
                     t.tr("No price", "无价格").to_string()
                 } else if dim == BreakdownDim::TokenType {
-                    format_tokens_compact(slice.value)
+                    format_tokens_unit(slice.value, t.zh, token_unit)
                 } else {
-                    format_metric_value(slice.value, metric)
+                    format_metric(slice.value, metric, t.zh, token_unit)
                 };
+                let side_str = match slice.side_value {
+                    None => t.tr("No price", "无价格").to_string(),
+                    Some(v) if metric == LiveMetric::Cost => {
+                        format_tokens_unit(v, t.zh, token_unit)
+                    }
+                    Some(v) => format_cost(v),
+                };
+                let is_rest_row = slice.key == "__rest__";
                 let key_owned = slice.key.clone();
                 let drillable = slice.drillable;
-                table = table.child(
+                let selected = match dim {
+                    BreakdownDim::Model => {
+                        self.live_usage.model_filter.as_deref() == Some(slice.key.as_str())
+                    }
+                    BreakdownDim::Project => {
+                        self.live_usage.project_filter.as_deref() == Some(slice.key.as_str())
+                    }
+                    BreakdownDim::Agent => {
+                        self.live_usage.agent_filter.as_deref() == Some(slice.key.as_str())
+                    }
+                    BreakdownDim::TokenType => false,
+                };
+                let share_pct = if slice.share > 0.0 && slice.share < 0.01 {
+                    "<1%".to_string()
+                } else {
+                    format!("{:.0}%", slice.share * 100.0)
+                };
+                rows_col = rows_col.child(
                     row()
                         .id(("live-usg-bd-row", i))
                         .h(px(26.0))
                         .px(px(6.0))
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .border_t_1()
                         .border_color(t.c("border-subtle"))
                         .rounded(px(5.0))
-                        .when(drillable, |el| {
+                        .when(selected, |el| el.bg(t.c("bg-selected")))
+                        .when(drillable || is_rest_row, |el| {
                             el.cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
-                                .on_click(cx.listener(move |this, _, _, cx| match dim {
-                                    BreakdownDim::Model => {
-                                        this.live_usage.model_filter =
-                                            if this.live_usage.model_filter.as_deref()
-                                                == Some(key_owned.as_str())
-                                            {
-                                                None
-                                            } else {
-                                                Some(key_owned.clone())
-                                            };
-                                        this.request_live_usage(false, cx);
-                                    }
-                                    BreakdownDim::Project => {
-                                        this.live_usage.project_filter =
-                                            if this.live_usage.project_filter.as_deref()
-                                                == Some(key_owned.as_str())
-                                            {
-                                                None
-                                            } else {
-                                                Some(key_owned.clone())
-                                            };
-                                        this.request_live_usage(false, cx);
-                                    }
-                                    BreakdownDim::Agent => {
-                                        this.live_usage.agent_filter =
-                                            if this.live_usage.agent_filter.as_deref()
-                                                == Some(key_owned.as_str())
-                                            {
-                                                None
-                                            } else {
-                                                Some(key_owned.clone())
-                                            };
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_rest_row {
+                                        this.live_usage.breakdown_expanded = true;
                                         cx.notify();
+                                        return;
                                     }
-                                    BreakdownDim::TokenType => {}
+                                    match dim {
+                                        BreakdownDim::Model => {
+                                            this.live_usage.model_filter =
+                                                if this.live_usage.model_filter.as_deref()
+                                                    == Some(key_owned.as_str())
+                                                {
+                                                    None
+                                                } else {
+                                                    Some(key_owned.clone())
+                                                };
+                                            this.request_live_usage(false, cx);
+                                        }
+                                        BreakdownDim::Project => {
+                                            this.live_usage.project_filter =
+                                                if this.live_usage.project_filter.as_deref()
+                                                    == Some(key_owned.as_str())
+                                                {
+                                                    None
+                                                } else {
+                                                    Some(key_owned.clone())
+                                                };
+                                            this.request_live_usage(false, cx);
+                                        }
+                                        BreakdownDim::Agent => {
+                                            this.live_usage.agent_filter =
+                                                if this.live_usage.agent_filter.as_deref()
+                                                    == Some(key_owned.as_str())
+                                                {
+                                                    None
+                                                } else {
+                                                    Some(key_owned.clone())
+                                                };
+                                            cx.notify();
+                                        }
+                                        BreakdownDim::TokenType => {}
+                                    }
                                 }))
                         })
                         .child(
                             row()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(8.0))
+                                .gap(px(7.0))
                                 .child(div().flex_none().size(px(8.0)).rounded(px(2.5)).bg(color))
                                 .child(
                                     div()
                                         .truncate()
-                                        .when(dim == BreakdownDim::Model, |el| {
-                                            el.font_family("JetBrains Mono").text_size(px(12.0))
+                                        .when(dim == BreakdownDim::Model && !is_rest_row, |el| {
+                                            el.font_family("JetBrains Mono").text_size(px(11.5))
                                         })
-                                        .when(dim != BreakdownDim::Model, |el| {
-                                            el.text_size(px(12.5))
+                                        .when(dim != BreakdownDim::Model || is_rest_row, |el| {
+                                            el.text_size(px(12.0))
                                         })
-                                        .text_color(t.c("fill-ink"))
+                                        .text_color(if is_rest_row {
+                                            t.c("text-secondary")
+                                        } else {
+                                            t.c("fill-ink")
+                                        })
                                         .child(slice.label.clone()),
                                 ),
                         )
                         .child(
                             div()
-                                .w(px(64.0))
+                                .w(px(58.0))
                                 .text_right()
-                                .text_size(px(12.5))
+                                .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.c("fill-ink"))
                                 .child(val_str),
                         )
+                        .when(show_side, |el| {
+                            el.child(
+                                div()
+                                    .w(px(54.0))
+                                    .text_right()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(side_str),
+                            )
+                        })
                         .child(
                             div()
-                                .w(px(40.0))
+                                .w(px(34.0))
                                 .text_right()
-                                .text_size(px(12.5))
+                                .text_size(px(12.0))
                                 .text_color(t.c("text-tertiary"))
-                                .child(format!("{:.0}%", slice.share * 100.0)),
+                                .child(share_pct),
                         ),
                 );
             }
+
             let sum_text = if dim == BreakdownDim::TokenType {
-                format_tokens_compact(sum)
+                format_tokens_unit(bd.total_value, t.zh, token_unit)
             } else {
-                format_metric_value(sum, metric)
+                format_metric(bd.total_value, metric, t.zh, token_unit)
             };
+            let count = bd.total_count;
             let in_n = match (dim, t.zh) {
-                (BreakdownDim::Model, false) => format!("in {count} models"),
-                (BreakdownDim::Project, false) => format!("in {count} projects"),
-                (BreakdownDim::Agent, false) => format!("in {count} agents"),
-                (BreakdownDim::TokenType, false) => format!("in {count} types"),
-                (BreakdownDim::Model, true) => format!("共 {count} 个模型"),
-                (BreakdownDim::Project, true) => format!("共 {count} 个项目"),
-                (BreakdownDim::Agent, true) => format!("共 {count} 个智能体"),
-                (BreakdownDim::TokenType, true) => format!("共 {count} 类"),
+                (BreakdownDim::Model, false) => format!("across {count} models"),
+                (BreakdownDim::Project, false) => format!("across {count} projects"),
+                (BreakdownDim::Agent, false) => format!("across {count} agents"),
+                (BreakdownDim::TokenType, false) => format!("{count} token types"),
+                (BreakdownDim::Model, true) => format!("{count} 个模型"),
+                (BreakdownDim::Project, true) => format!("{count} 个项目"),
+                (BreakdownDim::Agent, true) => format!("{count} 个智能体"),
+                (BreakdownDim::TokenType, true) => format!("{count} 类 token"),
             };
+            let sub_meta: String = if dim == BreakdownDim::TokenType {
+                match figures.cache_share {
+                    Some(s) if t.zh => format!("{:.1}% 来自缓存", s * 100.0),
+                    Some(s) => format!("{:.1}% from cache", s * 100.0),
+                    None => String::new(),
+                }
+            } else if metric == LiveMetric::Cost {
+                let tok = format_tokens_unit(figures.total_tokens, t.zh, token_unit);
+                if t.zh {
+                    format!("{tok} token")
+                } else {
+                    format!("{tok} tokens")
+                }
+            } else if let Some(cost) = figures.parts.cost {
+                if t.zh {
+                    format!("按 API 价格 {}", format_cost(cost))
+                } else {
+                    format!("{} at API prices", format_cost(cost))
+                }
+            } else {
+                t.tr("No price", "无价格").to_string()
+            };
+
+            let table_wrap = if expanded {
+                col().mx(px(-6.0)).child(header_row).child(
+                    div()
+                        .id("live-usg-bd-scroll")
+                        .max_h(px(300.0))
+                        .overflow_y_scrollbar()
+                        .child(rows_col),
+                )
+            } else {
+                col().mx(px(-6.0)).child(header_row).child(rows_col)
+            };
+
             col()
                 .child(
                     row().gap(px(18.0)).pb(px(10.0)).child(donut).child(
                         col()
                             .min_w_0()
+                            .gap(px(1.0))
                             .child(
                                 div()
                                     .text_size(px(22.0))
@@ -1406,10 +1857,44 @@ impl Workbench {
                                     .text_color(t.c("text-primary"))
                                     .child(sum_text),
                             )
-                            .child(card_meta(in_n, t)),
+                            .child(card_meta(in_n, t))
+                            .when(!sub_meta.is_empty(), |el| el.child(card_meta(sub_meta, t))),
                     ),
                 )
-                .child(table)
+                .child(table_wrap)
+                .when(bd.can_expand, |el| {
+                    let toggle_text: SharedString = if expanded {
+                        if t.zh {
+                            "收起至前 5 项".into()
+                        } else {
+                            "Show top 5".into()
+                        }
+                    } else if t.zh {
+                        format!("展开全部 {count} 项").into()
+                    } else {
+                        format!("Show all {count}").into()
+                    };
+                    el.child(
+                        row()
+                            .id("live-usg-bd-expand")
+                            .mt(px(6.0))
+                            .h(px(26.0))
+                            .justify_center()
+                            .gap(px(4.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(toggle_text)
+                            .child(icon("ArrowDown01Icon", 13.0, t.c("text-tertiary")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.live_usage.breakdown_expanded =
+                                    !this.live_usage.breakdown_expanded;
+                                cx.notify();
+                            })),
+                    )
+                })
         };
 
         well(t)
@@ -1424,17 +1909,21 @@ impl Workbench {
             .child(div().px(px(14.0)).pt(px(4.0)).pb(px(12.0)).child(body))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_live_activity_card(
         &self,
         snapshot: &UsageSnapshot,
         days: &[DayAggregate],
+        metric: LiveMetric,
+        scope: LiveScope,
+        token_unit: TokenUnit,
         width: f32,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
         const WEEKS: usize = 53;
         const GAP: f32 = 3.0;
-        let heat = compute_heatmap(snapshot, days, WEEKS);
+        let heat = compute_heatmap(snapshot, days, WEEKS, metric, scope);
         let cells_w = (width - 28.0 - 26.0 - 4.0).max(0.0);
         let cell = ((cells_w - GAP * (WEEKS as f32 - 1.0)) / WEEKS as f32).max(3.0);
         let sel = self.live_usage.selected_day_ms;
@@ -1444,7 +1933,6 @@ impl Workbench {
         let mut month_row = div().relative().h(px(16.0)).ml(px(26.0));
         let mut last_month_col: Option<usize> = None;
         let mut grid = row().gap(px(GAP)).items_start();
-        let mut weekday_totals = [0.0_f64; 7];
 
         for (w, column) in heat.columns.iter().enumerate() {
             if let Some(Some(first)) = column.first() {
@@ -1480,7 +1968,6 @@ impl Workbench {
                     );
                     continue;
                 }
-                weekday_totals[c.weekday] += c.tokens;
                 let base = palette[usize::from(c.level.min(4))];
                 let fill = if c.in_range || c.level == 0 {
                     base
@@ -1493,25 +1980,33 @@ impl Workbench {
                 if is_sel {
                     let extra = match c.cost {
                         Some(v) if v > 0.0 => format!(" · {}", format_cost(v)),
-                        _ if c.requests > 0 => format!(" · {} {}", c.requests, t.tr("req", "次")),
+                        _ if c.requests > 0 => format!(
+                            " · {} {}",
+                            c.requests,
+                            if scope == LiveScope::Kettu {
+                                t.tr("turns", "轮")
+                            } else {
+                                t.tr("req", "次")
+                            }
+                        ),
                         _ => String::new(),
                     };
                     selected_info = Some(
                         format!(
                             "{}: {} {}{extra}",
                             format_local_date(day_ms),
-                            format_tokens_compact(c.tokens),
+                            format_tokens_unit(c.tokens, t.zh, token_unit),
                             t.tr("tokens", "token")
                         )
                         .into(),
                     );
                 }
-                let tip: SharedString = format!(
-                    "{} · {}",
-                    format_local_date(day_ms),
-                    format_tokens_compact(c.tokens)
-                )
-                .into();
+                let tip_val = if c.value > 0.0 {
+                    format_metric(c.value, metric, t.zh, token_unit)
+                } else {
+                    t.tr("No usage", "无用量").to_string()
+                };
+                let tip: SharedString = format!("{} · {tip_val}", format_local_date(day_ms)).into();
                 week_col = week_col.child(
                     div()
                         .id(("live-usg-heat", w * 7 + d))
@@ -1558,12 +2053,24 @@ impl Workbench {
                     .child(label)
             }));
 
+        let range_name = match self.live_usage.range {
+            LiveRange::Today => t.tr("Today", "今天"),
+            LiveRange::Days7 => t.tr("last 7 days", "近 7 天"),
+            LiveRange::Days30 => t.tr("last 30 days", "近 30 天"),
+            LiveRange::Days90 => t.tr("last 90 days", "近 90 天"),
+            LiveRange::Year => t.tr("last year", "近一年"),
+            LiveRange::All => t.tr("all time", "全部时间"),
+        };
         let meta: SharedString = selected_info.unwrap_or_else(|| {
-            t.tr(
-                "Last 12 months · days outside the range are gray",
-                "最近 12 个月 · 范围外的日期显示为灰色",
-            )
-            .into()
+            if heat.has_out_of_range {
+                if t.zh {
+                    format!("近 12 个月 · {range_name}以外的日子显示为灰色").into()
+                } else {
+                    format!("Last 12 months · days outside {range_name} are gray").into()
+                }
+            } else {
+                t.tr("Last 12 months", "近 12 个月").into()
+            }
         });
 
         let legend = row()
@@ -1579,43 +2086,72 @@ impl Workbench {
             )
             .child(div().ml(px(3.0)).child(t.tr("More", "多")));
 
-        let total: f64 = weekday_totals.iter().sum();
-        let busiest = weekday_totals
+        let busiest = heat
+            .weekday_totals
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
-            .filter(|(_, v)| **v > 0.0)
-            .map(|(i, v)| (i, v / total));
-        let daily_avg = if heat.active_days > 0 {
-            format_tokens_compact(total / heat.active_days as f64)
+            .filter(|(_, v)| **v > 0.0 && heat.total_value > 0.0)
+            .map(|(i, v)| (i, v / heat.total_value));
+        let (daily_avg, daily_tail) = if heat.active_days > 0 && heat.total_value > 0.0 {
+            (
+                format_metric(
+                    heat.total_value / heat.active_days as f64,
+                    metric,
+                    t.zh,
+                    token_unit,
+                ),
+                t.tr("on active days", "按活跃天").to_string(),
+            )
         } else {
-            "—".into()
+            (t.tr("None", "无").into(), String::new())
         };
-        let days_unit = |n: usize| match (t.zh, n) {
-            (true, _) => "天",
-            (false, 1) => "day",
-            _ => "days",
+        let days_str = |n: usize| -> String {
+            if n == 0 {
+                t.tr("None", "无").into()
+            } else if t.zh {
+                format!("{n} 天")
+            } else if n == 1 {
+                "1 day".into()
+            } else {
+                format!("{n} days")
+            }
+        };
+        let longest_tail = match heat.longest_streak_range {
+            Some((from, to)) if from == to => format_local_month_day(from, t),
+            Some((from, to)) => format!(
+                "{}–{}",
+                format_local_month_day(from, t),
+                format_local_month_day(to, t)
+            ),
+            None => String::new(),
         };
         let stats: [(&str, String, String); 5] = [
             (
                 t.tr("Active days", "活跃天数"),
                 heat.active_days.to_string(),
-                format!("{} {}", t.tr("of", "/"), heat.total_days),
+                if t.zh {
+                    format!("/ {} 天", heat.total_days)
+                } else {
+                    format!("of {}", heat.total_days)
+                },
             ),
-            (t.tr("Daily average", "日均"), daily_avg, String::new()),
+            (t.tr("Daily average", "日均"), daily_avg, daily_tail),
             (
-                t.tr("Current streak", "当前连续"),
-                heat.current_streak.to_string(),
-                days_unit(heat.current_streak).to_string(),
+                t.tr("Current streak", "当前连续天数"),
+                days_str(heat.current_streak),
+                String::new(),
             ),
             (
-                t.tr("Longest streak", "最长连续"),
-                heat.longest_streak.to_string(),
-                days_unit(heat.longest_streak).to_string(),
+                t.tr("Longest streak", "最长连续天数"),
+                days_str(heat.longest_streak),
+                longest_tail,
             ),
             (
-                t.tr("Busiest weekday", "最忙的一天"),
-                busiest.map_or("—".into(), |(i, _)| weekday_name(i, t).to_string()),
+                t.tr("Busiest weekday", "最活跃的星期几"),
+                busiest.map_or(t.tr("None", "无").into(), |(i, _)| {
+                    weekday_name(i, t).to_string()
+                }),
                 busiest.map_or(String::new(), |(_, share)| format!("{:.0}%", share * 100.0)),
             ),
         ];
@@ -1787,20 +2323,31 @@ fn level_color(level: u8, t: Theme) -> Hsla {
 
 /// Concentric rings, first window innermost.
 fn plan_ring(windows: &[(f32, u8)], size: f32, t: Theme) -> Div {
+    let items: Vec<(f32, u8, Option<f32>)> = windows.iter().map(|&(v, l)| (v, l, None)).collect();
+    plan_ring_with_pace(&items, size, t)
+}
+
+/// Concentric rings with optional elapsed-time track segment (`passed`), first window innermost.
+fn plan_ring_with_pace(windows: &[(f32, u8, Option<f32>)], size: f32, t: Theme) -> Div {
     // The first stroke/gap that keeps the hole open.
     let n = windows.len().max(1) as f32;
-    let (stroke, gap) = [(6.0, 2.5), (5.0, 1.5), (4.0, 1.5), (3.0, 1.0)]
-        .into_iter()
-        .find(|(st, g)| size / 2.0 - n * (st + g) >= *st)
-        .unwrap_or((2.0, 1.0));
+    let (stroke, gap) = if size <= 16.0 {
+        (2.4, 0.0)
+    } else {
+        [(6.0, 2.5), (5.0, 1.5), (4.0, 1.5), (3.0, 1.0)]
+            .into_iter()
+            .find(|(st, g)| size / 2.0 - n * (st + g) >= *st)
+            .unwrap_or((2.0, 1.0))
+    };
     let track_alpha = if t.dark { 0.24 } else { 0.16 };
-    let rings: Vec<(f32, f32, Hsla)> = windows
+    let passed_alpha = if t.dark { 0.42 } else { 0.30 };
+    let rings: Vec<(f32, f32, Hsla, Option<f32>)> = windows
         .iter()
         .enumerate()
-        .map(|(i, (v, l))| {
+        .map(|(i, &(v, l, p))| {
             let outer_index = windows.len() - 1 - i;
             let r = size / 2.0 - stroke / 2.0 - outer_index as f32 * (stroke + gap);
-            (r, *v, level_color(*l, t))
+            (r, v, level_color(l, t), p)
         })
         .collect();
     div().flex_none().size(px(size)).child(
@@ -1811,11 +2358,24 @@ fn plan_ring(windows: &[(f32, u8)], size: f32, t: Theme) -> Div {
                     px(px_val(bounds.origin.x) + size / 2.0),
                     px(px_val(bounds.origin.y) + size / 2.0),
                 );
-                for &(r, v, color) in &rings {
+                for &(r, v, color, passed) in &rings {
                     if let Some(path) =
                         stroke_arc_path(center, r, -FRAC_PI_2, TAU - 0.001, stroke, LineCap::Butt)
                     {
                         window.paint_path(path, color.opacity(track_alpha));
+                    }
+                    if let Some(p) = passed
+                        && p > 0.0
+                        && let Some(path) = stroke_arc_path(
+                            center,
+                            r,
+                            -FRAC_PI_2,
+                            TAU * p.min(0.999),
+                            stroke,
+                            LineCap::Butt,
+                        )
+                    {
+                        window.paint_path(path, color.opacity(passed_alpha));
                     }
                     if v > 0.0 {
                         let cap = if v >= 1.0 {
@@ -1844,56 +2404,194 @@ fn percent_color(level: u8, t: Theme) -> Hsla {
     }
 }
 
+fn format_plan_balance(balance: &crate::usage_live::PlanBalance, t: Theme) -> String {
+    match balance.currency.as_str() {
+        "USD" => format!("${:.2}", balance.amount),
+        "EUR" => format!("€{:.2}", balance.amount),
+        "GBP" => format!("£{:.2}", balance.amount),
+        "CNY" => format!("¥{:.2}", balance.amount),
+        "credits" => format!("{:.0} {}", balance.amount, t.tr("credits", "积分")),
+        "requests" => format!("{:.0} {}", balance.amount, t.tr("requests", "次")),
+        other => format!("{:.2} {other}", balance.amount),
+    }
+}
+
 fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -> Div {
     let windows = plan_windows(card, view, now);
-    let ring = plan_ring(&windows, 80.0, t);
+    let paces: Vec<Option<crate::usage_live::WindowPace>> = card
+        .limits
+        .iter()
+        .map(|lim| compute_window_pace(lim, now))
+        .collect();
+    let ring_specs: Vec<(f32, u8, Option<f32>)> = windows
+        .iter()
+        .zip(&paces)
+        .map(|(&(v, l), pace)| {
+            let passed = (view == LimitView::Used)
+                .then(|| pace.map(|p| p.passed))
+                .flatten();
+            (v, l, passed)
+        })
+        .collect();
+    let ring = plan_ring_with_pace(&ring_specs, 80.0, t);
+    let show_all_below = card.limits.len() <= 2;
 
-    let lines = col()
-        .flex_1()
-        .min_w_0()
-        .gap(px(if windows.len() <= 2 { 8.0 } else { 3.0 }))
-        .children(card.limits.iter().zip(&windows).map(|(lim, (v, l))| {
-            row()
-                .text_size(px(12.5))
-                .line_height(px(19.0))
-                .text_color(t.c("text-secondary"))
-                .child(div().flex_1().min_w_0().truncate().child(lim.label.clone()))
-                .child(
-                    div()
-                        .ml(px(8.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(percent_color(*l, t))
-                        .child(format!("{:.0}%", v * 100.0)),
-                )
-        }));
+    let mut shown_below_resets: Vec<i64> = Vec::new();
+    let lines =
+        col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(if windows.len() <= 2 { 6.0 } else { 3.0 }))
+            .children(card.limits.iter().zip(&windows).zip(&paces).map(
+                |((lim, &(v, l)), pace)| {
+                    let has_future_reset = lim.resets_at.is_some_and(|r| r > now);
+                    let reached = has_future_reset
+                        && (lim.state == "reached"
+                            || lim.used_percent.unwrap_or(0.0).round() >= 100.0);
+                    let projected_out = if reached {
+                        None
+                    } else {
+                        pace.and_then(|p| p.out_at)
+                    };
+                    let show_reset_below =
+                        has_future_reset && (show_all_below || reached || projected_out.is_some());
+                    if show_reset_below && let Some(r) = lim.resets_at {
+                        shown_below_resets.push(r);
+                    }
+                    let right_val: SharedString = if reached {
+                        t.tr("Reached", "已用完").into()
+                    } else {
+                        format!("{:.0}%", v * 100.0).into()
+                    };
+                    let pace_line: Option<SharedString> = projected_out.map(|out_at| {
+                        let eta = format_reset_short(out_at, now, t);
+                        if t.zh {
+                            format!("预计 {eta}后用完").into()
+                        } else {
+                            format!("Runs out in {eta}").into()
+                        }
+                    });
+                    let reset_line: Option<SharedString> = show_reset_below
+                        .then_some(lim.resets_at)
+                        .flatten()
+                        .map(|r| format_reset_relative(r, now, t).into());
+                    let amount_line: Option<SharedString> = lim.amount.as_ref().map(|a| {
+                        let unit = match a.unit.as_str() {
+                            "credits" => t.tr("credits", "积分"),
+                            "requests" => t.tr("requests", "次"),
+                            other => other,
+                        };
+                        format!("{:.0} / {:.0} {unit}", a.used, a.total).into()
+                    });
+                    col()
+                        .gap(px(1.0))
+                        .child(
+                            row()
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(t.c("text-secondary"))
+                                .child(div().flex_1().min_w_0().truncate().child(lim.label.clone()))
+                                .child(
+                                    div()
+                                        .ml(px(8.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(percent_color(l, t))
+                                        .child(right_val),
+                                ),
+                        )
+                        .when_some(pace_line, |el, txt| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.0))
+                                    .text_color(t.c("limit-warn"))
+                                    .child(txt),
+                            )
+                        })
+                        .when_some(reset_line, |el, txt| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.0))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(txt),
+                            )
+                        })
+                        .when_some(amount_line, |el, txt| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.0))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(txt),
+                            )
+                        })
+                },
+            ));
 
     let next_reset = card
         .limits
         .iter()
         .filter_map(|lim| lim.resets_at.filter(|r| *r > now).map(|r| (r, lim)))
         .min_by_key(|(r, _)| *r);
-    let end_line = row()
-        .h(px(30.0))
-        .pt(px(8.0))
-        .gap(px(6.0))
-        .border_t_1()
-        .border_color(t.c("border-subtle"))
-        .text_size(px(12.5))
-        .text_color(t.c("text-tertiary"))
-        .child(icon("Clock01Icon", 13.0, t.c("text-tertiary")))
-        .child(match next_reset {
-            Some((r, lim)) => row()
-                .gap(px(4.0))
-                .min_w_0()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("text-primary"))
-                        .child(format_reset_relative(r, now, t)),
-                )
-                .child(div().truncate().child(format!("· {}", lim.label))),
-            None => row().child(t.tr("Active plan window", "当前套餐窗口")),
-        });
+    let earliest_already_shown = next_reset.is_some_and(|(r, _)| {
+        shown_below_resets
+            .iter()
+            .any(|&shown| (shown - r).abs() < 60_000)
+    });
+    let show_footer_reset = match next_reset {
+        Some(_) => !earliest_already_shown,
+        None => true,
+    };
+    let has_balances = !card.balances.is_empty();
+    let end_line = (show_footer_reset || has_balances).then(|| {
+        let mut foot = row()
+            .flex_wrap()
+            .min_h(px(30.0))
+            .pt(px(8.0))
+            .gap(px(8.0))
+            .border_t_1()
+            .border_color(t.c("border-subtle"))
+            .text_size(px(12.0))
+            .text_color(t.c("text-tertiary"));
+        if show_footer_reset {
+            foot = foot.child(
+                row()
+                    .gap(px(5.0))
+                    .min_w_0()
+                    .child(icon("Clock01Icon", 13.0, t.c("text-tertiary")))
+                    .child(match next_reset {
+                        Some((r, lim)) => row()
+                            .gap(px(4.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("text-primary"))
+                                    .child(format_reset_short(r, now, t)),
+                            )
+                            .child(div().truncate().child(format!("· {}", lim.label))),
+                        None => row().child(t.tr("Not started", "还没开始")),
+                    }),
+            );
+        }
+        if has_balances {
+            foot = foot.child(row().ml_auto().flex_wrap().gap(px(8.0)).children(
+                card.balances.iter().map(|b| {
+                    row().gap(px(4.0)).child(b.label.clone()).child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text-primary"))
+                            .child(format_plan_balance(b, t)),
+                    )
+                }),
+            ));
+        }
+        foot
+    });
 
     let mark = live_agent_mark(&card.harness_id);
     col()
@@ -1933,7 +2631,109 @@ fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -
                 }),
         )
         .child(row().gap(px(14.0)).child(ring).child(lines))
-        .child(end_line)
+        .when_some(end_line, |el, foot| el.child(foot))
+}
+
+/// Windows resetting within the next 7 days, soonest first.
+fn render_resets_ahead_card(
+    resets: &[ResetAheadEntry<'_>],
+    view: LimitView,
+    now: i64,
+    t: Theme,
+) -> Div {
+    let body = if resets.is_empty() {
+        row()
+            .flex_1()
+            .min_h(px(80.0))
+            .items_center()
+            .text_size(px(12.5))
+            .text_color(t.c("text-tertiary"))
+            .child(t.tr(
+                "No windows reset in the next 7 days.",
+                "未来 7 天没有窗口重置。",
+            ))
+    } else {
+        col().gap(px(6.0)).children(resets.iter().map(|entry| {
+            let used = (entry.limit.used_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
+            let level = if entry.limit.state == "reached" || used >= 0.9 {
+                2
+            } else if entry.limit.state == "warning" || used >= 0.7 {
+                1
+            } else {
+                0
+            };
+            let shown = if view == LimitView::Used {
+                used
+            } else {
+                1.0 - used
+            };
+            let mark = live_agent_mark(&entry.card.harness_id);
+            row()
+                .gap(px(8.0))
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(level_color(level, t)),
+                )
+                .child(
+                    div()
+                        .w(px(54.0))
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("text-primary"))
+                        .child(format_reset_short(entry.at_ms, now, t)),
+                )
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(5.0))
+                        .child(icon(mark, 13.0, agent_mark_color(mark, t)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.c("text-secondary"))
+                                .child(format!("{} · {}", entry.card.name, entry.limit.label)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(percent_color(level, t))
+                        .child(format!("{:.0}%", shown * 100.0)),
+                )
+        }))
+    };
+
+    col()
+        .min_w_0()
+        .pt(px(12.0))
+        .px(px(14.0))
+        .pb(px(10.0))
+        .gap(px(10.0))
+        .rounded(px(12.0))
+        .bg(t.c("usage-well"))
+        .child(
+            row()
+                .h(px(22.0))
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("fill-ink"))
+                        .child(t.tr("Resets ahead", "即将重置")),
+                )
+                .child(card_meta(t.tr("Next 7 days", "未来 7 天"), t)),
+        )
+        .child(body)
 }
 
 impl Workbench {
@@ -2234,44 +3034,75 @@ fn full_width_cards(cards: &[&PlanCard]) -> Vec<bool> {
     wide
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_live_figures(
     snapshot: &UsageSnapshot,
     figures: &FiguresSummary,
+    hourly_span: Option<&FiguresSummary>,
     before: Option<&FiguresSummary>,
     days: &[DayAggregate],
     scope: LiveScope,
+    token_unit: TokenUnit,
     narrow: bool,
     t: Theme,
 ) -> Div {
     let used = figures.active_days > 0;
-    // shortcut: one bar per day even for Today, the web page uses hours there; upgrade with hour sums.
-    let in_range: Vec<&DayAggregate> = days
-        .iter()
-        .filter(|d| d.day_ms >= snapshot.range_from && d.day_ms < snapshot.range_to)
-        .collect();
-    let caption = if t.zh {
-        format!("最近 {} 天", in_range.len().max(1))
+    let is_today = snapshot.hour_starts.is_some();
+    let span = hourly_span.unwrap_or(figures);
+
+    // Mini-bars: the last 7 days for Today, else the days in range.
+    let bar_days: Vec<&DayAggregate> = if is_today {
+        let week_from = snapshot.range_from - 6 * 86_400_000;
+        days.iter()
+            .filter(|d| d.day_ms >= week_from && d.day_ms <= snapshot.range_from)
+            .collect()
     } else {
-        format!("Last {} days", in_range.len().max(1))
+        days.iter()
+            .filter(|d| d.day_ms >= snapshot.range_from && d.day_ms < snapshot.range_to)
+            .collect()
+    };
+    let bar_count = bar_days.len().max(1);
+    let caption = if t.zh {
+        format!("{bar_count} 天")
+    } else if bar_count == 1 {
+        "1 day".into()
+    } else {
+        format!("{bar_count} days")
     };
     let p = &figures.parts;
     let total_tok = figures.total_tokens;
 
-    // Token mix: the five parts in order, 1.5 apart.
+    // Token mix: the five parts in order, 1.5 apart, each with tooltip.
     let comp_bar = {
         let parts = [
-            (p.cache_read, "part-cache-read"),
-            (p.cache_write, "part-cache-write"),
-            (p.input, "part-input"),
-            (p.output, "part-output"),
-            (p.reasoning, "part-reasoning"),
+            (
+                p.cache_read,
+                "part-cache-read",
+                t.tr("Cache read", "缓存读取"),
+            ),
+            (
+                p.cache_write,
+                "part-cache-write",
+                t.tr("Cache write", "缓存写入"),
+            ),
+            (p.input, "part-input", t.tr("Input", "输入")),
+            (p.output, "part-output", t.tr("Output", "输出")),
+            (p.reasoning, "part-reasoning", t.tr("Reasoning", "推理")),
         ];
         let mut bar = row().w(px(96.0)).h(px(6.0)).mb(px(11.0)).gap(px(1.5));
         if total_tok > 0.0 {
-            for (v, token) in parts {
+            for (idx, (v, token, name)) in parts.into_iter().enumerate() {
                 if v > 0.0 {
+                    let tip: SharedString = format!(
+                        "{name} · {} ({:.0}%)",
+                        format_tokens_unit(v, t.zh, token_unit),
+                        (v / total_tok) * 100.0
+                    )
+                    .into();
                     bar = bar.child(
                         div()
+                            .id(("live-usg-mix", idx))
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                             .flex_grow((v / total_tok) as f32)
                             .flex_basis(px(0.0))
                             .min_w(px(2.0))
@@ -2288,34 +3119,46 @@ fn render_live_figures(
     };
     let tok_bars = render_mini_bars(
         "live-usg-mini-tok",
-        &in_range,
+        &bar_days,
         |d| d.total_tokens,
-        format_tokens_compact,
+        |v| format_tokens_unit(v, t.zh, token_unit),
         t,
     );
 
     let tok_val = if used {
-        format_tokens_compact(total_tok)
+        format_tokens_unit(total_tok, t.zh, token_unit)
     } else {
         "—".into()
     };
-    let tok_hint = format_versus_hint(
-        snapshot,
-        total_tok,
-        before.map(|b| b.total_tokens),
-        if used {
+    let tok_line1 = format_versus_hint(snapshot, total_tok, before.map(|b| b.total_tokens), t);
+    let tok_line2 = if span.active_days > 0 && used {
+        let avg = format_tokens_unit(total_tok / span.active_days as f64, t.zh, token_unit);
+        if is_today {
+            if t.zh {
+                format!(
+                    "每小时 {avg} · 用了 {}/{} 小时",
+                    span.active_days, span.days_in_range
+                )
+            } else {
+                format!(
+                    "{avg}/hr · {}/{} hours active",
+                    span.active_days, span.days_in_range
+                )
+            }
+        } else if t.zh {
             format!(
-                "{:.0}% {} · {:.0}% {}",
-                (p.cache_read / total_tok) * 100.0,
-                t.tr("cache", "缓存"),
-                (p.input / total_tok) * 100.0,
-                t.tr("in", "输入")
+                "每天 {avg} · 用了 {}/{} 天",
+                span.active_days, span.days_in_range
             )
         } else {
-            t.tr("No usage", "无用量").into()
-        },
-        t,
-    );
+            format!(
+                "{avg}/day · {}/{} days active",
+                span.active_days, span.days_in_range
+            )
+        }
+    } else {
+        t.tr("No usage", "无用量").into()
+    };
 
     // 2. Requests / Turns card
     let is_turns = scope == LiveScope::Kettu;
@@ -2332,31 +3175,27 @@ fn render_live_figures(
     } else {
         "—".into()
     };
-    let req_hint = format_versus_hint(
-        snapshot,
-        req_count as f64,
-        prev_req,
-        if used && figures.active_days > 0 {
-            let avg_d = req_count as f64 / figures.active_days as f64;
-            if t.zh {
-                format!(
-                    "活跃 {}/{} 天 · 日均 {:.1}",
-                    figures.active_days, figures.days_in_range, avg_d
-                )
-            } else {
-                format!(
-                    "{}/{} active days · {:.1}/day",
-                    figures.active_days, figures.days_in_range, avg_d
-                )
-            }
-        } else {
-            t.tr("No usage", "无用量").into()
-        },
-        t,
-    );
+    let req_line1 = format_versus_hint(snapshot, req_count as f64, prev_req, t);
+    let req_line2 = if span.active_days > 0 && req_count > 0 {
+        let avg_val =
+            format_tokens_unit(req_count as f64 / span.active_days as f64, t.zh, token_unit);
+        let per_req_tok = format_tokens_unit(total_tok / req_count as f64, t.zh, token_unit);
+        match (is_turns, is_today, t.zh) {
+            (false, true, true) => format!("每小时 {avg_val} 次 · 每次 {per_req_tok} token"),
+            (false, false, true) => format!("每天 {avg_val} 次 · 每次 {per_req_tok} token"),
+            (true, true, true) => format!("每小时 {avg_val} 轮 · 每轮 {per_req_tok} token"),
+            (true, false, true) => format!("每天 {avg_val} 轮 · 每轮 {per_req_tok} token"),
+            (false, true, false) => format!("{avg_val}/hr · {per_req_tok} tok/req"),
+            (false, false, false) => format!("{avg_val}/day · {per_req_tok} tok/req"),
+            (true, true, false) => format!("{avg_val}/hr · {per_req_tok} tok/turn"),
+            (true, false, false) => format!("{avg_val}/day · {per_req_tok} tok/turn"),
+        }
+    } else {
+        t.tr("No usage", "无用量").into()
+    };
     let req_bars = render_mini_bars(
         "live-usg-mini-req",
-        &in_range,
+        &bar_days,
         |d| if is_turns { d.parts.turns } else { d.parts.requests } as f64,
         |v| format_count_compact(v as u64),
         t,
@@ -2367,34 +3206,46 @@ fn render_live_figures(
         Some(c) if used => format_cost(c),
         _ => "—".into(),
     };
-    let cost_fallback = if !used {
-        t.tr("No usage", "无用量").to_string()
-    } else if !figures.priced {
-        t.tr("No model used had a price", "用到的模型都没有价格")
-            .to_string()
-    } else if p.unpriced_tokens > 0.0 {
-        format!(
-            "{} {}",
-            format_tokens_compact(p.unpriced_tokens),
-            t.tr("not priced", "没有价格")
-        )
-    } else {
-        t.tr("Estimated at API prices", "按 API 价格估算")
-            .to_string()
+    let cost_line1 = match p.cost {
+        Some(c) if used => {
+            format_versus_hint(snapshot, c, before.map(|b| b.parts.cost.unwrap_or(0.0)), t)
+        }
+        _ => String::new(),
     };
-    let cost_hint = match p.cost {
-        Some(c) if used => format_versus_hint(
-            snapshot,
-            c,
-            before.map(|b| b.parts.cost.unwrap_or(0.0)),
-            cost_fallback,
-            t,
-        ),
-        _ => cost_fallback,
+    let cost_line2 = match p.cost {
+        Some(c) if used => {
+            let mut segs: Vec<String> = Vec::new();
+            if req_count > 0 {
+                let per = format_cost(c / req_count as f64);
+                segs.push(match (is_turns, t.zh) {
+                    (true, true) => format!("每轮 {per}"),
+                    (false, true) => format!("每次请求 {per}"),
+                    (true, false) => format!("{per}/turn"),
+                    (false, false) => format!("{per}/req"),
+                });
+            }
+            if p.unpriced_tokens > 0.0 {
+                let tok = format_tokens_unit(p.unpriced_tokens, t.zh, token_unit);
+                segs.push(if t.zh {
+                    format!("{tok} 没有价格")
+                } else {
+                    format!("{tok} unpriced")
+                });
+            }
+            if segs.is_empty() {
+                t.tr("Estimated at API prices", "按 API 价格估算").into()
+            } else {
+                segs.join(" · ")
+            }
+        }
+        _ if used => t
+            .tr("No model used had a price", "用到的模型都没有价格")
+            .into(),
+        _ => t.tr("No usage", "无用量").into(),
     };
     let cost_bars = render_mini_bars(
         "live-usg-mini-cost",
-        &in_range,
+        &bar_days,
         |d| d.parts.cost.unwrap_or(0.0),
         format_cost,
         t,
@@ -2406,27 +3257,40 @@ fn render_live_figures(
         Some(s) => format!("{:.1}%", s * 100.0),
         None => "—".into(),
     };
-    let cache_hint = if !used || p.cache_read <= 0.0 {
-        t.tr("Nothing was read from the cache", "没有从缓存读取")
-            .to_string()
+    let (cache_line1, cache_line1_ok) = if cache_share.is_none() {
+        (String::new(), false)
     } else if p.cache_saved > 0.0 {
-        if t.zh {
-            format!("按 API 价格节省 {}", format_cost(p.cache_saved))
-        } else {
-            format!("{} saved at API prices", format_cost(p.cache_saved))
-        }
-    } else if t.zh {
-        format!(
-            "读取 {} · 写入 {}",
-            format_tokens_compact(p.cache_read),
-            format_tokens_compact(p.cache_write)
+        let saved = format_cost(p.cache_saved);
+        (
+            if t.zh {
+                format!("按 API 价格节省 {saved}")
+            } else {
+                format!("{saved} saved at API prices")
+            },
+            true,
+        )
+    } else if p.cache_read > 0.0 {
+        (
+            t.tr("Nothing saved at API prices", "按 API 价格没有节省")
+                .into(),
+            false,
         )
     } else {
-        format!(
-            "{} read · {} written",
-            format_tokens_compact(p.cache_read),
-            format_tokens_compact(p.cache_write)
+        (
+            t.tr("Nothing read from cache", "没有从缓存读取").into(),
+            false,
         )
+    };
+    let cache_line2 = if cache_share.is_some() {
+        let rd = format_tokens_unit(p.cache_read, t.zh, token_unit);
+        let wr = format_tokens_unit(p.cache_write, t.zh, token_unit);
+        if t.zh {
+            format!("读取 {rd} · 写入 {wr}")
+        } else {
+            format!("{rd} read · {wr} written")
+        }
+    } else {
+        t.tr("No usage", "无用量").into()
     };
 
     div()
@@ -2435,10 +3299,12 @@ fn render_live_figures(
         .gap(px(12.0))
         .child(live_figure_card(
             "Activity01Icon",
-            t.tr("Total tokens", "总 Token 数"),
+            t.tr("Tokens", "Token"),
             caption.clone(),
             tok_val,
-            tok_hint,
+            tok_line1,
+            false,
+            tok_line2,
             tok_bars,
             t,
         ))
@@ -2451,16 +3317,20 @@ fn render_live_figures(
             },
             caption.clone(),
             req_val,
-            req_hint,
+            req_line1,
+            false,
+            req_line2,
             req_bars,
             t,
         ))
         .child(live_figure_card(
             "Coins01Icon",
-            t.tr("Estimated API cost", "估算 API 费用"),
+            t.tr("Estimated cost", "估算费用"),
             caption,
             cost_val,
-            cost_hint,
+            cost_line1,
+            false,
+            cost_line2,
             cost_bars,
             t,
         ))
@@ -2469,7 +3339,9 @@ fn render_live_figures(
             t.tr("From cache", "来自缓存"),
             t.tr("Token mix", "Token 构成").to_string(),
             cache_val,
-            cache_hint,
+            cache_line1,
+            cache_line1_ok,
+            cache_line2,
             comp_bar,
             t,
         ))
@@ -2479,7 +3351,6 @@ fn format_versus_hint(
     snapshot: &UsageSnapshot,
     current: f64,
     previous: Option<f64>,
-    fallback: String,
     t: Theme,
 ) -> String {
     if snapshot.compare_kind == "since" {
@@ -2490,22 +3361,32 @@ fn format_versus_hint(
             format!("Since {date}")
         };
     }
-    if let Some(prev) = previous
-        && let Some(delta) = format_delta_pct(current, prev)
-    {
-        return if snapshot.compare_kind == "sameTime" {
+    let Some(prev) = previous else {
+        return String::new();
+    };
+    let days = ((snapshot.compare_to - snapshot.compare_from) as f64 / 86_400_000.0)
+        .round()
+        .max(1.0) as usize;
+    if let Some(delta) = format_delta_pct(current, prev) {
+        if snapshot.compare_kind == "sameTime" {
             if t.zh {
-                format!("比昨天同期 {delta}")
+                format!("比昨天同一时间 {delta}")
             } else {
                 format!("{delta} vs yesterday")
             }
         } else if t.zh {
-            format!("较上一周期 {delta}")
+            format!("比之前 {days} 天 {delta}")
         } else {
-            format!("{delta} vs prior period")
-        };
+            format!("{delta} vs prior {days}d")
+        }
+    } else if snapshot.compare_kind == "sameTime" {
+        t.tr("Nothing by this time yesterday", "昨天这个时候还没有用量")
+            .into()
+    } else if t.zh {
+        format!("之前 {days} 天没有用量")
+    } else {
+        format!("Nothing in prior {days}d")
     }
-    fallback
 }
 
 /// 96 x 30 bars, earlier periods in a ghost gray and the latest in the first series color.
@@ -2559,6 +3440,7 @@ fn render_live_time_of_day_card(
     agent_filter: Option<&str>,
     metric: LiveMetric,
     scope: LiveScope,
+    token_unit: TokenUnit,
     t: Theme,
 ) -> Div {
     let tod = compute_time_of_day(&snapshot.summary, agent_filter, metric, scope);
@@ -2576,16 +3458,20 @@ fn render_live_time_of_day_card(
     };
     let hour_text = |h: usize| format!("{h:02}:00");
 
-    let days = snapshot
-        .starts
-        .iter()
-        .filter(|d| **d >= snapshot.range_from && **d < snapshot.range_to)
-        .count()
-        .max(1);
-    let meta = if t.zh {
-        format!("最近 {days} 天")
+    let clock_days = snapshot.clock_days();
+    let (clock_from, clock_to) = snapshot.clock_span();
+    let meta = if snapshot.hour_starts.is_some() || clock_days <= 90 {
+        if t.zh {
+            format!("近 {clock_days} 天")
+        } else {
+            format!("Last {clock_days} days")
+        }
     } else {
-        format!("Last {days} days")
+        format!(
+            "{} – {}",
+            format_local_date(clock_from),
+            format_local_date((clock_to - 1).max(clock_from))
+        )
     };
 
     let body = if total <= 0.0 {
@@ -2605,8 +3491,13 @@ fn render_live_time_of_day_card(
             .border_color(t.c("border-strong"))
             .children(tod.hours.iter().enumerate().map(|(h, v)| {
                 let ratio = (v / tod.max_val).clamp(0.0, 1.0) as f32;
-                let tip: SharedString =
-                    format!("{} · {}", hour_text(h), format_metric_value(*v, metric)).into();
+                let tip: SharedString = format!(
+                    "{}–{} · {}",
+                    hour_text(h),
+                    hour_text((h + 1) % 24),
+                    format_metric(*v, metric, t.zh, token_unit)
+                )
+                .into();
                 div()
                     .id(("live-usg-tod", h))
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
@@ -2716,29 +3607,35 @@ fn render_live_time_of_day_card(
         .when(total <= 0.0, |el| el.pb(px(12.0)))
 }
 
-fn render_live_footnote(snapshot: &UsageSnapshot, figures: &FiguresSummary, t: Theme) -> Div {
-    let mut parts: Vec<String> = Vec::new();
+fn render_live_footnote(
+    snapshot: &UsageSnapshot,
+    figures: &FiguresSummary,
+    token_unit: TokenUnit,
+    t: Theme,
+) -> Div {
+    let mut left_parts: Vec<String> = Vec::new();
     if !snapshot.summary.prices_as_of.is_empty() {
         if t.zh {
-            parts.push(format!(
+            left_parts.push(format!(
                 "费用按 {} 的 API 价格估算",
                 snapshot.summary.prices_as_of
             ));
         } else {
-            parts.push(format!(
+            left_parts.push(format!(
                 "Costs are estimates at API prices as of {}",
                 snapshot.summary.prices_as_of
             ));
         }
     }
     if figures.parts.unpriced_tokens > 0.0 {
-        let tok = format_tokens_compact(figures.parts.unpriced_tokens);
+        let tok = format_tokens_unit(figures.parts.unpriced_tokens, t.zh, token_unit);
         if t.zh {
-            parts.push(format!("{tok} token 没有价格，未计入"));
+            left_parts.push(format!("{tok} token 没有价格，未计入"));
         } else {
-            parts.push(format!("{tok} tokens without a price aren’t counted"));
+            left_parts.push(format!("{tok} tokens without a price aren’t counted"));
         }
     }
+    let mut right_parts: Vec<String> = Vec::new();
     let log_agents: Vec<String> = snapshot
         .summary
         .sources
@@ -2754,99 +3651,143 @@ fn render_live_footnote(snapshot: &UsageSnapshot, figures: &FiguresSummary, t: T
         .map(|(id, _)| display_agent_name(id, &snapshot.agent_names))
         .collect();
     if !log_agents.is_empty() {
-        let joined = log_agents.join(", ");
+        let joined = log_agents.join(if t.zh { "、" } else { ", " });
         if t.zh {
-            parts.push(format!("{joined} 按自己的日志统计"));
+            right_parts.push(format!("{joined} 按自己的日志统计"));
         } else {
-            parts.push(format!("{joined} from their own logs"));
+            right_parts.push(format!("{joined} from their own logs"));
         }
     }
     if !kettu_agents.is_empty() {
-        let joined = kettu_agents.join(", ");
+        let joined = kettu_agents.join(if t.zh { "、" } else { ", " });
         if t.zh {
-            parts.push(format!("{joined} 按 Kettu 的记录统计"));
+            right_parts.push(format!("{joined} 按 Kettu 的记录统计"));
         } else {
-            parts.push(format!("{joined} from Kettu’s record"));
+            right_parts.push(format!("{joined} from Kettu’s record"));
         }
     }
-    if let Some(synced) = snapshot.status.latest_synced_at {
-        let d = format_local_date(synced);
-        if t.zh {
-            parts.push(format!("日志同步于 {d}"));
-        } else {
-            parts.push(format!("Logs synced {d}"));
-        }
-    }
-    let text = if parts.is_empty() {
+    let zone = local_utc_offset_label(snapshot.today);
+    right_parts.push(if t.zh {
+        format!("时间按 {zone}")
+    } else {
+        format!("Times in {zone}")
+    });
+
+    let left_text = if left_parts.is_empty() {
         format!(
             "{} · {}",
             t.tr("Local host usage", "本机真实用量"),
             format_local_date(snapshot.generated_at)
         )
     } else {
-        parts.join(" · ")
+        left_parts.join(" · ")
     };
 
     row()
-        .gap(px(6.0))
+        .flex_wrap()
+        .justify_between()
+        .gap_x(px(12.0))
+        .gap_y(px(4.0))
         .text_size(px(11.5))
         .line_height(px(16.0))
         .text_color(t.c("text-tertiary"))
-        .child(icon("InformationCircleIcon", 13.0, t.c("text-tertiary")))
-        .child(div().whitespace_normal().child(text))
-}
-
-fn render_live_first_run(from_computer: bool, t: Theme) -> Div {
-    col()
-        .w_full()
-        .items_center()
-        .mt(px(12.0))
-        .px(px(24.0))
-        .py(px(48.0))
-        .rounded(px(12.0))
-        .shadow(vec![
-            gpui::BoxShadow::new(px(0.), px(0.), t.c("border-subtle"))
-                .spread_radius(px(0.5))
-                .inset(),
-        ])
-        .bg(t.c("shell-frame"))
-        .text_size(px(13.0))
-        .line_height(px(20.0))
-        .text_center()
         .child(
             row()
-                .justify_center()
-                .size(px(42.0))
-                .rounded(px(11.0))
-                .bg(t.c("shell-chip"))
-                .child(icon("ChartLineData01Icon", 18.0, t.c("shell-muted"))),
+                .gap(px(6.0))
+                .child(icon("InformationCircleIcon", 13.0, t.c("text-tertiary")))
+                .child(div().whitespace_normal().child(left_text)),
         )
-        .child(
-            div()
-                .mt(px(16.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("shell-strong"))
-                .child(t.tr("No usage yet", "还没有用量")),
-        )
-        .child(
-            div()
-                .mt(px(4.0))
-                .w_full()
-                .max_w(px(if t.zh { 27.0 * 13.0 } else { 430.0 }))
-                .whitespace_normal()
-                .text_color(t.c("shell-muted"))
-                .child(if from_computer {
-                    t.tr(
-                        "Kettu counts the tokens of every turn it runs from now on.",
-                        "从现在起，Kettu 会记下它运行的每一轮对话的 token。",
-                    )
-                } else {
-                    t.tr(
-                        "Kettu counts the tokens of every turn it runs from now on. Start a local agent turn and refresh to see real usage here.",
-                        "从现在起，Kettu 会记下它运行的每一轮对话的 token。运行一轮本机智能体对话后刷新即可在此查看真实用量。",
-                    )
-                }),
-        )
+        .child(div().whitespace_normal().child(right_parts.join(" · ")))
+}
+
+impl Workbench {
+    fn render_live_first_run(&self, from_computer: bool, cx: &mut gpui::Context<Self>) -> Div {
+        let t = self.theme;
+        col()
+            .w_full()
+            .items_center()
+            .mt(px(12.0))
+            .px(px(24.0))
+            .py(px(48.0))
+            .rounded(px(12.0))
+            .shadow(vec![
+                gpui::BoxShadow::new(px(0.), px(0.), t.c("border-subtle"))
+                    .spread_radius(px(0.5))
+                    .inset(),
+            ])
+            .bg(t.c("shell-frame"))
+            .text_size(px(13.0))
+            .line_height(px(20.0))
+            .text_center()
+            .child(
+                row()
+                    .justify_center()
+                    .size(px(42.0))
+                    .rounded(px(11.0))
+                    .bg(t.c("shell-chip"))
+                    .child(icon("ChartLineData01Icon", 18.0, t.c("shell-muted"))),
+            )
+            .child(
+                div()
+                    .mt(px(16.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("shell-strong"))
+                    .child(t.tr("No usage yet", "还没有用量")),
+            )
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .w_full()
+                    .max_w(px(if t.zh { 29.0 * 13.0 } else { 440.0 }))
+                    .whitespace_normal()
+                    .text_color(t.c("shell-muted"))
+                    .child(if from_computer {
+                        t.tr(
+                            "Kettu counts the tokens of every turn it runs from now on.",
+                            "从现在起，Kettu 会记下它运行的每一轮对话的 token。",
+                        )
+                    } else {
+                        t.tr(
+                            "Kettu counts the tokens of every turn it runs from now on. To include earlier use and work outside Kettu, read this computer’s agent logs.",
+                            "从现在起，Kettu 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从本机的智能体日志统计。",
+                        )
+                    }),
+            )
+            .when(!from_computer, |el| {
+                el.child(
+                    div().mt(px(16.0)).child(
+                        action_btn(
+                            "live-usage-first-run-computer",
+                            Some("DatabaseIcon"),
+                            t.tr("Count usage on this computer", "统计本机用量"),
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.enable_usage_from_computer(cx);
+                        })),
+                    ),
+                )
+            })
+            .when(from_computer, |el| {
+                el.child(
+                    div().mt(px(14.0)).child(
+                        action_btn(
+                            "live-usage-first-run-sync",
+                            Some("RefreshIcon"),
+                            t.tr("Sync now", "立即同步"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.live_usage.is_loading() {
+                                this.request_live_usage(true, cx);
+                            }
+                        })),
+                    ),
+                )
+            })
+    }
 }
 
 fn render_live_import_progress(
@@ -2968,12 +3909,15 @@ fn render_live_loading_skeleton(narrow: bool, t: Theme) -> Div {
     col().gap(px(12.0)).child(figs).child(charts)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn live_figure_card(
     icon_name: &'static str,
     label: &'static str,
     caption: String,
     value: String,
-    hint: String,
+    line1: String,
+    line1_ok: bool,
+    line2: String,
     chart: Div,
     t: Theme,
 ) -> Div {
@@ -3030,11 +3974,26 @@ fn live_figure_card(
         .child(
             div()
                 .mt(px(6.0))
+                .h(px(16.0))
+                .truncate()
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(if line1_ok {
+                    t.c("limit-ok")
+                } else {
+                    t.c("text-secondary")
+                })
+                .child(line1),
+        )
+        .child(
+            div()
+                .mt(px(2.0))
+                .h(px(16.0))
                 .truncate()
                 .text_size(px(12.0))
                 .line_height(px(16.0))
                 .text_color(t.c("text-tertiary"))
-                .child(hint),
+                .child(line2),
         )
 }
 
@@ -3105,9 +4064,9 @@ fn picker_btn(
         .child(icon("ArrowDown01Icon", 13.0, t.c("text-tertiary")))
 }
 
-fn format_metric_value(value: f64, metric: LiveMetric) -> String {
+fn format_metric(value: f64, metric: LiveMetric, zh: bool, unit: TokenUnit) -> String {
     match metric {
-        LiveMetric::Tokens => format_tokens_compact(value),
+        LiveMetric::Tokens => format_tokens_unit(value, zh, unit),
         LiveMetric::Requests => format_count_compact(value.round().max(0.0) as u64),
         LiveMetric::Cost => format_cost(value),
     }
@@ -3189,13 +4148,18 @@ const PLOT_BOTTOM: f32 = 20.0;
 const PLOT_H: f32 = 240.0;
 
 /// Stacked bars over a y axis with two or three tidy gridlines, as on the web page.
+#[allow(clippy::too_many_arguments)]
 fn render_trend_plot(
     snapshot: &UsageSnapshot,
     bars: &[TrendBucket],
+    shown_agents: &[String],
     max_val: f64,
     avg: f64,
+    has_hour_avg: bool,
     metric: LiveMetric,
     unit: TrendUnit,
+    token_unit: TokenUnit,
+    now: i64,
     t: Theme,
 ) -> Div {
     let step = nice_step(max_val / 2.0);
@@ -3238,17 +4202,36 @@ fn render_trend_plot(
                     .text_size(px(11.0))
                     .line_height(px(14.0))
                     .text_color(t.c("text-tertiary"))
-                    .child(format_metric_value(tick, metric)),
+                    .child(if tick == 0.0 {
+                        "0".into()
+                    } else {
+                        format_metric(tick, metric, t.zh, token_unit)
+                    }),
             );
         tick += step;
     }
 
+    let stack_total = |b: &TrendBucket| -> f64 {
+        if b.future {
+            0.0
+        } else {
+            shown_agents
+                .iter()
+                .map(|a| b.by_agent.get(a).copied().unwrap_or(0.0))
+                .sum()
+        }
+    };
     let peak_idx = bars
         .iter()
         .enumerate()
-        .max_by(|a, b| a.1.total.total_cmp(&b.1.total))
+        .filter(|(_, b)| !b.future && stack_total(b) > 0.0)
+        .max_by(|a, b| stack_total(a.1).total_cmp(&stack_total(b.1)))
         .map(|(i, _)| i);
-    let label_stride = (bars.len() / 7).max(1);
+    let label_stride = if unit == TrendUnit::Hour {
+        3
+    } else {
+        (bars.len() / 7).max(1)
+    };
     let last_idx = bars.len().saturating_sub(1);
     let ratio = if matches!(unit, TrendUnit::Hour) {
         0.64
@@ -3269,25 +4252,47 @@ fn render_trend_plot(
             .min_w(px(1.5))
             .gap(px(1.5));
         let mut first = true;
-        for agent_id in snapshot.summary.agents.iter().rev() {
-            let v = bucket.by_agent.get(agent_id).copied().unwrap_or(0.0);
-            if v <= 0.0 {
-                continue;
+        if !bucket.future {
+            for agent_id in snapshot.summary.agents.iter().rev() {
+                if !shown_agents.contains(agent_id) {
+                    continue;
+                }
+                let v = bucket.by_agent.get(agent_id).copied().unwrap_or(0.0);
+                if v <= 0.0 {
+                    continue;
+                }
+                let h = (draw_h * (v / axis_max) as f32).max(0.8);
+                stack = stack.child(
+                    div()
+                        .w_full()
+                        .h(px(h))
+                        .when(first, |el| el.rounded_t(px(3.0)))
+                        .bg(agent_series_color(agent_id, &snapshot.summary.agents, t)),
+                );
+                first = false;
             }
-            let h = (draw_h * (v / axis_max) as f32).max(0.8);
-            stack = stack.child(
-                div()
-                    .w_full()
-                    .h(px(h))
-                    .when(first, |el| el.rounded_t(px(3.0)))
-                    .bg(agent_series_color(agent_id, &snapshot.summary.agents, t)),
-            );
-            first = false;
         }
-        let show_label =
-            i == last_idx || (i % label_stride == 0 && last_idx - i >= label_stride.div_ceil(2));
-        let label = bucket.label.clone();
-        let tip: SharedString = trend_tip(snapshot, bucket, metric).into();
+        let shown_val = stack_total(bucket);
+        let show_label = if unit == TrendUnit::Hour {
+            i % label_stride == 0
+        } else {
+            i == last_idx || (i % label_stride == 0 && last_idx - i >= label_stride.div_ceil(2))
+        };
+        let is_today_end =
+            unit == TrendUnit::Day && i == last_idx && bucket.from_ms == snapshot.today;
+        let label = if is_today_end {
+            t.tr("Today", "今天").to_string()
+        } else {
+            bucket.label.clone()
+        };
+        let tip: SharedString =
+            trend_tip(snapshot, bucket, shown_agents, metric, token_unit, t).into();
+        let avg_line_y = if has_hour_avg {
+            bucket.hour_avg.filter(|&v| v > 0.0).map(y_of)
+        } else {
+            None
+        };
+        let is_now_slot = unit == TrendUnit::Hour && bucket.from_ms <= now && now < bucket.to_ms;
         slots = slots.child(
             div()
                 .id(("live-usg-trd-slot", i))
@@ -3306,9 +4311,47 @@ fn render_trend_plot(
                             .bg(t.c("usage-weekend")),
                     )
                 })
-                .when(bucket.total > 0.0, |el| {
-                    el.hover(|s| s.bg(t.c("bg-hover")))
-                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .when(
+                    !bucket.future && (shown_val > 0.0 || bucket.hour_avg.is_some()),
+                    |el| {
+                        el.hover(|s| s.bg(t.c("bg-hover")))
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    },
+                )
+                .when_some(avg_line_y, |el, ay| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(2.0))
+                            .right(px(2.0))
+                            .top(px(ay))
+                            .h(px(1.5))
+                            .bg(t.c("fill-ink").opacity(0.48)),
+                    )
+                })
+                .when(is_now_slot, |el| {
+                    let frac = ((now - bucket.from_ms) as f32
+                        / (bucket.to_ms - bucket.from_ms).max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(frac))
+                            .top(px(PLOT_TOP - 4.0))
+                            .bottom(px(PLOT_BOTTOM))
+                            .w(px(1.0))
+                            .bg(t.c("accent").opacity(0.65)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(frac))
+                            .top(px(PLOT_TOP - 16.0))
+                            .ml(px(-14.0))
+                            .text_size(px(10.0))
+                            .text_color(t.c("accent"))
+                            .child(t.tr("Now", "现在")),
+                    )
                 })
                 .child(
                     col()
@@ -3326,7 +4369,7 @@ fn render_trend_plot(
                                     .line_height(px(14.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.c("fill-ink"))
-                                    .child(format_metric_value(bucket.total, metric)),
+                                    .child(format_metric(shown_val, metric, t.zh, token_unit)),
                             )
                         })
                         .child(stack),
@@ -3343,7 +4386,7 @@ fn render_trend_plot(
                             .whitespace_nowrap()
                             .text_size(px(11.0))
                             .line_height(px(16.0))
-                            .text_color(if i == last_idx {
+                            .text_color(if is_today_end {
                                 t.c("fill-ink")
                             } else {
                                 t.c("text-tertiary")
@@ -3355,7 +4398,7 @@ fn render_trend_plot(
     }
     plot = plot.child(slots);
 
-    if avg > 0.0 {
+    if !has_hour_avg && avg > 0.0 {
         let y = y_of(avg);
         let color = t.c("fill-ink").opacity(0.5);
         plot = plot.child(
@@ -3389,40 +4432,69 @@ fn render_trend_plot(
 }
 
 /// "11/17 · Claude Code 7.2K · Codex 3.6K · Total 10.8K"
-fn trend_tip(snapshot: &UsageSnapshot, bucket: &TrendBucket, metric: LiveMetric) -> String {
+fn trend_tip(
+    snapshot: &UsageSnapshot,
+    bucket: &TrendBucket,
+    shown_agents: &[String],
+    metric: LiveMetric,
+    token_unit: TokenUnit,
+    t: Theme,
+) -> String {
     let mut parts = vec![bucket.label.clone()];
     let shown: Vec<(&String, f64)> = snapshot
         .summary
         .agents
         .iter()
+        .filter(|a| shown_agents.contains(a))
         .filter_map(|a| bucket.by_agent.get(a).map(|v| (a, *v)))
         .filter(|(_, v)| *v > 0.0)
         .collect();
+    let total: f64 = shown.iter().map(|(_, v)| *v).sum();
     for (agent, v) in &shown {
         parts.push(format!(
             "{} {}",
             display_agent_name(agent, &snapshot.agent_names),
-            format_metric_value(*v, metric)
+            format_metric(*v, metric, t.zh, token_unit)
         ));
     }
     if shown.len() > 1 {
-        parts.push(format!("Σ {}", format_metric_value(bucket.total, metric)));
+        parts.push(format!(
+            "{} {}",
+            t.tr("Total", "合计"),
+            format_metric(total, metric, t.zh, token_unit)
+        ));
+    } else if shown.is_empty() {
+        parts.push(t.tr("No usage", "无用量").into());
+    }
+    if let Some(havg) = bucket.hour_avg
+        && havg > 0.0
+    {
+        parts.push(format!(
+            "{} {}",
+            t.tr("30d avg", "30 天平均"),
+            format_metric(havg, metric, t.zh, token_unit)
+        ));
     }
     parts.join(" · ")
 }
 
-/// "Busiest 11/17 · 2 of 3 days active", with the weekend key at the right in a chart of days.
+/// "Busiest 11/17 · 2 of 3 days active · 5.4K/day", with weekend key or above-30d-avg count.
 fn trend_footer(
     bars: &[TrendBucket],
+    avg: f64,
+    has_hour_avg: bool,
     metric: LiveMetric,
     unit: TrendUnit,
+    token_unit: TokenUnit,
     t: Theme,
 ) -> Option<Div> {
-    let busiest = bars
+    let past: Vec<&TrendBucket> = bars.iter().filter(|b| !b.future).collect();
+    let busiest = past
         .iter()
+        .copied()
         .filter(|b| b.total > 0.0)
         .max_by(|a, b| a.total.total_cmp(&b.total))?;
-    let active = bars.iter().filter(|b| b.total > 0.0).count();
+    let active = past.iter().filter(|b| b.total > 0.0).count();
     let bold = |text: String| {
         div()
             .font_weight(FontWeight::MEDIUM)
@@ -3440,10 +4512,34 @@ fn trend_footer(
         (TrendUnit::Month, true) => "月",
     };
     let active_text = if t.zh {
-        format!("活跃 {active}/{} {period}", bars.len())
+        format!("{} {period}中有 {active} {period}有用量", past.len())
     } else {
-        format!("{active} of {} {period} active", bars.len())
+        format!("{active} of {} {period} active", past.len())
     };
+    let per_text: Option<String> = (avg > 0.0).then(|| {
+        let v = format_metric(avg, metric, t.zh, token_unit);
+        match (unit, t.zh) {
+            (TrendUnit::Hour, true) => format!("每小时 {v}"),
+            (TrendUnit::Day, true) => format!("每天 {v}"),
+            (TrendUnit::Week, true) => format!("每周 {v}"),
+            (TrendUnit::Month, true) => format!("每月 {v}"),
+            (TrendUnit::Hour, false) => format!("{v}/hr"),
+            (TrendUnit::Day, false) => format!("{v}/day"),
+            (TrendUnit::Week, false) => format!("{v}/wk"),
+            (TrendUnit::Month, false) => format!("{v}/mo"),
+        }
+    });
+    let above_text: Option<String> = has_hour_avg.then(|| {
+        let above = past
+            .iter()
+            .filter(|b| b.total > 0.0 && b.total > b.hour_avg.unwrap_or(0.0))
+            .count();
+        if t.zh {
+            format!("{above} 小时高于 30 天平均")
+        } else {
+            format!("{above} hrs above 30d avg")
+        }
+    });
     Some(
         row()
             .flex_wrap()
@@ -3462,10 +4558,12 @@ fn trend_footer(
                     .child(bold(format!(
                         "{} · {}",
                         busiest.label,
-                        format_metric_value(busiest.total, metric)
+                        format_metric(busiest.total, metric, t.zh, token_unit)
                     ))),
             )
             .child(active_text)
+            .when_some(per_text, |el, txt| el.child(txt))
+            .when_some(above_text, |el, txt| el.child(txt))
             .when(
                 unit == TrendUnit::Day && bars.iter().any(|b| b.weekend),
                 |el| {
@@ -3507,9 +4605,12 @@ mod usage_view_tests {
                     state: "ok".into(),
                     used_percent: Some(10.0),
                     resets_at: None,
+                    observed_at: 0,
                     pool: p.map(str::to_owned),
+                    amount: None,
                 })
                 .collect(),
+            balances: Vec::new(),
         }
     }
 
