@@ -1192,10 +1192,85 @@ impl Workbench {
         detail = detail.child(summary);
 
         // Steps & step agent pinning card.
+        let options_loading = self.live_workflows.is_options_loading();
+        let options_loaded = self.live_workflows.options_loaded;
+        let options_error = self.live_workflows.options_error.clone();
+        let steps_header_right: AnyElement = if options_loading {
+            row()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .text_color(t.c("text-tertiary"))
+                .child(icon("Clock01Icon", 13.0, t.c("text-tertiary")))
+                .child(t.tr("Loading agents…", "正在探测智能体…"))
+                .into_any_element()
+        } else if let Some(err) = options_error {
+            row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("tone-red"))
+                        .child(workflows_error_label(&err, t)),
+                )
+                .child(
+                    button_base(
+                        "wf-steps-opts-retry",
+                        t.tr("Retry", "重试"),
+                        Some("RefreshIcon"),
+                        BtnVariant::Ghost,
+                        BtnSize::Xs,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.request_live_workflows_options(cx);
+                    })),
+                )
+                .into_any_element()
+        } else if !options_loaded {
+            row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr(
+                            "Load local agents to pin steps",
+                            "加载本机智能体后可按步骤指定",
+                        )),
+                )
+                .child(
+                    button_base(
+                        "wf-steps-opts-load",
+                        t.tr("Load agents", "加载智能体"),
+                        Some("RefreshIcon"),
+                        BtnVariant::Ghost,
+                        BtnSize::Xs,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.request_live_workflows_options(cx);
+                    })),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(11.5))
+                .text_color(t.c("text-tertiary"))
+                .child(t.tr(
+                    "Unpinned agent steps use Auto",
+                    "未固定的智能体步骤将由自动策略分配",
+                ))
+                .into_any_element()
+        };
+
         let mut steps_card = card_surface(t).w_full().p(px(16.0)).gap(px(10.0)).child(
             row()
                 .w_full()
+                .flex_wrap()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
                         .text_size(px(13.5))
@@ -1207,15 +1282,7 @@ impl Workbench {
                             format!("Steps & agent pins ({})", wf.steps.len())
                         }),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(t.c("text-tertiary"))
-                        .child(t.tr(
-                            "Unpinned agent steps use Auto",
-                            "未固定的智能体步骤将由自动策略分配",
-                        )),
-                ),
+                .child(steps_header_right),
         );
 
         if wf.steps.is_empty() {
@@ -1758,6 +1825,8 @@ impl Workbench {
         let is_agent = step.by == "agent";
         let outcomes_text = format_outcomes(step, t);
 
+        let options_loaded = self.live_workflows.options_loaded;
+        let options_loading = self.live_workflows.is_options_loading();
         let current_pin_agent = step.pin.as_ref().map(|p| p.agent_id.as_str());
         let next_agent = self
             .live_workflows
@@ -1775,6 +1844,8 @@ impl Workbench {
                 }
                 label
             }
+            None if options_loading => t.tr("Loading…", "探测中…").to_string(),
+            None if !options_loaded => t.tr("Pin agent", "指定智能体").to_string(),
             None => t.tr("Auto", "自动").to_string(),
         };
 
@@ -1850,7 +1921,9 @@ impl Workbench {
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            if !this.live_workflows.is_mutating() {
+                                            if !this.live_workflows.options_loaded {
+                                                this.request_live_workflows_options(cx);
+                                            } else if !this.live_workflows.is_mutating() {
                                                 this.pin_live_workflow_step(
                                                     wf_id_cycle.clone(),
                                                     step_id_cycle.clone(),
@@ -2143,6 +2216,20 @@ impl Workbench {
         };
 
         let busy = self.live_workflows.is_mutating();
+        let options_loading = self.live_workflows.is_options_loading();
+        let options_loaded = self.live_workflows.options_loaded;
+        let options_error = self.live_workflows.options_error.clone();
+        let active_projects: Vec<_> = self
+            .live_workflows
+            .projects
+            .iter()
+            .filter(|p| !p.missing)
+            .cloned()
+            .collect();
+        let has_selectable_agent = self.live_workflows.agents.iter().any(|a| a.selectable());
+        let start_ready = self.live_workflows.start_options_ready()
+            && !active_projects.is_empty()
+            && has_selectable_agent;
         let draft = &self.live_workflows.start_draft;
         let selected_project_name = self
             .live_workflows
@@ -2186,128 +2273,195 @@ impl Workbench {
                                 }),
                         ),
                 )
-                .child(status_pill(
-                    t,
-                    approval_label(&wf.approval, t),
-                    PillTone::Ok,
-                )),
-        );
-
-        // Project selection.
-        let active_projects: Vec<_> = self
-            .live_workflows
-            .projects
-            .iter()
-            .filter(|p| !p.missing)
-            .cloned()
-            .collect();
-        let mut proj_section = col().w_full().gap(px(6.0)).child(
-            row()
-                .gap(px(6.0))
-                .child(icon("Folder01Icon", 14.0, t.c("shell-muted")))
                 .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(ui_medium(t))
-                        .text_color(t.c("shell-strong"))
-                        .child(t.tr("Project", "目标项目")),
-                ),
-        );
-        if active_projects.is_empty() {
-            proj_section = proj_section.child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(t.c("tone-amber"))
-                    .child(t.tr(
-                        "No active local projects available. Add a project first.",
-                        "暂无可用的本地项目，请先添加项目文件夹。",
-                    )),
-            );
-        } else {
-            proj_section = proj_section.child(row().w_full().flex_wrap().gap(px(6.0)).children(
-                active_projects.into_iter().enumerate().map(|(idx, proj)| {
-                    let active = draft.project_path == proj.path;
-                    let path_val = proj.path.clone();
                     row()
-                        .id(("wf-start-proj", idx))
-                        .h(px(30.0))
-                        .px(px(10.0))
+                        .flex_wrap()
                         .gap(px(6.0))
-                        .rounded(px(8.0))
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                        .border_1()
-                        .border_color(if active {
-                            t.c("control-on")
-                        } else {
-                            t.c("border-default")
-                        })
-                        .bg(if active {
-                            t.c("control-on-tint")
-                        } else {
-                            t.c("shell-card")
-                        })
-                        .text_size(px(12.5))
-                        .text_color(if active {
-                            t.c("control-on")
-                        } else {
-                            t.c("shell-ink")
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.live_workflows.start_draft.project_path = path_val.clone();
-                            this.live_workflows.start_draft.confirm_open = false;
-                            this.live_workflows.action_error = None;
-                            cx.notify();
-                        }))
-                        .child(proj.name)
-                }),
-            ));
-        }
-        card = card.child(proj_section);
-
-        // Agent selection.
-        let mut agent_section = col().w_full().gap(px(6.0)).child(
-            row()
-                .gap(px(6.0))
-                .child(icon("BotIcon", 14.0, t.c("shell-muted")))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(ui_medium(t))
-                        .text_color(t.c("shell-strong"))
-                        .child(t.tr("First-step agent", "首个步骤智能体")),
+                        .child(
+                            button_base(
+                                "wf-start-refresh-opts",
+                                if options_loading {
+                                    t.tr("Loading…", "探测中…")
+                                } else {
+                                    t.tr("Refresh options", "刷新选项")
+                                },
+                                Some("RefreshIcon"),
+                                BtnVariant::Ghost,
+                                BtnSize::Xs,
+                                t,
+                            )
+                            .when(!options_loading, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_live_workflows_options(cx);
+                                }))
+                            })
+                            .when(options_loading, |el| el.opacity(0.55).cursor_default()),
+                        )
+                        .child(status_pill(
+                            t,
+                            approval_label(&wf.approval, t),
+                            PillTone::Ok,
+                        )),
                 ),
         );
-        if self.live_workflows.agents.is_empty() {
-            agent_section = agent_section.child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(t.c("tone-amber"))
-                    .child(t.tr(
-                        "No workflow-capable agents found on this host.",
-                        "本机未发现可用于工作流的智能体。",
-                    )),
+
+        // Project & agent selection (loaded lazily when entering start flow).
+        if options_loading {
+            card = card.child(
+                col()
+                    .w_full()
+                    .p(px(12.0))
+                    .gap(px(6.0))
+                    .rounded(px(9.0))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        row()
+                            .gap(px(7.0))
+                            .child(icon("Clock01Icon", 14.0, t.c("shell-muted")))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(ui_medium(t))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(t.tr(
+                                        "Probing local projects and agents…",
+                                        "正在探测本机项目与智能体…",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(t.tr(
+                                "You can fill in the task title and goal below while options finish loading.",
+                                "探测完成前无法启动，可先填写下方任务标题与需求说明。",
+                            )),
+                    ),
+            );
+        } else if let Some(err) = options_error {
+            card = card.child(
+                col()
+                    .w_full()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(t.c("tone-red-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-red-edge"))
+                    .child(
+                        row()
+                            .gap(px(7.0))
+                            .child(icon("AlertCircleIcon", 14.0, t.c("tone-red")))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(ui_medium(t))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(t.tr(
+                                        "Failed to load projects and agents",
+                                        "加载项目与智能体选项失败",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(workflows_error_label(&err, t)),
+                    )
+                    .child(
+                        row().child(
+                            button_base(
+                                "wf-start-opts-retry",
+                                t.tr("Retry", "重试"),
+                                Some("RefreshIcon"),
+                                BtnVariant::Secondary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_live_workflows_options(cx);
+                            })),
+                        ),
+                    ),
+            );
+        } else if !options_loaded {
+            card = card.child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(t.c("text-secondary"))
+                            .child(t.tr(
+                                "Projects and agents have not been loaded yet.",
+                                "尚未加载项目与智能体选项。",
+                            )),
+                    )
+                    .child(
+                        button_base(
+                            "wf-start-opts-load",
+                            t.tr("Load options", "加载选项"),
+                            Some("RefreshIcon"),
+                            BtnVariant::Secondary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_live_workflows_options(cx);
+                        })),
+                    ),
             );
         } else {
-            agent_section = agent_section.child(
-                row().w_full().flex_wrap().gap(px(6.0)).children(
-                    self.live_workflows
-                        .agents
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, agent)| {
-                            let selectable = agent.selectable();
-                            let active = selectable && draft.agent_id == agent.id;
-                            let agent_id = agent.id.clone();
-                            let avail = availability_label(agent.state, t);
-                            let mut chip = row()
-                                .id(("wf-start-agent", idx))
+            let mut proj_section = col().w_full().gap(px(6.0)).child(
+                row()
+                    .gap(px(6.0))
+                    .child(icon("Folder01Icon", 14.0, t.c("shell-muted")))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(ui_medium(t))
+                            .text_color(t.c("shell-strong"))
+                            .child(t.tr("Project", "目标项目")),
+                    ),
+            );
+            if active_projects.is_empty() {
+                proj_section = proj_section.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(t.c("tone-amber"))
+                        .child(t.tr(
+                            "No active local projects available. Add a project first.",
+                            "暂无可用的本地项目，请先添加项目文件夹。",
+                        )),
+                );
+            } else {
+                proj_section =
+                    proj_section.child(row().w_full().flex_wrap().gap(px(6.0)).children(
+                        active_projects.into_iter().enumerate().map(|(idx, proj)| {
+                            let active = draft.project_path == proj.path;
+                            let path_val = proj.path.clone();
+                            row()
+                                .id(("wf-start-proj", idx))
                                 .h(px(30.0))
                                 .px(px(10.0))
                                 .gap(px(6.0))
                                 .rounded(px(8.0))
+                                .cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
                                 .border_1()
                                 .border_color(if active {
                                     t.c("control-on")
@@ -2322,39 +2476,112 @@ impl Workbench {
                                 .text_size(px(12.5))
                                 .text_color(if active {
                                     t.c("control-on")
-                                } else if selectable {
-                                    t.c("shell-ink")
                                 } else {
-                                    t.c("text-tertiary")
+                                    t.c("shell-ink")
                                 })
-                                .child(agent.name.clone())
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(t.c("text-tertiary"))
-                                        .child(format!("· {avail}")),
-                                );
-                            if selectable {
-                                chip = chip
-                                    .cursor_pointer()
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.live_workflows.start_draft.agent_id = agent_id.clone();
-                                        this.live_workflows.start_draft.confirm_open = false;
-                                        this.live_workflows.action_error = None;
-                                        cx.notify();
-                                    }));
-                            } else {
-                                chip = chip.opacity(0.55);
-                            }
-                            chip
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.live_workflows.start_draft.project_path = path_val.clone();
+                                    this.live_workflows.start_draft.confirm_open = false;
+                                    this.live_workflows.action_error = None;
+                                    cx.notify();
+                                }))
+                                .child(proj.name)
                         }),
-                ),
+                    ));
+            }
+            card = card.child(proj_section);
+
+            let mut agent_section = col().w_full().gap(px(6.0)).child(
+                row()
+                    .gap(px(6.0))
+                    .child(icon("BotIcon", 14.0, t.c("shell-muted")))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(ui_medium(t))
+                            .text_color(t.c("shell-strong"))
+                            .child(t.tr("First-step agent", "首个步骤智能体")),
+                    ),
             );
+            if self.live_workflows.agents.is_empty() {
+                agent_section = agent_section.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(t.c("tone-amber"))
+                        .child(t.tr(
+                            "No workflow-capable agents found on this host.",
+                            "本机未发现可用于工作流的智能体。",
+                        )),
+                );
+            } else {
+                agent_section = agent_section.child(
+                    row().w_full().flex_wrap().gap(px(6.0)).children(
+                        self.live_workflows
+                            .agents
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, agent)| {
+                                let selectable = agent.selectable();
+                                let active = selectable && draft.agent_id == agent.id;
+                                let agent_id = agent.id.clone();
+                                let avail = availability_label(agent.state, t);
+                                let mut chip = row()
+                                    .id(("wf-start-agent", idx))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .gap(px(6.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(if active {
+                                        t.c("control-on")
+                                    } else {
+                                        t.c("border-default")
+                                    })
+                                    .bg(if active {
+                                        t.c("control-on-tint")
+                                    } else {
+                                        t.c("shell-card")
+                                    })
+                                    .text_size(px(12.5))
+                                    .text_color(if active {
+                                        t.c("control-on")
+                                    } else if selectable {
+                                        t.c("shell-ink")
+                                    } else {
+                                        t.c("text-tertiary")
+                                    })
+                                    .child(agent.name.clone())
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(format!("· {avail}")),
+                                    );
+                                if selectable {
+                                    chip = chip
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .focus_visible(move |s| {
+                                            s.border_1().border_color(t.c("focus"))
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.live_workflows.start_draft.agent_id =
+                                                agent_id.clone();
+                                            this.live_workflows.start_draft.confirm_open = false;
+                                            this.live_workflows.action_error = None;
+                                            cx.notify();
+                                        }));
+                                } else {
+                                    chip = chip.opacity(0.55);
+                                }
+                                chip
+                            }),
+                    ),
+                );
+            }
+            card = card.child(agent_section);
         }
-        card = card.child(agent_section);
 
         // Title & Requirement inputs.
         if let Some(inputs) = &self.live_workflows.inputs {
@@ -2411,7 +2638,7 @@ impl Workbench {
         );
 
         // Explicit 2-step confirmation box.
-        if draft.confirm_open {
+        if draft.confirm_open && start_ready {
             let preview_req = truncate_chars(draft.text.trim(), 160);
             card = card.child(
                 col()
@@ -2518,7 +2745,7 @@ impl Workbench {
                             cx.notify();
                         })),
                     )
-                    .child(
+                    .child(if start_ready && !busy {
                         button_base(
                             "wf-start-review",
                             t.tr("Review & confirm start", "核对并确认启动"),
@@ -2529,8 +2756,23 @@ impl Workbench {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_live_workflow_start_confirm(cx);
-                        })),
-                    ),
+                        }))
+                    } else {
+                        button_base(
+                            "wf-start-review-disabled",
+                            if options_loading {
+                                t.tr("Loading options…", "正在加载选项…")
+                            } else {
+                                t.tr("Review & confirm start", "核对并确认启动")
+                            },
+                            Some("PlayIcon"),
+                            BtnVariant::Secondary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .opacity(0.55)
+                        .cursor_default()
+                    }),
             );
         }
 

@@ -54,6 +54,7 @@ const MAX_PROBLEMS = 40
 export const MAX_REVIEW_YAML_BYTES = 64 * 1024
 
 const LIST_KEYS = new Set(['action'])
+const OPTIONS_KEYS = new Set(['action'])
 const READ_KEYS = new Set(['action', 'workflowId'])
 const VALIDATE_KEYS = new Set(['action', 'text'])
 // Deliberately omit `approve`: saving from the desktop editor never self-approves a workflow.
@@ -176,15 +177,19 @@ export interface WireReviewSummary {
   toolsAddedSkills: string[]
 }
 
-export interface WireWorkflowSnapshot {
+export interface WireWorkflowLibrarySnapshot {
   workflows: WireWorkflowItem[]
-  agents: WireWorkflowAgent[]
-  projects: WireWorkflowProject[]
   defaultYaml: string
 }
 
+export interface WireWorkflowOptions {
+  agents: WireWorkflowAgent[]
+  projects: WireWorkflowProject[]
+}
+
 type RefreshOutcome =
-  (WireWorkflowSnapshot & { refreshed: true }) | { refreshed: false; refreshError: SafeErrorCode }
+  | (WireWorkflowLibrarySnapshot & { refreshed: true })
+  | { refreshed: false; refreshError: SafeErrorCode }
 
 interface TrackedWorkflow {
   id: string
@@ -201,6 +206,7 @@ interface ReviewedSnapshot {
 
 type ParsedRequest =
   | { action: 'list' }
+  | { action: 'options' }
   | { action: 'read'; workflowId: string }
   | { action: 'validate'; text: string }
   | { action: 'save'; workflowId?: string; text: string }
@@ -720,7 +726,9 @@ export class WorkflowsService {
     const req = this.parseRequest(data)
     switch (req.action) {
       case 'list':
-        return { action: 'list', ...(await this.fetchSnapshot()) }
+        return { action: 'list', ...(await this.fetchLibrarySnapshot()) }
+      case 'options':
+        return { action: 'options', ...(await this.fetchOptions()) }
       case 'read':
         return this.readWorkflow(req.workflowId)
       case 'validate':
@@ -786,6 +794,10 @@ export class WorkflowsService {
       case 'list': {
         assertAllowedKeys(data, LIST_KEYS)
         return { action: 'list' }
+      }
+      case 'options': {
+        assertAllowedKeys(data, OPTIONS_KEYS)
+        return { action: 'options' }
       }
       case 'read': {
         assertAllowedKeys(data, READ_KEYS)
@@ -893,14 +905,11 @@ export class WorkflowsService {
     return projects
   }
 
-  private async fetchSnapshot(): Promise<WireWorkflowSnapshot> {
-    const [rawEntries, agents, projects] = await Promise.all([
-      this.request<WireWorkflowEntry[]>(() =>
-        this.context.port.request('workflows.list', undefined),
-      ),
-      this.fetchAgents(),
-      this.fetchProjects(),
-    ])
+  private async fetchLibrarySnapshot(): Promise<WireWorkflowLibrarySnapshot> {
+    // Keep first paint and library mutations decoupled from slow local CLI agent probing.
+    const rawEntries = await this.request<WireWorkflowEntry[]>(() =>
+      this.context.port.request('workflows.list', undefined),
+    )
     if (!Array.isArray(rawEntries)) throw new PreviewError('request_failed')
     const workflows: WireWorkflowItem[] = []
     for (const raw of rawEntries) {
@@ -912,15 +921,18 @@ export class WorkflowsService {
     for (const item of workflows) this.trackWorkflow(item)
     return {
       workflows,
-      agents,
-      projects,
       defaultYaml: defaultWorkflowYaml(),
     }
   }
 
+  private async fetchOptions(): Promise<WireWorkflowOptions> {
+    const [agents, projects] = await Promise.all([this.fetchAgents(), this.fetchProjects()])
+    return { agents, projects }
+  }
+
   private async refreshAfterMutation(): Promise<RefreshOutcome> {
     try {
-      const snapshot = await this.fetchSnapshot()
+      const snapshot = await this.fetchLibrarySnapshot()
       return { ...snapshot, refreshed: true }
     } catch (error: unknown) {
       return {

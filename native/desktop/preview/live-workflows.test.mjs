@@ -143,6 +143,9 @@ export async function verifyLiveWorkflows(
   const calls = []
   const emitted = []
   let failList = false
+  let failAgents = false
+  let blockAgents = true
+  let blockProjects = true
   let failStart = null
   let malformedList = false
   let readOverride = null
@@ -394,8 +397,11 @@ export async function verifyLiveWorkflows(
             }
           }
           case 'agents.list':
+            if (blockAgents) return new Promise(() => {})
+            if (failAgents) throw new Error(`agents failed: ${SECRET}`)
             return structuredClone(rawAgents)
           case 'projects.list':
+            if (blockProjects) return new Promise(() => {})
             return structuredClone(rawProjects)
           default:
             throw new Error(`unexpected host method: ${method}`)
@@ -418,21 +424,21 @@ export async function verifyLiveWorkflows(
 
   const service = new WorkflowsService(ctx)
 
-  // 1. list: projects safely without leaking secrets, marks user-authored removable only.
+  // 1. list: returns immediately while agents.list/projects.list are blocked (cold-start decoupled),
+  // projects safely without leaking secrets, marks user-authored removable only.
   const listed = await service.handle(0, 1, { action: 'list' })
   assert.equal(listed.action, 'list')
   assert.equal(listed.workflows.length, 4)
+  assert.equal('agents' in listed, false, 'list must not wait on or bundle agents')
+  assert.equal('projects' in listed, false, 'list must not wait on or bundle projects')
+  assert.equal(
+    calls.some(([m]) => m === 'agents.list' || m === 'projects.list'),
+    false,
+    'list must never call agents.list or projects.list',
+  )
   assert.equal(listed.workflows.find((w) => w.id === 'feature-flow').removable, true)
   assert.equal(listed.workflows.find((w) => w.id === 'agent-flow').removable, false)
   assert.equal(listed.workflows.find((w) => w.id === 'plugin-flow').removable, false)
-  assert.deepEqual(
-    listed.agents.map((a) => a.id),
-    ['codex', 'claude-code'],
-  )
-  assert.deepEqual(
-    listed.projects.map((p) => p.path),
-    [registeredProject, missingProject],
-  )
   assert.ok(listed.defaultYaml.includes('format: 2'))
   const listedJson = JSON.stringify(listed)
   assert.ok(!listedJson.includes(SECRET), 'list leaked secret')
@@ -652,6 +658,38 @@ export async function verifyLiveWorkflows(
   assert.equal(approveRes.workflow.usable, true)
   assert.equal(approveRes.refreshed, true)
 
+  // 5b. save/approve above completed with ZERO calls to blocked agents.list or projects.list!
+  assert.equal(
+    calls.some(([m]) => m === 'agents.list' || m === 'projects.list'),
+    false,
+    'list/read/save/approve must stay decoupled from agents.list and projects.list',
+  )
+
+  // 5c. options: lazy agent & project probe; surfaces failures without fake defaults, filters secrets on success.
+  blockAgents = false
+  blockProjects = false
+  failAgents = true
+  await assert.rejects(
+    () => service.handle(0, 240, { action: 'options' }),
+    (err) =>
+      err.name === 'PreviewError' && err.code === 'request_failed' && !err.message.includes(SECRET),
+  )
+  failAgents = false
+
+  const optsRes = await service.handle(0, 241, { action: 'options' })
+  assert.equal(optsRes.action, 'options')
+  assert.deepEqual(
+    optsRes.agents.map((a) => a.id),
+    ['codex', 'claude-code'],
+  )
+  assert.deepEqual(
+    optsRes.projects.map((p) => p.path),
+    [registeredProject, missingProject],
+  )
+  const optsJson = JSON.stringify(optsRes)
+  assert.ok(!optsJson.includes(SECRET), 'options leaked secret')
+  assert.ok(!optsJson.includes(EMAIL), 'options leaked account email')
+
   // 6. setEnabled, pin, and start checks.
   const disabled = await service.handle(0, 25, {
     action: 'setEnabled',
@@ -824,7 +862,10 @@ export async function verifyLiveWorkflows(
     { name: 'PreviewError', code: 'operation_restricted' },
   )
 
-  // 8. duplicate: copies even read-only plugin workflow into a new unapproved local user copy.
+  // 8. duplicate & remove: also complete while agents.list/projects.list are blocked!
+  blockAgents = true
+  blockProjects = true
+  const callsBeforeDup = calls.length
   const dupRes = await service.handle(0, 40, { action: 'duplicate', workflowId: 'plugin-flow' })
   assert.equal(dupRes.action, 'duplicate')
   assert.equal(dupRes.workflow.source, 'user')
@@ -859,6 +900,13 @@ export async function verifyLiveWorkflows(
     () => service.handle(0, 45, { action: 'read', workflowId: dupRes.workflow.id }),
     { name: 'PreviewError', code: 'not_found' },
   )
+  assert.equal(
+    calls.slice(callsBeforeDup).some(([m]) => m === 'agents.list' || m === 'projects.list'),
+    false,
+    'duplicate and remove must not block on agents.list or projects.list',
+  )
+  blockAgents = false
+  blockProjects = false
 
   // 10. receive & close.
   emitted.length = 0

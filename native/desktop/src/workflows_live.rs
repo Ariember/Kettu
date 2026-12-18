@@ -295,10 +295,13 @@ pub(crate) struct State {
     action_error: Option<String>,
     action_notice: Option<String>,
     list_pending: Option<PendingSlot>,
+    options_pending: Option<PendingSlot>,
     read_pending: Option<ReadPending>,
     validate_pending: Option<PendingSlot>,
     mutation_pending: Option<MutationPending>,
     workflows: Vec<WireWorkflowItem>,
+    options_loaded: bool,
+    options_error: Option<String>,
     agents: Vec<WireWorkflowAgent>,
     projects: Vec<WireWorkflowProject>,
     default_yaml: String,
@@ -325,10 +328,15 @@ pub(crate) struct State {
 #[serde(rename_all = "camelCase")]
 struct SnapshotPayload {
     workflows: Vec<WireWorkflowItem>,
-    agents: Vec<WireWorkflowAgent>,
-    projects: Vec<WireWorkflowProject>,
     #[serde(default)]
     default_yaml: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OptionsPayload {
+    agents: Vec<WireWorkflowAgent>,
+    projects: Vec<WireWorkflowProject>,
 }
 
 #[derive(Deserialize)]
@@ -371,10 +379,6 @@ struct SavePayload {
     #[serde(default)]
     workflows: Option<Vec<WireWorkflowItem>>,
     #[serde(default)]
-    agents: Option<Vec<WireWorkflowAgent>>,
-    #[serde(default)]
-    projects: Option<Vec<WireWorkflowProject>>,
-    #[serde(default)]
     default_yaml: Option<String>,
 }
 
@@ -388,10 +392,6 @@ struct DuplicatePayload {
     #[serde(default)]
     workflows: Option<Vec<WireWorkflowItem>>,
     #[serde(default)]
-    agents: Option<Vec<WireWorkflowAgent>>,
-    #[serde(default)]
-    projects: Option<Vec<WireWorkflowProject>>,
-    #[serde(default)]
     default_yaml: Option<String>,
 }
 
@@ -404,10 +404,6 @@ struct RemovePayload {
     #[serde(default)]
     workflows: Option<Vec<WireWorkflowItem>>,
     #[serde(default)]
-    agents: Option<Vec<WireWorkflowAgent>>,
-    #[serde(default)]
-    projects: Option<Vec<WireWorkflowProject>>,
-    #[serde(default)]
     default_yaml: Option<String>,
 }
 
@@ -419,10 +415,6 @@ struct MutationRefreshPayload {
     refreshed: bool,
     #[serde(default)]
     workflows: Option<Vec<WireWorkflowItem>>,
-    #[serde(default)]
-    agents: Option<Vec<WireWorkflowAgent>>,
-    #[serde(default)]
-    projects: Option<Vec<WireWorkflowProject>>,
     #[serde(default)]
     default_yaml: Option<String>,
 }
@@ -447,6 +439,14 @@ struct ApplyEffects {
 impl State {
     pub(super) fn is_list_loading(&self) -> bool {
         self.list_pending.is_some()
+    }
+
+    pub(super) fn is_options_loading(&self) -> bool {
+        self.options_pending.is_some()
+    }
+
+    pub(super) fn start_options_ready(&self) -> bool {
+        self.options_loaded && !self.is_options_loading() && self.options_error.is_none()
     }
 
     pub(super) fn is_read_loading(&self) -> bool {
@@ -583,16 +583,12 @@ impl State {
         None
     }
 
-    fn apply_snapshot(
+    fn apply_library_snapshot(
         &mut self,
         workflows: Vec<WireWorkflowItem>,
-        agents: Vec<WireWorkflowAgent>,
-        projects: Vec<WireWorkflowProject>,
         default_yaml: Option<String>,
     ) {
         self.workflows = workflows;
-        self.agents = agents;
-        self.projects = projects;
         if let Some(yaml) = default_yaml
             && !yaml.trim().is_empty()
         {
@@ -618,9 +614,20 @@ impl State {
         {
             self.selected_id = Some(first.id.clone());
         }
-        // Keep start draft selections grounded in real projects/agents.
-        if !self.start_draft.project_path.is_empty()
-            && !self
+    }
+
+    fn apply_options(
+        &mut self,
+        agents: Vec<WireWorkflowAgent>,
+        projects: Vec<WireWorkflowProject>,
+    ) {
+        self.agents = agents;
+        self.projects = projects;
+        self.options_loaded = true;
+        self.options_error = None;
+        // Keep start draft selections grounded in real projects/agents without fake defaults.
+        if self.start_draft.project_path.is_empty()
+            || !self
                 .projects
                 .iter()
                 .any(|p| !p.missing && p.path == self.start_draft.project_path)
@@ -628,8 +635,8 @@ impl State {
             self.start_draft.project_path = self.default_selectable_project_path();
             self.start_draft.confirm_open = false;
         }
-        if !self.start_draft.agent_id.is_empty()
-            && !self
+        if self.start_draft.agent_id.is_empty()
+            || !self
                 .agents
                 .iter()
                 .any(|a| a.selectable() && a.id == self.start_draft.agent_id)
@@ -653,10 +660,13 @@ impl State {
         }
         self.bound_row = Some(row);
         self.list_pending = None;
+        self.options_pending = None;
         self.read_pending = None;
         self.validate_pending = None;
         self.mutation_pending = None;
         self.loaded = false;
+        self.options_loaded = false;
+        self.options_error = None;
         self.dirty = false;
         self.load_error = None;
         self.action_error = None;
@@ -707,12 +717,7 @@ impl State {
                         self.loaded = true;
                         self.dirty = false;
                         self.load_error = None;
-                        self.apply_snapshot(
-                            snap.workflows,
-                            snap.agents,
-                            snap.projects,
-                            snap.default_yaml,
-                        );
+                        self.apply_library_snapshot(snap.workflows, snap.default_yaml);
                         if self.mode == WorkflowMode::Create
                             && !self.editor_dirty
                             && !self.default_yaml.trim().is_empty()
@@ -736,6 +741,30 @@ impl State {
                 },
                 Err(code) => {
                     self.load_error = Some(code);
+                }
+            }
+            return fx;
+        }
+
+        if let Some(pending) = self.options_pending
+            && pending.id == id
+            && pending.token == token
+        {
+            self.options_pending = None;
+            fx.changed = true;
+            match result {
+                Ok(val) => match serde_json::from_value::<OptionsPayload>(val) {
+                    Ok(opts) => {
+                        self.apply_options(opts.agents, opts.projects);
+                    }
+                    Err(_) => {
+                        self.options_error = Some("request_failed".into());
+                        self.start_draft.confirm_open = false;
+                    }
+                },
+                Err(code) => {
+                    self.options_error = Some(code);
+                    self.start_draft.confirm_open = false;
                 }
             }
             return fx;
@@ -843,10 +872,9 @@ impl State {
                                     step_count: wf.step_count,
                                 };
                                 if saved.refreshed
-                                    && let (Some(wfs), Some(agents), Some(projects)) =
-                                        (saved.workflows, saved.agents, saved.projects)
+                                    && let Some(wfs) = saved.workflows
                                 {
-                                    self.apply_snapshot(wfs, agents, projects, saved.default_yaml);
+                                    self.apply_library_snapshot(wfs, saved.default_yaml);
                                 } else {
                                     self.upsert_workflow(wf);
                                     self.dirty = true;
@@ -887,10 +915,9 @@ impl State {
                             self.action_error = None;
                             self.review = None;
                             if res.refreshed
-                                && let (Some(wfs), Some(agents), Some(projects)) =
-                                    (res.workflows, res.agents, res.projects)
+                                && let Some(wfs) = res.workflows
                             {
-                                self.apply_snapshot(wfs, agents, projects, res.default_yaml);
+                                self.apply_library_snapshot(wfs, res.default_yaml);
                             } else {
                                 self.upsert_workflow(res.workflow);
                                 self.dirty = true;
@@ -917,10 +944,9 @@ impl State {
                         Ok(dup) => {
                             let new_id = dup.workflow.id.clone();
                             if dup.refreshed
-                                && let (Some(wfs), Some(agents), Some(projects)) =
-                                    (dup.workflows, dup.agents, dup.projects)
+                                && let Some(wfs) = dup.workflows
                             {
-                                self.apply_snapshot(wfs, agents, projects, dup.default_yaml);
+                                self.apply_library_snapshot(wfs, dup.default_yaml);
                             } else {
                                 self.upsert_workflow(dup.workflow);
                                 self.dirty = true;
@@ -966,10 +992,9 @@ impl State {
                                 self.stashed_draft = None;
                             }
                             if rem.refreshed
-                                && let (Some(wfs), Some(agents), Some(projects)) =
-                                    (rem.workflows, rem.agents, rem.projects)
+                                && let Some(wfs) = rem.workflows
                             {
-                                self.apply_snapshot(wfs, agents, projects, rem.default_yaml);
+                                self.apply_library_snapshot(wfs, rem.default_yaml);
                             } else {
                                 self.workflows.retain(|w| w.id != wf_id);
                                 if self.selected_id.as_deref() == Some(wf_id.as_str()) {
@@ -1000,10 +1025,9 @@ impl State {
                         Ok(res) => {
                             self.action_error = None;
                             if res.refreshed
-                                && let (Some(wfs), Some(agents), Some(projects)) =
-                                    (res.workflows, res.agents, res.projects)
+                                && let Some(wfs) = res.workflows
                             {
-                                self.apply_snapshot(wfs, agents, projects, res.default_yaml);
+                                self.apply_library_snapshot(wfs, res.default_yaml);
                             } else {
                                 self.upsert_workflow(res.workflow);
                                 self.dirty = true;
@@ -1406,6 +1430,37 @@ impl Workbench {
             self.live_workflows.list_pending = Some(PendingSlot { id, token });
             self.live_workflows.dirty = false;
             self.live_workflows.load_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn ensure_live_workflows_options_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let active = self.active;
+        self.live_workflows.switch_row(active);
+        if self.live_workflows.options_pending.is_some()
+            || self.live_workflows.options_loaded
+            || self.live_workflows.options_error.is_some()
+        {
+            return;
+        }
+        self.request_live_workflows_options(cx);
+    }
+
+    pub(super) fn request_live_workflows_options(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_workflows.is_options_loading()
+        {
+            return;
+        }
+        let id = self.active;
+        self.live_workflows.bound_row = Some(id);
+        if let Some(token) = self.send_service("workflows", id, json!({ "action": "options" }), cx)
+        {
+            self.live_workflows.options_pending = Some(PendingSlot { id, token });
+            self.live_workflows.options_error = None;
+            self.live_workflows.start_draft.confirm_open = false;
             cx.notify();
         }
     }
@@ -1931,6 +1986,7 @@ impl Workbench {
         self.live_workflows.action_error = None;
         self.live_workflows.action_notice = None;
         self.sync_live_workflows_start_inputs(window, cx);
+        self.ensure_live_workflows_options_loaded(cx);
         cx.notify();
     }
 
@@ -1938,6 +1994,9 @@ impl Workbench {
         let WorkflowMode::Start(ref wf_id) = self.live_workflows.mode else {
             return;
         };
+        if !self.live_workflows.start_options_ready() {
+            return;
+        }
         let Some(wf) = self.live_workflows.workflow_by_id(wf_id) else {
             self.live_workflows.action_error = Some("not_found".into());
             cx.notify();
@@ -1993,7 +2052,9 @@ impl Workbench {
         if self.live.is_none() || !self.services_ready() || self.live_workflows.is_mutating() {
             return;
         }
-        if !self.live_workflows.start_draft.confirm_open {
+        if !self.live_workflows.start_draft.confirm_open
+            || !self.live_workflows.start_options_ready()
+        {
             return;
         }
         let WorkflowMode::Start(wf_id) = self.live_workflows.mode.clone() else {
@@ -2087,13 +2148,6 @@ mod tests {
                         }
                     ]
                 }
-            ],
-            "agents": [
-                { "id": "codex", "name": "Codex", "state": "available" },
-                { "id": "claude-code", "name": "Claude Code", "state": "auth_required" }
-            ],
-            "projects": [
-                { "path": "/repo/kettu", "name": "Kettu", "missing": false }
             ],
             "defaultYaml": "format: 2\nname: Demo\nsteps: []\n"
         })
@@ -2338,5 +2392,51 @@ mod tests {
         assert!(!rev.reviewable);
         assert!(rev.review_hash.is_none());
         assert!(!rev.confirm_open);
+    }
+
+    #[test]
+    fn list_loads_without_options_and_start_stays_gated_until_options_succeed() {
+        let mut state = State {
+            bound_row: Some(0),
+            list_pending: Some(PendingSlot { id: 0, token: 5 }),
+            ..Default::default()
+        };
+        let fx = state.apply_response(0, 0, 5, Ok(sample_snapshot()));
+        assert!(fx.changed);
+        assert!(state.loaded);
+        assert!(!state.options_loaded);
+        assert!(!state.start_options_ready());
+
+        // Options failure surfaces error without fake defaults and keeps start disabled.
+        state.options_pending = Some(PendingSlot { id: 0, token: 6 });
+        let fx = state.apply_response(0, 0, 6, Err("request_failed".into()));
+        assert!(fx.changed);
+        assert!(!state.options_loaded);
+        assert_eq!(state.options_error.as_deref(), Some("request_failed"));
+        assert!(state.agents.is_empty());
+        assert!(state.projects.is_empty());
+        assert!(!state.start_options_ready());
+
+        // Retry success populates real agents/projects and unlocks start readiness.
+        state.options_pending = Some(PendingSlot { id: 0, token: 7 });
+        let fx = state.apply_response(
+            0,
+            0,
+            7,
+            Ok(json!({
+                "action": "options",
+                "agents": [
+                    { "id": "codex", "name": "Codex", "state": "available" },
+                    { "id": "claude-code", "name": "Claude Code", "state": "auth_required" }
+                ],
+                "projects": [
+                    { "path": "/repo/kettu", "name": "Kettu", "missing": false }
+                ]
+            })),
+        );
+        assert!(fx.changed);
+        assert!(state.start_options_ready());
+        assert_eq!(state.start_draft.project_path, "/repo/kettu");
+        assert_eq!(state.start_draft.agent_id, "codex");
     }
 }
