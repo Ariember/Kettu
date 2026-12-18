@@ -1,7 +1,14 @@
 //! Project-scoped live Files state. Nothing in this module accesses the filesystem.
 mod mentions;
+mod preview;
+mod search;
 
 pub(crate) use mentions::Matches;
+pub(crate) use preview::{
+    DecodedPreview, ImageDoc, MediaDoc, MediaKind, PreviewReason, decode_preview,
+    is_media_preview_path,
+};
+pub(crate) use search::{SearchRow, SearchState, SearchStatus, parse_search, split_highlight};
 
 use gpui::{Entity, SharedString, Subscription, UniformListScrollHandle};
 use gpui_component::input::EditorState;
@@ -22,10 +29,19 @@ impl State {
         for workspace in self.projects.values_mut() {
             workspace.pending.clear();
             workspace.reset_tree();
+            workspace.search.clear();
+            workspace.pending_lines.clear();
+            workspace.clipboard = None;
             workspace.confirm = None;
             workspace.documents.retain(|_, doc| doc.dirty());
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileClipboard {
+    pub path: String,
+    pub cut: bool,
 }
 
 #[derive(Default)]
@@ -37,6 +53,9 @@ pub(crate) struct Workspace {
     pub folder_errors: HashMap<String, Failure>,
     pub pending: HashMap<u32, Pending>,
     pub documents: HashMap<String, Document>,
+    pub pending_lines: HashMap<String, u32>,
+    pub search: SearchState,
+    pub clipboard: Option<FileClipboard>,
     pub error: Option<Failure>,
     pub confirm: Option<Confirm>,
     pub scroll: UniformListScrollHandle,
@@ -55,9 +74,12 @@ pub(crate) enum Action {
     List,
     Folder(String),
     Read(String),
+    Preview(String),
+    Search(String),
     Write { path: String, sent: SharedString },
     Create { path: String, folder: bool },
     Rename { from: String, to: String },
+    Copy { folder: String },
     PrepareDelete(String),
     Delete(String),
 }
@@ -116,6 +138,8 @@ pub(crate) enum Content {
     },
     TooLarge {
         size: u64,
+        #[serde(default)]
+        limit: Option<u64>,
     },
 }
 
@@ -125,10 +149,17 @@ pub(crate) struct Saved {
     pub size: u64,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct Copied {
+    pub paths: Vec<String>,
+}
+
 pub(crate) enum Document {
     Text(Text),
+    Image(ImageDoc),
+    Media(MediaDoc),
     Binary(u64),
-    TooLarge(u64),
+    TooLarge { size: u64, limit: Option<u64> },
     Failed(Failure),
 }
 
@@ -169,9 +200,16 @@ impl Workspace {
     }
 
     pub fn busy(&self) -> bool {
-        self.pending
-            .values()
-            .any(|p| !matches!(p.action, Action::List | Action::Folder(_) | Action::Read(_)))
+        self.pending.values().any(|p| {
+            !matches!(
+                p.action,
+                Action::List
+                    | Action::Folder(_)
+                    | Action::Read(_)
+                    | Action::Preview(_)
+                    | Action::Search(_)
+            )
+        })
     }
 
     pub fn saving(&self, path: &str) -> bool {
@@ -181,9 +219,23 @@ impl Workspace {
     }
 
     pub fn reading(&self, path: &str) -> bool {
+        self.pending.values().any(|p| {
+            matches!(
+                &p.action,
+                Action::Read(file) | Action::Preview(file) if file == path
+            )
+        })
+    }
+
+    pub fn searching(&self, query: &str) -> bool {
         self.pending
             .values()
-            .any(|p| matches!(&p.action, Action::Read(file) if file == path))
+            .any(|p| matches!(&p.action, Action::Search(q) if q == query))
+    }
+
+    pub fn cancel_searches(&mut self) {
+        self.pending
+            .retain(|_, p| !matches!(p.action, Action::Search(_)));
     }
 
     pub fn dirty_under(&self, path: &str) -> bool {
@@ -193,9 +245,14 @@ impl Workspace {
     }
 
     pub fn forget(&mut self, path: &str) {
-        self.pending
-            .retain(|_, pending| !matches!(&pending.action, Action::Read(p) if inside(p, path)));
+        self.pending.retain(|_, pending| {
+            !matches!(
+                &pending.action,
+                Action::Read(p) | Action::Preview(p) if inside(p, path)
+            )
+        });
         self.documents.retain(|p, _| !inside(p, path));
+        self.pending_lines.retain(|p, _| !inside(p, path));
     }
 
     pub fn claim(&mut self, id: usize, project: &str, token: u32) -> Option<Action> {
@@ -456,8 +513,10 @@ mod tests {
             (1, Action::List),
             (2, Action::Folder("cache".into())),
             (3, Action::Read("note.md".into())),
+            (4, Action::Preview("img/logo.png".into())),
+            (5, Action::Search("needle".into())),
             (
-                4,
+                6,
                 Action::Write {
                     path: "src/a.rs".into(),
                     sent: "draft".into(),
@@ -473,6 +532,11 @@ mod tests {
                 },
             );
         }
+        ws.clipboard = Some(FileClipboard {
+            path: "note.md".into(),
+            cut: false,
+        });
+        ws.pending_lines.insert("note.md".into(), 12);
         ws.confirm = Some(Confirm::Delete {
             id: 3,
             path: "old".into(),
@@ -482,11 +546,17 @@ mod tests {
         assert!(ws.claim(3, "repo", 1).is_none());
         assert!(ws.claim(3, "repo", 2).is_none());
         assert!(ws.reading("note.md"));
+        assert!(ws.reading("img/logo.png"));
+        assert!(ws.searching("needle"));
         assert!(ws.saving("src/a.rs"));
+        ws.cancel_searches();
+        assert!(!ws.searching("needle"));
         state.disconnect();
         let ws = &state.projects[&0];
         assert!(ws.pending.is_empty());
         assert!(ws.confirm.is_none());
+        assert!(ws.clipboard.is_none());
+        assert!(ws.pending_lines.is_empty());
         assert!(!ws.busy());
     }
 
@@ -500,7 +570,10 @@ mod tests {
         assert_eq!(Failure::from_code("private-host-field"), Failure::Failed);
         assert!(matches!(
             serde_json::from_value::<Content>(json!({"kind":"too-large", "size":1234567})),
-            Ok(Content::TooLarge { size: 1_234_567 })
+            Ok(Content::TooLarge {
+                size: 1_234_567,
+                limit: None
+            })
         ));
         assert!(matches!(
             serde_json::from_value::<Content>(json!({"kind":"binary", "size":23})),

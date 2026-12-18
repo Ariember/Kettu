@@ -62,10 +62,12 @@ fn sequence(stroke: &Keystroke, application: bool) -> Option<String> {
         "f10" => "\x1b[21~",
         "f11" => "\x1b[23~",
         "f12" => "\x1b[24~",
-        _ if mods.control && !mods.shift && key.len() == 1 => {
+        "space" if mods.control && !mods.shift => "\x00",
+        "/" if mods.control && !mods.shift => "\x1f",
+        _ if mods.control && key.len() == 1 => {
             let byte = key.as_bytes()[0].to_ascii_uppercase();
-            return (b'@'..=b'_')
-                .contains(&byte)
+            let shifted_ctrl = matches!(byte, b'@' | b'^' | b'_');
+            return ((!mods.shift || shifted_ctrl) && (b'@'..=b'_').contains(&byte))
                 .then(|| char::from(byte & 31).to_string());
         }
         _ if mods.alt && key.len() == 1 => key,
@@ -89,7 +91,10 @@ fn paste_text(text: &str, bracketed: bool) -> Option<String> {
         return None;
     }
     if bracketed {
-        Some(format!("\x1b[200~{}\x1b[201~", text.replace("\r\n", "\n")))
+        Some(format!(
+            "\x1b[200~{}\x1b[201~",
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        ))
     } else if text.contains(['\r', '\n', '\t']) {
         None
     } else {
@@ -180,22 +185,73 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(target) = self
-            .live_terminal
-            .panels
-            .get(&id)
-            .and_then(|panel| panel.tab(tab))
-        else {
-            return;
+        let (rows, top, base, application_cursor, composing) = {
+            let Some(target) = self
+                .live_terminal
+                .panels
+                .get(&id)
+                .and_then(|panel| panel.tab(tab))
+            else {
+                return;
+            };
+            (
+                target.info.rows,
+                target.screen.top,
+                target.screen.base,
+                target.screen.application_cursor,
+                target
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| !input.read(cx).marked.is_empty()),
+            )
         };
-        if target
-            .input
-            .as_ref()
-            .is_some_and(|input| !input.read(cx).marked.is_empty())
-        {
+        if composing {
             return;
         }
         let key = &event.keystroke;
+        if matches_binding(key, "Mod+F")
+            || (!cfg!(target_os = "macos") && matches_binding(key, "Ctrl+Shift+F"))
+        {
+            self.open_live_terminal_search(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if matches_binding(key, "Esc") && self.has_terminal_selection(window, cx) {
+            self.clear_terminal_selection(cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        let is_copy = (!cfg!(target_os = "macos")
+            && (matches_binding(key, "Ctrl+Shift+C") || matches_binding(key, "Ctrl+Insert")))
+            || (cfg!(target_os = "macos") && matches_binding(key, "Mod+C"))
+            || (!cfg!(target_os = "macos")
+                && self.settings.terminal_ctrl_c_copy
+                && matches_binding(key, "Ctrl+C")
+                && self.has_terminal_selection(window, cx));
+        if is_copy {
+            if self.copy_terminal_selection(window, cx) {
+                self.notice(self.theme.tr("Copied", "已复制"), cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if cfg!(target_os = "macos") && matches_binding(key, "Mod+A") {
+            self.select_all_live_terminal(id, tab, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(lines) = scroll_shortcut(key, rows, top, base) {
+            if lines != 0 {
+                self.terminal_request(Action::Scroll, Some(tab), json!({"lines": lines}), cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let is_paste = matches_binding(key, "Ctrl+Shift+V")
             || matches_binding(key, "Shift+Insert")
             || ((cfg!(target_os = "macos") || self.settings.terminal_ctrl_c_copy)
@@ -204,13 +260,28 @@ impl Workbench {
             if let Some(item) = cx.read_from_clipboard() {
                 self.paste_terminal_text(id, tab, item, window, cx);
             }
-        } else if let Some(text) = sequence(key, target.screen.application_cursor) {
+        } else if let Some(text) = sequence(key, application_cursor) {
             self.send_terminal_text(id, tab, &text, window, cx);
         } else {
             return;
         }
         window.prevent_default();
         cx.stop_propagation();
+    }
+}
+
+fn scroll_shortcut(stroke: &Keystroke, rows: u16, top: usize, base: usize) -> Option<i32> {
+    let page = i32::from(rows).saturating_sub(1).max(1);
+    if matches_binding(stroke, "Shift+PageUp") {
+        Some(-page)
+    } else if matches_binding(stroke, "Shift+PageDown") {
+        Some(page)
+    } else if matches_binding(stroke, "Shift+Home") {
+        Some(-(top.min(i32::MAX as usize) as i32))
+    } else if matches_binding(stroke, "Shift+End") {
+        Some(base.saturating_sub(top).min(i32::MAX as usize) as i32)
+    } else {
+        None
     }
 }
 
@@ -332,6 +403,11 @@ mod tests {
         assert_eq!(encode("left", false).as_deref(), Some("\x1b[D"));
         assert_eq!(encode("left", true).as_deref(), Some("\x1bOD"));
         assert_eq!(encode("ctrl-left", true).as_deref(), Some("\x1b[1;5D"));
+        assert_eq!(encode("ctrl-space", false).as_deref(), Some("\x00"));
+        assert_eq!(encode("ctrl-/", false).as_deref(), Some("\x1f"));
+        assert_eq!(encode("ctrl-shift-^", false).as_deref(), Some("\x1e"));
+        assert_eq!(encode("ctrl-shift-_", false).as_deref(), Some("\x1f"));
+        assert_eq!(encode("ctrl-shift-c", false), None);
     }
 
     #[test]
@@ -345,6 +421,29 @@ mod tests {
             paste_text("one\r\ntwo", true).as_deref(),
             Some("\x1b[200~one\ntwo\x1b[201~")
         );
+        assert_eq!(
+            paste_text("one\rtwo", true).as_deref(),
+            Some("\x1b[200~one\ntwo\x1b[201~")
+        );
         assert_eq!(paste_text("one\x1b[201~\rcommand", true), None);
+    }
+
+    #[test]
+    fn shift_navigation_scrolls_terminal_scrollback() {
+        let parse = |s: &'static str| Keystroke::parse(s).unwrap();
+        assert_eq!(
+            scroll_shortcut(&parse("shift-pageup"), 24, 100, 120),
+            Some(-23)
+        );
+        assert_eq!(
+            scroll_shortcut(&parse("shift-pagedown"), 24, 100, 120),
+            Some(23)
+        );
+        assert_eq!(
+            scroll_shortcut(&parse("shift-home"), 24, 100, 120),
+            Some(-100)
+        );
+        assert_eq!(scroll_shortcut(&parse("shift-end"), 24, 100, 120), Some(20));
+        assert_eq!(scroll_shortcut(&parse("pageup"), 24, 100, 120), None);
     }
 }

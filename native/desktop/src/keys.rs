@@ -106,6 +106,9 @@ impl Workbench {
                 cx.stop_propagation();
                 return;
             }
+            if self.page == Page::Chat && self.terminal_find_key(event, window, cx) {
+                return;
+            }
             if self.page == Page::Overview && self.overview_key(event, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();

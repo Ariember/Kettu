@@ -8,12 +8,13 @@ use super::{
     widgets::{MONO_FONT, file_name, icon_tool_btn, is_double_click, isolation_badge, pane_btn},
 };
 use crate::{
-    Workbench,
+    Page, Pane, Workbench,
+    keys::matches_binding,
     ui::{Theme, col, icon, row},
 };
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, Div, Entity, FontWeight, SharedString,
-    Stateful, Subscription, Window, div, prelude::*, px,
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, Entity, Focusable as _, FontWeight,
+    KeyDownEvent, MouseButton, SharedString, Stateful, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Sizable as _, Size,
@@ -162,9 +163,13 @@ fn ensure_terminal_inputs(
                     this.panes.terminal.per_project[proj_idx].search_cursor = 0;
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                InputEvent::PressEnter { shift, .. } if !state.read(cx).is_composing() => {
                     let ui = &mut this.panes.terminal.per_project[proj_idx];
-                    ui.search_cursor = ui.search_cursor.wrapping_add(1);
+                    if *shift {
+                        ui.search_cursor = ui.search_cursor.wrapping_sub(1);
+                    } else {
+                        ui.search_cursor = ui.search_cursor.wrapping_add(1);
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -244,6 +249,148 @@ impl Workbench {
             .focused_tab()
             .and_then(|id| ui.tabs.iter().find(|t| t.id == id));
         (ui.tabs.len(), focused.map(|t| t.name.as_str()))
+    }
+
+    pub(crate) fn terminal_find_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.page != Page::Chat
+            || self.pane != Some(Pane::Terminal)
+            || self.overlay.is_some()
+            || self.layout.drawer
+            || self.layout.tabs_menu
+            || self.sidebar.has_popup()
+            || self.sidebar.peek.visible()
+            || self.composer.is_composing(cx)
+        {
+            return false;
+        }
+        let handled = if self.live.is_some() {
+            self.live_terminal_find_key(event, window, cx)
+        } else {
+            self.demo_terminal_find_key(event, window, cx)
+        };
+        if handled {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+        handled
+    }
+
+    fn demo_terminal_find_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let stroke = &event.keystroke;
+        let is_mod_find = matches_binding(stroke, "Mod+F");
+        let is_shift_find = !cfg!(target_os = "macos") && matches_binding(stroke, "Ctrl+Shift+F");
+        let is_find = is_mod_find || is_shift_find;
+        let is_esc = matches_binding(stroke, "Esc");
+        let is_next = matches_binding(stroke, "F3")
+            || (cfg!(target_os = "macos") && matches_binding(stroke, "Mod+G"));
+        let is_prev = matches_binding(stroke, "Shift+F3")
+            || (cfg!(target_os = "macos") && matches_binding(stroke, "Mod+Shift+G"));
+        if !is_find && !is_esc && !is_next && !is_prev {
+            return false;
+        }
+        let Some(proj_idx) = self.terminal_project_index() else {
+            return false;
+        };
+        let ui = &self.panes.terminal.per_project[proj_idx];
+        if ui.search_open {
+            if ui
+                .search_input
+                .as_ref()
+                .is_some_and(|inp| inp.read(cx).is_composing())
+            {
+                return false;
+            }
+            if is_esc {
+                let prompt = self.panes.terminal.per_project[proj_idx]
+                    .prompt_input
+                    .clone();
+                self.panes.terminal.per_project[proj_idx].search_open = false;
+                if let Some(prompt) = prompt {
+                    prompt.update(cx, |s, cx| s.focus(window, cx));
+                } else {
+                    self.focus.focus(window, cx);
+                }
+                cx.notify();
+                return true;
+            }
+            if is_find {
+                if let Some(inp) = self.panes.terminal.per_project[proj_idx]
+                    .search_input
+                    .clone()
+                {
+                    inp.update(cx, |s, cx| {
+                        s.focus(window, cx);
+                        if !s.is_composing() {
+                            s.select_all(window, cx);
+                        }
+                    });
+                }
+                cx.notify();
+                return true;
+            }
+            if is_next || is_prev {
+                let ui = &mut self.panes.terminal.per_project[proj_idx];
+                if is_next {
+                    ui.search_cursor = ui.search_cursor.wrapping_add(1);
+                } else {
+                    ui.search_cursor = ui.search_cursor.wrapping_sub(1);
+                }
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        if is_esc && ui.renaming_id.is_some() {
+            if ui
+                .rename_input
+                .as_ref()
+                .is_some_and(|inp| inp.read(cx).is_composing())
+            {
+                return false;
+            }
+            self.panes.terminal.per_project[proj_idx].renaming_id = None;
+            cx.notify();
+            return true;
+        }
+        if is_find && !ui.tabs.is_empty() {
+            let owns_focus = ui
+                .prompt_input
+                .as_ref()
+                .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+                || ui
+                    .rename_input
+                    .as_ref()
+                    .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+                || self.has_terminal_selection(window, cx)
+                || self.panel_covers_chat(window)
+                || (self.focus.is_focused(window) && !self.composer.editor_focused(window, cx));
+            if is_shift_find || owns_focus {
+                let ui = &mut self.panes.terminal.per_project[proj_idx];
+                ui.search_open = true;
+                let inp = ui.search_input.clone();
+                if let Some(inp) = inp {
+                    inp.update(cx, |s, cx| {
+                        s.focus(window, cx);
+                        if !s.is_composing() {
+                            s.select_all(window, cx);
+                        }
+                    });
+                }
+                cx.notify();
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn close_active_terminal(
@@ -1206,7 +1353,7 @@ fn render_search_bar(
     session_ctx: &SessionCtx,
     t: Theme,
     cx: &mut Context<Workbench>,
-) -> Div {
+) -> Stateful<Div> {
     let ui = &this.panes.terminal.per_project[proj_idx];
     let search_input = ui.search_input.clone();
     let case_sensitive = ui.search_case_sensitive;
@@ -1233,17 +1380,25 @@ fn render_search_bar(
     };
 
     row()
+        .id(("term-demo-search-bar", proj_idx))
         .absolute()
         .top(px(34.))
         .right(px(10.))
         .h(px(30.))
         .px(px(7.))
         .gap(px(4.))
+        .occlude()
         .rounded(px(8.))
         .bg(t.c("bg-surface"))
         .border_1()
         .border_color(t.c("border-default"))
         .shadow_md()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            this.terminal_find_key(event, window, cx);
+        }))
         .child(icon("Search01Icon", 12.5, t.c("text-tertiary")))
         .when_some(search_input, |d, inp| {
             d.child(
@@ -1356,9 +1511,15 @@ fn render_search_bar(
         )
         .child(
             icon_tool_btn("term-search-close", "Cancel01Icon", false, false, t).on_click(
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
+                    let prompt = this.panes.terminal.per_project[proj_idx]
+                        .prompt_input
+                        .clone();
                     this.panes.terminal.per_project[proj_idx].search_open = false;
+                    if let Some(prompt) = prompt {
+                        prompt.update(cx, |s, cx| s.focus(window, cx));
+                    }
                     cx.notify();
                 }),
             ),

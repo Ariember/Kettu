@@ -1,11 +1,18 @@
 //! The live Git pane owns a project snapshot. Every follow-up refers to that
 //! snapshot's token; changing project or session retires the entire view.
+pub(crate) mod graph;
+
+pub(crate) use graph::{GraphPage, GraphRefKind, GraphState};
+
 use crate::Workbench;
 use gpui::{AppContext as _, Context, Entity, ListAlignment, ListState, Subscription, Window, px};
-use gpui_component::input::{InputEvent, TextareaState};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
+
+const GRAPH_PAGE_LIMIT: usize = 80;
+const MAX_STASH_MESSAGE_CHARS: usize = 500;
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -44,14 +51,53 @@ pub(crate) struct Upstream {
     pub behind: usize,
 }
 
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HostingProvider {
+    Github,
+    Gitlab,
+}
+
 #[derive(Deserialize)]
+pub(crate) struct RemoteInfo {
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum PushTarget {
+    #[serde(rename_all = "camelCase")]
+    Remote {
+        remote: String,
+        branch: String,
+        set_upstream: bool,
+        allowed: bool,
+    },
+    NoRemote,
+    UnknownRemote,
+    LocalUpstream,
+    OtherName {
+        upstream: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Repo {
     pub branch: Option<String>,
     pub oid: Option<String>,
     pub detached: bool,
     pub upstream: Option<Upstream>,
+    #[serde(default)]
+    pub remote: Option<RemoteInfo>,
+    #[serde(default)]
+    pub push: Option<PushTarget>,
     pub operation: Option<String>,
     pub conflicts: usize,
+    #[serde(default)]
+    pub tracked: usize,
+    #[serde(default)]
+    pub untracked: usize,
     pub insertions: usize,
     pub deletions: usize,
     pub files: Vec<File>,
@@ -69,6 +115,87 @@ impl Repo {
             .iter()
             .filter(|f| f.status != Change::Conflicted)
             .map(|f| f.path.as_str())
+    }
+
+    pub fn fetch_remote(&self) -> Option<String> {
+        if let Some(remote) = &self.remote
+            && !remote.name.is_empty()
+        {
+            return Some(remote.name.clone());
+        }
+        if let Some(PushTarget::Remote { remote, .. }) = &self.push
+            && !remote.is_empty()
+        {
+            return Some(remote.clone());
+        }
+        if let Some(upstream) = &self.upstream
+            && let Some((name, _)) = upstream.name.split_once('/')
+            && !name.is_empty()
+        {
+            return Some(name.to_owned());
+        }
+        None
+    }
+
+    pub fn can_pull(&self) -> Option<(&str, usize)> {
+        if self.blocked() || self.detached || self.branch.is_none() || self.oid.is_none() {
+            return None;
+        }
+        let upstream = self.upstream.as_ref()?;
+        if upstream.ahead > 0 && upstream.behind > 0 {
+            return None;
+        }
+        Some((upstream.name.as_str(), upstream.behind))
+    }
+
+    pub fn can_push(&self) -> Option<(&str, &str, bool)> {
+        if self.blocked() || self.detached || self.branch.is_none() || self.oid.is_none() {
+            return None;
+        }
+        let PushTarget::Remote {
+            remote,
+            branch,
+            set_upstream,
+            allowed,
+        } = self.push.as_ref()?
+        else {
+            return None;
+        };
+        if !*allowed {
+            return None;
+        }
+        if let Some(upstream) = &self.upstream
+            && upstream.name == format!("{remote}/{branch}")
+            && upstream.behind > 0
+        {
+            return None;
+        }
+        Some((remote.as_str(), branch.as_str(), *set_upstream))
+    }
+
+    pub fn tracked_and_untracked(&self) -> (usize, usize) {
+        if self.tracked > 0 || self.untracked > 0 {
+            return (self.tracked, self.untracked);
+        }
+        let tracked = self
+            .files
+            .iter()
+            .filter(|f| f.status != Change::Untracked && f.status != Change::Conflicted)
+            .count();
+        let untracked = self
+            .files
+            .iter()
+            .filter(|f| f.status == Change::Untracked)
+            .count();
+        (tracked, untracked)
+    }
+
+    pub fn has_stashable_changes(&self, include_untracked: bool) -> bool {
+        if self.blocked() || self.oid.is_none() {
+            return false;
+        }
+        let (tracked, untracked) = self.tracked_and_untracked();
+        tracked > 0 || (include_untracked && untracked > 0)
     }
 }
 
@@ -95,11 +222,116 @@ pub(crate) struct Branches {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Details {
     pub author: String,
     pub subject: String,
+    #[serde(default)]
+    pub body: String,
     pub files: Vec<File>,
     pub omitted: usize,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StashEntry {
+    #[serde(rename = "ref")]
+    pub stash_ref: String,
+    pub oid: String,
+    pub branch: Option<String>,
+    pub message: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Stashes {
+    pub entries: Vec<StashEntry>,
+    #[serde(default)]
+    pub omitted: usize,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CheckOutcome {
+    Passed,
+    Failed,
+    Pending,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct PrCheckRun {
+    pub name: String,
+    pub outcome: CheckOutcome,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ChecksState {
+    None,
+    Pending,
+    Passing,
+    Failing,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct PrChecks {
+    pub state: ChecksState,
+    pub passed: usize,
+    pub failed: usize,
+    pub pending: usize,
+    #[serde(default)]
+    pub runs: Vec<PrCheckRun>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PrState {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PrReview {
+    Approved,
+    ChangesRequested,
+    ReviewRequired,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PrMergeable {
+    Clean,
+    Conflicting,
+    Blocked,
+    Unknown,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequestInfo {
+    pub provider: HostingProvider,
+    pub number: u64,
+    pub title: String,
+    pub state: PrState,
+    pub head: String,
+    pub base: String,
+    pub author: Option<String>,
+    pub review: Option<PrReview>,
+    pub mergeable: PrMergeable,
+    pub additions: usize,
+    pub deletions: usize,
+    pub changed_files: usize,
+    pub checks: PrChecks,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum PullRequestView {
+    Unsupported,
+    None { provider: HostingProvider },
+    Pr(Box<PullRequestInfo>),
 }
 
 #[derive(Deserialize)]
@@ -119,40 +351,92 @@ pub(crate) enum Diff {
     },
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, Debug, PartialEq, Eq, Clone)]
 pub(crate) enum Page {
     #[default]
     Changes,
     Commits,
+    Graph,
     Branches,
-    Commit(String),
+    PullRequest,
+    Commit {
+        oid: String,
+        from_graph: bool,
+    },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Request {
     Status,
     Branches,
+    Graph,
+    Stashes,
+    PullRequest,
     Details,
     Diff,
     Commit,
     Switch,
+    StashPush,
+    StashApply,
+    Fetch,
+    Pull,
+    Push,
 }
 
 impl Request {
     fn is_write(self) -> bool {
-        matches!(self, Self::Commit | Self::Switch)
+        matches!(
+            self,
+            Self::Commit
+                | Self::Switch
+                | Self::StashPush
+                | Self::StashApply
+                | Self::Fetch
+                | Self::Pull
+                | Self::Push
+        )
     }
 }
 
 pub(crate) enum Confirmation {
-    Commit { message: String, paths: Vec<String> },
+    Commit {
+        message: String,
+        paths: Vec<String>,
+    },
     Switch(String),
+    StashPush {
+        message: Option<String>,
+        include_untracked: bool,
+    },
+    StashApply {
+        stash_ref: String,
+        oid: String,
+        message: String,
+    },
+    Fetch {
+        remote: String,
+    },
+    Pull {
+        upstream: String,
+        behind: usize,
+    },
+    Push {
+        remote: String,
+        branch: String,
+        ahead: usize,
+        set_upstream: bool,
+    },
 }
 
 #[derive(Default)]
 pub(crate) struct Draft {
     pub input: Option<Entity<TextareaState>>,
     subscription: Option<Subscription>,
+    pub stash_input: Option<Entity<InputState>>,
+    stash_subscription: Option<Subscription>,
+    pub stash_open: bool,
+    pub stash_composing: bool,
+    pub stash_include_untracked: bool,
     pub selected: BTreeSet<String>,
     initialized: bool,
 }
@@ -167,6 +451,9 @@ pub(crate) struct State {
     pub status: Option<Snapshot>,
     pub page: Page,
     pub branches: Option<Branches>,
+    pub graph: Option<GraphState>,
+    pub stashes: Option<Stashes>,
+    pub pr: Option<PullRequestView>,
     pub details: Option<Details>,
     pub expanded: Option<usize>,
     reopen: Option<String>,
@@ -199,6 +486,10 @@ impl State {
         };
     }
 
+    pub fn project_path(&self) -> &str {
+        &self.project
+    }
+
     pub fn repo(&self) -> Option<&Repo> {
         match self.status.as_ref()? {
             Snapshot::Repo(repo) => Some(repo),
@@ -208,7 +499,7 @@ impl State {
 
     pub fn files(&self) -> &[File] {
         match self.page {
-            Page::Commit(_) => self.details.as_ref().map(|d| d.files.as_slice()),
+            Page::Commit { .. } => self.details.as_ref().map(|d| d.files.as_slice()),
             Page::Changes => self.repo().map(|r| r.files.as_slice()),
             _ => None,
         }
@@ -217,6 +508,13 @@ impl State {
 
     pub fn writing(&self) -> bool {
         self.pending.is_some_and(|(_, request)| request.is_write())
+    }
+
+    pub fn retry_read(&mut self) {
+        if self.writing() {
+            return;
+        }
+        self.failure = None;
     }
 
     pub fn refresh(&mut self) {
@@ -233,12 +531,19 @@ impl State {
         self.version = 0;
         self.failure = None;
         self.branches = None;
+        self.graph = None;
+        self.stashes = None;
+        self.pr = None;
         self.details = None;
         self.confirmation = None;
         self.expanded = None;
         self.diff = None;
-        if matches!(self.page, Page::Commit(_)) {
-            self.page = Page::Commits;
+        if let Page::Commit { from_graph, .. } = self.page {
+            self.page = if from_graph {
+                Page::Graph
+            } else {
+                Page::Commits
+            };
         }
     }
 
@@ -256,7 +561,65 @@ impl State {
         self.details = None;
         self.expanded = None;
         self.diff = None;
+        if let Some(graph) = &mut self.graph {
+            graph.loading_more = false;
+        }
         self.reset_list();
+    }
+
+    pub fn toggle_stash_open(&mut self) {
+        if self.writing() {
+            return;
+        }
+        self.draft.stash_open = !self.draft.stash_open;
+        if self.failure == Some(Request::Stashes) {
+            self.failure = None;
+        }
+    }
+
+    pub fn open_stash_composer(&mut self) {
+        if self.writing() {
+            return;
+        }
+        let Some(repo) = self.repo() else { return };
+        if repo.blocked() || repo.oid.is_none() || !repo.has_stashable_changes(true) {
+            return;
+        }
+        let (tracked, untracked) = repo.tracked_and_untracked();
+        self.draft.stash_open = true;
+        self.draft.stash_composing = !self.draft.stash_composing;
+        if self.draft.stash_composing {
+            self.draft.stash_include_untracked = tracked == 0 && untracked > 0;
+        }
+        if self.failure == Some(Request::Stashes) {
+            self.failure = None;
+        }
+    }
+
+    pub fn refresh_stashes(&mut self) {
+        if self.writing() {
+            return;
+        }
+        self.stashes = None;
+        if self.failure == Some(Request::Stashes) {
+            self.failure = None;
+        }
+        if self.pending.is_some_and(|(_, r)| r == Request::Stashes) {
+            self.pending = None;
+        }
+    }
+
+    pub fn request_more_graph(&mut self) {
+        if self.writing() || self.pending.is_some() || self.page != Page::Graph {
+            return;
+        }
+        if let Some(graph) = &mut self.graph
+            && graph.has_more
+            && !graph.loading_more
+        {
+            graph.loading_more = true;
+            self.failure = None;
+        }
     }
 
     fn reset_list(&mut self) {
@@ -349,6 +712,81 @@ impl State {
         }
     }
 
+    pub fn review_stash_push(&mut self, message: &str, include_untracked: bool) {
+        let Some(repo) = self.repo() else { return };
+        if self.page != Page::Changes
+            || self.writing()
+            || !repo.has_stashable_changes(include_untracked)
+            || message.contains('\0')
+            || message.contains('\r')
+            || message.contains('\n')
+            || message.encode_utf16().count() > MAX_STASH_MESSAGE_CHARS
+        {
+            return;
+        }
+        let trimmed = message.trim();
+        self.confirmation = Some(Confirmation::StashPush {
+            message: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+            include_untracked,
+        });
+    }
+
+    pub fn review_stash_apply(&mut self, index: usize) {
+        if self.page != Page::Changes || self.writing() || self.repo().is_none_or(Repo::blocked) {
+            return;
+        }
+        if let Some(entry) = self.stashes.as_ref().and_then(|s| s.entries.get(index)) {
+            self.confirmation = Some(Confirmation::StashApply {
+                stash_ref: entry.stash_ref.clone(),
+                oid: entry.oid.clone(),
+                message: entry.message.clone(),
+            });
+        }
+    }
+
+    pub fn review_fetch(&mut self) {
+        if self.writing() {
+            return;
+        }
+        let Some(remote) = self.repo().and_then(Repo::fetch_remote) else {
+            return;
+        };
+        self.confirmation = Some(Confirmation::Fetch { remote });
+    }
+
+    pub fn review_pull(&mut self) {
+        if self.writing() {
+            return;
+        }
+        let Some((upstream, behind)) = self.repo().and_then(Repo::can_pull) else {
+            return;
+        };
+        self.confirmation = Some(Confirmation::Pull {
+            upstream: upstream.to_owned(),
+            behind,
+        });
+    }
+
+    pub fn review_push(&mut self) {
+        if self.writing() {
+            return;
+        }
+        let Some(repo) = self.repo() else { return };
+        let Some((remote, branch, set_upstream)) = repo.can_push() else {
+            return;
+        };
+        let ahead = repo
+            .upstream
+            .as_ref()
+            .map_or(repo.commits.len(), |up| up.ahead);
+        self.confirmation = Some(Confirmation::Push {
+            remote: remote.to_owned(),
+            branch: branch.to_owned(),
+            ahead,
+            set_upstream,
+        });
+    }
+
     fn read(&self) -> Option<(Request, Value)> {
         if self.pending.is_some() || self.failure.is_some() || self.confirmation.is_some() {
             return None;
@@ -367,14 +805,44 @@ impl State {
                 Request::Branches,
                 json!({"action":"branches","project":project,"version":version}),
             )),
-            Page::Commit(oid) if self.details.is_none() => Some((
+            Page::Graph if self.graph.is_none() => Some((
+                Request::Graph,
+                json!({
+                    "action":"graph","project":project,"version":version,
+                    "limit":GRAPH_PAGE_LIMIT,"skip":0
+                }),
+            )),
+            Page::Graph
+                if self
+                    .graph
+                    .as_ref()
+                    .is_some_and(|g| g.loading_more && g.has_more) =>
+            {
+                let skip = self.graph.as_ref()?.next_skip;
+                Some((
+                    Request::Graph,
+                    json!({
+                        "action":"graph","project":project,"version":version,
+                        "limit":GRAPH_PAGE_LIMIT,"skip":skip
+                    }),
+                ))
+            }
+            Page::PullRequest if self.pr.is_none() => Some((
+                Request::PullRequest,
+                json!({"action":"pr","project":project,"version":version}),
+            )),
+            Page::Commit { oid, .. } if self.details.is_none() => Some((
                 Request::Details,
                 json!({"action":"details","project":project,"version":version,"oid":oid}),
+            )),
+            Page::Changes if self.draft.stash_open && self.stashes.is_none() => Some((
+                Request::Stashes,
+                json!({"action":"stashes","project":project,"version":version}),
             )),
             _ if self.diff.is_none() => {
                 let file = self.files().get(self.expanded?)?;
                 let oid = match &self.page {
-                    Page::Commit(oid) => Some(oid),
+                    Page::Commit { oid, .. } => Some(oid),
                     _ => None,
                 };
                 Some((
@@ -388,11 +856,16 @@ impl State {
     }
 
     fn write(&self, version: u32) -> Option<(Request, Value)> {
-        if version == 0 || version != self.version || self.writing() || self.repo()?.blocked() {
+        if version == 0 || version != self.version || self.writing() {
             return None;
         }
+        let repo = self.repo()?;
         let project = &self.project;
-        match self.confirmation.as_ref()? {
+        let pending = self.confirmation.as_ref()?;
+        if !matches!(pending, Confirmation::Fetch { .. }) && repo.blocked() {
+            return None;
+        }
+        match pending {
             Confirmation::Commit { message, paths } => Some((
                 Request::Commit,
                 json!({"action":"commit","project":project,"version":version,
@@ -402,6 +875,34 @@ impl State {
                 Request::Switch,
                 json!({"action":"switch","project":project,"version":version,
                     "confirmed":true,"branch":branch}),
+            )),
+            Confirmation::StashPush {
+                message,
+                include_untracked,
+            } => Some((
+                Request::StashPush,
+                json!({"action":"stashPush","project":project,"version":version,
+                    "confirmed":true,"message":message,"includeUntracked":include_untracked}),
+            )),
+            Confirmation::StashApply { stash_ref, oid, .. } => Some((
+                Request::StashApply,
+                json!({"action":"stashApply","project":project,"version":version,
+                    "confirmed":true,"ref":stash_ref,"oid":oid}),
+            )),
+            Confirmation::Fetch { remote } => Some((
+                Request::Fetch,
+                json!({"action":"fetch","project":project,"version":version,
+                    "confirmed":true,"remote":remote}),
+            )),
+            Confirmation::Pull { upstream, .. } => Some((
+                Request::Pull,
+                json!({"action":"pull","project":project,"version":version,
+                    "confirmed":true,"upstream":upstream}),
+            )),
+            Confirmation::Push { remote, branch, .. } => Some((
+                Request::Push,
+                json!({"action":"push","project":project,"version":version,
+                    "confirmed":true,"remote":remote,"branch":branch}),
             )),
         }
     }
@@ -453,12 +954,25 @@ impl State {
                 self.reset_list();
             }
             ReadResult::Branches(branches) => self.branches = Some(branches),
+            ReadResult::Graph(page) => {
+                let state = self.graph.get_or_insert_with(GraphState::default);
+                state.append_page(page);
+            }
+            ReadResult::Stashes(stashes) => self.stashes = Some(stashes),
+            ReadResult::PullRequest(pr) => self.pr = Some(pr),
             ReadResult::Details(details) => {
                 self.details = Some(details);
                 self.reset_list();
             }
             ReadResult::Diff(diff) => self.diff = Some(diff),
-            ReadResult::Failed => self.failure = Some(request),
+            ReadResult::Failed => {
+                if request == Request::Graph
+                    && let Some(graph) = &mut self.graph
+                {
+                    graph.loading_more = false;
+                }
+                self.failure = Some(request);
+            }
         }
         if request == Request::Diff
             && let (Some(index), Some(list)) = (self.expanded, &self.list)
@@ -471,6 +985,9 @@ impl State {
 enum ReadResult {
     Status(Snapshot),
     Branches(Branches),
+    Graph(GraphPage),
+    Stashes(Stashes),
+    PullRequest(PullRequestView),
     Details(Details),
     Diff(Diff),
     Failed,
@@ -484,6 +1001,9 @@ impl ReadResult {
         match request {
             Request::Status => serde_json::from_value(data).map(Self::Status),
             Request::Branches => serde_json::from_value(data).map(Self::Branches),
+            Request::Graph => serde_json::from_value(data).map(Self::Graph),
+            Request::Stashes => serde_json::from_value(data).map(Self::Stashes),
+            Request::PullRequest => serde_json::from_value(data).map(Self::PullRequest),
             Request::Details => serde_json::from_value(data).map(Self::Details),
             Request::Diff => serde_json::from_value(data).map(Self::Diff),
             _ => return Self::Failed,
@@ -518,6 +1038,17 @@ impl Workbench {
             });
             self.live_git.draft.input = Some(input);
             self.live_git.draft.subscription = Some(sub);
+        }
+        if self.live_git.draft.stash_input.is_none() {
+            let placeholder = self.theme.tr("Optional stash note…", "暂存备注（可选）…");
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let sub = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            self.live_git.draft.stash_input = Some(input);
+            self.live_git.draft.stash_subscription = Some(sub);
         }
         if let Some((request, data)) = self.live_git.read() {
             self.send_git(request, data, cx);
@@ -612,7 +1143,16 @@ impl Workbench {
             {
                 input.update(cx, |state, cx| state.set_value("", window, cx));
             }
-            self.live_git.page = Page::Changes;
+            if done && request == Request::StashPush {
+                if let Some(input) = &self.live_git.draft.stash_input {
+                    input.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                self.live_git.draft.stash_composing = false;
+                self.live_git.draft.stash_open = true;
+            }
+            if matches!(request, Request::Commit | Request::Switch) {
+                self.live_git.page = Page::Changes;
+            }
             self.live_git.refresh();
             let t = self.theme;
             let message = match (request, done) {
@@ -621,11 +1161,38 @@ impl Workbench {
                     "Commit failed. Review the changes and try again.",
                     "提交失败，请核对更改后重试。",
                 ),
-                (_, true) => t.tr("Branch switched", "已切换分支"),
-                (_, false) => t.tr(
+                (Request::Switch, true) => t.tr("Branch switched", "已切换分支"),
+                (Request::Switch, false) => t.tr(
                     "Could not switch branches. Check your local changes.",
                     "无法切换分支，请检查本地更改。",
                 ),
+                (Request::StashPush, true) => t.tr("Changes stashed", "已保存暂存"),
+                (Request::StashPush, false) => t.tr(
+                    "Could not create stash. Review the changes and try again.",
+                    "创建暂存失败，请核对更改后重试。",
+                ),
+                (Request::StashApply, true) => t.tr("Stash applied", "已应用暂存"),
+                (Request::StashApply, false) => t.tr(
+                    "Could not apply stash. Check for local conflicts.",
+                    "应用暂存失败，请检查本地更改或冲突。",
+                ),
+                (Request::Fetch, true) => t.tr("Fetched from remote", "已从远端获取更新"),
+                (Request::Fetch, false) => t.tr(
+                    "Fetch failed. Check your remote connection and try again.",
+                    "远端获取失败，请检查远端连接后重试。",
+                ),
+                (Request::Pull, true) => t.tr("Pulled from upstream", "已从上游拉取更新"),
+                (Request::Pull, false) => t.tr(
+                    "Pull failed. Check local changes or diverged history.",
+                    "拉取失败，请检查本地更改或分支分叉状态。",
+                ),
+                (Request::Push, true) => t.tr("Pushed to remote", "已推送到远端"),
+                (Request::Push, false) => t.tr(
+                    "Push failed. Fetch remote changes and try again.",
+                    "推送失败，请先获取远端更新后重试。",
+                ),
+                (_, true) => t.tr("Git operation completed", "Git 操作已完成"),
+                (_, false) => t.tr("Git operation failed", "Git 操作失败"),
             };
             if id == self.active {
                 self.notice(message, cx);
@@ -832,5 +1399,153 @@ mod tests {
         state.bind(2, "/work");
         assert!(state.confirmation.is_none());
         assert!(state.write(8).is_none());
+    }
+
+    #[test]
+    fn graph_pagination_and_commit_navigation_preserve_return_route() {
+        let mut state = State::default();
+        state.bind(1, "/work");
+        load(&mut state, 5, &[]);
+        state.navigate(Page::Graph);
+        assert_eq!(
+            state.read().unwrap().1,
+            json!({
+                "action":"graph","project":"/work","version":5,"limit":80,"skip":0
+            })
+        );
+        state.pending = Some((6, Request::Graph));
+        state.apply(
+            6,
+            Request::Graph,
+            ReadResult::decode(
+                Request::Graph,
+                Ok(json!({
+                    "commits":[{
+                        "oid":"a".repeat(40),
+                        "shortOid":"aaaaaaa",
+                        "parents":[],
+                        "subject":"init",
+                        "author":"Dev",
+                        "refs":[{"name":"main","kind":"local","current":true}]
+                    }],
+                    "hasMore":true,
+                    "nextSkip":1,
+                    "omitted":0
+                })),
+            ),
+        );
+        assert!(state.read().is_none());
+        state.request_more_graph();
+        assert_eq!(
+            state.read().unwrap().1,
+            json!({
+                "action":"graph","project":"/work","version":5,"limit":80,"skip":1
+            })
+        );
+        state.navigate(Page::Commit {
+            oid: "a".repeat(40),
+            from_graph: true,
+        });
+        assert_eq!(state.read().unwrap().0, Request::Details);
+        state.refresh();
+        assert_eq!(state.page, Page::Graph);
+    }
+
+    #[test]
+    fn stash_and_remote_actions_require_confirmation_and_enforce_guards() {
+        let mut state = State::default();
+        state.bind(1, "/work");
+        let data = json!({
+            "kind":"repo","branch":"main","oid":"a".repeat(40),"detached":false,
+            "upstream":{"name":"origin/main","ahead":2,"behind":0},
+            "remote":{"name":"origin","provider":"github"},
+            "push":{"kind":"remote","remote":"origin","branch":"main","setUpstream":false,"allowed":true},
+            "operation":null,"conflicts":0,"tracked":1,"untracked":0,
+            "insertions":2,"deletions":1,"commits":[],
+            "files":[{"path":"a.txt","status":"modified","insertions":2,"deletions":1}],
+            "omitted":0
+        });
+        state.pending = Some((9, Request::Status));
+        state.apply(
+            9,
+            Request::Status,
+            ReadResult::decode(Request::Status, Ok(data)),
+        );
+
+        state.toggle_stash_open();
+        assert_eq!(
+            state.read().unwrap().1,
+            json!({"action":"stashes","project":"/work","version":9})
+        );
+        state.pending = Some((10, Request::Stashes));
+        state.apply(
+            10,
+            Request::Stashes,
+            ReadResult::decode(
+                Request::Stashes,
+                Ok(json!({
+                    "entries":[{
+                        "ref":"stash@{0}",
+                        "oid":"b".repeat(40),
+                        "branch":"main",
+                        "message":"wip"
+                    }],
+                    "omitted":0
+                })),
+            ),
+        );
+
+        state.review_stash_push("line1\nline2", false);
+        assert!(state.confirmation.is_none());
+        state.review_stash_push("  save work  ", true);
+        assert_eq!(
+            state.write(9).unwrap().1,
+            json!({
+                "action":"stashPush","project":"/work","version":9,
+                "confirmed":true,"message":"save work","includeUntracked":true
+            })
+        );
+
+        state.confirmation = None;
+        state.review_stash_apply(0);
+        assert_eq!(
+            state.write(9).unwrap().1,
+            json!({
+                "action":"stashApply","project":"/work","version":9,
+                "confirmed":true,"ref":"stash@{0}","oid":"b".repeat(40)
+            })
+        );
+
+        state.confirmation = None;
+        state.review_fetch();
+        assert_eq!(
+            state.write(9).unwrap().1,
+            json!({"action":"fetch","project":"/work","version":9,"confirmed":true,"remote":"origin"})
+        );
+
+        state.confirmation = None;
+        state.review_push();
+        assert_eq!(
+            state.write(9).unwrap().1,
+            json!({
+                "action":"push","project":"/work","version":9,
+                "confirmed":true,"remote":"origin","branch":"main"
+            })
+        );
+
+        // Diverged branch cannot pull and behind branch cannot push.
+        let Some(Snapshot::Repo(repo)) = &mut state.status else {
+            unreachable!()
+        };
+        repo.upstream = Some(Upstream {
+            name: "origin/main".into(),
+            ahead: 1,
+            behind: 1,
+        });
+        state.confirmation = None;
+        state.review_pull();
+        assert!(state.confirmation.is_none());
+        state.review_push();
+        assert!(state.confirmation.is_none());
     }
 }

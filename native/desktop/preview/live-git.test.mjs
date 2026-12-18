@@ -1,11 +1,22 @@
 // No filesystem or Git operations. All host calls are recorded by this test double.
 import assert from 'node:assert/strict'
+import { log } from 'node:console'
+import path from 'node:path'
+import { runnerImport } from 'vite'
+
+const runnerOptions = {
+  resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+  logLevel: 'silent',
+}
 
 export async function verifyLiveGit(GitService) {
   const project = '/registered'
   const other = '/another'
   const privateField = 'private-host-field'
   const oid = 'a'.repeat(40)
+  const graphOid = 'b'.repeat(40)
+  const stashOid = 'c'.repeat(40)
+  const otherStashOid = 'd'.repeat(40)
   const file = (path, status = 'modified', oldPath = null) => ({
     path,
     oldPath,
@@ -41,6 +52,18 @@ export async function verifyLiveGit(GitService) {
   let content = { oldText: 'unchanged\nbefore\n', newText: 'unchanged\nafter\n' }
   let failure
   let switchError
+  let stashList = [
+    {
+      index: 0,
+      ref: 'stash@{0}',
+      oid: stashOid,
+      branch: 'main',
+      message: 'wip',
+      createdAt: 1700000000000,
+      extra: privateField,
+    },
+  ]
+  let currentPr = null
   let worktreeSettings = {
     branchTemplate: 'kettu/{slug}',
     copy: [],
@@ -82,12 +105,48 @@ export async function verifyLiveGit(GitService) {
             return
           case 'git.commit':
             return {
-              oid,
-              subject: 'save',
+              oid: params.oid,
+              subject: params.oid === graphOid ? 'graph commit' : 'save',
+              body: 'details body',
               authorName: 'A',
               authorEmail: privateField,
-              files: [file('historical.txt')],
+              authoredAt: 1700000000000,
+              files: [file(params.oid === graphOid ? 'graph.txt' : 'historical.txt')],
             }
+          case 'git.graph':
+            return {
+              commits: [
+                {
+                  oid: graphOid,
+                  shortOid: graphOid.slice(0, 7),
+                  parents: [oid],
+                  subject: 'graph commit',
+                  authorName: 'Graph Author',
+                  authorEmail: privateField,
+                  authoredAt: 1700000000000,
+                  refs: [{ name: 'main', kind: 'local', current: true, extra: privateField }],
+                },
+              ],
+              headOid: graphOid,
+              currentBranch: 'main',
+              detached: false,
+              hasMore: true,
+              nextSkip: (params.skip ?? 0) + 1,
+            }
+          case 'git.stashes':
+            return stashList
+          case 'git.stashPush':
+            return { status: current, log: privateField }
+          case 'git.stashApply':
+            return { status: current, log: privateField }
+          case 'git.fetch':
+            return { status: current, log: privateField }
+          case 'git.pull':
+            return { status: current, log: privateField }
+          case 'git.push':
+            return { status: current, log: privateField }
+          case 'git.currentPullRequest':
+            return currentPr
           case 'git.fileDiff':
             return { path: params.path, ...content }
           case 'git.commitChanges':
@@ -355,15 +414,355 @@ export async function verifyLiveGit(GitService) {
   })
   assert.deepEqual(events, [[7, { action: 'workspaceChanged', project }]])
 
+  assert.equal(count('git.commitChanges'), 2)
+  assert.equal(count('git.switchBranch'), 3)
+
+  // Extended live Git features: history graph + commit navigation, stash push/apply,
+  // confirmed fetch/pull/push, and read-only PR view.
+  const remoteStatus = {
+    ...status,
+    changes: { staged: 1, unstaged: 0, untracked: 1, conflicted: 0, insertions: 3, deletions: 2 },
+    upstream: { name: 'origin/main', ahead: 0, behind: 2, extra: privateField },
+    remote: {
+      name: 'origin',
+      url: privateField,
+      github: { owner: 'octo', repo: 'kettu' },
+    },
+    push: {
+      kind: 'remote',
+      remote: 'origin',
+      branch: 'main',
+      setUpstream: false,
+      github: { owner: 'octo', repo: 'kettu' },
+    },
+    lastFetchedAt: 1700000001000,
+  }
+  current = remoteStatus
+  const extSnap = await load()
+  const extVer = token
+  assert.deepEqual(extSnap.remote, { name: 'origin', provider: 'github' })
+  assert.deepEqual(extSnap.push, {
+    kind: 'remote',
+    remote: 'origin',
+    branch: 'main',
+    setUpstream: false,
+    allowed: true,
+  })
+  assert.equal(extSnap.tracked, 1)
+  assert.equal(extSnap.untracked, 1)
+
+  // Disallowed destructive / external publish actions remain rejected.
+  for (const badAction of [
+    { action: 'discard', project, version: extVer, confirmed: true, paths: ['new.txt'] },
+    { action: 'stashDrop', project, version: extVer, confirmed: true, ref: 'stash@{0}' },
+    { action: 'publish', project, version: extVer, confirmed: true },
+    { action: 'createPullRequest', project, version: extVer, confirmed: true },
+    { action: 'graph', project, version: extVer, limit: 0, skip: 0 },
+    { action: 'graph', project, version: extVer, limit: 201, skip: 0 },
+    { action: 'graph', project, version: extVer, limit: 20, skip: -1 },
+    { action: 'details', project, version: extVer, oid: graphOid },
+  ]) {
+    await invalid(badAction)
+  }
+
+  // History graph loads commits, omits authorEmail, and grants details/diff capability for graphOid.
+  const graphPage = await send({ action: 'graph', project, version: extVer, limit: 50, skip: 0 })
+  assert.equal(graphPage.commits.length, 1)
+  assert.equal(graphPage.commits[0].oid, graphOid)
+  assert.equal(graphPage.commits[0].author, 'Graph Author')
+  assert.equal('authorEmail' in graphPage.commits[0], false)
+  assert.equal(graphPage.hasMore, true)
+  assert.equal(graphPage.nextSkip, 1)
+  const graphDetails = await send({ action: 'details', project, version: extVer, oid: graphOid })
+  assert.equal(graphDetails.subject, 'graph commit')
+  assert.equal(graphDetails.body, 'details body')
+  const graphDiff = await send({
+    action: 'diff',
+    project,
+    version: extVer,
+    oid: graphOid,
+    path: 'graph.txt',
+  })
+  assert.equal(graphDiff.kind, 'text')
+
+  // Stash list, push (confirmed), and apply (confirmed + OID re-verification).
+  const stashes = await send({ action: 'stashes', project, version: extVer })
+  assert.equal(stashes.entries.length, 1)
+  assert.equal(stashes.entries[0].ref, 'stash@{0}')
+  await invalid({
+    action: 'stashPush',
+    project,
+    version: extVer,
+    confirmed: false,
+    message: 'note',
+    includeUntracked: false,
+  })
+  await invalid({
+    action: 'stashPush',
+    project,
+    version: extVer,
+    confirmed: true,
+    message: 'token=hidden-secret',
+    includeUntracked: false,
+  })
+  await invalid({
+    action: 'stashApply',
+    project,
+    version: extVer,
+    confirmed: true,
+    ref: 'stash@{0}',
+    oid: otherStashOid,
+  })
+  assert.deepEqual(
+    await send({
+      action: 'stashPush',
+      project,
+      version: extVer,
+      confirmed: true,
+      message: '  save wip  ',
+      includeUntracked: true,
+    }),
+    { kind: 'done' },
+  )
+  assert.deepEqual(calls.at(-1), [
+    'git.stashPush',
+    { projectPath: project, message: 'save wip', includeUntracked: true },
+  ])
+
+  // Stash apply fails preflight if stash@{0} shifted to another OID before execution.
+  await load()
+  const stashVer1 = token
+  await send({ action: 'stashes', project, version: stashVer1 })
+  stashList = [{ ...stashList[0], oid: otherStashOid }]
+  await assert.rejects(
+    send({
+      action: 'stashApply',
+      project,
+      version: stashVer1,
+      confirmed: true,
+      ref: 'stash@{0}',
+      oid: stashOid,
+    }),
+    { code: 'operation_restricted' },
+  )
+  assert.equal(count('git.stashApply'), 0)
+
+  // Stash apply succeeds when preflight matches current stash OID.
+  stashList = [{ ...stashList[0], oid: stashOid }]
+  await load()
+  const stashVer2 = token
+  await send({ action: 'stashes', project, version: stashVer2 })
+  assert.deepEqual(
+    await send({
+      action: 'stashApply',
+      project,
+      version: stashVer2,
+      confirmed: true,
+      ref: 'stash@{0}',
+      oid: stashOid,
+    }),
+    { kind: 'done' },
+  )
+  assert.deepEqual(calls.at(-1), [
+    'git.stashApply',
+    { projectPath: project, ref: 'stash@{0}', oid: stashOid },
+  ])
+
+  // Remote fetch, pull, and push require confirmation and preflight verification.
+  await load()
+  const fetchVer = token
+  await invalid({ action: 'fetch', project, version: fetchVer, confirmed: false, remote: 'origin' })
+  assert.deepEqual(
+    await send({ action: 'fetch', project, version: fetchVer, confirmed: true, remote: 'origin' }),
+    { kind: 'done' },
+  )
+  assert.deepEqual(calls.at(-1), ['git.fetch', { projectPath: project }])
+
+  // Behind branch can pull, but cannot push (no force push).
+  await load()
+  const syncVer = token
+  await assert.rejects(
+    send({
+      action: 'push',
+      project,
+      version: syncVer,
+      confirmed: true,
+      remote: 'origin',
+      branch: 'main',
+    }),
+    { code: 'operation_restricted' },
+  )
+  assert.equal(count('git.push'), 0)
+  assert.deepEqual(
+    await send({
+      action: 'pull',
+      project,
+      version: syncVer,
+      confirmed: true,
+      upstream: 'origin/main',
+    }),
+    { kind: 'done' },
+  )
+  assert.deepEqual(calls.at(-1), ['git.pull', { projectPath: project }])
+
+  // Ahead-only branch can push with confirmation; diverged branch cannot pull.
+  current = {
+    ...remoteStatus,
+    upstream: { name: 'origin/main', ahead: 2, behind: 0 },
+  }
+  await load()
+  const pushVer = token
+  assert.deepEqual(
+    await send({
+      action: 'push',
+      project,
+      version: pushVer,
+      confirmed: true,
+      remote: 'origin',
+      branch: 'main',
+    }),
+    { kind: 'done' },
+  )
+  assert.deepEqual(calls.at(-1), [
+    'git.push',
+    { projectPath: project, remote: 'origin', branch: 'main' },
+  ])
+
+  current = {
+    ...remoteStatus,
+    upstream: { name: 'origin/main', ahead: 1, behind: 1 },
+  }
+  await load()
+  const divVer = token
+  await assert.rejects(
+    send({
+      action: 'pull',
+      project,
+      version: divVer,
+      confirmed: true,
+      upstream: 'origin/main',
+    }),
+    { code: 'operation_restricted' },
+  )
+
+  // Preflight aborts push if target changed and aborts fetch if branch changed.
+  const pushCountBefore = count('git.push')
+  current = {
+    ...remoteStatus,
+    upstream: { name: 'origin/main', ahead: 1, behind: 0 },
+  }
+  await load()
+  const stalePushVer = token
+  current = {
+    ...current,
+    push: { ...remoteStatus.push, branch: 'release' },
+  }
+  await assert.rejects(
+    send({
+      action: 'push',
+      project,
+      version: stalePushVer,
+      confirmed: true,
+      remote: 'origin',
+      branch: 'main',
+    }),
+    { code: 'operation_restricted' },
+  )
+  assert.equal(count('git.push'), pushCountBefore)
+
+  const fetchCountBefore = count('git.fetch')
+  current = remoteStatus
+  await load()
+  const staleFetchVer = token
+  current = { ...remoteStatus, head: { ...remoteStatus.head, branch: 'other-branch' } }
+  await assert.rejects(
+    send({
+      action: 'fetch',
+      project,
+      version: staleFetchVer,
+      confirmed: true,
+      remote: 'origin',
+    }),
+    { code: 'operation_restricted' },
+  )
+  assert.equal(count('git.fetch'), fetchCountBefore)
+
+  // Read-only PR view projects safe fields and never leaks URLs or private fields.
+  current = remoteStatus
+  await load()
+  const prVer = token
+  assert.deepEqual(await send({ action: 'pr', project, version: prVer }), {
+    kind: 'none',
+    provider: 'github',
+  })
+  currentPr = {
+    provider: 'github',
+    url: 'https://github.com/octo/kettu/pull/42?token=' + privateField,
+    owner: 'octo',
+    repo: 'kettu',
+    number: 42,
+    title: 'Add git graph',
+    state: 'open',
+    head: 'feat/git-graph',
+    base: 'main',
+    author: { login: 'octocat', name: privateField, bot: false },
+    review: 'approved',
+    mergeable: 'clean',
+    additions: 120,
+    deletions: 15,
+    changedFiles: 4,
+    checks: {
+      state: 'passing',
+      passed: 2,
+      failed: 0,
+      pending: 0,
+      runs: [
+        {
+          name: 'unit-tests',
+          outcome: 'passed',
+          url: 'https://example.test/' + privateField,
+          startedAt: 1,
+          completedAt: 2,
+        },
+      ],
+    },
+    createdAt: 1,
+    updatedAt: 2,
+    mergedAt: null,
+    closedAt: null,
+  }
+  const prView = await send({ action: 'pr', project, version: prVer })
+  assert.equal(prView.kind, 'pr')
+  assert.equal(prView.number, 42)
+  assert.equal(prView.author, 'octocat')
+  assert.equal(prView.checks.runs.length, 1)
+  assert.equal('url' in prView, false)
+  assert.equal('url' in prView.checks.runs[0], false)
+
+  // Unsupported remote returns unsupported without calling git.currentPullRequest.
+  const prCallsBefore = count('git.currentPullRequest')
+  current = status
+  await load()
+  assert.deepEqual(await send({ action: 'pr', project, version: token }), { kind: 'unsupported' })
+  assert.equal(count('git.currentPullRequest'), prCallsBefore)
+
   await service.close()
   assert.deepEqual(
     calls.filter(([name]) => name === 'git.unwatch').map(([, p]) => [p.projectPath, p.watcher]),
     [
       [project, 'gpui-git'],
       [other, 'gpui-git'],
+      [project, 'gpui-git'],
       [project, 'gpui-composer'],
     ],
   )
-  assert.equal(count('git.commitChanges'), 2)
-  assert.equal(count('git.switchBranch'), 3)
+}
+
+if (import.meta.main) {
+  const { module } = await runnerImport(
+    path.join(import.meta.dirname, 'live-git.ts'),
+    runnerOptions,
+  )
+  await verifyLiveGit(module.GitService)
+  log('Live git checks passed.')
 }

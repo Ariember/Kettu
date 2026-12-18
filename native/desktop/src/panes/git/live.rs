@@ -1,3 +1,5 @@
+mod sections;
+
 use super::{
     CheckState, MONO_FONT, checkbox, file_name, git_line_tab, icon_tool_btn, line_bar, line_counts,
     pane_btn, parent_folder,
@@ -182,6 +184,23 @@ fn workspace(
     cx: &Context<Workbench>,
 ) -> Div {
     let on_changes = state.page == Page::Changes;
+    let on_commits = matches!(
+        state.page,
+        Page::Commits
+            | Page::Commit {
+                from_graph: false,
+                ..
+            }
+    );
+    let on_graph = matches!(
+        state.page,
+        Page::Graph
+            | Page::Commit {
+                from_graph: true,
+                ..
+            }
+    );
+    let on_pr = state.page == Page::PullRequest;
     let branches = state.page == Page::Branches;
     let label = branch_label(repo, t);
     let count = repo.files.len() + repo.omitted;
@@ -189,14 +208,14 @@ fn workspace(
         .w_full()
         .flex_none()
         .h(px(34.))
-        .gap(px(12.))
+        .gap(px(if width >= 340. { 12. } else { 8. }))
         .px(px(10.))
         .border_b_1()
         .border_color(t.c("border-subtle"))
         .child(git_line_tab(
             "git-tab-changes",
             t.tr("Changes", "更改"),
-            (count > 0 && width >= 280.).then(|| count.to_string()),
+            (count > 0 && width >= 320.).then(|| count.to_string()),
             on_changes,
             t,
             cx.listener(|this, _, _, cx| {
@@ -207,16 +226,42 @@ fn workspace(
         .child(git_line_tab(
             "git-tab-commits",
             t.tr("Commits", "提交"),
-            (!repo.commits.is_empty() && width >= 330.).then(|| repo.commits.len().to_string()),
-            matches!(state.page, Page::Commits | Page::Commit(_)),
+            (!repo.commits.is_empty() && width >= 380.).then(|| repo.commits.len().to_string()),
+            on_commits,
             t,
             cx.listener(|this, _, _, cx| {
                 this.live_git.navigate(Page::Commits);
                 cx.notify();
             }),
         ))
+        .child(git_line_tab(
+            "git-tab-graph",
+            t.tr("Graph", "分支图"),
+            None,
+            on_graph,
+            t,
+            cx.listener(|this, _, _, cx| {
+                this.live_git.navigate(Page::Graph);
+                cx.notify();
+            }),
+        ))
+        .child(git_line_tab(
+            "git-tab-pr",
+            if width >= 410. {
+                t.tr("Pull request", "PR")
+            } else {
+                t.tr("PR", "PR")
+            },
+            None,
+            on_pr,
+            t,
+            cx.listener(|this, _, _, cx| {
+                this.live_git.navigate(Page::PullRequest);
+                cx.notify();
+            }),
+        ))
         .child(div().flex_1())
-        .when_some(repo.branch.clone().filter(|_| width >= 280.), |d, name| {
+        .when_some(repo.branch.clone().filter(|_| width >= 330.), |d, name| {
             d.child(
                 icon_tool_btn("git-copy-branch", "Copy01Icon", false, false, t)
                     .tooltip(move |window, cx| {
@@ -323,10 +368,18 @@ fn workspace(
             .as_ref()
             .map(|op| format!("{} · {op}", t.tr("In progress", "操作进行中")))
     };
+    let sync_strip = match &state.page {
+        Page::Changes | Page::Commits | Page::Graph => {
+            sections::remote_sync_strip(repo, width, t, cx)
+        }
+        _ => None,
+    };
     let page = match &state.page {
         Page::Branches => branch_list(state, repo, t, cx),
         Page::Commits => commits(repo, t, cx),
-        Page::Changes | Page::Commit(_) => changes(state, repo, width, height, t, cx),
+        Page::Graph => sections::graph_view(state, width, t, cx),
+        Page::PullRequest => sections::pull_request_view(state, t, cx),
+        Page::Changes | Page::Commit { .. } => changes(state, repo, width, height, t, cx),
     };
     col().size_full().min_h_0().child(tabs).child(
         col()
@@ -337,6 +390,7 @@ fn workspace(
             .py(px(8.))
             .gap(px(6.))
             .child(header)
+            .when_some(sync_strip, |d, strip| d.child(strip))
             .when_some(blocked, |d, msg| {
                 d.child(hint(msg, t).text_color(t.c("danger")))
             })
@@ -483,7 +537,10 @@ fn commits(repo: &Repo, t: Theme, cx: &Context<Workbench>) -> Div {
                             .cursor_pointer()
                             .hover(|s| s.bg(t.c("bg-hover")))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.live_git.navigate(Page::Commit(oid.clone()));
+                                this.live_git.navigate(Page::Commit {
+                                    oid: oid.clone(),
+                                    from_graph: false,
+                                });
                                 cx.notify();
                             }))
                             .child(icon("GitCommitIcon", 14., t.c("text-tertiary")))
@@ -527,6 +584,18 @@ fn changes(
     let omitted = if working {
         repo.omitted
     } else {
+        let from_graph = matches!(
+            state.page,
+            Page::Commit {
+                from_graph: true,
+                ..
+            }
+        );
+        let back_label = if from_graph {
+            t.tr("Graph", "分支图")
+        } else {
+            t.tr("Commits", "提交")
+        };
         body = body.child(
             row()
                 .w_full()
@@ -536,13 +605,17 @@ fn changes(
                     pane_btn(
                         "git-history-back",
                         Some("ArrowTurnBackwardIcon"),
-                        t.tr("Commits", "提交"),
+                        back_label,
                         false,
                         false,
                         t,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_git.navigate(Page::Commits);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.live_git.navigate(if from_graph {
+                            Page::Graph
+                        } else {
+                            Page::Commits
+                        });
                         cx.notify();
                     })),
                 )
@@ -569,6 +642,20 @@ fn changes(
                 )
             });
         };
+        if !details.body.is_empty() {
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(t.c("bg-subtle"))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-secondary"))
+                    .child(details.body.clone()),
+            );
+        }
         details.omitted
     };
     if omitted > 0 {
@@ -580,10 +667,13 @@ fn changes(
         body = body.child(hint(msg, t).text_color(t.c("danger")));
     }
     if state.files().is_empty() {
-        if omitted > 0 {
-            return body;
+        if omitted == 0 {
+            body = body.child(empty(t.tr("No changes", "没有更改"), false, false, t, cx));
         }
-        return body.child(empty(t.tr("No changes", "没有更改"), false, false, t, cx));
+        if working {
+            body = body.child(sections::stash_section(state, repo, width, t, cx));
+        }
+        return body;
     }
     let total = repo.selectable().count();
     if working {
@@ -633,6 +723,9 @@ fn changes(
                 .overflow_hidden()
                 .child(files.size_full()),
         );
+    }
+    if working {
+        body = body.child(sections::stash_section(state, repo, width, t, cx));
     }
     if working && !repo.blocked() {
         body = body.child(commit_box(state, total, height, t, cx));
@@ -971,6 +1064,22 @@ fn confirmation(
     let busy = state.writing();
     let mut body = col().size_full().min_h_0().p(px(12.)).gap(px(10.));
     let source = branch_label(repo, t);
+    let project_path = state.project_path().to_owned();
+    let snapshot_card = col()
+        .w_full()
+        .flex_none()
+        .gap(px(3.))
+        .p(px(8.))
+        .rounded(px(8.))
+        .bg(t.c("bg-subtle"))
+        .child(hint(
+            format!("{}: {project_path}", t.tr("Repository", "仓库路径")),
+            t,
+        ))
+        .child(hint(
+            format!("{}: {source}", t.tr("Current branch", "当前分支")),
+            t,
+        ));
     let label = match pending {
         Confirmation::Commit { message, paths } => {
             let count = paths.len();
@@ -981,6 +1090,7 @@ fn confirmation(
             };
             body = body
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(snapshot_card)
                 .child(
                     div()
                         .id("git-confirm-message")
@@ -1046,6 +1156,7 @@ fn confirmation(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(t.tr("Switch branch?", "切换分支？")),
                 )
+                .child(snapshot_card)
                 .child(
                     div()
                         .font_family(MONO_FONT)
@@ -1057,14 +1168,243 @@ fn confirmation(
                         .text_size(px(12.))
                         .text_color(t.c("text-secondary"))
                         .child(t.tr(
-                            "Git will update files in your working tree.",
-                            "Git 将更新工作区中的文件。",
+                            "Git will update files in your working tree after re-checking the current snapshot.",
+                            "确认前将再次核对当前分支与快照，Git 将更新工作区中的文件。",
                         )),
                 );
             if busy {
                 t.tr("Switching…", "正在切换…")
             } else {
                 t.tr("Switch branch", "切换分支")
+            }
+        }
+        Confirmation::StashPush {
+            message,
+            include_untracked,
+        } => {
+            let note = message.clone().unwrap_or_else(|| {
+                t.tr("(Default stash message)", "（使用默认暂存说明）")
+                    .to_owned()
+            });
+            let scope = if *include_untracked {
+                t.tr(
+                    "Tracked changes and untracked files will be saved to the stash stack and removed from the working tree.",
+                    "已跟踪更改与未跟踪文件将被保存到暂存栈，并从当前工作区移除。",
+                )
+            } else {
+                t.tr(
+                    "Tracked working tree changes will be saved to the stash stack; untracked files stay untouched.",
+                    "已跟踪的工作区更改将被保存到暂存栈，未跟踪文件保持不变。",
+                )
+            };
+            body = body
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t.tr("Save changes to stash?", "保存更改到暂存？")),
+                )
+                .child(snapshot_card)
+                .child(
+                    div()
+                        .rounded(px(8.))
+                        .p(px(8.))
+                        .bg(t.c("bg-subtle"))
+                        .text_size(px(12.))
+                        .child(note),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-secondary"))
+                        .child(scope),
+                );
+            if busy {
+                t.tr("Stashing…", "正在暂存…")
+            } else {
+                t.tr("Save stash", "确认暂存")
+            }
+        }
+        Confirmation::StashApply {
+            stash_ref,
+            oid,
+            message,
+        } => {
+            let short_oid: String = oid.chars().take(8).collect();
+            body = body
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t.tr("Apply stash onto working tree?", "将暂存应用到工作区？")),
+                )
+                .child(snapshot_card)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(px(4.))
+                        .rounded(px(8.))
+                        .p(px(8.))
+                        .bg(t.c("bg-subtle"))
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.))
+                                .child(format!("{stash_ref} · {short_oid}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.c("text-secondary"))
+                                .child(message.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-secondary"))
+                        .child(t.tr(
+                            "Git will re-verify this stash OID and apply it onto your working tree while keeping the stash entry on the stack.",
+                            "执行前将再次核对该暂存条目 OID，并将其应用到当前工作区（不会删除暂存栈中的原记录）。",
+                        )),
+                );
+            if busy {
+                t.tr("Applying…", "正在应用…")
+            } else {
+                t.tr("Apply stash", "确认应用")
+            }
+        }
+        Confirmation::Fetch { remote } => {
+            body = body
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t.tr("Fetch remote updates?", "获取远端更新？")),
+                )
+                .child(snapshot_card)
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .child(format!("{}: {remote}", t.tr("Remote", "远程仓库"))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-secondary"))
+                        .child(t.tr(
+                            "Git will contact the configured remote to update remote-tracking refs without modifying your working tree.",
+                            "Git 将连接所配置的远程仓库并更新远程跟踪引用，不会修改当前工作区文件。",
+                        )),
+                );
+            if busy {
+                t.tr("Fetching…", "正在获取…")
+            } else {
+                t.tr("Confirm fetch", "确认获取")
+            }
+        }
+        Confirmation::Pull { upstream, behind } => {
+            let detail = if *behind > 0 {
+                if t.zh {
+                    format!("将从 {upstream} 拉取约 {behind} 个上游提交到当前分支，并更新工作区。")
+                } else {
+                    format!(
+                        "Pull {behind} incoming commit(s) from {upstream} into the current branch and update the working tree."
+                    )
+                }
+            } else if t.zh {
+                format!(
+                    "将从 {upstream} 拉取并合并最新提交到当前分支，执行前会再次核对路径、分支与快照。"
+                )
+            } else {
+                format!(
+                    "Pull latest commits from {upstream} into the current branch after re-verifying path, branch and snapshot."
+                )
+            };
+            body = body
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t.tr("Pull from upstream?", "从上游拉取更新？")),
+                )
+                .child(snapshot_card)
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .child(format!("{upstream} → {source}")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-secondary"))
+                        .child(detail),
+                );
+            if busy {
+                t.tr("Pulling…", "正在拉取…")
+            } else {
+                t.tr("Confirm pull", "确认拉取")
+            }
+        }
+        Confirmation::Push {
+            remote,
+            branch,
+            ahead,
+            set_upstream,
+        } => {
+            let summary = if *set_upstream {
+                if t.zh {
+                    format!(
+                        "将当前分支推送到 {remote}/{branch} 并设置为上游跟踪分支（不使用 force push）。"
+                    )
+                } else {
+                    format!(
+                        "Push this branch to {remote}/{branch} and set upstream tracking (never force pushes)."
+                    )
+                }
+            } else if *ahead > 0 {
+                if t.zh {
+                    format!(
+                        "将 {ahead} 个本地提交推送到 {remote}/{branch}（普通推送，不使用 force push）。"
+                    )
+                } else {
+                    format!(
+                        "Push {ahead} local commit(s) to {remote}/{branch} (standard push, never force pushes)."
+                    )
+                }
+            } else if t.zh {
+                format!("将当前分支推送到 {remote}/{branch}（普通推送，不使用 force push）。")
+            } else {
+                format!(
+                    "Push current branch to {remote}/{branch} (standard push, never force pushes)."
+                )
+            };
+            body = body
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t.tr("Push to remote?", "推送到远端？")),
+                )
+                .child(snapshot_card)
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .child(format!("{source} → {remote}/{branch}")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-secondary"))
+                        .child(summary),
+                );
+            if busy {
+                t.tr("Pushing…", "正在推送…")
+            } else {
+                t.tr("Confirm push", "确认推送")
             }
         }
     };

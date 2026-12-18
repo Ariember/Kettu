@@ -1,12 +1,13 @@
 use super::{MONO_FONT, TermSide, icon_tool_btn, is_double_click, pane_btn, selection};
 use crate::{
     Workbench,
-    terminal_live::{Action, Panel, TextInput},
+    keys::matches_binding,
+    terminal_live::{Action, Panel, Search, TextInput, TruncatedReason},
     ui::{Theme, col, icon, row},
 };
 use gpui::{
     AnyElement, ClickEvent, Context, Div, ElementInputHandler, FontWeight, HighlightStyle, Hsla,
-    KeyDownEvent, Role, ScrollEvent, Window, canvas, div, prelude::*, px,
+    KeyDownEvent, MouseButton, Role, ScrollEvent, Stateful, Window, canvas, div, prelude::*, px,
 };
 use gpui_component::{
     Sizable as _, Size,
@@ -172,6 +173,347 @@ impl Workbench {
         panel.rename = Some((tab, input, subscription));
         cx.notify();
     }
+
+    fn refocus_live_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+            if let Some(focus) = panel
+                .focused()
+                .and_then(|id| panel.tab(id))
+                .and_then(|t| t.focus.clone())
+            {
+                panel.focus_requested = false;
+                focus.focus(window, cx);
+            } else {
+                panel.focus_requested = true;
+            }
+        }
+    }
+
+    fn send_live_terminal_search(
+        &mut self,
+        tab: usize,
+        direction: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.live_terminal.panels.get_mut(&self.active) else {
+            return;
+        };
+        let Some(search) = panel.search.as_mut().filter(|s| s.tab == tab) else {
+            return;
+        };
+        let query = search.query.clone();
+        let case_sensitive = search.case_sensitive;
+        let regex = search.regex;
+        if query.is_empty() {
+            search.total = 0;
+            search.current = 0;
+            search.invalid_regex = false;
+            search.truncated = false;
+            search.truncated_reason = None;
+            search.pending = false;
+        } else {
+            search.pending = true;
+        }
+        panel.error = None;
+        self.terminal_request(
+            Action::Search,
+            Some(tab),
+            json!({
+                "query": query,
+                "caseSensitive": case_sensitive,
+                "regex": regex,
+                "direction": direction,
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn open_live_terminal_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.active;
+        let seed = self
+            .terminal_selection_text(window, cx)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']) && s.chars().count() <= 120);
+        let Some(tab) = self
+            .live_terminal
+            .panels
+            .get(&owner)
+            .and_then(Panel::focused)
+        else {
+            return;
+        };
+        let (reuse_input, prev_options, old_tab) = {
+            let panel = &self.live_terminal.panels[&owner];
+            match panel.search.as_ref() {
+                Some(search) if search.tab == tab => (
+                    Some(search.input.clone()),
+                    (search.case_sensitive, search.regex),
+                    None,
+                ),
+                Some(search) => (
+                    None,
+                    (search.case_sensitive, search.regex),
+                    Some(search.tab),
+                ),
+                None => (None, (false, false), None),
+            }
+        };
+        if let Some(input) = reuse_input {
+            let changed = if let Some(seed) = seed {
+                if let Some(search) = self
+                    .live_terminal
+                    .panels
+                    .get_mut(&owner)
+                    .and_then(|p| p.search.as_mut())
+                {
+                    search.query = seed.clone();
+                }
+                input.update(cx, |state, cx| {
+                    state.set_value(seed, window, cx);
+                    state.focus(window, cx);
+                    if !state.is_composing() {
+                        state.select_all(window, cx);
+                    }
+                });
+                true
+            } else {
+                input.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                    if !state.is_composing() {
+                        state.select_all(window, cx);
+                    }
+                });
+                false
+            };
+            if changed {
+                self.send_live_terminal_search(tab, "current", cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(old_tab) = old_tab {
+            self.terminal_request(
+                Action::Search,
+                Some(old_tab),
+                json!({
+                    "query": "",
+                    "caseSensitive": false,
+                    "regex": false,
+                    "direction": "current",
+                }),
+                cx,
+            );
+        }
+        let initial = seed.unwrap_or_default();
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(self.theme.tr("Find…", "查找…")));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            move |this: &mut Workbench, state, event: &InputEvent, _window, cx| {
+                if owner != this.active || state.read(cx).is_composing() {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        let value = state.read(cx).value().to_string();
+                        let should_search = this
+                            .live_terminal
+                            .panels
+                            .get_mut(&owner)
+                            .and_then(|panel| panel.search.as_mut())
+                            .filter(|s| s.tab == tab && s.query != value)
+                            .map(|s| {
+                                s.query = value;
+                            })
+                            .is_some();
+                        if should_search {
+                            this.send_live_terminal_search(tab, "current", cx);
+                        }
+                    }
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.step_live_terminal_search(!*shift, cx);
+                    }
+                    _ => {}
+                }
+            },
+        );
+        if let Some(panel) = self.live_terminal.panels.get_mut(&owner) {
+            panel.search = Some(Search {
+                tab,
+                input: input.clone(),
+                _subscription: subscription,
+                query: initial.clone(),
+                case_sensitive: prev_options.0,
+                regex: prev_options.1,
+                total: 0,
+                current: 0,
+                invalid_regex: false,
+                truncated: false,
+                truncated_reason: None,
+                pending: false,
+            });
+        }
+        input.update(cx, |state, cx| {
+            if !initial.is_empty() {
+                state.set_value(initial.clone(), window, cx);
+            }
+            state.focus(window, cx);
+            if !initial.is_empty() && !state.is_composing() {
+                state.select_all(window, cx);
+            }
+        });
+        if !initial.is_empty() {
+            self.send_live_terminal_search(tab, "current", cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn step_live_terminal_search(
+        &mut self,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((tab, has_query)) = self
+            .live_terminal
+            .panels
+            .get(&self.active)
+            .and_then(|panel| panel.search.as_ref())
+            .map(|s| (s.tab, !s.query.is_empty()))
+        else {
+            return false;
+        };
+        if has_query {
+            self.send_live_terminal_search(tab, if forward { "next" } else { "prev" }, cx);
+        }
+        true
+    }
+
+    pub(super) fn close_live_terminal_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(panel) = self.live_terminal.panels.get_mut(&self.active) else {
+            return false;
+        };
+        let Some(search) = panel.search.take() else {
+            return false;
+        };
+        let tab = search.tab;
+        self.refocus_live_terminal(window, cx);
+        self.terminal_request(
+            Action::Search,
+            Some(tab),
+            json!({
+                "query": "",
+                "caseSensitive": false,
+                "regex": false,
+                "direction": "current",
+            }),
+            cx,
+        );
+        cx.notify();
+        true
+    }
+
+    pub(super) fn toggle_live_terminal_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_open = self
+            .live_terminal
+            .panels
+            .get(&self.active)
+            .is_some_and(|panel| panel.search.is_some());
+        if is_open {
+            self.close_live_terminal_search(window, cx);
+        } else {
+            self.open_live_terminal_search(window, cx);
+        }
+    }
+
+    pub(super) fn live_terminal_find_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let stroke = &event.keystroke;
+        let is_mod_find = matches_binding(stroke, "Mod+F");
+        let is_shift_find = !cfg!(target_os = "macos") && matches_binding(stroke, "Ctrl+Shift+F");
+        let is_find = is_mod_find || is_shift_find;
+        let is_esc = matches_binding(stroke, "Esc");
+        let is_next = matches_binding(stroke, "F3")
+            || (cfg!(target_os = "macos") && matches_binding(stroke, "Mod+G"));
+        let is_prev = matches_binding(stroke, "Shift+F3")
+            || (cfg!(target_os = "macos") && matches_binding(stroke, "Mod+Shift+G"));
+
+        if !is_find && !is_esc && !is_next && !is_prev {
+            return false;
+        }
+        let Some(panel) = self.live_terminal.panels.get(&self.active) else {
+            return false;
+        };
+        if let Some(search) = panel.search.as_ref() {
+            if search.input.read(cx).is_composing() {
+                return false;
+            }
+            if is_esc {
+                self.close_live_terminal_search(window, cx);
+                return true;
+            }
+            if is_find {
+                self.open_live_terminal_search(window, cx);
+                return true;
+            }
+            if is_next || is_prev {
+                return self.step_live_terminal_search(is_next, cx);
+            }
+            return false;
+        }
+        if is_esc {
+            if panel.confirm.is_some() {
+                if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+                    panel.confirm = None;
+                }
+                self.refocus_live_terminal(window, cx);
+                cx.notify();
+                return true;
+            }
+            if let Some((_, input, _)) = panel.rename.as_ref() {
+                if input.read(cx).is_composing() {
+                    return false;
+                }
+                if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+                    panel.rename = None;
+                }
+                self.refocus_live_terminal(window, cx);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        if is_find && panel.focused().is_some() {
+            let owns_focus = panel.any_tab_focused(window)
+                || panel.rename_focused(window, cx)
+                || self.panel_covers_chat(window)
+                || (self.focus.is_focused(window) && !self.composer.editor_focused(window, cx));
+            if is_shift_find || owns_focus {
+                self.open_live_terminal_search(window, cx);
+                return true;
+            }
+        }
+        false
+    }
 }
 
 fn empty(t: Theme, label: &'static str) -> Div {
@@ -189,6 +531,7 @@ fn empty(t: Theme, label: &'static str) -> Div {
 }
 
 fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> Div {
+    let allow_split = width >= SPLIT_MIN;
     let mut strip = row().h_full().gap(px(3.));
     for tab in &panel.tabs {
         let id = tab.id;
@@ -206,12 +549,12 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
                     )
                     .child(
                         icon_tool_btn("term-live-rename-cancel", "Cancel01Icon", false, false, t)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(panel) = this.live_terminal.panels.get_mut(&this.active)
                                 {
                                     panel.rename = None;
-                                    panel.focus_requested = true;
                                 }
+                                this.refocus_live_terminal(window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -219,8 +562,11 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
             continue;
         }
         let focused = panel.focused() == Some(id);
+        let visible = panel.selected == Some(id) || (allow_split && panel.split == Some(id));
         let fg = t.c(if focused {
             "text-primary"
+        } else if visible {
+            "text-secondary"
         } else {
             "text-tertiary"
         });
@@ -242,15 +588,21 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
                     d.bg(t.c("bg-surface"))
                         .border_1()
                         .border_color(t.c("border-default"))
+                        .font_weight(FontWeight::MEDIUM)
                 })
-                .when(!focused, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                .when(visible && !focused, |d| {
+                    d.bg(t.c("bg-subtle"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                })
+                .when(!visible, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.is_middle_click() {
                         this.close_live_terminal(Some(id), false, cx);
                     } else if is_double_click(event) {
                         this.rename_live_terminal(id, window, cx);
                     } else if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
-                        panel.select(id);
+                        panel.select(id, allow_split);
                         cx.notify();
                     }
                 }))
@@ -284,6 +636,7 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
         );
     }
     let split = panel.split.is_some();
+    let search_open = panel.search.is_some();
     let creating = panel.creating();
     row()
         .flex_none()
@@ -310,7 +663,17 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
                     .child(t.tr("Starting…", "正在启动…")),
             )
         })
-        .when(width >= SPLIT_MIN && !panel.tabs.is_empty(), |d| {
+        .when(!panel.tabs.is_empty(), |d| {
+            d.child(
+                icon_tool_btn("term-live-search", "Search01Icon", search_open, false, t)
+                    .role(Role::Button)
+                    .aria_label(t.tr("Find in terminal", "在终端中查找"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_live_terminal_search(window, cx);
+                    })),
+            )
+        })
+        .when(allow_split && !panel.tabs.is_empty(), |d| {
             d.child(
                 icon_tool_btn("term-live-split", "Layout2ColumnIcon", split, creating, t)
                     .role(Role::Button)
@@ -377,46 +740,353 @@ fn ansi(code: i32, t: Theme) -> Option<Hsla> {
         .map(|name| t.c(name))
 }
 
+fn search_bar(
+    search: &Search,
+    pane_width: f32,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Stateful<Div> {
+    let tab = search.tab;
+    let input = search.input.clone();
+    let case_sensitive = search.case_sensitive;
+    let regex = search.regex;
+    let total = search.total;
+    let current = search.current;
+    let invalid_regex = search.invalid_regex;
+    let truncated = search.truncated;
+    let truncated_reason = search.truncated_reason;
+    let pending = search.pending;
+    let has_query = !search.query.is_empty();
+
+    let count_text = if !has_query {
+        String::new()
+    } else if invalid_regex {
+        t.tr("Invalid regex", "正则无效").to_string()
+    } else if pending && total == 0 {
+        "…".to_string()
+    } else if total == 0 && truncated {
+        match truncated_reason {
+            Some(TruncatedReason::Timeout) => t.tr("Timed out", "搜索超时").to_string(),
+            Some(TruncatedReason::Line) => t.tr("Line limit", "超长行截断").to_string(),
+            _ => t.tr("Truncated", "结果截断").to_string(),
+        }
+    } else if total == 0 {
+        t.tr("No results", "无结果").to_string()
+    } else if truncated {
+        format!("{current} / {total}+")
+    } else {
+        format!("{current} / {total}")
+    };
+
+    let notice_text =
+        (has_query && truncated && !invalid_regex).then_some(match truncated_reason {
+            Some(TruncatedReason::Timeout) => t.tr(
+                "Search timed out — results may be incomplete",
+                "搜索超时，结果可能不完整",
+            ),
+            Some(TruncatedReason::Matches) => {
+                t.tr("Showing first 1,500 matches", "仅显示前 1,500 处匹配")
+            }
+            Some(TruncatedReason::Line) => t.tr(
+                "Long lines were truncated during search",
+                "搜索已截断超长历史行",
+            ),
+            None => t.tr("Search results were truncated", "搜索结果已截断"),
+        });
+
+    col()
+        .id(("term-live-search-bar", tab))
+        .absolute()
+        .top(px(8.))
+        .right(px(10.))
+        .max_w(px((pane_width - 16.).max(180.)))
+        .occlude()
+        .rounded(px(8.))
+        .bg(t.c("bg-surface"))
+        .border_1()
+        .border_color(if invalid_regex {
+            t.c("danger")
+        } else if truncated {
+            t.c("warning")
+        } else {
+            t.c("border-default")
+        })
+        .shadow_md()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(|_, _, _, cx| {
+            cx.stop_propagation();
+        }))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if this.live_terminal_find_key(event, window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }))
+        .child(
+            row()
+                .w_full()
+                .h(px(30.))
+                .px(px(6.))
+                .gap(px(3.))
+                .child(icon("Search01Icon", 12.5, t.c("text-tertiary")))
+                .child(
+                    div().flex_1().min_w(px(64.)).w(px(124.)).child(
+                        Input::new(&input)
+                            .with_size(Size::XSmall)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .text_size(px(12.))
+                            .text_color(t.c("text-primary")),
+                    ),
+                )
+                .when(!count_text.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(3.))
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.))
+                            .text_color(
+                                if invalid_regex || (total == 0 && !pending && !truncated) {
+                                    t.c("danger")
+                                } else if truncated {
+                                    t.c("warning")
+                                } else {
+                                    t.c("text-tertiary")
+                                },
+                            )
+                            .child(count_text),
+                    )
+                })
+                .child(
+                    div()
+                        .id(("term-live-search-case", tab))
+                        .role(Role::Button)
+                        .aria_label(t.tr("Match case", "区分大小写"))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(20.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(case_sensitive, |d| {
+                            d.bg(t.c("bg-selected")).text_color(t.c("text-primary"))
+                        })
+                        .when(!case_sensitive, |d| {
+                            d.text_color(t.c("text-tertiary"))
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                        })
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let changed = this
+                                .live_terminal
+                                .panels
+                                .get_mut(&this.active)
+                                .and_then(|panel| panel.search.as_mut())
+                                .filter(|s| s.tab == tab)
+                                .map(|s| {
+                                    s.case_sensitive = !s.case_sensitive;
+                                    !s.query.is_empty()
+                                });
+                            if let Some(has_query) = changed {
+                                if has_query {
+                                    this.send_live_terminal_search(tab, "current", cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .child("Aa"),
+                )
+                .child(
+                    div()
+                        .id(("term-live-search-regex", tab))
+                        .role(Role::Button)
+                        .aria_label(t.tr("Use regular expression", "使用正则表达式"))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(20.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(regex, |d| {
+                            d.bg(t.c("bg-selected")).text_color(t.c("text-primary"))
+                        })
+                        .when(!regex, |d| {
+                            d.text_color(t.c("text-tertiary"))
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                        })
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let changed = this
+                                .live_terminal
+                                .panels
+                                .get_mut(&this.active)
+                                .and_then(|panel| panel.search.as_mut())
+                                .filter(|s| s.tab == tab)
+                                .map(|s| {
+                                    s.regex = !s.regex;
+                                    !s.query.is_empty()
+                                });
+                            if let Some(has_query) = changed {
+                                if has_query {
+                                    this.send_live_terminal_search(tab, "current", cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .child(".*"),
+                )
+                .child(
+                    icon_tool_btn(
+                        "term-live-search-prev",
+                        "ArrowUp01Icon",
+                        false,
+                        total == 0,
+                        t,
+                    )
+                    .role(Role::Button)
+                    .aria_label(t.tr("Previous match", "上一个匹配项"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if total > 0 {
+                            this.step_live_terminal_search(false, cx);
+                        }
+                    })),
+                )
+                .child(
+                    icon_tool_btn(
+                        "term-live-search-next",
+                        "ArrowDown01Icon",
+                        false,
+                        total == 0,
+                        t,
+                    )
+                    .role(Role::Button)
+                    .aria_label(t.tr("Next match", "下一个匹配项"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if total > 0 {
+                            this.step_live_terminal_search(true, cx);
+                        }
+                    })),
+                )
+                .child(
+                    icon_tool_btn("term-live-search-close", "Cancel01Icon", false, false, t)
+                        .role(Role::Button)
+                        .aria_label(t.tr("Close find", "关闭查找"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_live_terminal_search(window, cx);
+                        })),
+                ),
+        )
+        .when_some(notice_text, |d, note| {
+            d.child(
+                row()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(t.c("warning"))
+                            .child(note),
+                    ),
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn viewport(
     this: &mut Workbench,
     project: usize,
     tab: usize,
     side: TermSide,
+    is_split: bool,
+    pane_width: f32,
     metrics: Metrics,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let id = this.active;
     let t = this.theme;
-    let panel = this.live_terminal.panels.get_mut(&id).unwrap();
-    let selected = panel.focused() == Some(tab);
-    let Some(target) = panel.tabs.iter_mut().find(|target| target.id == tab) else {
-        return div();
-    };
-    let focus = target
-        .focus
-        .get_or_insert_with(|| cx.focus_handle())
-        .clone();
-    let workbench = cx.weak_entity();
-    let input = target
-        .input
-        .get_or_insert_with(|| {
-            cx.new(|_| TextInput {
-                workbench,
-                row: id,
-                tab,
-                focus: focus.clone(),
-                marked: String::new(),
+    let (search_active, search_bar_el, focus, input, screen, exit, selected) = {
+        let panel = this.live_terminal.panels.get_mut(&id).unwrap();
+        let selected = panel.focused() == Some(tab);
+        let search_focused = panel.search_focused(window, cx);
+        let can_autofocus = selected
+            && panel.focus_requested
+            && this.overlay.is_none()
+            && panel.rename.is_none()
+            && panel.confirm.is_none()
+            && !search_focused;
+        let search_active = panel
+            .search
+            .as_ref()
+            .is_some_and(|s| s.tab == tab && !s.query.is_empty());
+        let search_bar_el = panel
+            .search
+            .as_ref()
+            .filter(|s| s.tab == tab)
+            .map(|s| search_bar(s, pane_width, t, cx));
+        let Some(target) = panel.tabs.iter_mut().find(|target| target.id == tab) else {
+            return div();
+        };
+        let focus = target
+            .focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        let workbench = cx.weak_entity();
+        let input = target
+            .input
+            .get_or_insert_with(|| {
+                cx.new(|_| TextInput {
+                    workbench,
+                    row: id,
+                    tab,
+                    focus: focus.clone(),
+                    marked: String::new(),
+                })
             })
-        })
-        .clone();
-    if selected && panel.focus_requested && this.overlay.is_none() {
-        panel.focus_requested = false;
-        focus.focus(window, cx);
-    }
-    let screen = target.screen.clone();
-    let exit = target.info.exit_code;
+            .clone();
+        let screen = target.screen.clone();
+        let exit = target.info.exit_code;
+        if can_autofocus {
+            panel.focus_requested = false;
+            focus.focus(window, cx);
+        }
+        (
+            search_active,
+            search_bar_el,
+            focus,
+            input,
+            screen,
+            exit,
+            selected,
+        )
+    };
     let typing = selected && focus.is_focused(window) && exit.is_none();
     let marked = input.read(cx).marked.clone();
     let mut output = selection::Output::live(&screen.lines, focus.clone());
@@ -432,6 +1102,10 @@ fn viewport(
         .line_height(px(metrics.line))
         .text_color(t.c("text-primary"));
     let mut runs = screen.runs.iter().peekable();
+    let search_highlights = search_active
+        .then(|| screen.search.as_ref().map(|s| s.highlights.as_slice()))
+        .flatten()
+        .unwrap_or(&[]);
     for (y, line) in screen.lines.iter().enumerate() {
         let mut styles = Vec::new();
         while let Some(&&(row, start, end, fg, bg, bold)) = runs.peek() {
@@ -452,6 +1126,44 @@ fn viewport(
                     ..Default::default()
                 },
             ));
+        }
+        if !search_highlights.is_empty() {
+            let mut match_overlays = Vec::new();
+            let mut active_overlays = Vec::new();
+            for &(row, start, end, active) in search_highlights {
+                if row != y {
+                    continue;
+                }
+                let end = end.min(line.len());
+                if start >= end || line.get(start..end).is_none() {
+                    continue;
+                }
+                if active {
+                    active_overlays.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(t.c("terminal-match-active-fg")),
+                            background_color: Some(t.c("terminal-match-active")),
+                            ..Default::default()
+                        },
+                    ));
+                } else {
+                    match_overlays.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(t.c("terminal-match-fg")),
+                            background_color: Some(t.c("terminal-match")),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            if !match_overlays.is_empty() {
+                styles = selection::overlay_highlights(styles, &match_overlays);
+            }
+            if !active_overlays.is_empty() {
+                styles = selection::overlay_highlights(styles, &active_overlays);
+            }
         }
         buffer = buffer.child(
             div()
@@ -479,6 +1191,8 @@ fn viewport(
         );
     }
     let input_focus = focus.clone();
+    let click_focus = focus.clone();
+    let right_click_focus = focus.clone();
     let handler = div()
         .absolute()
         .left(px(left))
@@ -509,6 +1223,28 @@ fn viewport(
         .overflow_hidden()
         .bg(t.c("bg-code-block"))
         .track_focus(&focus)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                    panel.focus_side(side == TermSide::Right);
+                    panel.focus_requested = false;
+                }
+                click_focus.focus(window, cx);
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, _, window, cx| {
+                if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                    panel.focus_side(side == TermSide::Right);
+                    panel.focus_requested = false;
+                }
+                right_click_focus.focus(window, cx);
+                cx.notify();
+            }),
+        )
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             this.live_terminal_key(id, tab, event, window, cx);
         }))
@@ -527,17 +1263,55 @@ fn viewport(
                 cx.stop_propagation();
             }
         }))
+        .when(is_split, |d| {
+            d.child(div().flex_none().w_full().h(px(2.)).bg(t.c(if selected {
+                "control-on"
+            } else {
+                "bg-subtle"
+            })))
+        })
         .child(body);
     if screen.top < screen.base {
+        let delta = screen.base.saturating_sub(screen.top);
+        let jump_lines = delta.min(i32::MAX as usize) as i32;
         view = view.child(
-            div()
+            row()
+                .id(("term-live-scroll-bottom", tab))
+                .role(Role::Button)
+                .aria_label(t.tr("Jump to bottom", "回到底部"))
                 .absolute()
-                .right(px(2.))
-                .top(px(PADDING))
+                .right(px(10.))
+                .bottom(px(if exit.is_some() { 36. } else { 8. }))
+                .px(px(7.))
+                .h(px(22.))
+                .rounded(px(6.))
+                .bg(t.c("bg-surface"))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .shadow_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .font_family(MONO_FONT)
                 .text_size(px(11.))
-                .text_color(t.c("text-tertiary"))
-                .child(format!("↑ {}", screen.base - screen.top)),
+                .text_color(t.c("text-secondary"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.terminal_request(
+                        Action::Scroll,
+                        Some(tab),
+                        json!({"lines": jump_lines}),
+                        cx,
+                    );
+                    this.refocus_live_terminal(window, cx);
+                }))
+                .child(format!("↑ {delta}")),
         );
+    }
+    if let Some(bar) = search_bar_el {
+        view = view.child(bar);
     }
     if let Some(code) = exit {
         view = view.child(
@@ -566,10 +1340,11 @@ fn error_strip(action: Action, t: Theme, cx: &mut Context<Workbench>) -> Div {
         Action::Input => t.tr("Could not send input.", "无法发送终端输入。"),
         Action::Resize => t.tr("Could not resize terminal.", "无法调整终端大小。"),
         Action::Scroll => t.tr("Could not scroll terminal.", "无法滚动终端。"),
+        Action::Search => t.tr("Could not search terminal.", "无法搜索终端。"),
         Action::Kill { .. } => t.tr("Could not stop terminal.", "无法停止终端。"),
         Action::Rename => t.tr("Could not rename terminal.", "无法重命名终端。"),
     };
-    let retry = matches!(action, Action::List | Action::Resize);
+    let retry = matches!(action, Action::List | Action::Resize | Action::Search);
     row()
         .w_full()
         .flex_none()
@@ -592,28 +1367,68 @@ fn error_strip(action: Action, t: Theme, cx: &mut Context<Workbench>) -> Div {
                 false,
                 t,
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let retry_search = action == Action::Search
+                    && this
+                        .live_terminal
+                        .panels
+                        .get(&this.active)
+                        .and_then(|panel| panel.search.as_ref())
+                        .is_some_and(|s| !s.query.is_empty());
+                let search_tab = this
+                    .live_terminal
+                    .panels
+                    .get(&this.active)
+                    .and_then(|panel| panel.search.as_ref())
+                    .map(|s| s.tab);
                 if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
                     panel.error = None;
                     panel.new_requested = false;
+                }
+                if retry_search && let Some(tab) = search_tab {
+                    this.send_live_terminal_search(tab, "current", cx);
+                } else {
                     cx.notify();
                 }
             })),
         )
 }
 
-fn confirm_stop(tab: usize, close_panel: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
+fn confirm_stop(
+    tab: usize,
+    name: String,
+    close_panel: bool,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let detail = if t.zh {
+        format!("{name} 仍在运行，关闭标签页会将其结束。")
+    } else {
+        format!("{name} is still running. Closing the tab ends it.")
+    };
     col()
         .absolute()
         .inset_0()
         .occlude()
         .justify_center()
         .items_center()
-        .gap(px(10.))
+        .gap(px(8.))
+        .p(px(16.))
         .bg(t.c("bg-surface"))
         .text_size(px(t.ui))
         .text_color(t.c("text-primary"))
-        .child(t.tr("End this running terminal?", "结束正在运行的终端？"))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(t.tr("End this terminal?", "结束此终端？")),
+        )
+        .child(
+            div()
+                .max_w(px(280.))
+                .text_size(px(12.))
+                .text_color(t.c("text-secondary"))
+                .child(detail),
+        )
         .child(
             row()
                 .gap(px(6.))
@@ -626,11 +1441,12 @@ fn confirm_stop(tab: usize, close_panel: bool, t: Theme, cx: &mut Context<Workbe
                         false,
                         t,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
                             panel.confirm = None;
-                            cx.notify();
                         }
+                        this.refocus_live_terminal(window, cx);
+                        cx.notify();
                     })),
                 )
                 .child(
@@ -731,7 +1547,11 @@ pub(super) fn render(
         };
         return pane.child(body).into_any_element();
     };
-    let confirm = panel.confirm;
+    let confirm = panel.confirm.and_then(|(tab, close_panel)| {
+        let name = panel.tab(tab)?.info.name.clone();
+        Some((tab, name, close_panel))
+    });
+    let is_split = right.is_some();
     let mut stage = row()
         .w_full()
         .flex_1()
@@ -763,11 +1583,13 @@ pub(super) fn render(
                     .bg(t.c("border-default")),
             );
         }
-        stage = stage.child(viewport(this, project, tab, side, metrics, window, cx));
+        stage = stage.child(viewport(
+            this, project, tab, side, is_split, side_width, metrics, window, cx,
+        ));
     }
     pane.child(stage)
-        .when_some(confirm, |d, (tab, close_panel)| {
-            d.child(confirm_stop(tab, close_panel, t, cx))
+        .when_some(confirm, |d, (tab, name, close_panel)| {
+            d.child(confirm_stop(tab, name, close_panel, t, cx))
         })
         .into_any_element()
 }

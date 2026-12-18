@@ -1,7 +1,7 @@
 //! The host owns the PTY and scrollback. Keep only its current viewport and
 //! requests for this connection, indexed by the desktop's stable session row.
 use crate::{Pane, Workbench};
-use gpui::{Context, Entity, FocusHandle, Subscription, Window};
+use gpui::{Context, Entity, FocusHandle, Focusable as _, Subscription, Window};
 use gpui_component::input::InputState;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ pub(crate) enum Action {
     Input,
     Resize,
     Scroll,
+    Search,
     Kill { close_panel: bool },
     Rename,
 }
@@ -31,6 +32,7 @@ impl Action {
             Self::Input => "input",
             Self::Resize => "resize",
             Self::Scroll => "scroll",
+            Self::Search => "search",
             Self::Kill { .. } => "kill",
             Self::Rename => "rename",
         }
@@ -53,6 +55,28 @@ pub(crate) struct Info {
     pub rows: u16,
 }
 
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TruncatedReason {
+    Timeout,
+    Matches,
+    Line,
+}
+
+#[derive(Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchScreen {
+    pub total: usize,
+    pub current: usize,
+    pub invalid_regex: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub truncated_reason: Option<TruncatedReason>,
+    #[serde(default)]
+    pub highlights: Vec<(usize, usize, usize, bool)>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Screen {
@@ -64,6 +88,23 @@ pub(crate) struct Screen {
     pub cursor_y: usize,
     pub application_cursor: bool,
     pub bracketed_paste: bool,
+    #[serde(default)]
+    pub search: Option<SearchScreen>,
+}
+
+pub(crate) struct Search {
+    pub tab: usize,
+    pub input: Entity<InputState>,
+    pub _subscription: Subscription,
+    pub query: String,
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub total: usize,
+    pub current: usize,
+    pub invalid_regex: bool,
+    pub truncated: bool,
+    pub truncated_reason: Option<TruncatedReason>,
+    pub pending: bool,
 }
 
 pub(crate) struct Tab {
@@ -89,6 +130,7 @@ pub(crate) struct Panel {
     pub right: bool,
     pub confirm: Option<(usize, bool)>,
     pub rename: Option<(usize, Entity<InputState>, Subscription)>,
+    pub search: Option<Search>,
     pub focus_requested: bool,
     pub new_requested: bool,
     pub size: Option<(u16, u16)>,
@@ -117,8 +159,17 @@ impl Panel {
         self.tabs.iter().find(|tab| tab.id == id)
     }
 
-    pub fn select(&mut self, id: usize) {
+    pub fn select(&mut self, id: usize, allow_split: bool) {
         if self.tab(id).is_none() {
+            return;
+        }
+        if !allow_split {
+            if self.split == Some(id) {
+                self.split = self.selected;
+            }
+            self.selected = Some(id);
+            self.right = false;
+            self.focus_requested = true;
             return;
         }
         if self.split == Some(id) {
@@ -131,6 +182,29 @@ impl Panel {
             self.selected = Some(id);
         }
         self.focus_requested = true;
+    }
+
+    pub fn focus_side(&mut self, side_right: bool) {
+        self.right = side_right && self.split.is_some();
+        self.focus_requested = true;
+    }
+
+    pub fn search_focused(&self, window: &Window, cx: &Context<Workbench>) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|search| search.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub fn rename_focused(&self, window: &Window, cx: &Context<Workbench>) -> bool {
+        self.rename
+            .as_ref()
+            .is_some_and(|(_, input, _)| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub fn any_tab_focused(&self, window: &Window) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.focus.as_ref().is_some_and(|f| f.is_focused(window)))
     }
 
     fn add(&mut self, info: Info) -> usize {
@@ -162,6 +236,9 @@ impl Panel {
         if self.rename.as_ref().is_some_and(|(id, _, _)| *id == tab.id) {
             self.rename = None;
         }
+        if self.search.as_ref().is_some_and(|s| s.tab == tab.id) {
+            self.search = None;
+        }
         if self.split == Some(tab.id) {
             self.split = None;
             self.right = false;
@@ -181,6 +258,11 @@ impl Panel {
     fn receive(&mut self, token: u32, result: Result<Value, String>) -> Option<Action> {
         let Ok(value) = result else {
             let request = self.pending.remove(&token)?;
+            if request.action == Action::Search
+                && let Some(search) = self.search.as_mut()
+            {
+                search.pending = false;
+            }
             self.error = Some(request.action);
             return Some(request.action);
         };
@@ -216,9 +298,13 @@ impl Panel {
                     self.split = None;
                     self.right = false;
                     self.selected = None;
+                    self.confirm = None;
+                    self.rename = None;
+                    self.search = None;
                     for info in tabs {
                         self.selected = Some(self.add(info));
                     }
+                    self.focus_requested = !self.tabs.is_empty();
                 }
                 Action::Create { split } => {
                     let Ok(info) = serde_json::from_value::<Info>(value["tab"].clone()) else {
@@ -239,6 +325,43 @@ impl Panel {
                     self.remove(terminal?);
                     self.focus_requested = true;
                 }
+                Action::Search => {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Summary {
+                        total: usize,
+                        current: usize,
+                        invalid_regex: bool,
+                        #[serde(default)]
+                        truncated: bool,
+                        #[serde(default)]
+                        truncated_reason: Option<TruncatedReason>,
+                    }
+                    let Ok(summary) = serde_json::from_value::<Summary>(value.clone()) else {
+                        if let Some(search) = self.search.as_mut() {
+                            search.pending = false;
+                        }
+                        self.error = Some(Action::Search);
+                        return Some(Action::Search);
+                    };
+                    if let Some(search) = self.search.as_mut()
+                        && self.tabs.iter().any(|t| {
+                            t.id == search.tab && Some(t.info.terminal.as_str()) == terminal
+                        })
+                    {
+                        let latest = !self.pending.values().any(|p| {
+                            p.action == Action::Search && p.terminal.as_deref() == terminal
+                        });
+                        if latest {
+                            search.total = summary.total;
+                            search.current = summary.current;
+                            search.invalid_regex = summary.invalid_regex;
+                            search.truncated = summary.truncated;
+                            search.truncated_reason = summary.truncated_reason;
+                            search.pending = false;
+                        }
+                    }
+                }
                 Action::Resize | Action::Scroll | Action::Rename | Action::Input => return None,
             }
             Some(request.action)
@@ -255,8 +378,21 @@ impl Panel {
                         screen: Screen,
                     }
                     let frame = serde_json::from_value::<Frame>(value).ok()?;
+                    let tab_id = tab.id;
+                    let screen_search = frame.screen.search.clone();
                     tab.info = frame.info;
                     tab.screen = Rc::new(frame.screen);
+                    if let Some(screen_search) = screen_search
+                        && let Some(search) = self.search.as_mut()
+                        && search.tab == tab_id
+                        && !search.pending
+                    {
+                        search.total = screen_search.total;
+                        search.current = screen_search.current;
+                        search.invalid_regex = screen_search.invalid_regex;
+                        search.truncated = screen_search.truncated;
+                        search.truncated_reason = screen_search.truncated_reason;
+                    }
                     Some(Action::Input)
                 }
                 "removed" => {
@@ -364,6 +500,11 @@ impl Workbench {
             if let Some(token) = token {
                 panel.pending.insert(token, Pending { action, terminal });
             } else {
+                if action == Action::Search
+                    && let Some(search) = panel.search.as_mut()
+                {
+                    search.pending = false;
+                }
                 panel.error = Some(action);
             }
         }
@@ -488,5 +629,49 @@ mod tests {
         failed.receive(1, Err("request_failed".into()));
         assert!(!failed.loaded);
         assert_eq!(failed.error, Some(Action::List));
+    }
+
+    #[test]
+    fn narrow_select_promotes_split_tab_and_search_frame_deserializes() {
+        let mut panel = loaded();
+        let first = panel.focused().unwrap();
+        let action = Action::Create { split: true };
+        panel.pending.insert(
+            2,
+            Pending {
+                action,
+                terminal: None,
+            },
+        );
+        let created =
+            json!({"action":"create","project":"/repo","session":"s","tab":info("right")});
+        assert_eq!(panel.receive(2, Ok(created)), Some(action));
+        let second = panel.focused().unwrap();
+        assert_ne!(first, second);
+        panel.select(first, false);
+        assert_eq!(panel.selected, Some(first));
+        assert_eq!(panel.split, Some(second));
+        assert!(!panel.right);
+        panel.select(second, false);
+        assert_eq!(panel.selected, Some(second));
+        assert_eq!(panel.split, Some(first));
+        assert!(!panel.right);
+        let mut with_search = screen();
+        with_search["search"] = json!({
+            "total": 3,
+            "current": 2,
+            "invalidRegex": false,
+            "truncated": true,
+            "truncatedReason": "timeout",
+            "highlights": [[0, 0, 3, true], [0, 3, 6, false]]
+        });
+        assert!(panel.receive(0, Ok(with_search)).is_some());
+        let search = panel.tabs[0].screen.search.as_ref().unwrap();
+        assert_eq!(search.total, 3);
+        assert_eq!(search.current, 2);
+        assert!(!search.invalid_regex);
+        assert!(search.truncated);
+        assert_eq!(search.truncated_reason, Some(TruncatedReason::Timeout));
+        assert_eq!(search.highlights, [(0, 0, 3, true), (0, 3, 6, false)]);
     }
 }

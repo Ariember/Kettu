@@ -1,5 +1,79 @@
 // A fake port records the exact allowlisted host calls. No project or account is opened.
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
+import console from 'node:console'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+
+const TINY_PNG = Buffer.from(
+  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+  'hex',
+)
+
+function pngWithDimensions(width, height, animated = false) {
+  const sig = Buffer.from('89504e470d0a1a0a', 'hex')
+  const ihdrData = Buffer.alloc(13)
+  ihdrData.writeUInt32BE(width, 0)
+  ihdrData.writeUInt32BE(height, 4)
+  ihdrData[8] = 8
+  ihdrData[9] = 6
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4)
+    len.writeUInt32BE(data.length, 0)
+    return Buffer.concat([len, Buffer.from(type, 'ascii'), data, Buffer.alloc(4)])
+  }
+  const chunks = [sig, chunk('IHDR', ihdrData)]
+  if (animated) chunks.push(chunk('acTL', Buffer.alloc(8)))
+  chunks.push(chunk('IDAT', Buffer.from([0x00])), chunk('IEND', Buffer.alloc(0)))
+  return Buffer.concat(chunks)
+}
+
+function gifWithFrames(width, height, frames) {
+  const head = Buffer.alloc(13)
+  head.write('GIF89a', 0, 'ascii')
+  head.writeUInt16LE(width, 6)
+  head.writeUInt16LE(height, 8)
+  const parts = [head]
+  for (let i = 0; i < frames; i += 1) {
+    const desc = Buffer.alloc(10)
+    desc[0] = 0x2c
+    desc.writeUInt16LE(width, 5)
+    desc.writeUInt16LE(height, 7)
+    // LZW min code size = 2, one 1-byte sub-block, terminator 0
+    parts.push(desc, Buffer.from([0x02, 0x01, 0x00, 0x00]))
+  }
+  parts.push(Buffer.from([0x3b]))
+  return Buffer.concat(parts)
+}
+
+function animatedWebp(width, height) {
+  const buf = Buffer.alloc(30)
+  buf.write('RIFF', 0, 'ascii')
+  buf.writeUInt32LE(22, 4)
+  buf.write('WEBP', 8, 'ascii')
+  buf.write('VP8X', 12, 'ascii')
+  buf.writeUInt32LE(10, 16)
+  buf[20] = 0x02 // ANIM flag
+  const w = width - 1
+  const h = height - 1
+  buf[24] = w & 0xff
+  buf[25] = (w >> 8) & 0xff
+  buf[26] = (w >> 16) & 0xff
+  buf[27] = h & 0xff
+  buf[28] = (h >> 8) & 0xff
+  buf[29] = (h >> 16) & 0xff
+  return buf
+}
+
+function grantVersion(bytes, mtimeMs = 1000, ctimeMs = 1000) {
+  const hash = createHash('sha256')
+    .update(bytes.subarray(0, Math.min(bytes.length, 64 * 1024)))
+    .digest('hex')
+    .slice(0, 16)
+  return `${bytes.length}:${mtimeMs}:${ctimeMs}:${hash}`
+}
 
 export async function verifyLiveFiles(FilesService) {
   const project = 'E:\\project'
@@ -9,49 +83,61 @@ export async function verifyLiveFiles(FilesService) {
   const events = []
   let read = { kind: 'text', version, size: 4, text: 'test', editable: true }
   let writeError
-  const service = new FilesService({
-    project(path) {
-      if (path !== project) throw new Error('private-host-field')
-      return project
-    },
-    emit(id, data) {
-      events.push({ id, data })
-    },
-    port: {
-      async request(method, params) {
-        calls.push([method, params])
-        switch (method) {
-          case 'files.list':
-            return {
-              paths: ['dir/a.txt', '../outside', 'a//b', 'password=hidden'],
-              folders: ['empty'],
-              ignoredFolders: ['cache'],
-              externalSymlinks: ['link'],
-              truncated: false,
-            }
-          case 'files.listFolder':
-            return { files: ['cache/log'], folders: ['cache/sub'], truncated: false }
-          case 'files.read':
-            return { path: params.path, ...read, private: 'private-host-field' }
-          case 'files.write':
-            if (writeError) throw writeError
-            return { size: 5, version: next, private: 'private-host-field' }
-          case 'files.watch':
-          case 'files.unwatch':
-          case 'files.rename':
-          case 'files.create':
-          case 'files.delete':
-            return
-          default:
-            throw new Error('unexpected call')
-        }
+  let searchResult = { matches: [], truncated: false }
+  let copyResult = ['dir/a copy.txt']
+  let previewBytes = { kind: 'bytes', bytes: TINY_PNG }
+  const service = new FilesService(
+    {
+      project(candidate) {
+        if (candidate !== project) throw new Error('private-host-field')
+        return project
+      },
+      emit(id, data) {
+        events.push({ id, data })
+      },
+      port: {
+        async request(method, params) {
+          calls.push([method, params])
+          switch (method) {
+            case 'files.list':
+              return {
+                paths: ['dir/a.txt', '../outside', 'a//b', 'password=hidden'],
+                folders: ['empty'],
+                ignoredFolders: ['cache'],
+                externalSymlinks: ['link'],
+                truncated: false,
+              }
+            case 'files.listFolder':
+              return { files: ['cache/log'], folders: ['cache/sub'], truncated: false }
+            case 'files.read':
+              return { path: params.path, ...read, private: 'private-host-field' }
+            case 'files.search':
+              return searchResult
+            case 'files.copy':
+              return copyResult
+            case 'files.write':
+              if (writeError) throw writeError
+              return { size: 5, version: next, private: 'private-host-field' }
+            case 'files.watch':
+            case 'files.unwatch':
+            case 'files.rename':
+            case 'files.create':
+            case 'files.delete':
+              return
+            default:
+              throw new Error('unexpected call')
+          }
+        },
       },
     },
-  })
+    {
+      readBytes: async () => previewBytes,
+    },
+  )
   let token = 0
   const send = (action, data = {}, id = 1) =>
     service.handle(id, ++token, { project, action, ...data })
-  const path = 'dir/a.txt'
+  const filePath = 'dir/a.txt'
   const writes = () => calls.filter(([method]) => method === 'files.write')
   const deletes = () => calls.filter(([method]) => method === 'files.delete')
   const invalid = { code: 'invalid_request' }
@@ -59,7 +145,9 @@ export async function verifyLiveFiles(FilesService) {
   for (const data of [null, [], 'files.list', { project, action: 'fs.read' }])
     await assert.rejects(service.handle(1, ++token, data), invalid)
   await assert.rejects(send('list', { other: true }), invalid)
-  await assert.rejects(send('read', { path, project: 'E:\\elsewhere' }), { code: 'request_failed' })
+  await assert.rejects(send('read', { path: filePath, project: 'E:\\elsewhere' }), {
+    code: 'request_failed',
+  })
   for (const bad of [
     '',
     '.',
@@ -80,21 +168,43 @@ export async function verifyLiveFiles(FilesService) {
     'token=hidden',
   ]) {
     await assert.rejects(send('read', { path: bad }), { code: 'invalid_path' })
-    await assert.rejects(send('rename', { from: path, to: bad }), { code: 'invalid_path' })
+    await assert.rejects(send('preview', { path: bad }), { code: 'invalid_path' })
+    await assert.rejects(send('rename', { from: filePath, to: bad }), { code: 'invalid_path' })
     await assert.rejects(send('create', { path: bad, kind: 'folder' }), { code: 'invalid_path' })
     await assert.rejects(send('prepareDelete', { path: bad }), { code: 'invalid_path' })
+    await assert.rejects(send('copy', { paths: [bad], folder: '' }), { code: 'invalid_path' })
   }
   await assert.rejects(send('read', { path: '.env.local' }), blocked)
-  await assert.rejects(send('create', { path, kind: 'link' }), invalid)
-  await assert.rejects(send('write', { path, text: 'plain', version: null }), invalid)
-  await assert.rejects(send('write', { path, text: 'password=private', version }), blocked)
-  await assert.rejects(send('write', { path, text: 'x'.repeat(1024 * 1024 + 1), version }), {
-    code: 'text_too_long',
+  await assert.rejects(send('preview', { path: '.env.local' }), blocked)
+  await assert.rejects(send('create', { path: filePath, kind: 'link' }), invalid)
+  await assert.rejects(send('write', { path: filePath, text: 'plain', version: null }), invalid)
+  await assert.rejects(
+    send('write', { path: filePath, text: 'password=private', version }),
+    blocked,
+  )
+  await assert.rejects(
+    send('write', { path: filePath, text: 'x'.repeat(1024 * 1024 + 1), version }),
+    {
+      code: 'text_too_long',
+    },
+  )
+  for (const query of [undefined, 123, '', '   ', 'a\nb', 'a\0b', '\ud800bad']) {
+    await assert.rejects(send('search', { query }), invalid)
+  }
+  await assert.rejects(send('search', { query: 'x'.repeat(257) }), { code: 'text_too_long' })
+  await assert.rejects(send('copy', { paths: [], folder: '' }), invalid)
+  await assert.rejects(
+    send('copy', { paths: Array.from({ length: 51 }, (_, i) => `f${i}.txt`), folder: '' }),
+    invalid,
+  )
+  await assert.rejects(send('copy', { paths: ['dir'], folder: 'dir' }), { code: 'invalid_path' })
+  await assert.rejects(send('copy', { paths: ['dir'], folder: 'dir/sub' }), {
+    code: 'invalid_path',
   })
   assert.deepEqual(calls, [])
 
   const list = await send('list')
-  assert.deepEqual(list.paths, [path])
+  assert.deepEqual(list.paths, [filePath])
   assert.deepEqual(list.externalSymlinks, ['link'])
   assert.deepEqual(list.ignoredFolders, ['cache'])
   assert.equal(list.truncated, true)
@@ -106,11 +216,11 @@ export async function verifyLiveFiles(FilesService) {
   service.receive({ type: 'files.changed', projectPath: 'other' })
   assert.deepEqual(events, [{ id: 1, data: { project, event: 'changed' } }])
 
-  const original = await send('read', { path })
+  const original = await send('read', { path: filePath })
   assert.deepEqual(original, { kind: 'text', text: 'test', version, redacted: false, size: 4 })
-  const save = () => send('write', { path, text: 'saved', version })
+  const save = () => send('write', { path: filePath, text: 'saved', version })
   read.text = 'password=private-host-field'
-  const hidden = await send('read', { path })
+  const hidden = await send('read', { path: filePath })
   assert.equal(hidden.redacted, true)
   assert.equal(hidden.version, null)
   assert(!JSON.stringify(hidden).includes('private-host-field'))
@@ -129,12 +239,310 @@ export async function verifyLiveFiles(FilesService) {
   assert.deepEqual(await save(), { size: 5, version: next })
   assert.deepEqual(writes().at(-1), [
     'files.write',
-    { projectPath: project, path, text: 'saved', version },
+    { projectPath: project, path: filePath, text: 'saved', version },
   ])
   read = { kind: 'binary', size: 100 }
-  assert.deepEqual(await send('read', { path }), { kind: 'binary', size: 100 })
+  assert.deepEqual(await send('read', { path: filePath }), { kind: 'binary', size: 100 })
   read = { kind: 'too-large', size: 9999999 }
-  assert.deepEqual(await send('read', { path }), { kind: 'too-large', size: 9999999 })
+  assert.deepEqual(await send('read', { path: filePath }), { kind: 'too-large', size: 9999999 })
+
+  // Content search: trims query, drops sensitive/unsafe paths, redacts secrets, deduplicates lines.
+  searchResult = {
+    matches: [
+      { path: '.env.local', line: 1, text: 'API_KEY=secret-value' },
+      { path: '../outside.txt', line: 2, text: 'escape' },
+      {
+        path: 'src/app.ts',
+        line: 12,
+        text: 'const x = "token=private-host-field"\u202e\nnext',
+        extra: 'private-host-field',
+      },
+      { path: 'src/app.ts', line: 12, text: 'duplicate line' },
+      { path: 'src/app.ts', line: 20, text: 'a'.repeat(350) },
+    ],
+    truncated: false,
+  }
+  const found = await send('search', { query: '  token  ' })
+  assert.deepEqual(calls.at(-1), ['files.search', { projectPath: project, query: 'token' }])
+  assert.equal(found.truncated, false)
+  assert.equal(found.matches.length, 2)
+  assert.deepEqual(found.matches[0], {
+    path: 'src/app.ts',
+    line: 12,
+    text: 'const x = "token=<redacted>" next',
+  })
+  assert.equal(found.matches[1].text.length, 300)
+  assert(!JSON.stringify(found).includes('private-host-field'))
+
+  // Search enforces match count cap and flags truncation.
+  searchResult = {
+    matches: Array.from({ length: 505 }, (_, i) => ({
+      path: 'src/many.ts',
+      line: i + 1,
+      text: `hit ${i + 1}`,
+    })),
+    truncated: false,
+  }
+  const capped = await send('search', { query: 'hit' })
+  assert.equal(capped.matches.length, 500)
+  assert.equal(capped.truncated, true)
+
+  // Malformed search payload fails safely.
+  searchResult = { matches: [{ path: 'src/a.ts', line: 0, text: 'bad' }], truncated: false }
+  await assert.rejects(send('search', { query: 'bad' }), { code: 'request_failed' })
+
+  // Safe raster preview verifies grant fingerprint, parses real dimensions, and hides tokens.
+  const secretToken = 'abcdefghijklmnopqrstuvwxyz'
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/logo.png?v=1`,
+      kind: 'image',
+      mimeType: 'image/png',
+      size: TINY_PNG.length,
+      width: 1,
+      height: 1,
+      version: grantVersion(TINY_PNG),
+    },
+  }
+  previewBytes = { kind: 'bytes', bytes: TINY_PNG }
+  const imgPreview = await send('preview', { path: 'assets/logo.png' })
+  assert.deepEqual(calls.at(-1), [
+    'files.read',
+    { projectPath: project, path: 'assets/logo.png', asText: false },
+  ])
+  assert.deepEqual(imgPreview, {
+    kind: 'image',
+    mimeType: 'image/png',
+    size: TINY_PNG.length,
+    width: 1,
+    height: 1,
+    data: TINY_PNG.toString('base64'),
+  })
+  assert(!JSON.stringify(imgPreview).includes(secretToken))
+
+  // Decompression bomb: small compressed PNG claiming huge pixels (> 16 MP) is blocked!
+  const bombPng = pngWithDimensions(5000, 5000)
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/bomb.png?v=1`,
+      kind: 'image',
+      mimeType: 'image/png',
+      size: bombPng.length,
+      version: grantVersion(bombPng),
+    },
+  }
+  previewBytes = { kind: 'bytes', bytes: bombPng }
+  const blockedBomb = await send('preview', { path: 'assets/bomb.png' })
+  assert.deepEqual(blockedBomb, {
+    kind: 'media',
+    mediaKind: 'image',
+    mimeType: 'image/png',
+    size: bombPng.length,
+    width: 5000,
+    height: 5000,
+    tooLarge: true,
+    limit: 4 * 1024 * 1024,
+    reason: 'too-large',
+  })
+
+  // Animated images (APNG, multi-frame GIF, animated WebP) are explicitly blocked.
+  const apng = pngWithDimensions(64, 64, true)
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/anim.png?v=1`,
+      kind: 'image',
+      mimeType: 'image/png',
+      size: apng.length,
+      version: grantVersion(apng),
+    },
+  }
+  previewBytes = { kind: 'bytes', bytes: apng }
+  assert.deepEqual(await send('preview', { path: 'assets/anim.png' }), {
+    kind: 'media',
+    mediaKind: 'image',
+    mimeType: 'image/png',
+    size: apng.length,
+    width: 64,
+    height: 64,
+    tooLarge: false,
+    reason: 'animated',
+  })
+
+  const animGif = gifWithFrames(32, 32, 2)
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/anim.gif?v=1`,
+      kind: 'image',
+      mimeType: 'image/gif',
+      size: animGif.length,
+      version: grantVersion(animGif),
+    },
+  }
+  previewBytes = { kind: 'bytes', bytes: animGif }
+  assert.deepEqual(await send('preview', { path: 'assets/anim.gif' }), {
+    kind: 'media',
+    mediaKind: 'image',
+    mimeType: 'image/gif',
+    size: animGif.length,
+    width: 32,
+    height: 32,
+    tooLarge: false,
+    reason: 'animated',
+  })
+
+  const staticGif = gifWithFrames(32, 32, 1)
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/still.gif?v=1`,
+      kind: 'image',
+      mimeType: 'image/gif',
+      size: staticGif.length,
+      version: grantVersion(staticGif),
+    },
+  }
+  previewBytes = { kind: 'bytes', bytes: staticGif }
+  assert.equal((await send('preview', { path: 'assets/still.gif' })).kind, 'image')
+
+  const animWebp = animatedWebp(100, 80)
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/anim.webp?v=1`,
+      kind: 'image',
+      mimeType: 'image/webp',
+      size: animWebp.length,
+      version: grantVersion(animWebp),
+    },
+  }
+  previewBytes = { kind: 'bytes', bytes: animWebp }
+  assert.deepEqual(await send('preview', { path: 'assets/anim.webp' }), {
+    kind: 'media',
+    mediaKind: 'image',
+    mimeType: 'image/webp',
+    size: animWebp.length,
+    width: 100,
+    height: 80,
+    tooLarge: false,
+    reason: 'animated',
+  })
+
+  // Grant fingerprint mismatch (TOCTOU swap between files.read and handle read) blocks inline bytes.
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/swapped.png?v=1`,
+      kind: 'image',
+      mimeType: 'image/png',
+      size: TINY_PNG.length,
+      version: `${TINY_PNG.length}:1000:1000:${'0'.repeat(16)}`,
+    },
+  }
+  previewBytes = { kind: 'bytes', bytes: TINY_PNG }
+  assert.deepEqual(await send('preview', { path: 'assets/swapped.png' }), {
+    kind: 'media',
+    mediaKind: 'image',
+    mimeType: 'image/png',
+    size: TINY_PNG.length,
+    tooLarge: false,
+    reason: 'unsupported',
+  })
+
+  // Oversized image stays metadata-only with explicit limit.
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/big.png?v=1`,
+      kind: 'image',
+      mimeType: 'image/png',
+      size: 6 * 1024 * 1024,
+      width: 4000,
+      height: 3000,
+    },
+  }
+  const bigImage = await send('preview', { path: 'assets/big.png' })
+  assert.deepEqual(bigImage, {
+    kind: 'media',
+    mediaKind: 'image',
+    mimeType: 'image/png',
+    size: 6 * 1024 * 1024,
+    width: 4000,
+    height: 3000,
+    tooLarge: true,
+    limit: 4 * 1024 * 1024,
+    reason: 'too-large',
+  })
+  assert(!JSON.stringify(bigImage).includes(secretToken))
+
+  // Magic-byte mismatch falls back to safe metadata instead of shipping unverified bytes.
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/fake.png?v=1`,
+      kind: 'image',
+      mimeType: 'image/png',
+      size: 10,
+    },
+  }
+  previewBytes = { kind: 'bytes', bytes: Buffer.from('not-a-png!') }
+  const mismatch = await send('preview', { path: 'assets/fake.png' })
+  assert.deepEqual(mismatch, {
+    kind: 'media',
+    mediaKind: 'image',
+    mimeType: 'image/png',
+    size: 10,
+    tooLarge: false,
+    reason: 'unsupported',
+  })
+
+  // Non-image media (PDF/video) projects metadata only and never leaks tokens.
+  read = {
+    kind: 'media',
+    grant: {
+      url: `kettu-media://${secretToken}/spec.pdf?v=1`,
+      kind: 'document',
+      mimeType: 'application/pdf',
+      size: 12345,
+    },
+  }
+  const docPreview = await send('preview', { path: 'docs/spec.pdf' })
+  assert.deepEqual(docPreview, {
+    kind: 'media',
+    mediaKind: 'document',
+    mimeType: 'application/pdf',
+    size: 12345,
+    tooLarge: false,
+    reason: 'unsupported',
+  })
+  assert(!JSON.stringify(docPreview).includes(secretToken))
+
+  // Too-large with explicit limit passes limit through cleanly.
+  read = { kind: 'too-large', size: 2_000_000, limit: 1_048_576 }
+  assert.deepEqual(await send('preview', { path: 'big.log' }), {
+    kind: 'too-large',
+    size: 2_000_000,
+    limit: 1_048_576,
+  })
+
+  // Copy deduplicates nested paths and validates returned paths.
+  copyResult = ['dest/dir copy', 'dest/note copy.md']
+  const copied = await send('copy', {
+    paths: ['dir', 'dir/a.txt', 'dir', 'note.md'],
+    folder: 'dest',
+  })
+  assert.deepEqual(calls.at(-1), [
+    'files.copy',
+    { projectPath: project, paths: ['dir', 'note.md'], folder: 'dest' },
+  ])
+  assert.deepEqual(copied, { paths: ['dest/dir copy', 'dest/note copy.md'] })
+  copyResult = ['../escape.txt']
+  await assert.rejects(send('copy', { paths: ['note.md'], folder: '' }), {
+    code: 'request_failed',
+  })
 
   await send('create', { path: 'docs', kind: 'folder' })
   await send('create', { path: 'docs/new', kind: 'file' })
@@ -144,28 +552,120 @@ export async function verifyLiveFiles(FilesService) {
     ['files.create', { projectPath: project, path: 'docs/new', kind: 'file' }],
     ['files.rename', { projectPath: project, from: 'docs/new', to: 'docs/note' }],
   ])
-  const confirm = (nonce, target = path, id = 1) =>
+  const confirm = (nonce, target = filePath, id = 1) =>
     send('delete', { path: target, nonce, permanently: true }, id)
   await assert.rejects(confirm('guessed'), blocked)
-  const first = await send('prepareDelete', { path })
-  await assert.rejects(confirm(first.nonce, path, 2), blocked)
+  const first = await send('prepareDelete', { path: filePath })
+  await assert.rejects(confirm(first.nonce, filePath, 2), blocked)
   await assert.rejects(confirm(first.nonce, 'other'), blocked)
   await assert.rejects(confirm(first.nonce), blocked)
-  const stale = await send('prepareDelete', { path })
+  const stale = await send('prepareDelete', { path: filePath })
   service.receive({ type: 'files.changed', projectPath: project })
   await assert.rejects(confirm(stale.nonce), blocked)
-  const nonPermanent = await send('prepareDelete', { path })
+  const nonPermanent = await send('prepareDelete', { path: filePath })
   await assert.rejects(
-    send('delete', { path, nonce: nonPermanent.nonce, permanently: false }),
+    send('delete', { path: filePath, nonce: nonPermanent.nonce, permanently: false }),
     blocked,
   )
-  const second = await send('prepareDelete', { path })
+  const second = await send('prepareDelete', { path: filePath })
   assert.deepEqual(deletes(), [])
   await confirm(second.nonce)
   await assert.rejects(confirm(second.nonce), blocked)
   assert.deepEqual(deletes(), [
-    ['files.delete', { projectPath: project, paths: [path], permanently: true }],
+    ['files.delete', { projectPath: project, paths: [filePath], permanently: true }],
   ])
   await service.close()
   assert.deepEqual(calls.at(-1), ['files.unwatch', { projectPath: project }])
+
+  // Verify default filesystem preview reader enforces no-symlink, no-directory-swap, and host grant consistency.
+  const tempRoot = await mkdtemp(path.join(tmpdir(), 'kettu-live-files-'))
+  const outsideRoot = await mkdtemp(path.join(tmpdir(), 'kettu-live-files-out-'))
+  try {
+    const okPath = path.join(tempRoot, 'ok.png')
+    await writeFile(okPath, TINY_PNG)
+    await mkdir(path.join(tempRoot, 'subdir.png'))
+    await writeFile(path.join(outsideRoot, 'secret.png'), TINY_PNG)
+    const okStat = await stat(okPath)
+    let symlinkCreated = false
+    try {
+      await symlink(path.join(outsideRoot, 'secret.png'), path.join(tempRoot, 'escape.png'))
+      symlinkCreated = true
+    } catch {
+      // Symlink creation may require elevated privilege on Windows; skip escape symlink case if denied.
+    }
+    let grantOverride = null
+    const fsService = new FilesService({
+      project: () => tempRoot,
+      emit() {},
+      port: {
+        async request(method, params) {
+          assert.equal(method, 'files.read')
+          return {
+            kind: 'media',
+            path: params.path,
+            grant: {
+              url: `kettu-media://${secretToken}/${params.path}?v=1`,
+              kind: 'image',
+              mimeType: 'image/png',
+              size: TINY_PNG.length,
+              mtimeMs: okStat.mtimeMs,
+              version: grantVersion(TINY_PNG, okStat.mtimeMs, okStat.ctimeMs),
+              width: 1,
+              height: 1,
+              ...grantOverride,
+            },
+          }
+        },
+      },
+    })
+    const realImg = await fsService.handle(1, 1, {
+      project: tempRoot,
+      action: 'preview',
+      path: 'ok.png',
+    })
+    assert.equal(realImg.kind, 'image')
+    assert.equal(realImg.data, TINY_PNG.toString('base64'))
+    // Directory masquerading as a file path is rejected.
+    await assert.rejects(
+      fsService.handle(1, 2, {
+        project: tempRoot,
+        action: 'preview',
+        path: 'subdir.png',
+      }),
+      blocked,
+    )
+    // Stale mtimeMs mismatch against host grant refuses inline bytes.
+    grantOverride = { mtimeMs: okStat.mtimeMs - 5000 }
+    const staleMtime = await fsService.handle(1, 3, {
+      project: tempRoot,
+      action: 'preview',
+      path: 'ok.png',
+    })
+    assert.equal(staleMtime.kind, 'media')
+    assert.equal(staleMtime.reason, 'unsupported')
+    grantOverride = null
+    if (symlinkCreated) {
+      await assert.rejects(
+        fsService.handle(1, 4, {
+          project: tempRoot,
+          action: 'preview',
+          path: 'escape.png',
+        }),
+        blocked,
+      )
+    }
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true })
+    await rm(outsideRoot, { recursive: true, force: true })
+  }
+}
+
+if (import.meta.main) {
+  const { runnerImport } = await import('vite')
+  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-files.ts'), {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  })
+  await verifyLiveFiles(module.FilesService)
+  console.log('Live files checks passed.')
 }

@@ -71,6 +71,69 @@ fn append_terminal_block(draft: &str, output: &str) -> Option<String> {
     Some(format!("{draft}{gap}{fence}\n{text}\n{fence}\n"))
 }
 
+fn merge_style(base: HighlightStyle, top: HighlightStyle) -> HighlightStyle {
+    HighlightStyle {
+        color: top.color.or(base.color),
+        background_color: top.background_color.or(base.background_color),
+        font_weight: top.font_weight.or(base.font_weight),
+        ..base
+    }
+}
+
+pub(super) fn overlay_highlights(
+    base: Vec<(Range<usize>, HighlightStyle)>,
+    overlays: &[(Range<usize>, HighlightStyle)],
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if overlays.is_empty() {
+        return base;
+    }
+    let mut points = Vec::with_capacity((base.len() + overlays.len()) * 2);
+    for (range, _) in &base {
+        if range.start < range.end {
+            points.push(range.start);
+            points.push(range.end);
+        }
+    }
+    for (range, _) in overlays {
+        if range.start < range.end {
+            points.push(range.start);
+            points.push(range.end);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for pair in points.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let mut style: Option<HighlightStyle> = None;
+        for (range, s) in &base {
+            if range.start <= start && range.end >= end {
+                style = Some(*s);
+                break;
+            }
+        }
+        for (range, s) in overlays {
+            if range.start <= start && range.end >= end {
+                style = Some(match style {
+                    Some(prev) => merge_style(prev, *s),
+                    None => *s,
+                });
+            }
+        }
+        if let Some(style) = style {
+            if let Some(last) = merged.last_mut()
+                && last.0.end == start
+                && last.1 == style
+            {
+                last.0.end = end;
+            } else {
+                merged.push((start..end, style));
+            }
+        }
+    }
+    merged
+}
+
 impl Workbench {
     fn terminal_owner(&self, window: &Window) -> Option<Owner> {
         if self.page != Page::Chat || self.pane != Some(Pane::Terminal) || self.overlay.is_some() {
@@ -80,7 +143,7 @@ impl Workbench {
             return Some(Owner {
                 window: window.window_handle().window_id().as_u64(),
                 session: self.active,
-                project: self.terminal_project_index()?,
+                project: self.terminal_project_index().unwrap_or(usize::MAX),
                 tab: self.live_terminal.panels.get(&self.active)?.focused()?,
             });
         }
@@ -101,16 +164,101 @@ impl Workbench {
         if selection.owner != self.terminal_owner(window)? {
             return None;
         }
-        let ui = &self.panes.terminal.per_project[selection.owner.project];
-        if ui
-            .prompt_input
-            .as_ref()
-            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
-        {
-            return None;
+        if self.live.is_some() {
+            let panel = self.live_terminal.panels.get(&self.active)?;
+            if panel.confirm.is_some()
+                || panel.search_focused(window, cx)
+                || panel.rename_focused(window, cx)
+            {
+                return None;
+            }
+        } else {
+            let ui = &self.panes.terminal.per_project[selection.owner.project];
+            if ui
+                .prompt_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+                || ui
+                    .search_input
+                    .as_ref()
+                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+                || ui
+                    .rename_input
+                    .as_ref()
+                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+            {
+                return None;
+            }
         }
         (selection.focus.is_focused(window) || selection.focus.contains_focused(window, cx))
             .then_some(selection)
+    }
+
+    pub(super) fn has_terminal_selection(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.active_terminal_selection(window, cx)
+            .and_then(OutputSelection::text)
+            .is_some()
+    }
+
+    pub(super) fn terminal_selection_text(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<String> {
+        self.active_terminal_selection(window, cx)
+            .and_then(OutputSelection::text)
+            .map(str::to_owned)
+    }
+
+    pub(super) fn clear_terminal_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.panes.terminal.selection.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn select_all_live_terminal(
+        &mut self,
+        id: usize,
+        tab: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none() || self.active != id {
+            return false;
+        }
+        let Some(owner) = self.terminal_owner(window).filter(|o| o.tab == tab) else {
+            return false;
+        };
+        let Some(target) = self
+            .live_terminal
+            .panels
+            .get(&id)
+            .and_then(|panel| panel.tab(tab))
+        else {
+            return false;
+        };
+        let Some(focus) = target.focus.clone() else {
+            return false;
+        };
+        let source = target.screen.lines.join("\n");
+        let end = source.trim_end_matches('\n').len();
+        if end == 0 {
+            return false;
+        }
+        focus.focus(window, cx);
+        self.panes.terminal.selection = Some(OutputSelection {
+            owner,
+            focus,
+            source: source.into(),
+            anchor: 0,
+            head: end,
+            dragging: false,
+            actions: None,
+        });
+        cx.notify();
+        true
     }
 
     pub(super) fn sync_terminal_selection(&mut self, window: &Window, cx: &Context<Self>) {
@@ -131,6 +279,10 @@ impl Workbench {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        if self.live.is_some() {
+            self.panes.terminal.selection = None;
+            cx.notify();
+        }
         true
     }
 
@@ -236,14 +388,16 @@ impl Output {
             let start = range.start.max(row.range.start);
             let end = range.end.min(row.range.end);
             if start < end {
-                styles.clear();
-                styles.push((
-                    start - row.range.start..end - row.range.start,
-                    HighlightStyle {
-                        background_color: Some(t.c("terminal-selection-tint")),
-                        ..Default::default()
-                    },
-                ));
+                styles = overlay_highlights(
+                    styles,
+                    &[(
+                        start - row.range.start..end - row.range.start,
+                        HighlightStyle {
+                            background_color: Some(t.c("terminal-selection-tint")),
+                            ..Default::default()
+                        },
+                    )],
+                );
             }
         }
         if !styles.is_empty() {
@@ -389,13 +543,13 @@ impl Output {
                         let Some(panel) = this.live_terminal.panels.get_mut(&this.active) else {
                             return;
                         };
-                        panel.right = side == TermSide::Right;
+                        panel.right = side == TermSide::Right && panel.split.is_some();
                     } else {
                         this.panes.terminal.per_project[project].focused_side = side;
                     }
                     let Some(owner) = this
                         .terminal_owner(window)
-                        .filter(|o| o.project == project && o.tab == tab)
+                        .filter(|o| (live || o.project == project) && o.tab == tab)
                     else {
                         return;
                     };
@@ -463,6 +617,23 @@ impl Output {
             .relative()
             .w_full()
             .when(live, |d| d.h_full().min_h_0())
+            .when(
+                live && selected.and_then(OutputSelection::text).is_some(),
+                |d| {
+                    d.on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                        if this
+                            .panes
+                            .terminal
+                            .selection
+                            .as_ref()
+                            .is_some_and(|s| s.owner.tab == tab)
+                        {
+                            this.panes.terminal.selection = None;
+                            cx.notify();
+                        }
+                    }))
+                },
+            )
             .when_some(selected.filter(|_| !live), |d, selection| {
                 d.track_focus(&selection.focus)
                     .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
@@ -701,5 +872,60 @@ mod tests {
     fn whole_word_search_skips_partial_utf8_matches() {
         assert!(!line_matches_query("终端预览", "终端", false, true));
         assert!(line_matches_query("终端预览 终端", "终端", false, true));
+    }
+
+    #[test]
+    fn overlay_highlights_preserves_ansi_around_search_and_selection() {
+        let red: gpui::Hsla = gpui::rgb(0xff0000).into();
+        let match_bg: gpui::Hsla = gpui::rgb(0xfde68a).into();
+        let match_fg: gpui::Hsla = gpui::rgb(0x1c1917).into();
+        let sel_bg: gpui::Hsla = gpui::rgb(0xf2581b).into();
+        let ansi = vec![(
+            0..12,
+            HighlightStyle {
+                color: Some(red),
+                font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        )];
+        let search = vec![(
+            3..9,
+            HighlightStyle {
+                color: Some(match_fg),
+                background_color: Some(match_bg),
+                ..Default::default()
+            },
+        )];
+        let with_search = overlay_highlights(ansi, &search);
+        assert_eq!(with_search.len(), 3);
+        assert_eq!(with_search[0].0, 0..3);
+        assert_eq!(with_search[0].1.color, Some(red));
+        assert_eq!(with_search[1].0, 3..9);
+        assert_eq!(with_search[1].1.color, Some(match_fg));
+        assert_eq!(with_search[1].1.background_color, Some(match_bg));
+        assert_eq!(
+            with_search[1].1.font_weight,
+            Some(gpui::FontWeight::SEMIBOLD)
+        );
+        assert_eq!(with_search[2].0, 9..12);
+        assert_eq!(with_search[2].1.color, Some(red));
+
+        let with_selection = overlay_highlights(
+            with_search,
+            &[(
+                6..11,
+                HighlightStyle {
+                    background_color: Some(sel_bg),
+                    ..Default::default()
+                },
+            )],
+        );
+        assert_eq!(with_selection.len(), 5);
+        assert_eq!(with_selection[2].0, 6..9);
+        assert_eq!(with_selection[2].1.color, Some(match_fg));
+        assert_eq!(with_selection[2].1.background_color, Some(sel_bg));
+        assert_eq!(with_selection[3].0, 9..11);
+        assert_eq!(with_selection[3].1.color, Some(red));
+        assert_eq!(with_selection[3].1.background_color, Some(sel_bg));
     }
 }

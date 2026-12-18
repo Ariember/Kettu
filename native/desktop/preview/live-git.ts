@@ -3,10 +3,20 @@ import { branchProblem, branchTemplateProblem } from '@shared/branch-name'
 import { diffLinesMyers } from '@shared/diff-hunks'
 import {
   DEFAULT_BRANCH_TEMPLATE,
+  GIT_GRAPH_DEFAULT_LIMIT,
+  GIT_GRAPH_MAX_LIMIT,
+  GIT_GRAPH_MAX_SKIP,
+  isValidStashOid,
+  isValidStashRef,
   isValidTagName,
+  MAX_STASH_ENTRIES,
+  MAX_STASH_MESSAGE_LENGTH,
+  type BranchGraphPage,
   type ChangedFile,
   type FileDiff,
   type GitStatus,
+  type PullRequest,
+  type StashEntry,
 } from '@shared/git'
 import { redactLogText as redact } from '@shared/log/process-log'
 import type { ServiceContext } from './live-services'
@@ -20,6 +30,9 @@ const MAX_PATHS = 1_000
 const LIST_BUDGET = 512 * 1024
 const MAX_PREVIEW_LINES = 200
 const MAX_PREVIEW_CHARS = 200_000
+const MAX_GRAPH_OIDS = 5_000
+const MAX_PR_RUNS = 20
+const OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
 
 function requireValid(ok: unknown): asserts ok {
   if (!ok) throw new PreviewError('invalid_request')
@@ -57,11 +70,162 @@ interface View {
   status: GitStatus
   files: ChangedFile[]
   branches: Set<string>
+  graphOids: Set<string>
+  stashes: Map<string, string>
   revision?: { oid: string; files: ChangedFile[] }
 }
 
 function canWrite(status: GitStatus): boolean {
   return !!status.repo && !status.stale && !status.operation && status.changes.conflicted === 0
+}
+
+function hasStashableChanges(status: GitStatus, includeUntracked: boolean): boolean {
+  const tracked = (status.changes.staged ?? 0) + (status.changes.unstaged ?? 0)
+  const untracked = status.changes.untracked ?? 0
+  return tracked > 0 || (includeUntracked && untracked > 0)
+}
+
+function fetchTarget(status: GitStatus): string | null {
+  if (status.remote && typeof status.remote.name === 'string' && status.remote.name) {
+    return status.remote.name
+  }
+  if (status.push?.kind === 'remote' && status.push.remote) {
+    return status.push.remote
+  }
+  if (status.upstream?.name) {
+    const slash = status.upstream.name.indexOf('/')
+    if (slash > 0) return status.upstream.name.slice(0, slash)
+  }
+  return null
+}
+
+function remoteForPane(status: GitStatus) {
+  const remote = status.remote
+  if (!remote || typeof remote.name !== 'string' || !remote.name) return null
+  const provider = remote.github ? 'github' : remote.gitlab ? 'gitlab' : null
+  return { name: redact(remote.name), provider }
+}
+
+function pushForPane(status: GitStatus) {
+  const push = status.push
+  if (!push) return null
+  switch (push.kind) {
+    case 'remote': {
+      const remote = redact(push.remote)
+      const branch = redact(push.branch)
+      const allowed =
+        remote === push.remote && branch === push.branch && remote.length > 0 && branch.length > 0
+      return {
+        kind: 'remote' as const,
+        remote,
+        branch,
+        setUpstream: Boolean(push.setUpstream),
+        allowed,
+      }
+    }
+    case 'otherName':
+      return { kind: 'otherName' as const, upstream: redact(push.upstream) }
+    case 'noRemote':
+    case 'unknownRemote':
+    case 'localUpstream':
+      return { kind: push.kind }
+  }
+}
+
+function graphForPane(page: BranchGraphPage, graphOids: Set<string>) {
+  const commits = []
+  let budget = LIST_BUDGET
+  for (const commit of page.commits) {
+    if (!OID_RE.test(commit.oid)) continue
+    const subject = redact(commit.subject)
+    const author = redact(commit.authorName)
+    const refs = []
+    for (const ref of commit.refs.slice(0, 8)) {
+      if (
+        ref.kind !== 'head' &&
+        ref.kind !== 'local' &&
+        ref.kind !== 'remote' &&
+        ref.kind !== 'tag'
+      ) {
+        continue
+      }
+      refs.push({ name: redact(ref.name), kind: ref.kind, current: Boolean(ref.current) })
+    }
+    const parents = commit.parents.filter((oid) => OID_RE.test(oid))
+    budget -= subject.length + author.length + parents.length * 44 + refs.length * 48 + 128
+    if (budget < 0) break
+    if (graphOids.size < MAX_GRAPH_OIDS) graphOids.add(commit.oid)
+    commits.push({
+      oid: commit.oid,
+      shortOid: commit.shortOid || commit.oid.slice(0, 7),
+      parents,
+      subject,
+      author,
+      authoredAt: typeof commit.authoredAt === 'number' ? commit.authoredAt : 0,
+      refs,
+    })
+  }
+  return {
+    commits,
+    headOid: page.headOid,
+    currentBranch: page.currentBranch === null ? null : redact(page.currentBranch),
+    detached: Boolean(page.detached),
+    hasMore: Boolean(page.hasMore),
+    nextSkip: page.nextSkip,
+    omitted: page.commits.length - commits.length,
+  }
+}
+
+function stashesForPane(entries: StashEntry[], allowed: Map<string, string>) {
+  allowed.clear()
+  const list = []
+  let budget = LIST_BUDGET
+  const capped = entries.slice(0, MAX_STASH_ENTRIES)
+  for (const entry of capped) {
+    if (!isValidStashRef(entry.ref) || !isValidStashOid(entry.oid)) continue
+    const message = redact(entry.message)
+    const branch = entry.branch === null ? null : redact(entry.branch)
+    budget -= message.length + (branch?.length ?? 0) + 128
+    if (budget < 0) break
+    allowed.set(entry.ref, entry.oid)
+    list.push({
+      index: entry.index,
+      ref: entry.ref,
+      oid: entry.oid,
+      branch,
+      message,
+      createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : 0,
+    })
+  }
+  return { entries: list, omitted: entries.length - list.length }
+}
+
+function pullRequestForPane(pr: PullRequest) {
+  return {
+    kind: 'pr' as const,
+    provider: pr.provider === 'gitlab' ? ('gitlab' as const) : ('github' as const),
+    number: pr.number,
+    title: redact(pr.title),
+    state: pr.state,
+    head: redact(pr.head),
+    base: redact(pr.base),
+    author: pr.author ? redact(pr.author.login) : null,
+    review: pr.review ?? null,
+    mergeable: pr.mergeable,
+    additions: pr.additions,
+    deletions: pr.deletions,
+    changedFiles: pr.changedFiles,
+    checks: {
+      state: pr.checks.state,
+      passed: pr.checks.passed,
+      failed: pr.checks.failed,
+      pending: pr.checks.pending,
+      runs: pr.checks.runs.slice(0, MAX_PR_RUNS).map((run) => ({
+        name: redact(run.name),
+        outcome: run.outcome,
+      })),
+    },
+  }
 }
 
 function uncommittedCount(status: GitStatus): number {
@@ -210,14 +374,58 @@ export class GitService {
           const oid = req.oid
           requireValid(
             typeof oid === 'string' &&
-              /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(oid) &&
-              view.status.commits.some((c) => c.oid === oid),
+              OID_RE.test(oid) &&
+              (view.status.commits.some((c) => c.oid === oid) || view.graphOids.has(oid)),
           )
           const details = await this.ctx.port.request('git.commit', { projectPath: project, oid })
           requireValid(details.oid === oid)
           const list = filesForPane(details.files)
           view.revision = { oid, files: list.files }
-          return { ...list, author: redact(details.authorName), subject: redact(details.subject) }
+          return {
+            ...list,
+            oid: details.oid,
+            author: redact(details.authorName),
+            subject: redact(details.subject),
+            body: typeof details.body === 'string' ? redact(details.body) : '',
+            authoredAt: typeof details.authoredAt === 'number' ? details.authoredAt : null,
+          }
+        }
+        case 'graph': {
+          fields(req, 'version', 'limit', 'skip')
+          const limit = req.limit === null ? GIT_GRAPH_DEFAULT_LIMIT : req.limit
+          const skip = req.skip === null ? 0 : req.skip
+          requireValid(
+            typeof limit === 'number' &&
+              Number.isInteger(limit) &&
+              limit >= 1 &&
+              limit <= GIT_GRAPH_MAX_LIMIT &&
+              typeof skip === 'number' &&
+              Number.isInteger(skip) &&
+              skip >= 0 &&
+              skip <= GIT_GRAPH_MAX_SKIP,
+          )
+          const page = await this.ctx.port.request('git.graph', {
+            projectPath: project,
+            limit,
+            skip,
+          })
+          return graphForPane(page, view.graphOids)
+        }
+        case 'stashes': {
+          fields(req, 'version')
+          const entries = await this.ctx.port.request('git.stashes', { projectPath: project })
+          return stashesForPane(entries, view.stashes)
+        }
+        case 'pr': {
+          fields(req, 'version')
+          const remote = view.status.remote
+          const provider = remote?.github ? 'github' : remote?.gitlab ? 'gitlab' : null
+          if (!provider) return { kind: 'unsupported' }
+          const pr = await this.ctx.port.request('git.currentPullRequest', {
+            projectPath: project,
+          })
+          if (!pr) return { kind: 'none', provider }
+          return pullRequestForPane(pr)
         }
         case 'diff': {
           fields(req, 'version', 'path', 'oid')
@@ -279,6 +487,170 @@ export class GitService {
             }),
           )
         }
+        case 'stashPush': {
+          fields(req, 'version', 'confirmed', 'message', 'includeUntracked')
+          const { message, includeUntracked } = req
+          requireValid(
+            req.confirmed === true &&
+              typeof includeUntracked === 'boolean' &&
+              (message === null ||
+                (typeof message === 'string' &&
+                  message.length <= MAX_STASH_MESSAGE_LENGTH &&
+                  !/[\0\r\n\ud800-\udfff]/u.test(message) &&
+                  redact(message) === message)),
+          )
+          if (
+            view.status.head.oid === null ||
+            !hasStashableChanges(view.status, includeUntracked)
+          ) {
+            throw new PreviewError('operation_restricted')
+          }
+          const trimmed = typeof message === 'string' ? message.trim() : ''
+          return await this.write(
+            view,
+            null,
+            () =>
+              this.ctx.port.request('git.stashPush', {
+                projectPath: project,
+                ...(trimmed ? { message: trimmed } : {}),
+                includeUntracked,
+              }),
+            {
+              verifyFresh: (fresh) =>
+                fresh.head.oid !== null && hasStashableChanges(fresh, includeUntracked),
+            },
+          )
+        }
+        case 'stashApply': {
+          fields(req, 'version', 'confirmed', 'ref', 'oid')
+          const { ref, oid } = req
+          requireValid(
+            req.confirmed === true &&
+              typeof ref === 'string' &&
+              isValidStashRef(ref) &&
+              typeof oid === 'string' &&
+              isValidStashOid(oid) &&
+              view.stashes.get(ref) === oid,
+          )
+          return await this.write(
+            view,
+            null,
+            () =>
+              this.ctx.port.request('git.stashApply', {
+                projectPath: project,
+                ref,
+                oid,
+              }),
+            {
+              verifyFresh: async () => {
+                const latest = await this.ctx.port.request('git.stashes', {
+                  projectPath: project,
+                })
+                return latest.some((entry) => entry.ref === ref && entry.oid === oid)
+              },
+            },
+          )
+        }
+        case 'fetch': {
+          fields(req, 'version', 'confirmed', 'remote')
+          const remote = req.remote
+          const expected = fetchTarget(view.status)
+          requireValid(req.confirmed === true && typeof remote === 'string' && remote.length > 0)
+          if (!expected || redact(expected) !== remote) {
+            throw new PreviewError('operation_restricted')
+          }
+          return await this.write(
+            view,
+            null,
+            () => this.ctx.port.request('git.fetch', { projectPath: project }),
+            {
+              allowBlocked: true,
+              verifyFresh: (fresh) => fetchTarget(fresh) === expected,
+            },
+          )
+        }
+        case 'pull': {
+          fields(req, 'version', 'confirmed', 'upstream')
+          const upstream = req.upstream
+          requireValid(
+            req.confirmed === true && typeof upstream === 'string' && upstream.length > 0,
+          )
+          const currentUpstream = view.status.upstream
+          if (
+            view.status.head.detached ||
+            view.status.head.branch === null ||
+            view.status.head.oid === null ||
+            !currentUpstream ||
+            currentUpstream.name !== upstream ||
+            redact(upstream) !== upstream ||
+            (currentUpstream.ahead > 0 && currentUpstream.behind > 0)
+          ) {
+            throw new PreviewError('operation_restricted')
+          }
+          return await this.write(
+            view,
+            null,
+            () => this.ctx.port.request('git.pull', { projectPath: project }),
+            {
+              verifyFresh: (fresh) =>
+                !fresh.head.detached &&
+                fresh.head.branch !== null &&
+                fresh.head.oid !== null &&
+                fresh.upstream?.name === upstream &&
+                !(fresh.upstream.ahead > 0 && fresh.upstream.behind > 0),
+            },
+          )
+        }
+        case 'push': {
+          fields(req, 'version', 'confirmed', 'remote', 'branch')
+          const { remote, branch } = req
+          requireValid(
+            req.confirmed === true &&
+              typeof remote === 'string' &&
+              remote.length > 0 &&
+              typeof branch === 'string' &&
+              branch.length > 0,
+          )
+          const target = view.status.push
+          const upstream = view.status.upstream
+          if (
+            view.status.head.detached ||
+            view.status.head.branch === null ||
+            view.status.head.oid === null ||
+            target?.kind !== 'remote' ||
+            target.remote !== remote ||
+            target.branch !== branch ||
+            redact(remote) !== remote ||
+            redact(branch) !== branch ||
+            (upstream && upstream.name === `${remote}/${branch}` && upstream.behind > 0)
+          ) {
+            throw new PreviewError('operation_restricted')
+          }
+          return await this.write(
+            view,
+            null,
+            () =>
+              this.ctx.port.request('git.push', {
+                projectPath: project,
+                remote,
+                branch,
+              }),
+            {
+              verifyFresh: (fresh) =>
+                !fresh.head.detached &&
+                fresh.head.branch !== null &&
+                fresh.head.oid !== null &&
+                fresh.push?.kind === 'remote' &&
+                fresh.push.remote === remote &&
+                fresh.push.branch === branch &&
+                !(
+                  fresh.upstream &&
+                  fresh.upstream.name === `${remote}/${branch}` &&
+                  fresh.upstream.behind > 0
+                ),
+            },
+          )
+        }
         default:
           throw new PreviewError('invalid_request')
       }
@@ -297,7 +669,16 @@ export class GitService {
     if (!status.repo) return { kind: 'empty' }
     // The host may announce a second edit while it is reading the file list.
     // Publish the version first so that the event can retire this in-flight response.
-    const view: View = { id, project, version, status, files: [], branches: new Set() }
+    const view: View = {
+      id,
+      project,
+      version,
+      status,
+      files: [],
+      branches: new Set(),
+      graphOids: new Set(),
+      stashes: new Map(),
+    }
     this.view = view
     let list: ReturnType<typeof filesForPane>
     try {
@@ -319,8 +700,13 @@ export class GitService {
         ahead: upstream.ahead,
         behind: upstream.behind,
       },
+      remote: remoteForPane(status),
+      push: pushForPane(status),
+      lastFetchedAt: typeof status.lastFetchedAt === 'number' ? status.lastFetchedAt : null,
       operation: operation?.kind ?? null,
       conflicts: changes.conflicted,
+      tracked: (changes.staged ?? 0) + (changes.unstaged ?? 0),
+      untracked: changes.untracked ?? 0,
       insertions: changes.insertions,
       deletions: changes.deletions,
       commits: commits.map(({ subject, oid, pushed }) => ({
@@ -332,8 +718,18 @@ export class GitService {
     }
   }
 
-  private async write(view: View, paths: string[] | null, run: () => Promise<unknown>) {
-    if (this.writing || !canWrite(view.status)) throw new PreviewError('operation_restricted')
+  private async write(
+    view: View,
+    paths: string[] | null,
+    run: () => Promise<unknown>,
+    options: {
+      allowBlocked?: boolean
+      verifyFresh?: (fresh: GitStatus) => boolean | Promise<boolean>
+    } = {},
+  ) {
+    const canProceed = (status: GitStatus) =>
+      options.allowBlocked ? !!status.repo && !status.stale : canWrite(status)
+    if (this.writing || !canProceed(view.status)) throw new PreviewError('operation_restricted')
     this.writing = true
     try {
       const status = await this.ctx.port.request('git.status', {
@@ -362,13 +758,16 @@ export class GitService {
       if (
         this.closed ||
         this.view !== view ||
-        !canWrite(status) ||
+        !canProceed(status) ||
         this.ctx.project(view.project) !== view.project ||
         status.repo?.root !== view.status.repo?.root ||
         status.head.oid !== view.status.head.oid ||
         status.head.branch !== view.status.head.branch
       )
         throw new PreviewError('operation_restricted')
+      if (options.verifyFresh && !(await options.verifyFresh(status))) {
+        throw new PreviewError('operation_restricted')
+      }
       // Consume this confirmation before awaiting Git. Never return a GitOperation's log.
       this.view = undefined
       await run()
