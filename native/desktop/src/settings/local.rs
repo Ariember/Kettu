@@ -11,7 +11,8 @@ use crate::{
     Page, Workbench,
     ui::{col, row},
 };
-use gpui::{Context, Div, div, prelude::*, px};
+use gpui::{Context, Div, Entity, Window, div, prelude::*, px};
+use gpui_component::input::InputState;
 
 pub(super) fn connection(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
@@ -50,13 +51,19 @@ pub(super) fn connection(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     )
 }
 
-pub(super) fn section(this: &mut Workbench, cx: &mut Context<Workbench>) -> Option<Div> {
+pub(super) fn section(
+    this: &mut Workbench,
+    title_input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
     use SectionId::*;
     match this.settings.section {
         Account if this.settings.subpage != Some(super::SubPage::CloudSync) => {
             Some(this.render_live_account(cx))
         }
         Usage => Some(usage(this, cx)),
+        Agents => Some(super::agents_page::render_live_agents_page(this, title_input, window, cx)),
         _ => None,
     }
 }

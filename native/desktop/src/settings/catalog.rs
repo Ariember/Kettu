@@ -239,11 +239,11 @@ impl SectionId {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SubPage {
     CloudSync,
     HostDetail,
-    AgentDetail(usize),
+    AgentDetail(String),
     HarnessDetail(usize),
     ArchivedSessions,
     SshServers,
@@ -745,30 +745,132 @@ pub(crate) const CATALOG: &[SearchEntry] = &[
     SearchEntry::new(
         "agents-list",
         SectionId::Agents,
-        ("Coding agents", "编码智能体"),
+        ("On this computer", "这台电脑上的"),
+        ("Installed coding agents", "这台电脑上的智能体"),
         (
-            "Claude Code, Codex & OpenCode",
-            "Claude Code、Codex 与 OpenCode 配置",
+            "Inspect accounts, plan limits, sign-in state and per-agent configuration.",
+            "查看各智能体的账号、套餐用量、登录状态与独立配置。",
         ),
-        (
-            "Configure per-agent default model and auto-compact behavior.",
-            "配置各编码智能体的默认模型与上下文自动压缩阈值。",
-        ),
-        "claude codex opencode anthropic openai 智能体 模型",
+        "claude codex antigravity opencode anthropic openai 智能体 账号 套餐 用量 添加",
     ),
     SearchEntry::new(
         "agents-defaults",
         SectionId::Agents,
-        ("Defaults", "默认策略"),
+        ("Sessions and runs", "会话与运行"),
+        ("Default agent", "默认智能体"),
         (
-            "Default agent & automatic session titles",
-            "默认智能体与为新会话生成标题",
+            "Which agent New session starts with.",
+            "新建会话时默认使用的智能体。",
+        ),
+        "default agent new session 默认智能体 新建会话",
+    ),
+    SearchEntry::new(
+        "agents-auto-title",
+        SectionId::Agents,
+        ("Sessions and runs", "会话与运行"),
+        ("Write titles for new sessions", "为新会话生成标题"),
+        (
+            "A small model names each session once, on its plan.",
+            "由小模型为每个会话命名一次，会用掉少量智能体的套餐额度。",
+        ),
+        "title naming auto generate session title 标题 命名 自动生成",
+    ),
+    SearchEntry::new(
+        "agents-prompt-suggestions",
+        SectionId::Agents,
+        ("Sessions and runs", "会话与运行"),
+        ("Suggest the next message", "建议下一条消息"),
+        (
+            "After a turn, the empty message box shows what you might say next; Tab fills it in.",
+            "一轮结束后，空着的输入框显示你接下来可能要说的话，按 Tab 填入。",
+        ),
+        "suggestion predict next message tab autocomplete 建议 预测 下一条 补全",
+    ),
+    SearchEntry::new(
+        "agents-light-model",
+        SectionId::Agents,
+        ("Sessions and runs", "会话与运行"),
+        ("Model for lightweight tasks", "轻量任务的模型"),
+        (
+            "Writes titles, branch names, commit messages, report drafts and thinking translations.",
+            "用来写标题、分支名、提交信息、问题报告草稿和思考翻译，用掉这个智能体的套餐额度。",
+        ),
+        "lightweight small model title branch commit translation 轻量 小模型 标题 提交 翻译",
+    ),
+    SearchEntry::new(
+        "agents-localize-titles",
+        SectionId::Agents,
+        ("Sessions and runs", "会话与运行"),
+        (
+            "Auto-localize upstream English titles",
+            "自动本地化上游英文标题",
         ),
         (
-            "Pick the default agent for new sessions and customize title naming rules.",
-            "选择新建会话默认使用的智能体，并设置会话标题命名约束。",
+            "Localize English session titles pushed by upstream agents without overriding manual renames.",
+            "中文界面下，对 Antigravity / Claude Code / OpenCode 等推送的英文会话标题按需本地化。",
         ),
-        "title naming prompt suggestions backup model 标题 命名 默认智能体",
+        "localize translate upstream english title 本地化 翻译 英文 标题",
+    ),
+    SearchEntry::new(
+        "agents-title-rules",
+        SectionId::Agents,
+        ("Sessions and runs", "会话与运行"),
+        (
+            "Session title naming constraints (optional)",
+            "会话标题命名约束（可选）",
+        ),
+        (
+            "Leave empty to keep the default prompt; appended to lightweight title prompts when set.",
+            "留空时保持默认提示词不变；填写后附加到轻量模型的标题提示词中。",
+        ),
+        "title constraint prompt style language 标题 命名 约束 提示词",
+    ),
+    SearchEntry::new(
+        "agents-thinking-model",
+        SectionId::Agents,
+        ("Sessions and runs", "会话与运行"),
+        ("Thinking translation model", "思考翻译模型"),
+        (
+            "Model used to translate thinking summaries. Follows the lightweight task model by default.",
+            "用于翻译思考摘要的模型。默认跟随轻量任务模型。",
+        ),
+        "thinking translation reasoning summary 思考 翻译 模型 推理",
+    ),
+    SearchEntry::new(
+        "agents-idle-release",
+        SectionId::Agents,
+        ("Idle sessions", "空闲会话"),
+        ("Release idle sessions’ agents", "释放空闲会话的智能体"),
+        (
+            "End idle session agent processes to free memory and resume them on the next message.",
+            "释放会结束空闲会话的智能体进程来省内存，下次发消息时接回。",
+        ),
+        "idle release memory process cache 空闲 释放 内存 进程",
+    ),
+    SearchEntry::new(
+        "agents-started",
+        SectionId::Agents,
+        ("Sessions agents start", "智能体开的会话"),
+        ("Sub-session limits & archiving", "子会话上限与自动归档权限"),
+        (
+            "Optional caps on concurrent working sub-sessions, reports, unarchived children and archiving.",
+            "配置同时工作的子会话个数、回报次数、未归档数上限及归档权限。",
+        ),
+        "started sub-session working reports unarchived archive 子会话 上限 归档",
+    ),
+    SearchEntry::new(
+        "agents-backup-limit",
+        SectionId::Agents,
+        ("Limits", "限额"),
+        (
+            "Continue after reset & backup account switch",
+            "限额重置后自动继续与备用账号切换",
+        ),
+        (
+            "Carry on when a plan window resets or hand off to a same-model backup account.",
+            "被套餐限额停下的会话在窗口重置后继续，或遇限额自动切换同模型备用账号。",
+        ),
+        "plan limit quota reset continue backup account 套餐 限额 重置 继续 备用账号",
     ),
     // Roles
     SearchEntry::new(

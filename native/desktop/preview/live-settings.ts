@@ -1,18 +1,42 @@
 // Keep GPUI's preferences inside the locked profile. The Node host is the only
 // writer. Use the same field validators, merge rules and atomic writer as main.
-import { lstat } from 'node:fs/promises'
+import { lstat, mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { HostEvent } from '@shared/agent-host'
-import { HARNESS_IDS, type HarnessId } from '@shared/agents'
+import {
+  addedAgentId,
+  HARNESS_IDS,
+  harnessOf,
+  isAgentId,
+  isHarnessId,
+  isStartMode,
+  MULTI_AGENT_HARNESSES,
+  takesStartMode,
+  type AgentId,
+  type HarnessId,
+} from '@shared/agents'
 import { resolveLocale, type Locale } from '@shared/locale'
-import { DEFAULT_SETTINGS, type SettingsFile, type HostSettings } from '@shared/settings'
+import {
+  DEFAULT_SETTINGS,
+  isAgentColor,
+  type AddedAgent,
+  type SettingsFile,
+  type HostSettings,
+} from '@shared/settings'
 import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-file'
 import {
+  agentName,
   hostSettings,
   mergeSettings,
   validateSettingsPatch,
+  withAddedAgent,
+  withAgentColor,
   withFirstStart,
+  withRenamedAgent,
+  withoutAgent,
 } from '../../../src/host-services/settings-schema'
+import { buildAgentsOverview, projectAgentDetails } from './live-settings-agents'
 import { PreviewError } from './protocol'
 import type { ServiceContext } from './live-services'
 
@@ -21,16 +45,25 @@ import type { ServiceContext } from './live-services'
 const fields = {
   general: [
     'language',
+    'defaultAgent',
     'sendKey',
     'runningSend',
     'restoreLastSession',
     'confirmQuitWhileRunning',
     'sessionTitles',
     'promptSuggestions',
+    'lightModel',
+    'localizeUpstreamTitles',
+    'sessionTitleConstraints',
+    'thinkingTranslationModel',
     'continueAfterLimit',
+    'autoSwitchAccountOnLimit',
+    'autoArchiveFinishedSessions',
     'autoResumeAfterUpdate',
     'strictPermissions',
   ],
+  idleSessions: ['release', 'outOfView', 'inView', 'limit'],
+  startedSessions: ['working', 'reports', 'unarchived'],
   appearance: [
     'theme',
     'textSize',
@@ -88,7 +121,7 @@ function checked(patch: unknown) {
 function project(settings: SettingsFile) {
   return Object.fromEntries(
     Object.entries(fields).map(([section, keys]) => {
-      const group: Record<string, unknown> = settings[section as keyof typeof fields]
+      const group = settings[section as keyof typeof fields] as unknown as Record<string, unknown>
       return [section, Object.fromEntries(keys.map((key) => [key, group[key]]))]
     }),
   )
@@ -110,6 +143,8 @@ export class LiveSettings {
   private apply?: (settings: HostSettings) => Promise<void>
   private unavailable = false
   private detected?: HarnessId[]
+  private defaultAgentCustomized = false
+  private hasAgentEdits = false
 
   constructor(
     profile: string,
@@ -147,7 +182,67 @@ export class LiveSettings {
     delete patch.lastSession
     if (last != null && (typeof last !== 'string' || !last || last.length > 512))
       throw new PreviewError('host_start_failed')
+    const defaultAgentCustomized = patch.defaultAgentCustomized
+    delete patch.defaultAgentCustomized
+    if (defaultAgentCustomized !== undefined) {
+      if (typeof defaultAgentCustomized !== 'boolean') throw new PreviewError('host_start_failed')
+      this.defaultAgentCustomized = defaultAgentCustomized
+    }
+    const disabledAgents = patch.disabledAgents
+    delete patch.disabledAgents
+    const startModes = patch.startModes
+    delete patch.startModes
+    const agentOverrides = patch.agentOverrides
+    delete patch.agentOverrides
+    const addedAgents = patch.addedAgents
+    delete patch.addedAgents
     this.current = mergeSettings(this.current, checked(patch))
+    if (disabledAgents !== undefined || startModes !== undefined) {
+      const extraPatch: Record<string, unknown> = {}
+      if (disabledAgents !== undefined) extraPatch.disabledAgents = disabledAgents
+      if (startModes !== undefined) extraPatch.startModes = startModes
+      try {
+        this.current = mergeSettings(this.current, validateSettingsPatch(extraPatch))
+      } catch {
+        throw new PreviewError('host_start_failed')
+      }
+    }
+    if (agentOverrides !== undefined) {
+      if (!object(agentOverrides)) throw new PreviewError('host_start_failed')
+      try {
+        this.current = mergeSettings(
+          this.current,
+          validateSettingsPatch({ agents: agentOverrides }),
+        )
+        this.hasAgentEdits = true
+      } catch {
+        throw new PreviewError('host_start_failed')
+      }
+    }
+    if (addedAgents !== undefined) {
+      if (!Array.isArray(addedAgents)) throw new PreviewError('host_start_failed')
+      for (const item of addedAgents) {
+        if (
+          !object(item) ||
+          !isAgentId(item.id) ||
+          typeof item.name !== 'string' ||
+          typeof item.configDir !== 'string' ||
+          typeof item.created !== 'boolean'
+        ) {
+          throw new PreviewError('host_start_failed')
+        }
+        const entry: AddedAgent = {
+          id: item.id,
+          name: item.name,
+          configDir: item.configDir,
+          created: item.created,
+          ...(isAgentColor(item.color) ? { color: item.color } : {}),
+          ...(item.sharedConfig === true ? { sharedConfig: true } : {}),
+        }
+        this.current = withAddedAgent(this.current, entry)
+      }
+      if (addedAgents.length > 0) this.hasAgentEdits = true
+    }
     if (this.current.general.restoreLastSession) this.lastSession = last ?? null
   }
 
@@ -163,6 +258,10 @@ export class LiveSettings {
     return this.current.general.defaultAgent
   }
 
+  snapshot(): SettingsFile {
+    return this.current
+  }
+
   // Persist only catalog ids, never paths, credentials, availability or permissions.
   // The next launch can register the same slots before detection and use the
   // inherited Windows environment like a normal post-setup host.
@@ -170,11 +269,15 @@ export class LiveSettings {
     this.detected = HARNESS_IDS.filter((id) => id !== 'fake-agent' && found.includes(id))
     const initial = withFirstStart(DEFAULT_SETTINGS, this.detected)
     this.current.initialSetup = initial.initialSetup
-    this.current.general.defaultAgent = initial.general.defaultAgent
+    if (!this.defaultAgentCustomized) {
+      this.current.general.defaultAgent = initial.general.defaultAgent
+    }
+    const existing = this.hasAgentEdits ? this.current.agents : {}
     this.current.agents = {
       codex: { enabled: true },
       antigravity: { enabled: true },
       ...initial.agents,
+      ...existing,
     }
   }
 
@@ -200,13 +303,59 @@ export class LiveSettings {
   private async save(settings: SettingsFile, lastSession: string | null): Promise<void> {
     await checkFile(this.file)
     await checkFile(`${this.file}.tmp`)
+    const extra: Record<string, unknown> = {}
+    if (this.defaultAgentCustomized) extra.defaultAgentCustomized = true
+    if (settings.disabledAgents.length > 0) extra.disabledAgents = settings.disabledAgents
+    if (Object.keys(settings.startModes).length > 0) extra.startModes = settings.startModes
+    if (this.hasAgentEdits) {
+      extra.agentOverrides = settings.agents
+      if (settings.addedAgents.length > 0) extra.addedAgents = settings.addedAgents
+    }
     await writeFileAtomic(
       this.file,
-      JSON.stringify({ version: 1, lastSession, detected: this.detected, ...project(settings) }) +
-        '\n',
+      JSON.stringify({
+        version: 1,
+        lastSession,
+        detected: this.detected,
+        ...extra,
+        ...project(settings),
+      }) + '\n',
       0o600,
     )
     this.lastSession = lastSession
+  }
+
+  async mutate(
+    transform: (current: SettingsFile) => SettingsFile,
+    markAgentEdits = false,
+  ): Promise<void> {
+    if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+    let next: SettingsFile
+    try {
+      next = transform(this.current)
+    } catch {
+      throw new PreviewError('invalid_request')
+    }
+    const previous = this.host()
+    const candidate = this.host(next)
+    const hostChanged = JSON.stringify(previous) !== JSON.stringify(candidate)
+    const prevAgentEdits = this.hasAgentEdits
+    if (markAgentEdits) this.hasAgentEdits = true
+    try {
+      if (hostChanged) await this.apply(candidate)
+      await this.save(next, next.general.restoreLastSession ? this.lastSession : null)
+    } catch {
+      this.hasAgentEdits = prevAgentEdits
+      if (hostChanged) {
+        try {
+          await this.apply(previous)
+        } catch {
+          this.unavailable = true
+        }
+      }
+      throw new PreviewError('request_failed')
+    }
+    this.current = next
   }
 
   async remember(session: string | null): Promise<void> {
@@ -223,7 +372,12 @@ export class LiveSettings {
     if (data.action !== 'patch' || Object.keys(data).length !== 2 || !Object.hasOwn(data, 'patch'))
       throw new PreviewError('invalid_request')
     if (!this.apply) throw new PreviewError('operation_restricted')
-    const next = mergeSettings(this.current, checked(data.patch))
+    const validated = checked(data.patch)
+    const next = mergeSettings(this.current, validated)
+    const prevCustomized = this.defaultAgentCustomized
+    if (validated.general && Object.hasOwn(validated.general, 'defaultAgent')) {
+      this.defaultAgentCustomized = true
+    }
     const previous = this.host()
     const candidate = this.host(next)
     const hostChanged = JSON.stringify(previous) !== JSON.stringify(candidate)
@@ -231,6 +385,7 @@ export class LiveSettings {
       if (hostChanged) await this.apply(candidate)
       await this.save(next, next.general.restoreLastSession ? this.lastSession : null)
     } catch {
+      this.defaultAgentCustomized = prevCustomized
       // A failed write is not an acknowledgement. Restore the running host too.
       if (hostChanged) {
         try {
@@ -256,15 +411,177 @@ export class SettingsService {
   ) {}
 
   receive(event: HostEvent): void {
-    if (event.type === 'usage.changed' || event.type === 'usage.status')
+    if (event.type === 'usage.changed' || event.type === 'usage.status') {
       this.ctx.emit(0, { event: 'usage' })
+    } else if (
+      event.type === 'agent.status' ||
+      event.type === 'agent.removed' ||
+      event.type === 'idleRelease.changed'
+    ) {
+      this.ctx.emit(0, { event: 'agents' })
+    }
+  }
+
+  private async handleAgentAction(action: string, data: Record<string, unknown>): Promise<unknown> {
+    if (action === 'agentsOverview') {
+      if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+    }
+    if (action === 'agentAdd') {
+      const harness = data.harnessId
+      const mode = data.mode
+      if (
+        !isHarnessId(harness) ||
+        harness === 'fake-agent' ||
+        (mode !== 'default' && mode !== 'new')
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      if (mode === 'default') {
+        await this.settings.mutate(
+          (current) =>
+            mergeSettings(
+              current,
+              validateSettingsPatch({ agents: { [harness]: { enabled: true, hidden: false } } }),
+            ),
+          true,
+        )
+        return {
+          agentId: harness,
+          overview: await buildAgentsOverview(this.ctx.port, this.settings.snapshot()),
+        }
+      }
+      if (!MULTI_AGENT_HARNESSES.includes(harness)) throw new PreviewError('invalid_request')
+      let shown: string
+      try {
+        shown = agentName(data.name)
+      } catch {
+        throw new PreviewError('invalid_request')
+      }
+      const color = data.color
+      if (color !== undefined && !isAgentColor(color)) throw new PreviewError('invalid_request')
+      const taken = this.settings.snapshot().addedAgents.map((a) => a.id)
+      const id = addedAgentId(harness, shown, taken)
+      const configDir = join(homedir(), '.kettu', 'agents', id)
+      await mkdir(configDir, { recursive: true, mode: 0o700 })
+      if (harness === 'antigravity') {
+        await mkdir(join(configDir, '.gemini', 'antigravity-cli'), { recursive: true, mode: 0o700 })
+      }
+      await this.settings.mutate((current) => {
+        let next = withAddedAgent(current, { id, name: shown, configDir, created: true })
+        if (color) next = withAgentColor(next, id, color)
+        return next
+      }, true)
+      return {
+        agentId: id,
+        overview: await buildAgentsOverview(this.ctx.port, this.settings.snapshot()),
+      }
+    }
+
+    const agentId = data.agentId
+    if (!isAgentId(agentId) || harnessOf(agentId) === 'fake-agent') {
+      throw new PreviewError('invalid_request')
+    }
+    switch (action) {
+      case 'agentDetails': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        const details = await this.ctx.port.request('agents.details', { agentId })
+        return { agentId, ...projectAgentDetails(details) }
+      }
+      case 'agentRefreshLimits': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        await this.ctx.port.request('agents.refreshLimits', { agentId, force: true })
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'agentRefreshAccount': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        await this.ctx.port.request('agents.refreshAccount', { agentId, force: true })
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'agentRetry': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        await this.ctx.port.request('agents.retry', { agentId })
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'agentLogout': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        await this.ctx.port.request('agents.logout', { agentId })
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'agentToggle': {
+        if (Object.keys(data).length !== 3 || typeof data.enabled !== 'boolean') {
+          throw new PreviewError('invalid_request')
+        }
+        const enabled = data.enabled
+        await this.settings.mutate((current) => {
+          const others = current.disabledAgents.filter((item) => item !== agentId)
+          const disabledAgents: AgentId[] = enabled ? others : [...others, agentId]
+          return mergeSettings(current, validateSettingsPatch({ disabledAgents }))
+        })
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'agentStartMode': {
+        if (Object.keys(data).length !== 3 || !takesStartMode(agentId)) {
+          throw new PreviewError('invalid_request')
+        }
+        const mode = data.mode
+        if (mode !== null && !isStartMode(agentId, mode)) {
+          throw new PreviewError('invalid_request')
+        }
+        await this.settings.mutate((current) =>
+          mergeSettings(current, validateSettingsPatch({ startModes: { [agentId]: mode } })),
+        )
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'agentRename': {
+        if (Object.keys(data).length !== 3) throw new PreviewError('invalid_request')
+        let shown: string
+        try {
+          shown = agentName(data.name)
+        } catch {
+          throw new PreviewError('invalid_request')
+        }
+        await this.settings.mutate((current) => withRenamedAgent(current, agentId, shown), true)
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'agentSetColor': {
+        if (Object.keys(data).length !== 3 || !isAgentColor(data.color)) {
+          throw new PreviewError('invalid_request')
+        }
+        const color = data.color
+        await this.settings.mutate((current) => withAgentColor(current, agentId, color), true)
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'agentRemove': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        await this.settings.mutate((current) => withoutAgent(current, agentId), true)
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      default:
+        throw new PreviewError('invalid_request')
+    }
   }
 
   async handle(id: number, token: number, data: unknown): Promise<unknown> {
     if (!object(data)) throw new PreviewError('invalid_request')
     const { action } = data
+    const isAgentAction =
+      typeof action === 'string' &&
+      (action === 'agentsOverview' ||
+        action === 'agentAdd' ||
+        action === 'agentDetails' ||
+        action === 'agentRefreshLimits' ||
+        action === 'agentRefreshAccount' ||
+        action === 'agentRetry' ||
+        action === 'agentLogout' ||
+        action === 'agentToggle' ||
+        action === 'agentStartMode' ||
+        action === 'agentRename' ||
+        action === 'agentSetColor' ||
+        action === 'agentRemove')
     // Registration installs settings.apply. Reads can restore the workspace while it runs.
-    if (action === 'remember' || action === 'patch') await this.agentsReady()
+    if (action === 'remember' || action === 'patch' || isAgentAction) await this.agentsReady()
+    if (isAgentAction) return this.handleAgentAction(action, data)
     if (action === 'remember') {
       const session = data.session
       if (
