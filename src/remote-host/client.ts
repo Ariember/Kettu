@@ -159,7 +159,7 @@ import { BYTES_FEATURE } from '@shared/remote/streams'
 import type { MuxStream } from '@shared/remote/stream-mux'
 import type { LogFn } from '../agent-host/storage'
 import { compareVersions } from '../agent-host/versions'
-import { updaterUserAgent } from '../main/update-sources'
+import { updaterUserAgent } from '../host-services/update-sources'
 import { ClientForwards } from './client-forwards'
 import {
   ClientDataLanePool,

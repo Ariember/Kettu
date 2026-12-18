@@ -1,6 +1,6 @@
 // Direct window <-> remote-host MessagePort bridge:
 // - Streams high-frequency remote events (session.patches, terminal.data, git/files updates)
-//   directly to renderer windows without passing through Electron main.
+//   directly to client windows without passing through the parent.
 // - Routes eligible non-intercepted remote RPC requests and responses directly between the
 //   requesting window and the peer host connection, notifying main only with lightweight session
 //   ownership metadata for `sessions.open` and `sessions.snapshot`.
@@ -42,7 +42,7 @@ const MAIN_METADATA_EVENTS = new Set([
 
 /**
  * High positive safe-integer base for direct window request IDs on `LinkRequests`, kept disjoint
- * from Electron main's `HostSessions.nextId` (starting at 1) and `LinkRequests.nextOwn` (< 0).
+ * from `HostSessions.nextId` (starting at 1) and `LinkRequests.nextOwn` (< 0).
  */
 export const DIRECT_REQUEST_ID_BASE = 2 ** 40
 

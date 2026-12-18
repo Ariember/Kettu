@@ -80,7 +80,8 @@ type LiveSummary = Pick<
 export type LiveResponse =
   | (Omit<ServiceRequest, 'data'> & { v: 1 } & ({ data: unknown } | { error: SafeErrorCode }))
   | { v: 1; op: 'accepted'; id: number }
-  | { v: 1; op: 'catalog'; projects: LiveProject[]; sessions: LiveSummary[]; agents: LiveAgent[] }
+  | { v: 1; op: 'catalog'; projects: LiveProject[]; sessions: LiveSummary[] }
+  | { v: 1; op: 'agents'; agents: LiveAgent[] }
   | { v: 1; op: 'project'; id: number; project: LiveProject }
   | { v: 1; op: 'agent'; id: number; token: number; agent: LiveAgent }
   | { v: 1; op: 'created'; id: number; session: LiveSummary }

@@ -206,7 +206,7 @@ function PopoverContent({
           collisionPadding={collisionPadding}
           collisionAvoidance={collisionAvoidance}
           anchor={anchor}
-          className={cn('isolate z-(--layer-menu) app-region-no-drag', positionerClassName)}
+          className={cn('isolate z-(--layer-menu)', positionerClassName)}
         >
           <PopoverPrimitive.Popup
             data-slot="popover-content"

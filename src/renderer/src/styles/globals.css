@@ -22,8 +22,6 @@
 /* Streamdown and its code plugin style their elements with Tailwind classes. */
 @source '../../../../node_modules/streamdown/dist/*.js';
 @source '../../../../node_modules/@streamdown/code/dist/*.js';
-/* The menu bar panel has a stylesheet of its own. */
-@source not '../features/tray';
 
 @layer base {
   * {
@@ -198,22 +196,6 @@
   .kettu-host-top-layer > [data-base-ui-portal] > * {
     pointer-events: auto;
   }
-}
-
-@utility app-region-drag {
-  -webkit-app-region: drag;
-}
-
-@utility app-region-no-drag {
-  -webkit-app-region: no-drag;
-}
-
-/* Suspend window drag regions while a click-outside overlay (context menu, dropdown, popover,
-   select, combobox) is open so clicking empty bar space reaches the DOM instead of starting a
-   native Electron window drag. */
-:root[data-overlay-open] .app-region-drag,
-:root[data-overlay-open] .before\:app-region-drag::before {
-  -webkit-app-region: no-drag;
 }
 
 @utility checkerboard {
@@ -540,23 +522,6 @@ html[data-window-translucent] .ui-as-side {
   }
 }
 
-/* The web client: no traffic lights to leave room for. */
-:root[data-client='web'] {
-  --traffic-lights: 0px;
-}
-
-/* Windows and Linux: the page cannot dim the window's own controls, so a scrim starts under the
-   band they sit in, which leaves the band and the controls the same shade. */
-:root[data-client='desktop']:not([data-platform='darwin'])
-  :is(
-    .kettu-settings-scrim,
-    .kettu-search-scrim,
-    [data-slot='dialog-overlay'],
-    [data-slot='alert-dialog-overlay']
-  ) {
-  top: var(--title-bar);
-}
-
 /* A sweep of light across a surface. */
 @keyframes sheen {
   from {
@@ -624,19 +589,6 @@ html[data-window-translucent] .ui-as-side {
 }
 @utility animate-breathe {
   animation: breathe var(--duration-breath) ease-in-out infinite;
-}
-
-/* A fill that runs out once; the element sets its duration and, to join late, a negative delay. */
-@keyframes run-out {
-  from {
-    transform: scaleX(1);
-  }
-  to {
-    transform: scaleX(0);
-  }
-}
-@utility animate-run-out {
-  animation: run-out 0s linear both;
 }
 
 @keyframes stream-caret {
@@ -926,7 +878,6 @@ span[data-slot='spinner'] {
   & .k-ef-glow[data-rank='3'] .k-ef-glow__orb,
   & .ctl-light__spin,
   & .kp-spin,
-  & .kp-load::after,
   & .kp-device-state > span[data-live],
   & .kp-cph__live i,
   & .ks-genui__wait-dot,
@@ -1466,10 +1417,6 @@ span[data-slot='spinner'] {
     )[data-col-kind='short']
     [data-streamdown='inline-code'] {
     white-space: nowrap;
-  }
-  & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']) .ks-ref-page {
-    max-width: 100%;
-    vertical-align: text-bottom;
   }
   & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']) [data-file-ref] {
     display: inline-flex;

@@ -1,7 +1,6 @@
 // @ts-check
-// Decides whether a Release run signs macOS with the Developer ID, from which signing secrets are
-// set. The workflow passes only whether each
-// secret is set, as HAS_<NAME>=true or false, never its value. Run it the same way:
+// Decides whether to sign and notarize the macOS protocol bridge. The workflow passes only
+// whether each secret is set, as HAS_<NAME>=true or false, never its value. Run it the same way:
 //
 //   HAS_CSC_LINK=true HAS_CSC_KEY_PASSWORD=false ... node tools/workflow/mac-signing.mjs
 //
@@ -54,8 +53,8 @@ function label(name) {
 }
 
 /**
- * Each set is either complete or absent. Without any, macOS stays ad-hoc signed; with the
- * certificate and a way to notarize, it is signed, preferring the API key over the Apple ID.
+ * Each set is either complete or absent. Signing requires a certificate and a way to notarize,
+ * preferring the API key over the Apple ID.
  *
  * @param {Iterable<string>} present the names of the secrets that are set
  * @returns {Decision}
@@ -94,10 +93,10 @@ export function decide(present) {
  */
 export function summary(decision) {
   if (!decision.signed) {
-    return 'macOS: no signing secrets are set, so the builds are ad-hoc signed and updates download the disk image to open (Link mode).'
+    return 'No signing secrets are set. Skipping Developer ID signing and notarization for the macOS protocol bridge.'
   }
   return [
-    `macOS: signed with the Developer ID from ${label('certificate')} and notarized with ${label(decision.notarize)}, so updates install in place (Install mode).`,
+    `The macOS protocol bridge will use the Developer ID from ${label('certificate')} and notarization with ${label(decision.notarize)}.`,
     ...decision.unused.map((name) => {
       const text = label(name)
       return `${text[0].toUpperCase()}${text.slice(1)} is set too and is not used.`

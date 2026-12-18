@@ -1,5 +1,4 @@
-// Runs the fake agent over stdio: `node tools/fake-agent/main.ts`, or with Electron's own
-// Node.js through ELECTRON_RUN_AS_NODE=1. `--login` performs the terminal sign-in instead, and
+// Run with `node tools/fake-agent/main.ts` over stdio. `--login` performs terminal sign-in.
 // `--one-session` keeps one live session per process, as pi-acp 0.0.34 does.
 
 import { spawn } from 'node:child_process'
@@ -34,7 +33,7 @@ if (env.FAKE_AGENT_SPAWN_CHILD === '1' || env.FAKE_AGENT_SPAWN_CHILD === 'detach
   const detached = env.FAKE_AGENT_SPAWN_CHILD === 'detached'
   const child = spawn(process.execPath, ['-e', script], {
     stdio: 'ignore',
-    env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+    env,
     detached,
   })
   if (detached) child.unref()
@@ -53,7 +52,7 @@ if (env.FAKE_AGENT_SPAWN_CHILD === 'nested') {
   ].join('\n')
   const child = spawn(process.execPath, ['-e', script], {
     stdio: ['ignore', 'ignore', 'inherit'],
-    env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+    env,
   })
   log(`fake-agent: child pid ${child.pid}`)
 }

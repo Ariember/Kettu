@@ -1,16 +1,6 @@
+import { useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import {
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type MouseEvent,
-  type ReactNode,
-} from 'react'
-import {
-  BrowserIcon,
   Download01Icon,
-  File01Icon,
   FolderOpenIcon,
   Link01Icon,
   LinkSquare02Icon,
@@ -22,15 +12,10 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
-  ContextMenuSeparator,
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
-import { SessionIdContext } from '@renderer/features/session/media/grants'
-import { BrowserIcon as DefaultBrowserIcon } from '@renderer/features/session/markdown/web-link'
 import { fileManagerName, isMod, isWeb } from '@renderer/lib/platform'
 import { openFile, revealFolder } from '@renderer/stores/files'
-import { loadSiteIcons, useDefaultBrowser } from '@renderer/stores/site-icons'
 import {
   canDownloadFromProject,
   downloadHostArchive,
@@ -50,7 +35,6 @@ import { FileHoverPreview } from './file-hover-preview'
 import { fileLinkActions, fileLinkClickTarget } from './file-link-actions'
 import { FileTypeIcon } from './file-type-icon'
 import type { AgentFileRef, FileRef } from './file-refs'
-import { isHtmlFile, openHtmlInBrowser, previewHtml, useHtmlPreview } from './html-preview'
 import {
   copyFilePathText,
   hostFilePath,
@@ -59,20 +43,12 @@ import {
 } from './operations'
 import { nameOf } from './paths'
 
-/** An HTML file's page, in a tab of the session's browser or in the default one. */
-interface PagePreview {
-  inKettu: () => void
-  inBrowser: () => void
-}
-
 /**
  * The chip both kinds of file reference draw, like the thread's links: the file's icon and name
  * over one line, with an interactive scrollable hover preview on hover-capable desktops. A plain
  * click opens it in Kettu's Files pane, and a Mod-click (Cmd on macOS, Ctrl elsewhere) opens a
  * local file with the system's default app. A right click offers to open with the default app and
  * show the file in the file manager, which only this computer's files can do, and to copy its path.
- * An HTML file's page can be previewed too: from a small button over the text after the chip while
- * it is hovered or focused, so the line never moves, and from the menu.
  */
 function FileChip({
   path,
@@ -87,7 +63,6 @@ function FileChip({
   onOpenEntry = null,
   onDetectedFolder,
   onDownload = null,
-  page = null,
   'data-icon-gap-start': iconGapStart,
   'data-icon-gap-end': iconGapEnd,
 }: {
@@ -106,7 +81,6 @@ function FileChip({
   onOpenEntry?: ((path: string, folder: boolean) => void) | null
   onDetectedFolder?: () => void
   onDownload?: (() => void) | null
-  page?: PagePreview | null
 } & IconGapProps) {
   const { t } = useTranslation('files')
   const [menuOpen, setMenuOpen] = useState(false)
@@ -154,8 +128,8 @@ function FileChip({
           type="button"
           data-file-ref=""
           data-folder-ref={folder ? '' : undefined}
-          data-icon-gap-start={!page ? iconGapStart : undefined}
-          data-icon-gap-end={!page ? iconGapEnd : undefined}
+          data-icon-gap-start={iconGapStart}
+          data-icon-gap-end={iconGapEnd}
           title={hoverOpen || menuOpen ? undefined : target}
           aria-label={t('link.open', { target })}
           onClick={handleClick}
@@ -182,7 +156,7 @@ function FileChip({
       )}
     </span>
   )
-  const chip = (
+  return (
     <ContextMenu open={menuOpen} onOpenChange={handleMenuOpenChange}>
       <FileHoverPreview
         source={previewSource}
@@ -201,7 +175,6 @@ function FileChip({
         {label}
       </FileHoverPreview>
       <ContextMenuContent className="min-w-56">
-        {page && onOpen && <PageItems page={page} onOpen={onOpen} />}
         {localFile && (
           <>
             {!folder && (
@@ -229,55 +202,6 @@ function FileChip({
       </ContextMenuContent>
     </ContextMenu>
   )
-  if (!page) return chip
-  return (
-    <span className="ks-ref-page" data-icon-gap-start={iconGapStart} data-icon-gap-end={iconGapEnd}>
-      {chip}
-      <span className="ks-ref-page__dock">
-        <Tooltip>
-          <TooltipTrigger
-            delay={500}
-            render={
-              <button
-                type="button"
-                className="ks-page-btn focus-ring"
-                aria-label={t('htmlPreview.inKettu')}
-                onClick={page.inKettu}
-              />
-            }
-          >
-            <HugeiconsIcon icon={BrowserIcon} size={13} strokeWidth={1.9} aria-hidden />
-            {t('htmlPreview.preview')}
-          </TooltipTrigger>
-          <TooltipContent>{t('htmlPreview.inKettu')}</TooltipContent>
-        </Tooltip>
-      </span>
-    </span>
-  )
-}
-
-/** The menu's first items for an HTML file: its page in either browser, or its source. */
-function PageItems({ page, onOpen }: { page: PagePreview; onOpen: () => void }) {
-  const { t } = useTranslation('files')
-  const browser = useDefaultBrowser()
-  useEffect(loadSiteIcons, [])
-  return (
-    <>
-      <ContextMenuItem onClick={page.inKettu}>
-        <HugeiconsIcon icon={BrowserIcon} strokeWidth={1.9} aria-hidden />
-        {t('htmlPreview.inKettu')}
-      </ContextMenuItem>
-      <ContextMenuItem onClick={page.inBrowser}>
-        <DefaultBrowserIcon browser={browser} className="size-3.75" />
-        {t('htmlPreview.inDefault')}
-      </ContextMenuItem>
-      <ContextMenuItem onClick={onOpen}>
-        <HugeiconsIcon icon={File01Icon} strokeWidth={1.9} aria-hidden />
-        {t('htmlPreview.openFile')}
-      </ContextMenuItem>
-      <ContextMenuSeparator />
-    </>
-  )
 }
 
 /**
@@ -291,9 +215,7 @@ export function FileLink({
   'data-icon-gap-start': iconGapStart,
   'data-icon-gap-end': iconGapEnd,
 }: { file: FileRef & { projectPath: string }; label?: ReactNode } & IconGapProps) {
-  const sessionId = useContext(SessionIdContext)
   const fileRoot = file.root ?? file.projectPath
-  const htmlPreviewAllowed = useHtmlPreview(sessionId, fileRoot)
   const targetKey = `${fileRoot}\0${file.path}`
   const [detectedFolderKey, setDetectedFolderKey] = useState<string | null>(null)
   const range = normalizeLineRange(file.line, file.endLine)
@@ -308,7 +230,6 @@ export function FileLink({
   )
   const isFolder =
     file.folder === true || detectedFolderKey === targetKey || isDetectedDirectory(previewSource)
-  const previewable = !isFolder && !file.root && htmlPreviewAllowed && isHtmlFile(file.path)
   const rootOption = file.root ? { root: file.root } : undefined
   return (
     <FileChip
@@ -335,14 +256,6 @@ export function FileLink({
           ? isFolder
             ? () => void downloadProjectArchive(fileRoot, [file.path])
             : () => void downloadProjectFile(fileRoot, file.path)
-          : null
-      }
-      page={
-        previewable && sessionId
-          ? {
-              inKettu: () => void previewHtml(sessionId, file.path),
-              inBrowser: () => void openHtmlInBrowser(sessionId, file.path),
-            }
           : null
       }
       data-icon-gap-start={iconGapStart}

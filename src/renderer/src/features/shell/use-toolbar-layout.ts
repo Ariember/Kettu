@@ -1,12 +1,10 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react'
 import type { ToolbarItem } from '@shared/settings'
-import { isWeb } from '@renderer/lib/platform'
 import {
   computeToolbarFold,
   SIDEBAR_WIDTH_MIN,
   type ToolbarFoldItem,
 } from '@renderer/lib/toolbar-fold'
-import { useWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { useDebugStore } from '@renderer/stores/debug'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { useViewStore } from '@renderer/stores/view'
@@ -59,7 +57,6 @@ export function useToolbarLayout(frame: RefObject<HTMLDivElement | null>): void 
   const toolbarHidden = useSettingsStore((s) => s.settings.appearance.toolbarHidden)
   const hasFolded = useToolbarStore((s) => s.folded.length > 0)
   const debug = useDebugStore((s) => s.status.on)
-  const fullScreen = useWindowFullScreen()
 
   const { left, right, showHistory } = visibleToolbarItems({
     toolbarLeft,
@@ -71,7 +68,7 @@ export function useToolbarLayout(frame: RefObject<HTMLDivElement | null>): void 
 
   // Fold only while the sidebar head is shown beside the left group.
   const active = narrow ? drawer : !collapsed || peek
-  const chromeConfigKey = `${zoom}|${debug ? 1 : 0}|${fullScreen ? 1 : 0}|${narrow ? 1 : 0}|${phone ? 1 : 0}|${leftKey}|${rightKey}|${showHistory ? 1 : 0}`
+  const chromeConfigKey = `${zoom}|${debug ? 1 : 0}|${narrow ? 1 : 0}|${phone ? 1 : 0}|${leftKey}|${rightKey}|${showHistory ? 1 : 0}`
 
   const widthCacheRef = useRef(new Map<string, number>())
   const chromeRef = useRef<ToolbarChromeMetrics | null>(null)
@@ -180,7 +177,7 @@ export function useToolbarLayout(frame: RefObject<HTMLDivElement | null>): void 
             if (chromeRef.current && chromeRef.current.toolsWidth !== toolsWidth) {
               chromeRef.current = { ...chromeRef.current, toolsWidth }
             }
-            const trailing = isWeb && window.innerWidth < 720 ? 10 : 16
+            const trailing = window.innerWidth < 720 ? 10 : 16
             const nextWidth = Math.ceil(toolsWidth) + trailing
             if (store.cornerControlsWidth !== nextWidth) {
               useToolbarStore.setState({ cornerControlsWidth: nextWidth })
@@ -351,7 +348,7 @@ export function useToolbarLayout(frame: RefObject<HTMLDivElement | null>): void 
       // Keep cornerControlsWidth warm while unfolded so collapsing starts with zero shift.
       if (!resizing && result.foldedCount === 0 && store.folded.length === 0) {
         if (chrome.toolsWidth > 0) {
-          const trailing = isWeb && window.innerWidth < 720 ? 10 : 16
+          const trailing = window.innerWidth < 720 ? 10 : 16
           const nextWidth = Math.ceil(chrome.toolsWidth) + trailing
           if (store.cornerControlsWidth !== nextWidth) {
             nextState.cornerControlsWidth = nextWidth

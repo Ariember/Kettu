@@ -6,10 +6,10 @@ use std::{env, error::Error, fs::File, io::BufReader, path::Path, process::ExitC
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Comparison {
-    electron: (u32, u32),
+    reference: (u32, u32),
     gpui: (u32, u32),
     compared: u64,
-    electron_only: u64,
+    reference_only: u64,
     gpui_only: u64,
     changed_rgb: u64,
     channel_delta_at_least_32: u64,
@@ -18,26 +18,26 @@ struct Comparison {
 
 impl Comparison {
     fn identical(&self) -> bool {
-        self.electron == self.gpui && self.changed_rgb == 0 && self.changed_alpha == 0
+        self.reference == self.gpui && self.changed_rgb == 0 && self.changed_alpha == 0
     }
 }
 
-fn compare(electron: &RgbaImage, gpui: &RgbaImage) -> Comparison {
+fn compare(reference: &RgbaImage, gpui: &RgbaImage) -> Comparison {
     // At fractional DPI, the clients may round the same size differently.
     // Keep the top left fixed and count each unmatched strip separately.
-    let width = electron.width().min(gpui.width());
-    let height = electron.height().min(gpui.height());
+    let width = reference.width().min(gpui.width());
+    let height = reference.height().min(gpui.height());
     let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
     let compared = area(width, height);
     let mut result = Comparison {
-        electron: electron.dimensions(),
+        reference: reference.dimensions(),
         gpui: gpui.dimensions(),
         compared,
-        electron_only: area(electron.width(), electron.height()) - compared,
+        reference_only: area(reference.width(), reference.height()) - compared,
         gpui_only: area(gpui.width(), gpui.height()) - compared,
         ..Default::default()
     };
-    for (left, right) in electron.rows().zip(gpui.rows()) {
+    for (left, right) in reference.rows().zip(gpui.rows()) {
         for (a, b) in left.zip(right) {
             result.changed_rgb += u64::from(a.0[..3] != b.0[..3]);
             result.channel_delta_at_least_32 +=
@@ -60,7 +60,7 @@ fn screenshot(path: &Path) -> Result<RgbaImage, Box<dyn Error>> {
 fn run() -> Result<ExitCode, Box<dyn Error>> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     let [left, right] = args.as_slice() else {
-        return Err("Usage: compare ELECTRON.png GPUI.png".into());
+        return Err("Usage: compare REFERENCE.png GPUI.png".into());
     };
     let result = compare(&screenshot(left.as_ref())?, &screenshot(right.as_ref())?);
     println!("{}", serde_json::to_string(&result)?);
@@ -106,7 +106,7 @@ mod tests {
         }
         let result = compare(&left, &right);
         assert_eq!(result.compared, 4);
-        assert_eq!((result.electron_only, result.gpui_only), (2, 2));
+        assert_eq!((result.reference_only, result.gpui_only), (2, 2));
         assert_eq!((result.changed_rgb, result.changed_alpha), (0, 0));
         assert!(!result.identical());
     }

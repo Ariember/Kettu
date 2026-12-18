@@ -433,8 +433,8 @@ export function AIAnswer({
                           href={s.href}
                           target={sessionId ? undefined : "_blank"}
                           rel="noreferrer"
-                          onClick={sessionId ? (event) => handleSessionLinkClick(event, s.href!, sessionId) : undefined}
-                          onAuxClick={sessionId ? (event) => handleSessionLinkAuxClick(event, s.href!, sessionId) : undefined}
+                          onClick={sessionId ? (event) => handleSessionLinkClick(event, s.href!) : undefined}
+                          onAuxClick={sessionId ? (event) => handleSessionLinkAuxClick(event, s.href!) : undefined}
                         >
                           {inner}
                         </a>
@@ -606,8 +606,8 @@ export function AIAnswer({
                 target={sessionId && s.href ? undefined : "_blank"}
                 rel="noreferrer"
                 tabIndex={-1}
-                onClick={sessionId && s.href ? (event) => handleSessionLinkClick(event, s.href!, sessionId) : undefined}
-                onAuxClick={sessionId && s.href ? (event) => handleSessionLinkAuxClick(event, s.href!, sessionId) : undefined}
+                onClick={sessionId && s.href ? (event) => handleSessionLinkClick(event, s.href!) : undefined}
+                onAuxClick={sessionId && s.href ? (event) => handleSessionLinkAuxClick(event, s.href!) : undefined}
               >
                 <span className="ui-ansc__site">
                   {s.icon && <span className="ui-ansc__favicon" onErrorCapture={hideBroken}>

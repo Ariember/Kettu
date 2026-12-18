@@ -261,8 +261,8 @@ function Source({ source, delay }: { source: ThinkingSource; delay: number }) {
       href={source.href}
       target={sessionId ? undefined : "_blank"}
       rel="noreferrer"
-      onClick={sessionId ? (event) => handleSessionLinkClick(event, source.href!, sessionId) : undefined}
-      onAuxClick={sessionId ? (event) => handleSessionLinkAuxClick(event, source.href!, sessionId) : undefined}
+      onClick={sessionId ? (event) => handleSessionLinkClick(event, source.href!) : undefined}
+      onAuxClick={sessionId ? (event) => handleSessionLinkAuxClick(event, source.href!) : undefined}
     >
       {inner}
     </a>

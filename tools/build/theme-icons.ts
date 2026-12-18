@@ -9,12 +9,7 @@ import type { Plugin } from 'vite'
 const CORE_ICONS_IMPORT_RE =
   /import\s*\{([^}]*)\}\s*from\s*['"]@hugeicons\/core-free-icons['"]\s*;?/g
 
-const LIGHTWEIGHT_SUBDIRS = [
-  'features/control-overlay/',
-  'features/computer-overlay/',
-  'features/tray/',
-  'components/control/',
-]
+const LIGHTWEIGHT_SUBDIRS = ['components/control/']
 
 function normalizeFile(filePath: string): string {
   return filePath.split('?')[0]!.replaceAll('\\', '/')

@@ -97,7 +97,7 @@ export type ToasterProps = {
   label?: string;
   /** Accessible name of each toast's close button */
   closeLabel?: string;
-  /** Marks the compact toast stack as an active overlay layer for native browser-view coverage checks */
+  /** Marks an active toast stack for touch gesture handling. */
   overlayLayer?: boolean;
   className?: string;
 };

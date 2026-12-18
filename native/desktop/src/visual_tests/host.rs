@@ -522,7 +522,7 @@ async fn verify_changes(
     check(view, cx, "open the complete tool run", |app, _| {
         app.thread.open_groups.contains(&(id, first))
     })?;
-    // Align the first step with the Electron capture after opening the run.
+    // Align the first step with the reference capture after opening the run.
     cx.update(|_, cx| {
         view.update(cx, |app, cx| {
             app.sessions[id].list.scroll_to(gpui::ListOffset {

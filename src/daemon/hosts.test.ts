@@ -16,7 +16,7 @@ import { generateKeyPair } from '@shared/remote/noise'
 import { LOAD_FEATURE, SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
 import { connectPort } from '@shared/socket-port'
-import { OwnRelayCapabilities } from '../main/webhook-route'
+import { OwnRelayCapabilities } from '../host-services/webhook-route'
 import type { DaemonHostPool } from './host-pool'
 import { Hosts } from './hosts'
 

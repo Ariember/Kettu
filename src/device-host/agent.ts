@@ -19,7 +19,7 @@ import {
   type PhysicalIosRunnerProbeResult,
   type PhysicalIosRunnerProblem,
 } from './ios-physical-setup'
-import { nodeCommand, packageRoot } from './runtime'
+import { packageRoot } from './runtime'
 import {
   compressDeviceScreenshotFile,
   type CompressedDeviceScreenshot,
@@ -836,10 +836,9 @@ export class AgentActions {
     timeoutMs: number,
   ): Promise<Output> {
     if (this.options.execCli) return this.options.execCli(args, signal, env, timeoutMs)
-    const node = nodeCommand(env as NodeJS.ProcessEnv, { platform: this.platform })
     return new Promise<Output>((resolve, reject) => {
-      const child = spawn(node.file, [cli(), ...args], {
-        env: node.env,
+      const child = spawn(process.execPath, [cli(), ...args], {
+        env,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       })

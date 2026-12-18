@@ -1,25 +1,9 @@
 // The Marketplace's tiles: an item's, and a plain one for what is no item.
 
-import { useEffect, type CSSProperties, type ReactNode } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { SiteIconImage } from '@renderer/components/site-icon-image'
-import { loadSiteIcons, requestSiteIcon, useSiteIcon } from '@renderer/stores/site-icons'
 import { tileArt, type TileSize, type TileSubject } from './tile-art'
-
-/**
- * The icon of the site a remote server connects to, as links in replies show a site's: main loads
- * and keeps it, the page never does. Null without one, or while it is on its way.
- */
-function useServerIcon(site: string | null): string | null {
-  const icon = useSiteIcon(site ?? '')
-  const missing = site !== null && !icon
-  useEffect(() => {
-    if (!site || !missing) return
-    loadSiteIcons()
-    requestSiteIcon(site)
-  }, [site, missing])
-  return site ? (icon ?? null) : null
-}
 
 /** A plain tile with a muted glyph or an agent's mark, for what has no item of its own. */
 export function PlainTile({ children }: { children: ReactNode }) {
@@ -48,9 +32,6 @@ export function ItemTile({
   surface?: 'default' | 'neutral'
 }) {
   const art = tileArt(subject)
-  const site =
-    !quiet && art.type === 'glyph' && subject.kind === 'mcp' ? (subject.site ?? null) : null
-  const logo = useServerIcon(site)
   const sized = size === 'row' ? undefined : size
   const neutral = surface === 'neutral'
   const surfaceAttr = neutral ? 'neutral' : undefined
@@ -92,18 +73,6 @@ export function ItemTile({
             <path key={path.d} d={path.d} fill={path.fill} />
           ))}
         </svg>
-      </span>
-    )
-  }
-  if (logo !== null) {
-    return (
-      <span
-        aria-hidden
-        className="ui-as-int-logo k-mkt-tile"
-        data-size={sized}
-        data-surface={surfaceAttr}
-      >
-        {logo && <SiteIconImage className="k-mkt-tile__logo" src={logo} />}
       </span>
     )
   }

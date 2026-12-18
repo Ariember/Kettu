@@ -148,7 +148,6 @@ import {
 import { confirmArchive } from './archive-confirm-model'
 import { workAtStake, type WorkItem } from './running-work'
 import { RunningWorkList } from './running-work-list'
-import { dissolveRows } from './row-dust'
 import { markReturning } from './row-exit'
 import { sessionPullRequests } from './session-prs'
 import { SubagentsMenu } from './subagents-menu'
@@ -593,11 +592,7 @@ export function SessionMenuItems({
         if (prs.length === 1) {
           const pr = prs[0]!
           return (
-            <DropdownMenuItem
-              key={name}
-              {...props}
-              render={<a {...sessionLinkProps(pr.url, id)} />}
-            >
+            <DropdownMenuItem key={name} {...props} render={<a {...sessionLinkProps(pr.url)} />}>
               <PrIcon state={pr.state} />
               {t('row.openPullRequest', { number: pr.number })}
               {shortcut}
@@ -613,7 +608,7 @@ export function SessionMenuItems({
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent className="w-80">
                 {prs.map((pr) => (
-                  <DropdownMenuItem key={pr.url} render={<a {...sessionLinkProps(pr.url, id)} />}>
+                  <DropdownMenuItem key={pr.url} render={<a {...sessionLinkProps(pr.url)} />}>
                     <PrIcon state={pr.state} />
                     <span className="shrink-0 text-tertiary tabular-nums">
                       {pr.repo}#{pr.number}
@@ -1311,16 +1306,10 @@ async function deleteAll(ids: readonly string[]): Promise<void> {
     ids.flatMap((id) => (byId[id] ? [byId[id]] : [])),
     'deleting',
   )
-  const dust = await dissolveRows(ids)
   const roots = rootSessionIds(ids, useSessionsStore.getState().byId)
   const { errors } = await settle(roots, (id) => {
     const affected = treeIds(id)
-    return deleteSession(id, {
-      onRestore: () => {
-        markReturning(affected)
-        dust.restore(affected)
-      },
-    })
+    return deleteSession(id, { onRestore: () => markReturning(affected) })
   })
   if (errors.length > 0) throw errors[0]
 }
@@ -1423,7 +1412,6 @@ function DeleteSessionDialogInner({
   // Archive keeps what it archives for every session that supports archiving.
   const canArchive = targets.length > 0 && targets.every(canArchiveSession)
   const remove = async () => {
-    // Closed first: the rows turn to dust once nothing covers them.
     onOpenChange(false)
     clearSelection()
     try {

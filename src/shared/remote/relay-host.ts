@@ -3,7 +3,7 @@
 // a device connection like a direct one. The relays are the regions of `GET /v1`, or those the
 // region rules picked from the signed list; each control socket times its pings for the host's
 // leg, and a region that drains is left once no device is joined through it. Runs on the
-// standard WebSocket API alone, so the remote host runs it under Electron and Node.js alike.
+// standard WebSocket API alone, so the remote host runs the same code under Node.js.
 
 import {
   ACCEPT_TIMEOUT_MS,

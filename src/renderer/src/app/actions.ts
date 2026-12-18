@@ -72,22 +72,9 @@ import {
 } from '@renderer/features/session/composer/attachments'
 import { loadMarkdown, preloadRenderers } from '@renderer/features/session/markdown/preload'
 import { toast } from '@renderer/components/ui/toast'
-import {
-  errorCode,
-  errorMessage,
-  forgetSessionHost,
-  host,
-  hostAt,
-  sessionHost,
-} from '@renderer/lib/host'
+import { errorCode, errorMessage, host, hostAt, sessionHost } from '@renderer/lib/host'
 import { i18n } from '@renderer/lib/i18n'
 import { hostOfPath } from '@renderer/lib/host-paths'
-import { isWeb } from '@renderer/lib/platform'
-import {
-  commitDraftBrowserTransfer,
-  hasDraftBrowser,
-  transferDraftBrowserToSession,
-} from '@renderer/stores/browser'
 import { readHostDefaultAgent } from '@renderer/features/session/new-session/default-agent'
 import {
   claimPreparedForCreate,
@@ -113,11 +100,7 @@ import {
   projectOwnsPath,
   useProjectsStore,
 } from '@renderer/stores/projects'
-import {
-  hostSupportsArchivedLazy,
-  hydrateSessionSummary,
-  scheduleArchivedStatsRefresh,
-} from '@renderer/stores/archived-sessions'
+import { scheduleArchivedStatsRefresh } from '@renderer/stores/archived-sessions'
 import {
   childSummaries,
   hostOfSession,
@@ -126,7 +109,7 @@ import {
   sessionArchived,
   useSessionsStore,
 } from '@renderer/stores/sessions'
-import { allowsTerminal, useHostsStore } from '@renderer/stores/hosts'
+import { allowsTerminal } from '@renderer/stores/hosts'
 import {
   assignTerminals,
   busyTerminalsOf,
@@ -158,8 +141,6 @@ import {
   clearFloatingBoardAutoHidden,
   clearSubmittedNewSessionDraft,
   closeLayoutSession,
-  closeSplitPane,
-  handDraftBrowserPanel,
   newSessionAt,
   newSessionNoProjectPanel,
   newSessionPanel,
@@ -170,7 +151,6 @@ import {
   useViewStore,
 } from '@renderer/stores/view'
 import { emitAppEvent } from './events'
-import { goneHosts, hostListed } from './host-sessions'
 import {
   clearManualWhere,
   setManualWhere,
@@ -481,30 +461,18 @@ export async function createSession(
       // 用户仍停留在当前启动视图，先预加载线程与 Markdown 渲染器以实现无闪烁过渡。
       await Promise.all([focusSession(summary.id), loadMarkdown().catch(() => {})])
     }
-    const draftBrowserPanel =
-      projectPath !== null ? newSessionPanel(projectPath) : newSessionNoProjectPanel(hostId)
-    const transferredBrowser =
-      !isWeb && draftBrowserPanel !== null && hasDraftBrowser(draftBrowserPanel)
-        ? await transferDraftBrowserToSession(draftBrowserPanel, summary.id, summary.projectPath)
-        : false
     const attachedPaneId = paneOfPending(pendingId)
-    if (transferredBrowser && draftBrowserPanel !== null) {
-      commitDraftBrowserTransfer(draftBrowserPanel, summary.id)
-    }
     if (attachedPaneId !== null) {
       // 仅在仍绑定该 pane 时把该 pane 原地切为新会话；若用户中途已切走则静默加入侧边栏。
       const shown = showCreatedSession(
         attachedPaneId,
         summary.id,
         summary.projectPath,
-        draftBrowserPanel,
+        projectPath !== null ? newSessionPanel(projectPath) : newSessionNoProjectPanel(hostId),
       )
       removePendingSession(pendingId)
       if (shown && projectPath !== null) void assignTerminals(projectPath, summary.id)
     } else {
-      if (transferredBrowser && draftBrowserPanel !== null) {
-        handDraftBrowserPanel(draftBrowserPanel, summary.id)
-      }
       if (!parentId) {
         clearSubmittedNewSessionDraft({
           projectPath,
@@ -1150,45 +1118,6 @@ export function sessionRemoved(sessionId: string): void {
 function closeSessionInSplit(sessionId: string): void {
   const { layout } = useViewStore.getState()
   if (isSplit(layout) && paneWithSession(layout, sessionId)) closeLayoutSession(sessionId)
-}
-
-/**
- * Closes the panes a launch kept for these sessions of hosts not listed yet, once a host's lists
- * came without its session or the host is no longer known here; a session settled leaves the set.
- */
-export function closeUnlistedPanes(waiting: Set<string>): void {
-  const hosts = useHostsStore.getState().status?.hosts ?? null
-  for (const pane of allPanes(useViewStore.getState().layout)) {
-    const view = pane.view
-    if (view.kind !== 'session' || !waiting.has(view.sessionId)) continue
-    const hostId = hostOfPath(view.projectPath)
-    if (hostId === null || useSessionsStore.getState().byId[view.sessionId]) {
-      waiting.delete(view.sessionId)
-      continue
-    }
-    const gone = goneHosts([hostId], hosts).length > 0
-    if (!hostListed(hostId) && !gone) continue
-    waiting.delete(view.sessionId)
-    if (!gone && hostSupportsArchivedLazy(hostId)) {
-      const paneId = pane.id
-      const targetSessionId = view.sessionId
-      void hydrateSessionSummary(targetSessionId, hostId, { includeFamily: true }).then((found) => {
-        if (found || useSessionsStore.getState().byId[targetSessionId]) return
-        forgetSessionHost(targetSessionId)
-        const { layout, main } = useViewStore.getState()
-        if (isSplit(layout)) {
-          if (allPanes(layout).some((p) => p.id === paneId)) closeSplitPane(paneId)
-        } else if (main.kind === 'session' && main.sessionId === targetSessionId) {
-          newSessionInPlace()
-        }
-      })
-      continue
-    }
-    forgetSessionHost(view.sessionId)
-    const { layout, main } = useViewStore.getState()
-    if (isSplit(layout)) closeSplitPane(pane.id)
-    else if (main.kind === 'session' && main.sessionId === view.sessionId) newSessionInPlace()
-  }
 }
 
 /**

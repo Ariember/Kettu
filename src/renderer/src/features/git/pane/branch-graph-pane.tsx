@@ -44,11 +44,7 @@ import { Spinner } from '@renderer/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { ChangeBadge } from '@renderer/features/files/change-badge'
 import { Diff } from '@renderer/features/session/markdown'
-import {
-  LinkSessionContext,
-  sessionLinkProps,
-  useLinkSessionId,
-} from '@renderer/features/session/open-link'
+import { LinkSessionContext, sessionLinkProps } from '@renderer/features/session/open-link'
 import { Glyph } from '@renderer/features/shell/glyph'
 import {
   PaneBody,
@@ -1358,7 +1354,6 @@ const CommitInspector = memo(function CommitInspector({
   onClose: () => void
 }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const status = useGitStore((s) => s.status[projectPath])
   const activeStatus: GitStatus | undefined = status?.repo ? status : undefined
   const details = useCommit(projectPath, commit.oid, true)
@@ -1409,7 +1404,7 @@ const CommitInspector = memo(function CommitInspector({
             <TooltipTrigger
               render={
                 <a
-                  {...sessionLinkProps(commitUrl, sessionId)}
+                  {...sessionLinkProps(commitUrl)}
                   aria-label={t(
                     remoteHost.provider === 'gitlab'
                       ? 'timeline.openOnGitLab'

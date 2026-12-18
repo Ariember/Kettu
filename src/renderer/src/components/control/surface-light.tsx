@@ -59,33 +59,24 @@ function Rim() {
  * phone or an app's window. `act` changes with each action, `at` is where it landed in the box's
  * pixels, and `radius` is the box's corner radius in pixels or, `inside`, a CSS `border-radius`
  * for a box whose corners differ.
- *
- * `paused` overrides automatic window-blur pausing for standalone overlays whose own document never
- * receives keyboard focus (pass `!hostFocused` from the browser overlay, or `false` for desktop
- * computer-use overlays). When omitted, pauses automatically with `WindowFocusTracker` blur state.
  */
 export function SurfaceLight({
   placement = 'inside',
   act = 0,
   at = null,
   radius = 12,
-  paused,
   wide = false,
 }: {
   placement?: 'inside' | 'outside'
   act?: number
   at?: ControlPoint | null
   radius?: number | string
-  paused?: boolean
   /** Wider exterior halo for real desktop windows over arbitrary wallpapers. */
   wide?: boolean
 }) {
   const glow = useRef<HTMLSpanElement>(null)
   const core = useRef<HTMLSpanElement>(null)
-  // Follow OS-level window blur (covering child WebContentsViews) when caller does not override.
-  const windowBlurred = useSyncExternalStore(subscribeWindowBlurred, isWindowBlurred, () => false)
-
-  const isPaused = paused ?? windowBlurred
+  const isPaused = useSyncExternalStore(subscribeWindowBlurred, isWindowBlurred, () => false)
 
   // Each action swells the light for a moment, from where it rests and back.
   useEffect(() => {

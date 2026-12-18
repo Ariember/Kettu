@@ -20,7 +20,7 @@ import { shouldShowViewerBackButton } from '@shared/artifact-switcher'
 import { Dropdown, Icon, type MenuItem } from '@renderer/components/affect/app-shell'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { PaneContext } from '@renderer/features/shell/panel-button'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { TopBarGroup, TopBar } from '@renderer/features/shell/top-bar'
 import { longAgo, shortAgo } from '@renderer/lib/format'
 import { useNow } from '@renderer/lib/use-now'
 import { usePageWidth } from '@renderer/stores/artifact-page-width'
@@ -197,7 +197,7 @@ function MainRow(props: BarProps) {
 
   return (
     <div className="avs-bar">
-      <NoDrag className="avs-bar__lead">
+      <TopBarGroup className="avs-bar__lead">
         {handleBack && (
           <button
             type="button"
@@ -235,8 +235,8 @@ function MainRow(props: BarProps) {
             <FilesChip files={files} />
           </>
         )}
-      </NoDrag>
-      <NoDrag className="avs-bar__tools">
+      </TopBarGroup>
+      <TopBarGroup className="avs-bar__tools">
         {kind === 'web' && (
           <>
             <Pill {...props} />
@@ -278,7 +278,7 @@ function MainRow(props: BarProps) {
             <BarAction label={t('viewer.chat')} icon={Message01Icon} onClick={onChat} />
           </>
         )}
-      </NoDrag>
+      </TopBarGroup>
     </div>
   )
 }

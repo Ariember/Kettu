@@ -76,7 +76,7 @@ impl Card {
         match target {
             Toggle::Card => {
                 self.collapsed = !self.collapsed;
-                // Electron unmounts the file rows but keeps the list's size choice.
+                // Collapsing the card closes open file rows while keeping the show-all choice.
                 if self.collapsed {
                     self.open.clear();
                 }

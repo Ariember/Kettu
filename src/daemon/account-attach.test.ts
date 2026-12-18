@@ -2,7 +2,13 @@ import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { accountFile, openToken, readAccount, sealToken, writeAccount } from '../main/account/store'
+import {
+  accountFile,
+  openToken,
+  readAccount,
+  sealToken,
+  writeAccount,
+} from '../host-services/account/store'
 import { createDaemonAccountAttacher } from './account'
 import { NO_SYSTEM_ENCRYPTION } from './key'
 

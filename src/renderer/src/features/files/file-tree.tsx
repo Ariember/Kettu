@@ -21,7 +21,6 @@ import {
 import {
   ArrowRight01Icon,
   AtIcon,
-  BrowserIcon,
   ComputerTerminal01Icon,
   Copy01Icon,
   Delete02Icon,
@@ -78,7 +77,6 @@ import { finishFileComposerDrag, moveFileComposerDrag, startFileComposerDrag } f
 import { useAnchoredFileHover } from './file-hover-anchor'
 import { AnchoredFileHoverPopover } from './file-hover-popover'
 import { FileTypeIcon } from './file-type-icon'
-import { isHtmlFile, previewHtml, useHtmlPreview } from './html-preview'
 import { mentionPaths, useComposerTarget } from './mention-lines'
 import {
   clipboardMatchesProject,
@@ -399,7 +397,6 @@ export function FileTree({
   const terminal = useTerminalAllowed(projectPath)
   const sessionId = panelSession(panel)
   const composerTarget = useComposerTarget(panel)
-  const previews = useHtmlPreview(sessionId, projectPath)
 
   const adding = edit?.kind === 'new' ? edit : null
   const rows = withDraft(treeRows(index, expanded), adding)
@@ -814,13 +811,10 @@ export function FileTree({
   const dropping = dropFolder ?? fileDrop.over
   const menuTargets = targetsOf(menuPath)
   const menuFolder = folderFor(menuPath, menuPath !== null && isFolder(menuPath))
-  // An HTML file of the session's folder, whose page the menu offers to preview.
   const menuFile = menuTargets.length === 1 ? menuTargets[0]! : null
   const menuSingleFile = menuFile !== null && !isFolder(menuFile) ? menuFile : null
   const canRemoteDownload = canDownloadFromProject(projectPath)
   const canRemoteUpload = canUploadToRemoteProject(projectPath)
-  const menuPage =
-    previews && menuFile !== null && !isFolder(menuFile) && isHtmlFile(menuFile) ? menuFile : null
   const shortcut = (keys: string) => (
     <ContextMenuShortcut>{formatShortcut(keys)}</ContextMenuShortcut>
   )
@@ -972,15 +966,6 @@ export function FileTree({
         </ContextMenuTrigger>
         {/* The menu leaves the focus alone for what takes it once it closes. */}
         <ContextMenuContent className="min-w-56" finalFocus={() => !keepsFocus.current}>
-          {menuPage !== null && sessionId && (
-            <>
-              <ContextMenuItem onClick={() => void previewHtml(sessionId, menuPage)}>
-                <PaneIcon icon={BrowserIcon} size={16} />
-                {t('htmlPreview.preview')}
-              </ContextMenuItem>
-              <ContextMenuSeparator />
-            </>
-          )}
           <ContextMenuItem
             onClick={() => queue(() => onEdit({ kind: 'new', folder: menuFolder, type: 'file' }))}
           >

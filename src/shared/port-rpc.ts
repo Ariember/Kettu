@@ -1,5 +1,4 @@
-// The envelope used on every MessagePort between a renderer and a utility process (the agent
-// host and the terminal host), and on a paired device's channel to the agent host.
+// The RPC envelope shared by local clients and paired devices when talking to hosts.
 
 export type PortErrorCode =
   | 'invalid_params'

@@ -6,9 +6,9 @@
 import { rm } from 'node:fs/promises'
 import path from 'node:path'
 import { GITHUB_RELEASES_LIST_API_URL, type UpdateChannel } from '@shared/updates'
-import { readBody } from '../main/read-body'
-import { normalizeEtag } from '../main/release-notes-cache'
-import { highestGitHubReleaseVersion } from '../main/update-sources'
+import { readBody } from '../host-services/read-body'
+import { normalizeEtag } from '../host-services/release-notes-cache'
+import { highestGitHubReleaseVersion } from '../host-services/update-sources'
 import { signedRelease, type SignedRelease } from './signed-release'
 
 /** Names the one place to download releases from, laid out as GitHub's, as for install.sh. */

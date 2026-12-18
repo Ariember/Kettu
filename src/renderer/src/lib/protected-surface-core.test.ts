@@ -1,10 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { covers, observeOverlayGeometry } from '@renderer/features/browser/overlay-cover'
 import {
-  getProtectedOverlayRoots,
   isEventInsideProtectedContainers,
   isNodeInsideProtectedContainers,
-  onProtectedOverlayChange,
   queryProtectedOverlayLayers,
   registerOverlayShadowRoot,
   registerProtectedSurface,
@@ -1105,264 +1102,35 @@ describe('protected container containment across elevated shadow hosts (#6525)',
   })
 })
 
-describe('browser overlay cover detection inside inline/elevated protected shadow roots (#6527)', () => {
-  interface FakeOverlayEl {
-    nodeType: number
-    isConnected: boolean
-    parentElement: FakeOverlayEl | null
-    ownerDocument: null
-    style: { opacity?: string }
-    attrs: Map<string, string>
-    rect: {
-      left: number
-      top: number
-      right: number
-      bottom: number
-      width: number
-      height: number
-    }
-    children: FakeOverlayEl[]
-    hasAttribute(name: string): boolean
-    closest(selector: string): FakeOverlayEl | null
-    querySelector(selector: string): FakeOverlayEl | null
-    querySelectorAll(selector: string): FakeOverlayEl[]
-    contains(other: unknown): boolean
-    getBoundingClientRect(): FakeOverlayEl['rect']
-  }
+describe('protected overlays inside inline and toast shadow roots (#6527)', () => {
+  it('finds both sets of overlays and stops reporting each when it unmounts', () => {
+    const selector = '[data-overlay-layer]'
+    const reviewPopover = {} as Element
+    const toast = {} as Element
+    const root = (overlay: Element) =>
+      ({
+        querySelectorAll: (query: string) => (query === selector ? [overlay] : []),
+      }) as unknown as ShadowRoot
 
-  function makeEl(
-    opts: {
-      parent?: FakeOverlayEl | null
-      attrs?: Record<string, string>
-      opacity?: string
-      rect?: FakeOverlayEl['rect']
-    } = {},
-  ): FakeOverlayEl {
-    const attrs = new Map<string, string>(Object.entries(opts.attrs ?? {}))
-    const el: FakeOverlayEl = {
-      nodeType: 1,
-      isConnected: true,
-      parentElement: opts.parent ?? null,
-      ownerDocument: null,
-      style: opts.opacity !== undefined ? { opacity: opts.opacity } : {},
-      attrs,
-      rect: opts.rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
-      children: [],
-      hasAttribute(name: string) {
-        return attrs.has(name)
-      },
-      closest(selector: string) {
-        const attrMatch = /^\[([a-z0-9-]+)\]$/i.exec(selector)
-        let cur: FakeOverlayEl | null = el
-        while (cur) {
-          if (attrMatch && cur.attrs.has(attrMatch[1]!)) return cur
-          cur = cur.parentElement
-        }
-        return null
-      },
-      querySelector(selector: string) {
-        return el.querySelectorAll(selector)[0] ?? null
-      },
-      querySelectorAll(selector: string) {
-        const attrMatch = /^\[([a-z0-9-]+)\]$/i.exec(selector)
-        const out: FakeOverlayEl[] = []
-        const walk = (node: FakeOverlayEl) => {
-          for (const child of node.children) {
-            if (attrMatch && child.attrs.has(attrMatch[1]!)) out.push(child)
-            walk(child)
-          }
-        }
-        walk(el)
-        return out
-      },
-      contains(other: unknown) {
-        let cur = other as FakeOverlayEl | null | undefined
-        while (cur) {
-          if (cur === el) return true
-          cur = cur.parentElement
-        }
-        return false
-      },
-      getBoundingClientRect() {
-        return el.rect
-      },
-    }
-    if (opts.parent) opts.parent.children.push(el)
-    return el
-  }
-
-  it('notifies listeners, queries overlays, and detects covers() inside mode: inline protected surfaces', () => {
-    const browserArea = makeEl({
-      rect: { left: 400, top: 100, right: 1100, bottom: 700, width: 700, height: 600 },
-    })
-    const fakeDoc = {
-      nodeType: 9,
-      querySelectorAll: () => [] as Element[],
-    } as unknown as ParentNode
-
-    const shadowRootEl = makeEl()
-    const cardFrame = makeEl({ parent: shadowRootEl })
-    // Inline card itself carries no data-overlay-layer.
-    makeEl({
-      parent: cardFrame,
-      rect: { left: 12, top: 500, right: 250, bottom: 660, width: 238, height: 160 },
-    })
-    const topLayerWrapper = makeEl({ parent: shadowRootEl })
-    const positioner = makeEl({ parent: topLayerWrapper, opacity: '0' })
-    const reviewPopover = makeEl({
-      parent: positioner,
-      attrs: { 'data-overlay-layer': '' },
-      rect: { left: 280, top: 420, right: 650, bottom: 660, width: 370, height: 240 },
-    })
-    const toastShadowRoot = makeEl()
-
-    let notifyCount = 0
-    const unsubNotify = onProtectedOverlayChange(() => {
-      notifyCount += 1
-    })
-
-    const unregInline = registerProtectedSurface({
-      shadowRoot: shadowRootEl as unknown as ShadowRoot,
-      rootElement: shadowRootEl as unknown as HTMLElement,
+    const unregisterInline = registerProtectedSurface({
+      shadowRoot: root(reviewPopover),
+      rootElement: null,
       placeholder: null,
       kind: 'update',
       mode: 'inline',
     })
-    const unregToast = registerOverlayShadowRoot(toastShadowRoot as unknown as ShadowRoot)
-
+    const unregisterToast = registerOverlayShadowRoot(root(toast))
     try {
-      expect(notifyCount).toBe(2)
-      expect(queryProtectedOverlayLayers('[data-overlay-layer]')).toContain(
-        reviewPopover as unknown as Element,
-      )
-      expect(getProtectedOverlayRoots()).toContain(shadowRootEl as unknown as ParentNode)
-      expect(getProtectedOverlayRoots()).toContain(toastShadowRoot as unknown as ParentNode)
-
-      // Unpositioned (positioner opacity: 0) does not falsely cover the browser pane yet.
-      expect(covers(browserArea as unknown as Element, fakeDoc)).toBe(false)
-
-      // Once positioned, reviewPopover overlaps the browser pane and triggers cover detection.
-      positioner.style.opacity = ''
-      expect(covers(browserArea as unknown as Element, fakeDoc)).toBe(true)
-
-      // Closing state ([data-closed]) immediately stops covering.
-      reviewPopover.attrs.set('data-closed', '')
-      expect(covers(browserArea as unknown as Element, fakeDoc)).toBe(false)
+      const overlays = queryProtectedOverlayLayers(selector)
+      expect(overlays).toContain(reviewPopover)
+      expect(overlays).toContain(toast)
+      unregisterInline()
+      expect(queryProtectedOverlayLayers(selector)).not.toContain(reviewPopover)
+      expect(queryProtectedOverlayLayers(selector)).toContain(toast)
     } finally {
-      unregToast()
-      unregInline()
-      unsubNotify()
+      unregisterInline()
+      unregisterToast()
     }
-    expect(notifyCount).toBe(4)
-  })
-
-  it('tracks protected shadow roots, shadow popovers, and positioner mutations in observeOverlayGeometry()', () => {
-    const resizeObserved = new Set<Element>()
-    const mutationInstances: Array<{
-      cb: MutationCallback
-      observed: Array<{ target: Node; options?: MutationObserverInit }>
-      disconnect(): void
-    }> = []
-
-    class FakeResizeObserver {
-      constructor(private readonly cb: ResizeObserverCallback) {}
-      observe(target: Element) {
-        resizeObserved.add(target)
-      }
-      unobserve(target: Element) {
-        resizeObserved.delete(target)
-      }
-      disconnect() {
-        resizeObserved.clear()
-      }
-      trigger() {
-        this.cb([], this as unknown as ResizeObserver)
-      }
-    }
-
-    class FakeMutationObserver {
-      observed: Array<{ target: Node; options?: MutationObserverInit }> = []
-      constructor(public readonly cb: MutationCallback) {
-        mutationInstances.push(this)
-      }
-      observe(target: Node, options?: MutationObserverInit) {
-        this.observed.push({ target, options })
-      }
-      disconnect() {
-        this.observed = []
-      }
-    }
-
-    const fakeDoc = {
-      nodeType: 9,
-      querySelectorAll: () => [] as Element[],
-    } as unknown as ParentNode
-
-    const protectedRoot = makeEl()
-    const unregInline = registerProtectedSurface({
-      shadowRoot: protectedRoot as unknown as ShadowRoot,
-      rootElement: protectedRoot as unknown as HTMLElement,
-      placeholder: null,
-      kind: 'update',
-      mode: 'inline',
-    })
-
-    let changes = 0
-    const stop = observeOverlayGeometry(
-      () => {
-        changes += 1
-      },
-      {
-        root: fakeDoc,
-        ResizeObserver: FakeResizeObserver as unknown as typeof ResizeObserver,
-        MutationObserver: FakeMutationObserver as unknown as typeof MutationObserver,
-      },
-    )
-
-    try {
-      // mutationInstances[0] is positionObserver, mutationInstances[1] is portalObserver.
-      const positionObserver = mutationInstances[0]!
-      const portalObserver = mutationInstances[1]!
-      expect(
-        portalObserver.observed.some(
-          (entry) => entry.target === (protectedRoot as unknown as Node),
-        ),
-      ).toBe(true)
-
-      // Mount a popover inside the protected shadow root (top-level inside ShadowRoot, parentElement: null).
-      const positioner = makeEl({ parent: protectedRoot, opacity: '0' })
-      const popup = makeEl({ parent: positioner, attrs: { 'data-overlay-layer': '' } })
-
-      portalObserver.cb(
-        [
-          {
-            type: 'childList',
-            addedNodes: [positioner as unknown as Node],
-            removedNodes: [],
-          } as unknown as MutationRecord,
-        ],
-        portalObserver as unknown as MutationObserver,
-      )
-
-      expect(changes).toBe(1)
-      expect(resizeObserved.has(popup as unknown as Element)).toBe(true)
-      expect(
-        positionObserver.observed.some((entry) => entry.target === (popup as unknown as Node)),
-      ).toBe(true)
-      expect(
-        positionObserver.observed.some((entry) => entry.target === (positioner as unknown as Node)),
-      ).toBe(true)
-
-      // Positioner clearing inline opacity: 0 triggers onChange so BrowserPane re-checks covers().
-      positioner.style.opacity = ''
-      positionObserver.cb(
-        [{ type: 'attributes', attributeName: 'style' } as unknown as MutationRecord],
-        positionObserver as unknown as MutationObserver,
-      )
-      expect(changes).toBe(2)
-    } finally {
-      stop()
-      unregInline()
-    }
+    expect(queryProtectedOverlayLayers(selector)).not.toContain(toast)
   })
 })

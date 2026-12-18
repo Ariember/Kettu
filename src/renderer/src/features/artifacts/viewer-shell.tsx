@@ -504,7 +504,7 @@ export function ArtifactShell({
               aria-valuemax={MAX_TOC_WIDTH}
               aria-valuenow={leftWidth}
               title={t('common:toc.resizeHint')}
-              className="avs-left-resizer app-region-no-drag"
+              className="avs-left-resizer"
               onPointerDown={onLeftResizePointerDown}
               onDoubleClick={onLeftResizeDoubleClick}
               onKeyDown={onLeftResizeKeyDown}

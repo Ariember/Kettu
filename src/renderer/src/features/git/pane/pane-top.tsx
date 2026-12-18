@@ -29,7 +29,7 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { Button } from '@renderer/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
-import { sessionLinkProps, useLinkSessionId } from '@renderer/features/session/open-link'
+import { sessionLinkProps } from '@renderer/features/session/open-link'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { hostPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
@@ -163,7 +163,6 @@ export function PaneTop({
 /** Fetch and More, at the end of the Git tab's context bar. */
 export function PaneTools({ status }: { status: GitStatus }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const failed = useGitStore((s) => s.failed[status.projectPath] ?? null)
   const name = branchName(status)
   const remoteHost = remoteHostOf(status.remote)
@@ -196,7 +195,7 @@ export function PaneTools({ status }: { status: GitStatus }) {
             {t('pane.copyBranch')}
           </DropdownMenuItem>
           {remoteHost && (
-            <DropdownMenuItem render={<a {...sessionLinkProps(remoteHost.webUrl, sessionId)} />}>
+            <DropdownMenuItem render={<a {...sessionLinkProps(remoteHost.webUrl)} />}>
               <Glyph icon={LinkSquare02Icon} />
               {t(
                 remoteHost.provider === 'gitlab'

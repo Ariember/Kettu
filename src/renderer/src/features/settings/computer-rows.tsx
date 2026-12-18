@@ -175,7 +175,7 @@ const KEY_NAMES: Record<string, string> = {
   Delete: 'Delete',
 }
 
-/** The pressed keys as an Electron accelerator, by the keys' places rather than what they type. */
+/** Encode the physical key combination sent to the host. */
 function acceleratorOf(event: KeyboardEvent): string | null {
   const { code } = event
   const key = /^Key[A-Z]$/.test(code)

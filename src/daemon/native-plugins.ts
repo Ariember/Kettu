@@ -13,16 +13,19 @@ import type {
   SignedReleaseManifest,
 } from '@shared/native-plugins'
 import type { ProxySettings, SettingsFile } from '@shared/settings'
-import { createLogger } from '../main/log'
+import { createLogger } from '../host-services/log'
 import {
   NativePluginRuntime,
   type NativePluginDataSocketProvisioner,
   type NativePluginDriver,
   type NativePluginLogger,
   type NativeProcessSpawner,
-} from '../main/native-plugins/host'
-import type { DownloadRouteOptions, NativePluginFetcher } from '../main/native-plugins/manifest'
-import type { SourceChoice } from '../main/update-sources'
+} from '../host-services/native-plugins/host'
+import type {
+  DownloadRouteOptions,
+  NativePluginFetcher,
+} from '../host-services/native-plugins/manifest'
+import type { SourceChoice } from '../host-services/update-sources'
 import { ownRelayBypassUrls, proxiedFetch } from './proxy'
 
 /** 无头守护进程数据目录下存放 Tier 3 受管原生插件与 registry.json 的子目录名。 */

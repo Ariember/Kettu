@@ -41,7 +41,6 @@ interface MirrorEntry {
 const mirrors = new Set<MirrorEntry>()
 const registeredSurfaces = new Set<RegisteredProtectedSurface>()
 const overlayShadowRoots = new Set<ShadowRoot>()
-const overlayListeners = new Set<() => void>()
 
 let headObserver: MutationObserver | null = null
 let attrObserver: MutationObserver | null = null
@@ -388,23 +387,12 @@ export function hideTopLayer(element: HTMLElement): void {
   }
 }
 
-// Tracks active protected shadow roots so shortcuts and browser overlay cover can pierce them.
+// Shortcuts and dismissal checks also need to find overlays inside protected shadow roots.
 export function registerProtectedSurface(entry: RegisteredProtectedSurface): () => void {
   registeredSurfaces.add(entry)
-  notifyOverlayListeners()
   return () => {
     registeredSurfaces.delete(entry)
-    notifyOverlayListeners()
   }
-}
-
-function notifyOverlayListeners(): void {
-  for (const listener of [...overlayListeners]) listener()
-}
-
-export function onProtectedOverlayChange(listener: () => void): () => void {
-  overlayListeners.add(listener)
-  return () => overlayListeners.delete(listener)
 }
 
 // Finds a matching entry control across protected shadow roots, skipping inert subtrees.
@@ -432,13 +420,11 @@ export function queryProtectedEntryControl(
   return null
 }
 
-// Tracks non-trust overlay shadow roots (such as Toaster) so browser overlay cover checks pierce them.
+// Toasts use a separate shadow root and participate in the same overlay checks.
 export function registerOverlayShadowRoot(shadowRoot: ShadowRoot): () => void {
   overlayShadowRoots.add(shadowRoot)
-  notifyOverlayListeners()
   return () => {
     overlayShadowRoots.delete(shadowRoot)
-    notifyOverlayListeners()
   }
 }
 
@@ -455,25 +441,6 @@ export function queryProtectedOverlayLayers(selector: string): Element[] {
     }
   }
   return result
-}
-
-export function getProtectedOverlayRoots(): ParentNode[] {
-  const roots: ParentNode[] = []
-  const seen = new Set<ParentNode>()
-  for (const surface of registeredSurfaces) {
-    const root: ParentNode = surface.rootElement ?? surface.shadowRoot
-    if (!seen.has(root)) {
-      seen.add(root)
-      roots.push(root)
-    }
-  }
-  for (const shadowRoot of overlayShadowRoots) {
-    if (!seen.has(shadowRoot)) {
-      seen.add(shadowRoot)
-      roots.push(shadowRoot)
-    }
-  }
-  return roots
 }
 
 export function containsActiveElement(container: HTMLElement | null): boolean {

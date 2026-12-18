@@ -22,13 +22,7 @@ export function ViewersChip({
   return (
     <Tooltip>
       <TooltipTrigger
-        render={
-          <span
-            role="img"
-            aria-label={state.allLabel}
-            className="ks-chip ks-viewers-chip app-region-no-drag"
-          />
-        }
+        render={<span role="img" aria-label={state.allLabel} className="ks-chip ks-viewers-chip" />}
       >
         <HugeiconsIcon
           icon={ViewIcon}

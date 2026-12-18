@@ -825,10 +825,7 @@ function useActionEntries(): SearchEntry[] {
   return useMemo(() => {
     const english = i18n.getFixedT('en', 'sidebar')
     const keys = new Map(
-      shortcutList('enter', 'queue', !isWeb, overrides).map((shortcut) => [
-        shortcut.action,
-        shortcut.keys,
-      ]),
+      shortcutList('enter', 'queue', overrides).map((shortcut) => [shortcut.action, shortcut.keys]),
     )
     const listed = (action: SearchAction): boolean =>
       !(isWeb && action === 'openProject') &&

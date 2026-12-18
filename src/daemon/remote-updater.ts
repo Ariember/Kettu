@@ -38,9 +38,9 @@ import {
 import type { RunningWork } from '@shared/ipc'
 import { quotePosix } from '../agent-host/quote'
 import { applyProxy } from '../agent-host/shell-env'
-import type { AdminUpdates } from '../main/host-admin'
-import { createLogger } from '../main/log'
-import type { SettingsSection } from '../main/settings-schema'
+import type { AdminUpdates } from '../host-services/host-admin'
+import { createLogger } from '../host-services/log'
+import type { SettingsSection } from '../host-services/settings-schema'
 import { parseServiceCgroup } from './cgroup-processes'
 import {
   downloadVerifiedPackage,

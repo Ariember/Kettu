@@ -52,7 +52,6 @@ import {
   botOfPanel,
   isNewSessionPanel,
   newSessionPanelHost,
-  panelBrowserSession,
   panelSession,
   shownDoc,
   toggleTerminal,
@@ -115,11 +114,6 @@ const GitPane = lazy(() => import('@renderer/features/git/pane/git-pane'))
 const BranchGraphPane = lazy(() => import('@renderer/features/git/pane/branch-graph-pane'))
 const ArtifactsListPane = lazy(() => import('@renderer/features/artifacts/side-list'))
 const PluginPane = lazy(() => import('@renderer/features/plugin-views/plugin-pane'))
-const BrowserPane = lazy(() =>
-  import('@renderer/features/browser/browser-pane').then((module) => ({
-    default: module.BrowserPane,
-  })),
-)
 
 // The content and the panel share one minimum width.
 const MIN_WIDTH = 360
@@ -274,8 +268,7 @@ export function SidePanelArea({
       (panel ? botOfPanel(panel) !== null : false) ||
       (panelSessionId ? s.byId[panelSessionId]?.origin === 'bot_main' : false),
   )
-  // Another host's project has its files, its artifacts and this computer's browser through its
-  // connection, and its terminal while the host allows it.
+  // Remote projects can use terminals when the host allows them.
   const pane = useViewStore((s) =>
     visibleSidePane(s, panel, { remote, terminalAllowed: terminal, phone, botMain: panelBotMain }),
   )
@@ -424,8 +417,7 @@ export function SidePanelArea({
       clearPaneGlideDom(area)
     }
   }, [glide, overlayGlide])
-  // Toasts centre over the content, clear of the pane's native page; once the pane covers the
-  // area they centre over all of it.
+  // Center toasts over the visible content unless the side pane fills the area.
   useToastArea('content', contentBox, !maximized && !folded)
   // Layout changes made here wait a frame, out of the library's own callback.
   const onLayoutChanged = (next: Layout, meta: LayoutChangedMeta) => {
@@ -458,10 +450,8 @@ export function SidePanelArea({
     })
   }
 
-  // Direct synchronous DOM resize on the outer divider, mirroring AppShell's sidebar resizer:
-  // marks `.ui-as-app[data-resizing]` synchronously so layout ResizeObservers and xterm refits
-  // defer until release while active native browser views keep syncing bounds per frame, and
-  // commits to react-resizable-panels + storage once without per-frame rAF or ARIA-attribute lag.
+  // Mark the drag synchronously so layout observers and xterm refits wait for release.
+  // Commit the measured size to the panel and storage once.
   const onResizerPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || maximized) return
     if (glide) cancelGlide()
@@ -844,10 +834,7 @@ export function SidePanelArea({
             onPointerDown={onResizerPointerDown}
             onDoubleClick={onResizerDoubleClick}
             onKeyDown={onResizerKeyDown}
-            className={cn(
-              'kp-resizer w-(--sheet-gap)',
-              maximized ? 'pointer-events-none' : 'app-region-no-drag',
-            )}
+            className={cn('kp-resizer w-(--sheet-gap)', maximized && 'pointer-events-none')}
           >
             {!maximized && <span aria-hidden className="kp-resizer__hit" />}
           </ResizableHandle>
@@ -861,7 +848,7 @@ export function SidePanelArea({
             style={SHEET_PANEL}
           >
             {renderPanel && (
-              <LinkSessionContext value={panelBrowserSession(renderPanel)}>
+              <LinkSessionContext value={panelSession(renderPanel)}>
                 <PreviewFloatingChatContext value={floatingChatHost}>
                   <div
                     ref={paneShellRef}
@@ -911,8 +898,6 @@ export function SidePanelArea({
                           ) : (
                             <UnavailablePane kind="gitGraph" reason="noProject" />
                           )
-                        ) : held === 'browser' ? (
-                          <BrowserPane panel={renderPanel} maximized={maximized} />
                         ) : held === 'devices' ? (
                           panelSession(renderPanel) ? (
                             <DevicesPane panel={renderPanel} />

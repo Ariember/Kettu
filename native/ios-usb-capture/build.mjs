@@ -12,7 +12,6 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
 const NAME = 'kettu-ios-usb-capture'
-// Electron 44's own minimum.
 const MINIMUM_MACOS = '13.0'
 const ARCHITECTURES = { arm64: 'arm64', x64: 'x86_64' }
 

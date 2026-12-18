@@ -1,5 +1,5 @@
 // External deep-link protocol (`kettu://provider/import`) for one-click model provider setup.
-// Shared across main, preload, and renderer without Node.js or DOM globals.
+// Shared between hosts and clients without Node.js or DOM globals.
 
 import {
   PROVIDER_ID_RE,
@@ -225,7 +225,7 @@ function readKeyFromRecord(record: Record<string, unknown>): string | null {
 
 /**
  * Extracts any API key candidates carried in a deep link (fragment, query, or base64url `data`)
- * so the main process can register them with the log redactor before any further processing.
+ * so the caller can register them with the log redactor before any further processing.
  */
 export function extractDeepLinkSecrets(raw: string): string[] {
   const trimmed = raw.trim()

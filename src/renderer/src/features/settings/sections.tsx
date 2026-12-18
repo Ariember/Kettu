@@ -7,28 +7,18 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
-import {
-  Copy01Icon,
-  Globe02Icon,
-  MinusSignIcon,
-  PlusSignIcon,
-  RefreshIcon,
-  Tick02Icon,
-} from '@hugeicons/core-free-icons'
+import { Copy01Icon, Globe02Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import { useShallow } from 'zustand/react/shallow'
 import type { NotificationToggleKey } from '@shared/attention'
-import { originLabel } from '@shared/browser'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
 import { LOCALES, LOCALE_NAMES, type LanguageSetting } from '@shared/locale'
 import {
-  appliesCustomProxyToBrowser,
   AUTO_EXPAND_DEPTHS,
   AUTO_EXPAND_TOOLS,
   checkCustomProxyUrl,
   CODE_SIZES,
-  DEFAULT_BROWSER_PROXY,
   DEFAULT_SETTINGS,
   MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
   NEW_SESSION_LISTS,
@@ -38,14 +28,11 @@ import {
   RUNNING_SENDS,
   SIDEBAR_PINS_MODES,
   THOUGHT_EXPAND_MODES,
-  ZOOM_LEVELS,
-  stepZoom,
   type CustomProxyUrlIssue,
   type LightModel,
   type SettingsFile,
   type SidebarPinsMode,
   type ThinkingTranslationModel,
-  type ZoomStep,
 } from '@shared/settings'
 import type { AgentOptions, AgentStatus, LightAgent } from '@shared/agent-host'
 import type { AgentId } from '@shared/thread'
@@ -76,9 +63,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
-import { Kbd } from '@renderer/components/ui/kbd'
 import { toast } from '@renderer/components/ui/toast'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { harnessReason, shortLabel } from '@renderer/features/agents/harness-problem'
 import { splitChoiceName } from '@renderer/features/session/composer/model-list'
 import { forgetSite } from '@renderer/features/session/link-open'
@@ -86,15 +71,12 @@ import { terminalFontStack } from '@renderer/features/terminal/font-stack'
 import { errorMessage } from '@renderer/lib/host'
 import { useHostPlatform } from '@renderer/lib/host-platform'
 import { systemLocale } from '@renderer/lib/i18n'
-import { basename } from '@renderer/lib/format'
 import { formatShortcut, isMac, isWeb } from '@renderer/lib/platform'
 import { useAppInfo } from '@renderer/lib/use-app-info'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
 import { agentKey, optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { agentName, menuAgents, usableAgents } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
-import { openSettingsRow } from '@renderer/stores/view'
-import { advancedProxyBrowserLinkage } from '@renderer/stores/browser-proxy-state'
 import { useOtherHost } from '@renderer/stores/hosts'
 import { moveBoardPlacement } from '@renderer/features/shell/open-surfaces'
 import {
@@ -104,7 +86,6 @@ import {
 } from '@renderer/stores/view'
 import { homeStart } from '@renderer/web/host-path'
 import { askHostPath } from '@renderer/web/host-path-request'
-import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
 import { openReport } from '@renderer/stores/report'
 import {
   archivedHostKey,
@@ -113,8 +94,6 @@ import {
   useArchivedStatsStore,
 } from '@renderer/stores/archived-sessions'
 import { hostOfSession, sessionArchived, useSessionsStore } from '@renderer/stores/sessions'
-import { loadSiteIcons, useDefaultBrowser } from '@renderer/stores/site-icons'
-import { loadBrought } from '@renderer/stores/sign-ins'
 import { browserDevice } from '@renderer/web/device-name'
 import { browserNotifications, notificationsProblem } from '@renderer/web/notifications'
 import { pushProblem } from '@renderer/web/push'
@@ -135,7 +114,6 @@ import {
   SettingSwitch,
   Skel,
 } from './controls'
-import type { AllowedSite } from './allowed-sites'
 import { LanguageFlag } from './language-flag'
 import { harnessOf } from '@shared/agents'
 import {
@@ -146,7 +124,7 @@ import {
 import type { ModelProvider } from '@shared/providers'
 import { useAgentProvidersStore, useHostModelProviders } from '@renderer/stores/agent-providers'
 import { modelGroups, modelName, pinnedValue } from './model-picker-options'
-import { BlockLine, GroupNote, ItemLine, Notice, PendingItemRow, RowLine, Thing } from './rows'
+import { BlockLine, GroupNote, RowLine } from './rows'
 import { useApply } from './use-apply'
 
 /** The settings of the host the section shows, this computer's own keys among them. */
@@ -765,29 +743,6 @@ export function ConfirmLinks({ label }: { label: string }) {
   )
 }
 
-export function OpenLinksIn({ label }: { label: string }) {
-  const { t } = useTranslation('settings')
-  const value = useSettings().thread.openLinksIn
-  const browser = useDefaultBrowser()
-  const [apply, error] = useApply()
-  useEffect(loadSiteIcons, [])
-  return (
-    <>
-      <ControlError error={error} />
-      <Segmented
-        label={label}
-        value={value}
-        options={[
-          { value: 'browser', label: browser.name ?? t('browser.openLinksIn.defaultBrowser') },
-          { value: 'session', label: t('browser.openLinksIn.session') },
-          { value: 'ask', label: t('browser.openLinksIn.ask') },
-        ]}
-        onChange={(v) => apply({ thread: { openLinksIn: v } })}
-      />
-    </>
-  )
-}
-
 export function OutlineSummaries({ label }: { label: string }) {
   const checked = useSettings().thread.outlineSummaries
   const [apply, error] = useApply()
@@ -927,22 +882,6 @@ export function AutoCollapseAfterTurn({ label }: { label: string }) {
   )
 }
 
-export function OpenAtLogin({ label, disabled }: { label: string; disabled: boolean }) {
-  const checked = useSettings().general.openAtLogin
-  const [apply, error] = useApply()
-  return (
-    <>
-      <ControlError error={error} />
-      <SettingSwitch
-        label={label}
-        checked={checked}
-        disabled={disabled}
-        onChange={(v) => apply({ general: { openAtLogin: v } })}
-      />
-    </>
-  )
-}
-
 export function SendKey() {
   const { t } = useTranslation('settings')
   const value = useSettings().general.sendKey
@@ -1010,72 +949,6 @@ export function ColorMode() {
         onChange={(v) => apply({ appearance: { theme: v } })}
       />
     </span>
-  )
-}
-
-function StepButton({
-  label,
-  shortcut,
-  disabled,
-  onClick,
-  children,
-}: {
-  label: string
-  shortcut: string
-  disabled: boolean
-  onClick: () => void
-  children: ReactNode
-}) {
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <SetButton aria-label={label} disabled={disabled} onClick={onClick} icon={children} />
-        }
-      />
-      <TooltipContent>
-        {label}
-        <Kbd>{formatShortcut(shortcut)}</Kbd>
-      </TooltipContent>
-    </Tooltip>
-  )
-}
-
-export function Zoom() {
-  const { t } = useTranslation('settings')
-  const zoom = useSettings().appearance.zoom
-  const [apply, error] = useApply()
-  const step = (by: ZoomStep) => apply({ appearance: { zoom: stepZoom(zoom, by) } })
-  return (
-    <>
-      <ControlError error={error} />
-      <span role="group" aria-label={t('appearance.zoom.name')} className="k-end">
-        <StepButton
-          label={t('appearance.zoom.zoomOut')}
-          shortcut="Mod+-"
-          disabled={zoom === ZOOM_LEVELS[0]}
-          onClick={() => step(-1)}
-        >
-          <Icon icon={MinusSignIcon} size={14} />
-        </StepButton>
-        <span aria-live="polite" className="k-zoom k-num">{`${Math.round(zoom * 100)}%`}</span>
-        <StepButton
-          label={t('appearance.zoom.zoomIn')}
-          shortcut="Mod+="
-          disabled={zoom === ZOOM_LEVELS[ZOOM_LEVELS.length - 1]}
-          onClick={() => step(1)}
-        >
-          <Icon icon={PlusSignIcon} size={14} />
-        </StepButton>
-      </span>
-      <SetButton
-        variant="ghost"
-        disabled={zoom === DEFAULT_SETTINGS.appearance.zoom}
-        onClick={() => step(0)}
-      >
-        {t('appearance.zoom.reset')}
-      </SetButton>
-    </>
   )
 }
 
@@ -1315,21 +1188,6 @@ export function ReduceMotion() {
           { value: 'always', label: t('appearance.reduceMotion.always') },
         ]}
         onChange={(v) => apply({ appearance: { reduceMotion: v } })}
-      />
-    </>
-  )
-}
-
-export function AlwaysOnTop({ label }: { label: string }) {
-  const checked = useSettings().appearance.alwaysOnTop
-  const [apply, error] = useApply()
-  return (
-    <>
-      <ControlError error={error} />
-      <SettingSwitch
-        label={label}
-        checked={checked}
-        onChange={(v) => apply({ appearance: { alwaysOnTop: v } })}
       />
     </>
   )
@@ -1857,18 +1715,11 @@ const isComposing = (event: KeyboardEvent<HTMLInputElement>): boolean =>
 
 export function Proxy({ label }: { label: ReactNode }) {
   const { t } = useTranslation('settings')
-  const { hostId } = useHostScope()
-  const showBrowserToggle = !isWeb && hostId === null
-  const settings = useSettings()
-  const proxy = settings.proxy
-  const browserProxy = settings.browser?.proxy ?? DEFAULT_BROWSER_PROXY
-  const browserLinkage = advancedProxyBrowserLinkage(browserProxy)
-  const openBrowserProxy = () => openSettingsRow('browser', null, 'proxy')
+  const proxy = useSettings().proxy
   const [apply, error] = useApply()
   const [prevProxy, setPrevProxy] = useState(proxy)
   const [url, setUrl] = useState(proxy.mode === 'custom' ? proxy.url : '')
   const [noProxy, setNoProxy] = useState(proxy.mode === 'custom' ? proxy.noProxy : '')
-  const [applyToBrowser, setApplyToBrowser] = useState(appliesCustomProxyToBrowser(proxy))
   const [urlIssue, setUrlIssue] = useState<CustomProxyUrlIssue | null>(() =>
     proxy.mode === 'custom' ? checkCustomProxyUrl(proxy.url) : null,
   )
@@ -1879,11 +1730,9 @@ export function Proxy({ label }: { label: ReactNode }) {
     if (proxy.mode === 'custom') {
       setUrl(proxy.url)
       setNoProxy(proxy.noProxy)
-      setApplyToBrowser(appliesCustomProxyToBrowser(proxy))
       setUrlIssue(checkCustomProxyUrl(proxy.url))
     } else {
       setChoosing(false)
-      setApplyToBrowser(false)
       setUrlIssue(null)
     }
   }
@@ -1892,7 +1741,7 @@ export function Proxy({ label }: { label: ReactNode }) {
   const urlInput = useRef<HTMLInputElement>(null)
   const noteId = useId()
 
-  const save = (nextApplyToBrowser = applyToBrowser): boolean => {
+  const save = (): boolean => {
     const trimmed = url.trim()
     const issue = checkCustomProxyUrl(trimmed)
     if (issue) {
@@ -1901,38 +1750,23 @@ export function Proxy({ label }: { label: ReactNode }) {
     }
     setUrlIssue(null)
     const trimmedNoProxy = noProxy.trim()
-    const currentBrowser = appliesCustomProxyToBrowser(proxy)
-    if (
-      proxy.mode === 'custom' &&
-      proxy.url === trimmed &&
-      proxy.noProxy === trimmedNoProxy &&
-      currentBrowser === nextApplyToBrowser
-    ) {
+    if (proxy.mode === 'custom' && proxy.url === trimmed && proxy.noProxy === trimmedNoProxy) {
       return true
     }
     apply({
       proxy: {
-        mode: 'custom',
+        ...(proxy.mode === 'custom' ? proxy : { mode: 'custom' as const }),
         url: trimmed,
         noProxy: trimmedNoProxy,
-        ...(nextApplyToBrowser ? { applyToBrowser: true } : {}),
       },
     })
     return true
-  }
-
-  const toggleBrowser = (checked: boolean) => {
-    setApplyToBrowser(checked)
-    if (url.trim() || proxy.mode === 'custom') {
-      save(checked)
-    }
   }
 
   const choose = (mode: 'environment' | 'custom') => {
     if (mode === 'environment') {
       setChoosing(false)
       setUrlIssue(null)
-      setApplyToBrowser(false)
       if (proxy.mode !== 'environment') apply({ proxy: { mode: 'environment' } })
     } else if (url.trim()) {
       if (!save()) setChoosing(true)
@@ -2006,87 +1840,11 @@ export function Proxy({ label }: { label: ReactNode }) {
               className="k-input--wide"
             />
           </label>
-          {showBrowserToggle && (
-            <div className="k-subrow">
-              <span className="ui-sg-label">
-                <b>{t('advanced.proxy.applyToBrowser.name')}</b>
-                <small>
-                  {browserLinkage.kind === 'overridden-direct' ? (
-                    <Trans
-                      ns="settings"
-                      i18nKey="advanced.proxy.applyToBrowser.overriddenDirect"
-                      components={{
-                        link: (
-                          <button type="button" onClick={openBrowserProxy} className="k-link" />
-                        ),
-                      }}
-                    />
-                  ) : browserLinkage.kind === 'overridden-custom' ? (
-                    <Trans
-                      ns="settings"
-                      i18nKey="advanced.proxy.applyToBrowser.overriddenCustom"
-                      values={{ url: browserLinkage.redactedUrl }}
-                      components={{
-                        link: (
-                          <button type="button" onClick={openBrowserProxy} className="k-link" />
-                        ),
-                      }}
-                    />
-                  ) : (
-                    <Trans
-                      ns="settings"
-                      i18nKey="advanced.proxy.applyToBrowser.description"
-                      components={{
-                        link: (
-                          <button type="button" onClick={openBrowserProxy} className="k-link" />
-                        ),
-                      }}
-                    />
-                  )}
-                </small>
-              </span>
-              <SettingSwitch
-                label={t('advanced.proxy.applyToBrowser.name')}
-                checked={applyToBrowser}
-                onChange={toggleBrowser}
-              />
-            </div>
-          )}
           {/* Mounted while the fields show, so a screen reader hears each change of its text. */}
           <p id={noteId} role="status" className="k-subnote" data-invalid={invalid || undefined}>
             {note && t(note)}
           </p>
         </div>
-      )}
-      {!custom && showBrowserToggle && (
-        <p className="k-block-note">
-          {browserLinkage.kind === 'overridden-direct' ? (
-            <Trans
-              ns="settings"
-              i18nKey="advanced.proxy.browserOverriddenDirectNote"
-              components={{
-                link: <button type="button" onClick={openBrowserProxy} className="k-link" />,
-              }}
-            />
-          ) : browserLinkage.kind === 'overridden-custom' ? (
-            <Trans
-              ns="settings"
-              i18nKey="advanced.proxy.browserOverriddenCustomNote"
-              values={{ url: browserLinkage.redactedUrl }}
-              components={{
-                link: <button type="button" onClick={openBrowserProxy} className="k-link" />,
-              }}
-            />
-          ) : (
-            <Trans
-              ns="settings"
-              i18nKey="advanced.proxy.browserFollowNote"
-              components={{
-                link: <button type="button" onClick={openBrowserProxy} className="k-link" />,
-              }}
-            />
-          )}
-        </p>
       )}
     </>
   )
@@ -2341,123 +2099,13 @@ export function DataFolderActions() {
   )
 }
 
-export function ClearBrowsingData() {
-  const { t } = useTranslation(['settings', 'common'])
-  const [open, setOpen] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const clear = async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      await window.kettu.browser.clearData()
-      // The brought sites went with the cookies.
-      loadBrought()
-      toast(t('browser.clearData.cleared'))
-    } catch (e) {
-      setError(errorMessage(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <>
-      <ControlError error={error} />
-      <SetButton loading={busy} onClick={() => setOpen(true)}>
-        {t('browser.clearData.button')}
-      </SetButton>
-      <AlertDialog open={open} onOpenChange={setOpen}>
-        <AlertDialogContent className={CONFIRM}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('browser.clearData.dialogTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('browser.clearData.dialogDescription')}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() => {
-                void clear()
-                setOpen(false)
-              }}
-            >
-              {t('browser.clearData.confirm')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </>
-  )
-}
-
-/** A site in Always allowed: its address, the projects that allow it, and Remove. */
-export function AllowedSiteRow({ site, onRemove }: { site: AllowedSite; onRemove: () => void }) {
-  const { t } = useTranslation('settings')
-  const projects = useProjectsStore((s) => s.projects)
-  const names = site.projects.map(
-    (path) => findProjectForPath(projects, path)?.name ?? basename(path),
-  )
-  const removing = site.removing
-  return (
-    <div className="ui-sg-row">
-      <Thing mark={<Icon icon={Globe02Icon} size={20} />} name={originLabel(site.origin)}>
-        <ItemLine>{t('browser.allowedSites.in', { projects: names.join(', ') })}</ItemLine>
-      </Thing>
-      <SetButton loading={removing} onClick={onRemove}>
-        {t('browser.allowedSites.remove')}
-      </SetButton>
-    </div>
-  )
-}
-
-/** In place of the sites while they are read, when reading them failed, or when there are none. */
-export function AllowedSitesState({
-  loading,
-  error,
-  onRetry,
-}: {
-  loading: boolean
-  error?: string | null
-  onRetry?: () => void
-}) {
-  const { t } = useTranslation(['settings', 'common'])
-  if (error) {
-    return (
-      <Notice
-        variant="error"
-        className="k-notice--row"
-        title={t('browser.allowedSites.readFailed')}
-        action={
-          onRetry && (
-            <SetButton icon={<Icon icon={RefreshIcon} size={14} />} onClick={onRetry}>
-              {t('common:actions.retry')}
-            </SetButton>
-          )
-        }
-      >
-        <span className="k-mono" data-selectable="">
-          {error}
-        </span>
-      </Notice>
-    )
-  }
-  if (loading) {
-    return <PendingItemRow nameWidth={160} detailWidth={128} />
-  }
-  return <p className="ui-ss-empty">{t('browser.allowedSites.empty')}</p>
-}
-
 /** The sites the "Open link?" dialog was told to always open in one place, and where. */
 export function RememberedSitesList({ label }: { label: ReactNode }) {
   const { t } = useTranslation('settings')
   const { useSettingsStore } = useHostScope()
   const sites = useSettings().thread.alwaysOpenIn
-  const browser = useDefaultBrowser()
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  useEffect(loadSiteIcons, [])
 
   const remove = async (site: string) => {
     setBusy(site)
@@ -2488,7 +2136,7 @@ export function RememberedSitesList({ label }: { label: ReactNode }) {
               <span className="k-muted">
                 {destination === 'session'
                   ? t('browser.openLinksIn.session')
-                  : (browser.name ?? t('browser.openLinksIn.defaultBrowser'))}
+                  : t('browser.openLinksIn.defaultBrowser')}
               </span>
               <SetButton
                 variant="ghost"

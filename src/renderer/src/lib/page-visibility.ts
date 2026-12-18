@@ -47,13 +47,12 @@ export function subscribePageVisibility(listener: (hidden: boolean) => void): ()
  * Mirrors `document.hidden` onto `<html data-page-hidden="">` so global CSS can pause infinite
  * decorative animations while the window is offscreen.
  */
-export function followPageVisibility(onChange?: (hidden: boolean) => void): () => void {
+export function followPageVisibility(): () => void {
   const sync = (hidden: boolean): void => {
     if (typeof document !== 'undefined' && document.documentElement) {
       if (hidden) document.documentElement.dataset.pageHidden = ''
       else delete document.documentElement.dataset.pageHidden
     }
-    onChange?.(hidden)
   }
   sync(isPageHidden())
   return subscribePageVisibility(sync)
@@ -91,7 +90,7 @@ export function setWindowBlurred(blurred: boolean): void {
 function isEmbeddedFrameFocused(): boolean {
   if (typeof document === 'undefined') return false
   const tag = document.activeElement?.tagName
-  return tag === 'IFRAME' || tag === 'WEBVIEW'
+  return tag === 'IFRAME'
 }
 
 function hasDocumentFocus(): boolean {
@@ -102,44 +101,9 @@ function hasDocumentFocus(): boolean {
   )
 }
 
-/**
- * Tracks OS-level window focus onto `<html data-window-blurred="">`:
- * - Desktop: uses main-process BrowserWindow focus (covering attached WebContentsViews) and
- *   self-heals stale blurred state whenever the top-level document holds focus.
- * - Web: uses window focus/blur with iframe focus detection so clicking an embedded artifact or
- *   GenUI iframe does not pause in-window animations.
- */
-export function followWindowFocus(
-  subscribeDesktopFocus?: (listener: (focused: boolean) => void) => () => void,
-): () => void {
+/** Focus inside an embedded preview still counts as focus within the page. */
+export function followWindowFocus(): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return () => {}
-
-  if (typeof subscribeDesktopFocus === 'function') {
-    const unsubDesktop = subscribeDesktopFocus((focused) => {
-      if (!focused && hasDocumentFocus()) {
-        setWindowBlurred(false)
-        return
-      }
-      setWindowBlurred(!focused)
-    })
-    const clearIfVisible = (): void => {
-      if (!isPageHidden()) setWindowBlurred(false)
-    }
-    const onFocusIn = (): void => {
-      if (!isPageHidden() && hasDocumentFocus()) setWindowBlurred(false)
-    }
-    const unsubVisibility = subscribePageVisibility((hidden) => {
-      if (!hidden && hasDocumentFocus()) setWindowBlurred(false)
-    })
-    window.addEventListener('focus', clearIfVisible)
-    document.addEventListener('focusin', onFocusIn)
-    return () => {
-      unsubDesktop()
-      unsubVisibility()
-      window.removeEventListener('focus', clearIfVisible)
-      document.removeEventListener('focusin', onFocusIn)
-    }
-  }
 
   let blurTimer: ReturnType<typeof setTimeout> | null = null
   const clearBlurTimer = (): void => {

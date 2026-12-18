@@ -520,7 +520,7 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
               </ResizablePanel>
               {railOpen && (
                 <>
-                  <ResizableHandle className="kp-rail-resizer app-region-no-drag" />
+                  <ResizableHandle className="kp-rail-resizer" />
                   <ResizablePanel
                     id="files-rail"
                     defaultSize="236px"
@@ -744,11 +744,7 @@ function FilesRail({
                     render={
                       <DropdownMenuTrigger
                         render={
-                          <button
-                            type="button"
-                            aria-label={t('panel.more')}
-                            className="kp-tool app-region-no-drag"
-                          />
+                          <button type="button" aria-label={t('panel.more')} className="kp-tool" />
                         }
                       />
                     }

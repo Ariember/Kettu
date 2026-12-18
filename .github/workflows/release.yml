@@ -1,10 +1,8 @@
 name: Release
 
-# The gate before a release: the core tests pass once and every installer builds and packages on its
-# own runner. With a version, a run on main then uploads everything to a draft release of that
-# commit. Publishing the draft creates the tag and starts docker.yml, which pushes the daemon's
-# image. Without a version it touches no release, which checks a branch, or new macOS signing
-# secrets before a release depends on them.
+# Each native runner builds and checks a standalone desktop archive. Once all builds and tests
+# pass, a versioned run on main uploads the assets to a draft. Publishing the draft creates the
+# tag and starts docker.yml. A run without a version checks the build and signing only.
 on:
   workflow_dispatch:
     inputs:
@@ -64,10 +62,9 @@ jobs:
             exit 1
           fi
 
-  # Decides once per run: macOS is signed with the Developer ID when every signing secret is set,
-  # and stays ad-hoc signed when none is; a half-configured set fails the run here.
+  # Only the protocol bridge uses Developer ID signing. Reject incomplete credentials up front.
   mac-signing:
-    name: macOS signing
+    name: macOS protocol bridge signing
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -93,7 +90,7 @@ jobs:
           HAS_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
 
   build:
-    name: ${{ matrix.os }}
+    name: Build ${{ matrix.target }}
     needs: [version, mac-signing]
     strategy:
       fail-fast: false
@@ -103,27 +100,18 @@ jobs:
         # runners; Intel macOS and Arm Windows keep GitHub's.
         include:
           - os: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
-            target: --mac --arm64
-            # Only a Developer ID signed build can replace itself; an ad-hoc one links to the release.
-            update_mode: ${{ needs.mac-signing.outputs.signed == 'true' && 'install' || 'link' }}
+            target: darwin-arm64
           - os: macos-15-intel
-            target: --mac --x64
-            update_mode: ${{ needs.mac-signing.outputs.signed == 'true' && 'install' || 'link' }}
+            target: darwin-x64
           - os: ${{ vars.WINDOWS_RUNNER || 'windows-latest' }}
-            target: --win --x64
-            update_mode: install
+            target: win32-x64
           - os: windows-11-arm
-            target: --win --arm64
-            update_mode: install
+            target: win32-arm64
           - os: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-            target: --linux --x64
-            update_mode: install
+            target: linux-x64
           - os: ${{ vars.LINUX_ARM_RUNNER || 'ubuntu-24.04-arm' }}
-            target: --linux --arm64
-            update_mode: install
+            target: linux-arm64
     runs-on: ${{ matrix.os }}
-    env:
-      MAC_SIGNED: ${{ startsWith(matrix.target, '--mac') && needs.mac-signing.outputs.signed == 'true' }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -131,9 +119,15 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: Install GPUI build dependencies
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: bash tools/workflow/gpui-linux-deps.sh
+      # The macOS prebuilt node-pty lacks an executable spawn-helper. The daemon also takes
+      # its addon from build/Release, so build it for the runner's Node.js.
       - run: pnpm install --frozen-lockfile
-      # main keeps 0.0.0, so a release needs no version commit; installers and update files take it
-      # from package.json.
+        env:
+          npm_config_build_from_source: ${{ runner.os == 'macOS' }}
+      # The desktop and the services read the version from package.json.
       - name: Set the version
         if: inputs.version != ''
         shell: bash
@@ -151,48 +145,32 @@ jobs:
       # lists its license in the notices.
       - name: Fetch Cua Driver
         run: node tools/install/cua-driver.mjs
-      - run: pnpm build
+      - name: Check types and build services
+        run: pnpm typecheck && pnpm build:services
         env:
-          MAIN_VITE_UPDATE_MODE: ${{ matrix.update_mode }}
-          # The renderer type check needs ~4.4 GB, over Node's default 4 GB V8 heap.
+          # The web type check needs ~4.4 GB, over Node's default 4 GB V8 heap.
           NODE_OPTIONS: --max-old-space-size=8192
       # The hosted web client and the one a self-hosted relay serves are the same on every runner,
       # so one of them builds both; the relay downloads its own and checks it against this list.
       - name: Package the web clients
-        if: matrix.target == '--linux --x64'
+        if: matrix.target == 'linux-x64'
         run: |
           pnpm build:web:hosted
           tar -czf kettu-web.tar.gz -C out/web-hosted .
           pnpm build:web:relay
           tar -czf kettu-web-relay.tar.gz -C out/web-relay .
           sha256sum kettu-web.tar.gz kettu-web-relay.tar.gz > kettu-web-sha256sums.txt
-      # The Icon Composer app icon compiles only with Xcode 26's actool or later, which the macOS 15
-      # image has but does not select.
-      - name: Select Xcode 26 or later
-        if: runner.os == 'macOS'
-        run: |
-          if [ "$(xcodebuild -version | head -1 | cut -d' ' -f2 | cut -d. -f1)" -lt 26 ]; then
-            sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
-          fi
-          xcodebuild -version
-      # scrcpy's server for Android, checked by its SHA-256, the MCP bridge on every runner with the
-      # runner's Rust, and on macOS the iOS helpers and the notch island's, built from native/ with
-      # its Xcode; the package ships them as the helpers resource.
-      - name: Show the Rust toolchain
-        shell: bash
-        run: cargo --version || echo "::warning::No Rust on this runner; it ships without the MCP bridge"
+      # The daemon ships the device helpers and the MCP bridge in its helpers directory.
       - name: Fetch and build the device helpers
         run: node tools/install/device-helpers.mjs
-      # Rebuild node-pty inside an AlmaLinux 8 (glibc 2.28) container so both the Linux daemon
-      # package (whose install script requires glibc >= 2.28) and the AppImage run on Ubuntu
-      # 20.04/22.04, WSL2, Debian 10/11 and RHEL 8+, not only the Ubuntu 24.04 runner's glibc 2.39.
+      # Keep the Linux daemon's glibc 2.28 baseline even when building on Ubuntu 24.04.
       - name: Build glibc 2.28 node-pty for Linux
         if: runner.os == 'Linux'
         run: node tools/daemon/build-pty-linux.mjs --node-out "$RUNNER_TEMP/daemon-node"
       # After the helpers, which the daemon's package carries beside it.
       # It has no Intel macOS package; the Intel build ships the desktop app only.
       - name: Package the daemon
-        if: runner.os != 'Windows' && matrix.target != '--mac --x64'
+        if: runner.os != 'Windows' && matrix.target != 'darwin-x64'
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
@@ -200,91 +178,23 @@ jobs:
           else
             node tools/daemon/package.mjs --out daemon-package
           fi
-      - name: Package
-        if: env.MAC_SIGNED != 'true'
-        run: pnpm exec electron-builder ${{ matrix.target }} --publish never
-        env:
-          # Ad-hoc signed on macOS, unsigned elsewhere; keep electron-builder from picking an identity
-          # from the keychain.
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      # notarytool takes the API key as a file; the secret holds the contents of the .p8 download.
-      - name: Write the App Store Connect API key
-        if: env.MAC_SIGNED == 'true' && needs.mac-signing.outputs.notarize == 'api-key'
-        run: |
-          (umask 077 && printf '%s\n' "$APPLE_API_KEY" > "$RUNNER_TEMP/notarization-key.p8")
-          if ! grep -q -- '-----BEGIN PRIVATE KEY-----' "$RUNNER_TEMP/notarization-key.p8"; then
-            echo "APPLE_API_KEY must hold the contents of the .p8 file" >&2
-            exit 1
-          fi
-        env:
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-      - name: Package, sign and notarize
-        if: env.MAC_SIGNED == 'true'
-        run: >-
-          pnpm exec electron-builder ${{ matrix.target }} --publish never
-          --config electron-builder.mac-signed.yml
-        env:
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          # Only the credentials the mac-signing job chose: electron-builder takes an Apple ID over
-          # an API key whenever one is set.
-          APPLE_API_KEY: ${{ needs.mac-signing.outputs.notarize == 'api-key' && format('{0}/notarization-key.p8', runner.temp) || '' }}
-          APPLE_API_KEY_ID: ${{ needs.mac-signing.outputs.notarize == 'api-key' && secrets.APPLE_API_KEY_ID || '' }}
-          APPLE_API_ISSUER: ${{ needs.mac-signing.outputs.notarize == 'api-key' && secrets.APPLE_API_ISSUER || '' }}
-          APPLE_ID: ${{ needs.mac-signing.outputs.notarize == 'apple-id' && secrets.APPLE_ID || '' }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ needs.mac-signing.outputs.notarize == 'apple-id' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ needs.mac-signing.outputs.notarize == 'apple-id' && secrets.APPLE_TEAM_ID || '' }}
-      # electron-builder skips notarization with only a warning when it lacks credentials, so every
-      # signed build is checked. Gatekeeper checks the app, not the dmg, which electron-builder
-      # leaves unsigned: the app is checked inside the dmg users download and the zip Squirrel.Mac
-      # installs.
-      - name: Check the signature and notarization
-        if: env.MAC_SIGNED == 'true'
-        shell: bash
-        run: |
-          check() {
-            codesign --verify --deep --strict --verbose=2 "$1"
-            # With assessments off, spctl accepts anything and would prove nothing.
-            if [ "$(spctl --status 2>&1)" = 'assessments enabled' ]; then
-              spctl --assess --type execute -vv "$1" 2>&1 | tee "$RUNNER_TEMP/spctl.txt"
-              if ! grep -q 'source=Notarized Developer ID' "$RUNNER_TEMP/spctl.txt"; then
-                echo "::error::Gatekeeper does not accept $1 as a notarized Developer ID app"
-                exit 1
-              fi
-            else
-              echo "::warning::Gatekeeper is off on this runner, so spctl could not assess $1"
-            fi
-            node tools/workflow/mac-stapler.mjs "$1"
-          }
-          mount="$(mktemp -d)"
-          hdiutil attach dist/*.dmg -nobrowse -readonly -mountpoint "$mount"
-          check "$mount/Kettu.app"
-          hdiutil detach "$mount"
-          unzipped="$(mktemp -d)"
-          ditto -x -k dist/*.zip "$unzipped"
-          check "$unzipped/Kettu.app"
-      # Only the installers and the update file leave the runner. A signed macOS build adds the zip
-      # that Squirrel.Mac installs from and its blockmap, from which electron-updater downloads only
-      # the changed blocks; other blockmaps and unpacked apps stay behind.
+      - name: Package the standalone desktop
+        run: pnpm package:gpui
+      - name: Archive and test the standalone desktop
+        run: node tools/workflow/archive-gpui.mjs ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.os }}
-          path: |
-            dist/*.dmg
-            dist/*.zip
-            dist/*-mac.zip.blockmap
-            dist/*-setup.exe
-            dist/*.AppImage
-            dist/latest*.yml
+          name: release-gpui-${{ matrix.target }}
+          path: dist/Kettu-GPUI-${{ matrix.target }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}
+          compression-level: 0
           if-no-files-found: error
-      # An artifact of its own, so the installers' keeps dist/ as its root.
-      - if: runner.os != 'Windows' && matrix.target != '--mac --x64'
+      - if: runner.os != 'Windows' && matrix.target != 'darwin-x64'
         uses: actions/upload-artifact@v7
         with:
           name: release-daemon-${{ matrix.os }}
           path: daemon-package/kettu-daemon-*
           if-no-files-found: error
-      - if: matrix.target == '--linux --x64'
+      - if: matrix.target == 'linux-x64'
         uses: actions/upload-artifact@v7
         with:
           name: release-web
@@ -294,10 +204,8 @@ jobs:
             kettu-web-sha256sums.txt
           if-no-files-found: error
 
-  # The protocol bridge is no part of the installers or the daemon's package: the app and the
-  # daemon download it the first time a provider needs it. Every target builds here from one
-  # macOS runner, which signs and notarizes the macOS builds like the other native components;
-  # each asset is named by the bridge's own version, which the release's manifest pins.
+  # The protocol bridge downloads on demand. One macOS runner builds every target and handles
+  # signing and notarization of the macOS binaries. The manifest pins the bridge's own version.
   protocol-bridge:
     name: Protocol bridge
     needs: [version, mac-signing]
@@ -375,11 +283,15 @@ jobs:
         with:
           go-version-file: native/bridge/go.mod
           cache-dependency-path: native/bridge/go.sum
+      - name: Install GPUI build dependencies
+        if: runner.environment == 'github-hosted'
+        run: bash tools/workflow/gpui-linux-deps.sh
       - run: pnpm install --frozen-lockfile
       - name: Test the protocol bridge helper
         working-directory: native/bridge
         run: go test -race ./...
       - run: pnpm test
+      - run: pnpm test:gpui
 
   publish:
     needs: [mac-signing, build, protocol-bridge, test]
@@ -387,16 +299,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      # The install script goes up with the release, which the daemon's update runs; it, the
-      # daemon's checksums and the update files are signed with the workflow's script against the
-      # app's own keys.
+      # The daemon verifies the release signature on its install script and checksums.
       - uses: actions/checkout@v7
         with:
           sparse-checkout: |
+            /package.json
             tools/daemon
             tools/workflow
-            src/main/island/protocol.ts
-            src/main/update-keys.json
+            src/host-services/island/protocol.ts
+            src/host-services/update-keys.json
             native/bridge/version.json
           sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v7
@@ -406,13 +317,19 @@ jobs:
         with:
           path: artifacts
           pattern: release-*
-      - name: Join the update files
-        env:
-          MAC_SIGNED: ${{ needs.mac-signing.outputs.signed }}
-          NOTES: ${{ inputs.notes }}
+      - name: Collect release assets
         run: |
           mkdir release
-          cp artifacts/*/*.dmg artifacts/*/*-setup.exe artifacts/*/*.AppImage release/
+          # Require both architectures of each platform. These are unsigned directory archives.
+          for arch in x64 arm64; do
+            for platform in darwin linux win32; do
+              target="$platform-$arch"
+              extension=tar.gz
+              if [ "$platform" = win32 ]; then extension=zip; fi
+              cp "artifacts/release-gpui-$target/Kettu-GPUI-$target.$extension" release/
+            done
+          done
+          (cd release && sha256sum Kettu-GPUI-* > sha256sums.txt)
           # The daemon's packages, with one list of their checksums for the install script.
           cp artifacts/*/kettu-daemon-*.tar.gz tools/daemon/install.sh release/
           cat artifacts/*/kettu-daemon-*.tar.gz.sha256 > release/kettu-daemon-sha256sums.txt
@@ -432,41 +349,15 @@ jobs:
             echo "The release has $bridges protocol bridge builds, expected 6" >&2
             exit 1
           fi
-          # A signed macOS build lists its zip next to its dmg and ships the zip's blockmap.
-          mac_files=2
-          if [ "$MAC_SIGNED" = true ]; then
-            cp artifacts/*/*.zip artifacts/*/*-mac.zip.blockmap release/
-            mac_files=4
-          fi
-          # Each build wrote the update file for its own architecture. macOS and Windows clients read
-          # one file that lists both, so the file lists are joined; Linux has a file per architecture.
-          for feed in latest.yml:2 latest-mac.yml:$mac_files latest-linux.yml:1 latest-linux-arm64.yml:1; do
-            name="${feed%:*}"
-            yq eval-all '. as $item ireduce ({}; . *+ $item)' artifacts/*/"$name" > "release/$name"
-            count="$(yq '.files | length' "release/$name")"
-            if [ "$count" != "${feed#*:}" ]; then
-              echo "$name lists $count files, expected ${feed#*:}" >&2
-              exit 1
-            fi
-            # The app reads the release's highlights from its signed update file alone.
-            if [ -n "$NOTES" ]; then
-              yq -i '.releaseNotes = strenv(NOTES)' "release/$name"
-            fi
-          done
           ls -l release
-          tail -n +1 release/*.yml
-      # Every source serves these files, so the app and the daemon take one only with the release
-      # key's signature, which makes the install script and the checksums the daemon trusts the
-      # release's own.
-      - name: Sign the update files, the install script and the daemon's checksums
+      - name: Sign the daemon install script, checksums and native plugin manifest
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           VERSION: ${{ inputs.version }}
         run: |
-          node tools/workflow/sign-update-files.mjs release/latest*.yml \
-            release/install.sh release/kettu-daemon-sha256sums.txt
-          release_version="${VERSION:-$(yq '.version' release/latest-mac.yml)}"
-          # Dynamic Island now publishes independently via KettuAI/plugins; this release manifest carries protocol-bridge.
+          node tools/workflow/sign-update-files.mjs release/install.sh release/kettu-daemon-sha256sums.txt
+          # Check-only runs use the same version as the desktop and services.
+          release_version="${VERSION:-$(node -p "require('./package.json').version")}"
           node tools/workflow/build-native-plugins-manifest.mjs \
             --version "$release_version" \
             --bridge-dir artifacts/release-protocol-bridge \

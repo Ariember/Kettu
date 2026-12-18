@@ -49,45 +49,6 @@ function useHtmlPreviewText(sessionId: string, htmlBlob: string | null): string 
   return key && loaded?.key === key ? loaded.text : null
 }
 
-function useIsolatedHtmlFrame(html: string | null): {
-  url: string | null
-  srcDoc: string | undefined
-} {
-  const desktopGenUi = typeof window !== 'undefined' ? (window.kettu?.genui ?? null) : null
-  const isDesktop = typeof window !== 'undefined' && window.kettu?.client === 'desktop'
-  const useIsolated = desktopGenUi !== null || isDesktop
-  const [opened, setOpened] = useState<{ html: string; url: string } | null>(null)
-
-  const doc = useMemo(() => (html ? wrapDecisionSandboxedHtml(html) : null), [html])
-
-  useEffect(() => {
-    if (!useIsolated || !desktopGenUi || !doc) return
-    let active = true
-    let createdUrl: string | null = null
-    desktopGenUi
-      .openFrame(doc)
-      .then((url) => {
-        if (!active) {
-          void desktopGenUi.closeFrame(url).catch(() => {})
-          return
-        }
-        createdUrl = url
-        setOpened({ html: doc, url })
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-      if (createdUrl) void desktopGenUi.closeFrame(createdUrl).catch(() => {})
-    }
-  }, [desktopGenUi, doc, useIsolated])
-
-  if (!doc) return { url: null, srcDoc: undefined }
-  if (useIsolated) {
-    return { url: opened?.html === doc ? opened.url : null, srcDoc: undefined }
-  }
-  return { url: null, srcDoc: doc }
-}
-
 function useArtifactFrameThumb(preview: DecisionOptionPreview, enabled: boolean): string | null {
   const artifactId = preview.kind === 'artifact' ? preview.artifactId : undefined
   const version = preview.kind === 'artifact' ? preview.artifactVersion : undefined
@@ -144,7 +105,7 @@ export const DecisionPreviewMedia = memo(function DecisionPreviewMedia({
     sessionId,
     needsHtmlFallback ? (preview.htmlBlob ?? null) : null,
   )
-  const htmlFrame = useIsolatedHtmlFrame(htmlText)
+  const srcDoc = useMemo(() => (htmlText ? wrapDecisionSandboxedHtml(htmlText) : null), [htmlText])
 
   const imgSrc = stored.state === 'ready' ? stored.url : artifactThumb
   if (imgSrc) {
@@ -157,7 +118,7 @@ export const DecisionPreviewMedia = memo(function DecisionPreviewMedia({
     return <img src={imgSrc} alt={option.label} draggable={false} style={style} />
   }
 
-  if (needsHtmlFallback && (htmlFrame.url || htmlFrame.srcDoc)) {
+  if (needsHtmlFallback && srcDoc) {
     const style = nativeTopLeft
       ? {
           width: nativeWidth ? `${nativeWidth}px` : '100%',
@@ -170,8 +131,7 @@ export const DecisionPreviewMedia = memo(function DecisionPreviewMedia({
         title={option.label}
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
-        src={htmlFrame.url ?? undefined}
-        srcDoc={htmlFrame.url ? undefined : htmlFrame.srcDoc}
+        srcDoc={srcDoc}
         style={style}
       />
     )

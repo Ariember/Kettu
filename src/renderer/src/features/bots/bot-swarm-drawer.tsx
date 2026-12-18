@@ -13,19 +13,19 @@ import { onAppEvent } from '@renderer/app/events'
 import { Button } from '@renderer/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { Glyph } from '@renderer/features/shell/glyph'
+import {
+  MAX_BOT_BROWSER_WIDTH as MAX_BOT_SWARM_WIDTH,
+  MIN_BOT_BROWSER_CHAT_WIDTH as MIN_BOT_SWARM_CHAT_WIDTH,
+  MIN_BOT_BROWSER_WIDTH as MIN_BOT_SWARM_WIDTH,
+  resolveBotBrowserLayout as resolveBotSwarmLayout,
+} from '@shared/bot-open-targets'
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { SWARM_ICON } from '@renderer/features/swarm/swarm-icon'
 import { cn } from '@renderer/lib/utils'
 import { useBackLayersStore } from '@renderer/stores/back-layers'
-import {
-  MAX_BOT_BROWSER_WIDTH,
-  MIN_BOT_BROWSER_CHAT_WIDTH,
-  MIN_BOT_BROWSER_WIDTH,
-  resolveBotBrowserLayout,
-} from '@renderer/stores/bot-panel'
+import { useOverlayStore } from '@renderer/stores/overlays'
 
 const DEFAULT_BOT_SWARM_WIDTH = 640
-import { useOverlayStore } from '@renderer/stores/overlays'
 
 const SwarmPane = lazy(() =>
   import('@renderer/features/swarm/swarm-pane').then((module) => ({
@@ -33,11 +33,7 @@ const SwarmPane = lazy(() =>
   })),
 )
 
-/**
- * Collapsible, resizable right-side Swarm drawer mounted inside `BotWorkbench`, mirroring
- * `BotBrowserDrawer` so Bot chats with an active or recorded Swarm can open and interact with
- * `SwarmPane` (lanes + board) and hide back to the Bot profile column.
- */
+/** Resizable Swarm drawer for the active Bot chat. */
 export function BotSwarmDrawer({
   sessionId,
   containerRef,
@@ -77,7 +73,7 @@ export function BotSwarmDrawer({
     }
   }, [containerRef])
 
-  const layout = resolveBotBrowserLayout(sheetWidth, preferredWidth)
+  const layout = resolveBotSwarmLayout(sheetWidth, preferredWidth)
   const overlay = layout.overlay && !maximized
 
   useEffect(() => () => dragCleanupRef.current?.(), [])
@@ -87,7 +83,7 @@ export function BotSwarmDrawer({
   useLayoutEffect(() => {
     const live = liveDragWidthRef.current
     if (live === null || !drawerRef.current) return
-    drawerRef.current.style.setProperty('--kbp-browser-w', `${live}px`)
+    drawerRef.current.style.setProperty('--kbp-swarm-w', `${live}px`)
   })
 
   // Mod+W closes the Swarm drawer when focus is inside it.
@@ -132,10 +128,10 @@ export function BotSwarmDrawer({
     const maxRoom =
       available > 0
         ? Math.min(
-            MAX_BOT_BROWSER_WIDTH,
-            Math.max(MIN_BOT_BROWSER_WIDTH, available - MIN_BOT_BROWSER_CHAT_WIDTH),
+            MAX_BOT_SWARM_WIDTH,
+            Math.max(MIN_BOT_SWARM_WIDTH, available - MIN_BOT_SWARM_CHAT_WIDTH),
           )
-        : MAX_BOT_BROWSER_WIDTH
+        : MAX_BOT_SWARM_WIDTH
 
     event.preventDefault()
     const pointerId = event.pointerId
@@ -166,10 +162,10 @@ export function BotSwarmDrawer({
       liveDragWidthRef.current = null
 
       if (commit && moved) {
-        drawerEl.style.setProperty('--kbp-browser-w', `${lastAppliedWidth}px`)
+        drawerEl.style.setProperty('--kbp-swarm-w', `${lastAppliedWidth}px`)
         setPreferredWidth(lastAppliedWidth)
       } else if (!commit && moved) {
-        drawerEl.style.setProperty('--kbp-browser-w', `${startWidth}px`)
+        drawerEl.style.setProperty('--kbp-swarm-w', `${startWidth}px`)
       }
 
       container?.removeAttribute('data-resizing')
@@ -185,14 +181,14 @@ export function BotSwarmDrawer({
       const next = Math.round(
         Math.min(
           maxRoom,
-          Math.max(MIN_BOT_BROWSER_WIDTH, startWidth - (moveEvent.clientX - startX) / scale),
+          Math.max(MIN_BOT_SWARM_WIDTH, startWidth - (moveEvent.clientX - startX) / scale),
         ),
       )
       if (next === lastAppliedWidth) return
       moved = true
       lastAppliedWidth = next
       liveDragWidthRef.current = next
-      drawerEl.style.setProperty('--kbp-browser-w', `${next}px`)
+      drawerEl.style.setProperty('--kbp-swarm-w', `${next}px`)
     }
 
     const onUp = () => finish(true)
@@ -207,11 +203,11 @@ export function BotSwarmDrawer({
 
   const drawerStyle = maximized
     ? undefined
-    : ({ '--kbp-browser-w': `${layout.width}px` } as CSSProperties)
+    : ({ '--kbp-swarm-w': `${layout.width}px` } as CSSProperties)
 
   return (
     <>
-      {overlay && <div className="kbp-browser-backdrop" aria-hidden="true" onClick={onClose} />}
+      {overlay && <div className="kbp-swarm-backdrop" aria-hidden="true" onClick={onClose} />}
       <section
         ref={drawerRef}
         aria-label={t('swarm.title')}
@@ -220,10 +216,10 @@ export function BotSwarmDrawer({
         data-pane="swarm"
         data-maximized={maximized ? '' : undefined}
         className={cn(
-          'kbp-browser',
-          overlay && 'kbp-browser--overlay',
-          maximized && 'kbp-browser--maximized',
-          resizing && 'kbp-browser--resizing',
+          'kbp-swarm',
+          overlay && 'kbp-swarm--overlay',
+          maximized && 'kbp-swarm--maximized',
+          resizing && 'kbp-swarm--resizing',
         )}
         style={drawerStyle}
       >
@@ -239,13 +235,13 @@ export function BotSwarmDrawer({
             onDoubleClick={() => setPreferredWidth(DEFAULT_BOT_SWARM_WIDTH)}
           />
         )}
-        <header className="kbp-browser__head app-region-no-drag">
-          <div className="kbp-browser__title">
+        <header className="kbp-swarm__head">
+          <div className="kbp-swarm__title">
             <Glyph icon={SWARM_ICON} size={14} className="shrink-0 text-control-on" />
             <span className="truncate">{t('swarm.title')}</span>
           </div>
 
-          <div className="kbp-browser__tools">
+          <div className="kbp-swarm__tools">
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -283,7 +279,7 @@ export function BotSwarmDrawer({
           </div>
         </header>
 
-        <div className="kp-pane kbp-browser__pane" data-pane="swarm">
+        <div className="kp-pane kbp-swarm__pane" data-pane="swarm">
           <Suspense fallback={<div className="min-h-0 flex-1" />}>
             <SwarmPane key={sessionId} panel={sessionId} maximized={maximized} />
           </Suspense>

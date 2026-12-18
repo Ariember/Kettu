@@ -1,5 +1,4 @@
-// How a host is reached, whatever carries it: a utility process's MessagePorts in the desktop app,
-// the IPC of `child_process.fork` and a local socket under Node.js.
+// A forked host uses IPC for parent control messages and local sockets for client ports.
 
 /** One client's port to a host, carrying plain JSON values both ways. */
 export interface PortChannel<Out = unknown> {

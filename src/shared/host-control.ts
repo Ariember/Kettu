@@ -1,7 +1,7 @@
-import type { McpInstallEntry } from './mcp-discovery'
-// Messages between main and the hosts: over `utilityProcess` messaging in the desktop app, or the
-// IPC of `child_process.fork` when a host runs under Node.js.
+// Control messages between a host and its parent over the IPC channel of child_process.fork.
+// Client ports use local sockets and identify paired devices in the first message.
 
+import type { McpInstallEntry } from './mcp-discovery'
 import type { DeviceCall, DeviceCallAnswer } from './device-agent'
 import type { RuntimeAnswer } from './artifact-capabilities'
 import type { ArtifactImportResult } from './artifacts'
@@ -26,7 +26,6 @@ import type { MarketAccount, MarketCall, MarketCallAnswer } from './market-publi
 import type { MediaGrantRecord } from './media'
 import type { NotificationSoundScenario } from './notification-sounds'
 import type { Platform } from './platform'
-import type { RemoteDesktopBinaryViewerOpenParams } from './remote-desktop'
 import type { PlanLimitNoticeLevel } from './plan-limits'
 import type { PortError } from './port-rpc'
 import type { ProtocolBridgeFailureCode } from './protocol-bridge'
@@ -116,14 +115,10 @@ export interface BusyCounts {
   waiting: number
 }
 
-/**
- * The program that runs a script as Node.js, for the shell probe and the agents that are scripts:
- * Electron's binary (its LSUIElement Helper binary on macOS) with ELECTRON_RUN_AS_NODE in the
- * desktop app, Node.js itself under Node.js.
- */
+/** The Node.js runtime for the shell probe, host helpers and agents written as scripts. */
 export interface NodeRuntime {
   command: string
-  /** Variables the program needs to run as Node.js, over the environment it is given. */
+  /** Runtime-specific settings applied over the inherited environment. */
   env: Record<string, string>
 }
 
@@ -163,7 +158,7 @@ export type MainToHost =
       // The daemon's own `kettu`, which its entries in agents' files run; absent in the desktop app.
       mcpCommandPath?: string | null
       settings: HostSettings
-      // Under Node.js, the local socket the host takes its ports on; the desktop app hands them over.
+      // The local socket the forked host listens on.
       socketPath?: string
       // The desktop app's computer use: the driver it ships and Kettu's own process and app ids.
       computer?: { driverPath: string; selfPid: number; selfIds: string[] }
@@ -173,19 +168,13 @@ export type MainToHost =
       accountId?: string | null
       // Whether the parent process answers `host:resolve-proxy` for OS system proxy lookups.
       canResolveSystemProxy?: boolean
-      // Whether the host runs inside the desktop app (true) rather than the headless daemon.
+      // Whether the parent provides an embedded browser.
       hasMainBrowser?: boolean
-      /** True when hosted by the Electron desktop app; false/absent under the headless daemon. */
+      /** Whether the parent provides desktop file access prompts. */
       isDesktopApp?: boolean
       /** Whether a consumer (such as remote access) currently reads `host:live-activity` snapshots. */
       liveActivityEnabled?: boolean
     }
-  // The port travels in the transfer list. `events` names the only events the port takes, as the
-  // menu bar panel's takes its agents and routines alone; without it the port takes every event.
-  | { type: 'host:connect'; windowId: number; events?: readonly string[] }
-  // A paired device's session, which may do less than a window. In the desktop app the port
-  // travels in the transfer list; under Node.js this is the first message on the socket's port.
-  | { type: 'host:connect'; device: PortDevice }
   | { type: 'host:settings'; settings: HostSettings }
   // The values of the Marketplace servers' inputs, by server id and input name, all of them each
   // time: right after host:init at every start, and whenever they change.
@@ -336,9 +325,8 @@ export type MainToHost =
   | { type: 'host:device-handed-back'; sessionId: string; durationMs: number }
   // The user handed back a terminal the session's agent started.
   | { type: 'host:terminal-handed-back'; sessionId: string; durationMs: number }
-  // The plugin host is ready. In the desktop app its port travels in the transfer list; under
-  // Node.js `socketPath` names the socket to connect to.
-  | { type: 'host:plugin-port'; socketPath?: string }
+  // The plugin host is ready to accept the agent host's connection.
+  | { type: 'host:plugin-port'; socketPath: string }
   // Result of a cross-computer Bot bridge call returned from main.
   | { type: 'bot-remote-result'; callId: number; answer: BotRemoteAnswer }
   // Remote host online/offline and session state updates forwarded from main to BotManager.
@@ -887,11 +875,9 @@ export type MainToTerminalHost =
       proxy?: ProxySettings
       projects: string[]
       authCommands: string[]
-      // Under Node.js, the local socket the host takes its ports on; the desktop app hands them over.
+      // The local socket the forked host listens on.
       socketPath?: string
     }
-  // The port travels in the transfer list; `device` names the paired device it serves, if any.
-  | { type: 'terminal-host:connect'; windowId: number; device?: PortDevice }
   | { type: 'terminal-host:settings'; settings: TerminalSettings }
   | { type: 'terminal-host:proxy'; proxy: ProxySettings }
   | { type: 'terminal-host:locale'; locale: Locale }
@@ -927,11 +913,9 @@ export type MainToDeviceHost =
       allowDevices: boolean
       /** Whether a desktop window shows; the daemon, which has none, leaves it out. */
       windowsVisible?: boolean
-      // Under Node.js, the local socket the host takes its ports on; the desktop app hands them over.
+      // The local socket the forked host listens on.
       socketPath?: string
     }
-  // The port travels in the transfer list; `device` names the paired device it serves, if any.
-  | { type: 'device-host:connect'; windowId: number; device?: PortDevice }
   | { type: 'device-host:allow-devices'; allowed: boolean }
   // Every desktop window was hidden or minimized, or one shows again.
   | { type: 'device-host:windows-visible'; visible: boolean }
@@ -1067,9 +1051,7 @@ export type MainToRemoteHost =
       /** 禁止受控回环端口转发访问的 Kettu 内部端口列表（如内部 MCP 服务端口）。 */
       blockedForwardPorts?: number[]
     }
-  // The answer to remote-host:open-port: the agent host's port travels in the transfer list, and
-  // none comes while the agent host is not running. It answers remote-host:open-terminal-port the
-  // same way with the terminal host's, none while devices may not use it or it cannot run.
+  // The daemon declines legacy port transfer requests with this empty reply.
   | { type: 'remote-host:port'; requestId: number }
   // Under Node.js, the answer to remote-host:open-terminal-port: the terminal host's socket, which
   // the remote host connects to itself; null while devices may not use it or it cannot run.
@@ -1190,8 +1172,6 @@ export type MainToRemoteHost =
   // connections to other hosts go on. Answered by remote-host:stop-serving once the device files
   // are written for the last time, which main then reads and changes itself.
   | { type: 'remote-host:stop-serving'; requestId: number }
-  // The answer to remote-host:open-host-port: the port travels in the transfer list.
-  | { type: 'remote-host:host-port'; requestId: number }
   // Pairs with the host of a pasted link, suggesting this computer's model; its progress comes
   // back as remote-host:host-pairing under the same id. When `hostId` is set, only a link for that
   // host is accepted.
@@ -1289,14 +1269,6 @@ export type MainToRemoteHost =
   | { type: 'remote-host:presence'; present: boolean }
   // Outbound patch pace (ms) requested from connected remote hosts (0 when visible, throttled when hidden).
   | { type: 'remote-host:client-pace'; ms: number }
-  // 将一个桌面窗口的直连事件 MessagePort 移交给 remote-host，高频事件直发窗口。
-  | { type: 'remote-host:connect-window'; windowId: number }
-  // 将一个桌面窗口的远程桌面二进制 Data Lane 观看端口移交给 remote-host。
-  | {
-      type: 'remote-host:open-rd-viewer'
-      hostId: string
-      params?: RemoteDesktopBinaryViewerOpenParams
-    }
   // 按桌面窗口独立设置远端补丁节拍（0ms 立即冲刷积压补丁）。
   | { type: 'remote-host:window-pace'; windowId: number; paceMs: number }
   // 回答 remote-host:delegate-daemon：返回代签发的 daemon 凭证或失败原因。
@@ -1508,11 +1480,9 @@ export type RemoteHostToMain =
   | { type: 'remote-host:status'; status: RemoteHostStatus }
   // A port to the agent host for a device's session; answered by remote-host:port.
   | { type: 'remote-host:open-port'; requestId: number; device: PortDevice }
-  // A port to the terminal host for a device's terminals; answered by remote-host:port in the
-  // desktop app and by remote-host:terminal-socket under Node.js.
+  // Starts the terminal host on demand, answered by remote-host:terminal-socket.
   | { type: 'remote-host:open-terminal-port'; requestId: number; device: PortDevice }
-  // A port to the device host for a device's mobile devices; answered by remote-host:port in the
-  // desktop app and by remote-host:device-socket under Node.js.
+  // Starts the device host on demand, answered by remote-host:device-socket.
   | { type: 'remote-host:open-device-port'; requestId: number; device: PortDevice }
   // A port to the Remote Desktop host service in main; answered by remote-host:port.
   | {
@@ -1545,9 +1515,6 @@ export type RemoteHostToMain =
   // The known hosts, their connections, and client relay node snapshots, whenever they change.
   | { type: 'remote-host:hosts'; hosts: HostStatus[]; relayNodes?: ClientRelayNodes }
   | { type: 'remote-host:host-pairing'; pairId: number; pairing: HostPairingState }
-  // A port for a host's device session, which carries the host protocol; answered by
-  // remote-host:host-port.
-  | { type: 'remote-host:open-host-port'; requestId: number; hostId: string }
   // Newest first.
   | { type: 'remote-host:activity'; requestId: number; events: DeviceActivity[] }
   // The port remote-host:forward listens on, null when the host's session or the port is not there.

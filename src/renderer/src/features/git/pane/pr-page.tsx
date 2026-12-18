@@ -28,7 +28,7 @@ import {
 import { Button, buttonVariants } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Spinner } from '@renderer/components/ui/spinner'
-import { sessionLinkProps, useLinkSessionId } from '@renderer/features/session/open-link'
+import { sessionLinkProps } from '@renderer/features/session/open-link'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { longAgo, shortDuration } from '@renderer/lib/format'
 import { useNow } from '@renderer/lib/use-now'
@@ -63,7 +63,6 @@ export function PullRequestPage({
   onHandOff: (text: string) => void
 }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const remoteHost = remoteHostOf(status.remote)
   if (!remoteHost) {
     return (
@@ -116,7 +115,7 @@ export function PullRequestPage({
         <Note icon={GitPullRequestIcon}>{t('pane.mr.none')}</Note>
         <div className="flex gap-1.5">
           <a
-            {...sessionLinkProps(remoteHost.webUrl, sessionId)}
+            {...sessionLinkProps(remoteHost.webUrl)}
             className={buttonVariants({ variant: 'outline', size: 'sm' })}
           >
             <Glyph icon={LinkSquare02Icon} size={14} />
@@ -222,7 +221,6 @@ function PullRequestView({
   onHandOff: (text: string) => void
 }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const now = useNow()
   const mr = isMergeRequest(pr)
   const prefix = pullRequestNumberPrefix(pr)
@@ -298,7 +296,7 @@ function PullRequestView({
       {showMergeCard && <MergeCard pr={pr} />}
       <div className="flex gap-1.5">
         <a
-          {...sessionLinkProps(pr.url, sessionId)}
+          {...sessionLinkProps(pr.url)}
           className={buttonVariants({ variant: 'outline', size: 'sm' })}
         >
           <Glyph icon={LinkSquare02Icon} size={14} />
@@ -353,7 +351,6 @@ function CopyLink({ url }: { url: string }) {
 
 function ChecksCard({ pr, onFix }: { pr: PullRequest; onFix: () => void }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const { checks } = pr
   const total = checks.passed + checks.failed + checks.pending
   if (total === 0) return null
@@ -397,7 +394,7 @@ function ChecksCard({ pr, onFix }: { pr: PullRequest; onFix: () => void }) {
           </span>
           {failing.url && (
             <a
-              {...sessionLinkProps(failing.url, sessionId)}
+              {...sessionLinkProps(failing.url)}
               className={buttonVariants({ variant: 'outline', size: 'sm' })}
             >
               <Glyph icon={LinkSquare02Icon} size={14} />
@@ -417,7 +414,6 @@ function ChecksCard({ pr, onFix }: { pr: PullRequest; onFix: () => void }) {
 }
 
 function RunRow({ run }: { run: CheckRun }) {
-  const sessionId = useLinkSessionId()
   const lasted =
     run.startedAt !== null && run.completedAt !== null
       ? shortDuration(run.completedAt - run.startedAt)
@@ -441,7 +437,7 @@ function RunRow({ run }: { run: CheckRun }) {
       )}
       {run.url ? (
         <a
-          {...sessionLinkProps(run.url, sessionId)}
+          {...sessionLinkProps(run.url)}
           className="flex min-w-0 flex-1 items-center rounded-sm outline-none hover:underline focus-visible:focus-ring"
         >
           {name}

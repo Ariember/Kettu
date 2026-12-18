@@ -480,7 +480,7 @@ function MoreMenu({
                   type="button"
                   aria-label={t('actions.more')}
                   disabled={!usable}
-                  className="kp-tool app-region-no-drag"
+                  className="kp-tool"
                 />
               }
             />

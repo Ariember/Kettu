@@ -25,7 +25,7 @@ export function isInspectorMessage(message: unknown): message is InspectorMessag
 
 /**
  * Opens this process's Node.js inspector on 127.0.0.1, at a port the system picks, and returns
- * its `ws://` address. It works with Electron's `--inspect` fuse off, which only stops the flags.
+ * its `ws://` address.
  */
 export function openInspector(): string {
   inspector.open(0, DEBUG_HOST, false)
@@ -49,9 +49,7 @@ export function startHostInspector(): void {
   }
   writeLog('info', 'debug', `Inspector listening on ${url}`)
   const message: InspectorMessage = { type: 'debug:inspector', url }
-  const port = (process as { parentPort?: { postMessage(message: unknown): void } }).parentPort
-  if (port) port.postMessage(message)
-  else if (process.send) process.send(message)
+  process.send?.(message)
 }
 
 /**

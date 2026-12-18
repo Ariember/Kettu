@@ -1,8 +1,4 @@
-import { effectiveBrowserPanelEngine, hasOpenBrowserSurfaceTab } from '@shared/browser'
 import { hostOfPath } from '@renderer/lib/host-paths'
-import { isWeb } from '@renderer/lib/platform'
-import { openBotBrowser } from '@renderer/stores/bot-panel'
-import { useBrowserStore } from '@renderer/stores/browser'
 import { devicesOf, selectDevice, useDevicesStore } from '@renderer/stores/devices'
 import { allowsTerminal } from '@renderer/stores/hosts'
 import { useSessionsStore } from '@renderer/stores/sessions'
@@ -16,7 +12,6 @@ import {
   isDocKind,
   isNewSessionPanel,
   newSessionPanelHost,
-  panelBrowserSession,
   panelSession,
   selectDoc,
   setBoardPlacement,
@@ -51,28 +46,12 @@ export function reopenSidePanel(panel: string, projectPath: string | null): bool
   const terminalAllowed = projectPath !== null && allowsTerminal(hostId)
   const shown = visibleSidePane(view, panel, { remote, terminalAllowed, botMain: isBotMain })
   if (shown) return shown === 'surfaces'
-  const browserSessionId = panelBrowserSession(panel)
-  const browserState = browserSessionId ? useBrowserStore.getState() : null
-  const externalBrowser = browserSessionId
-    ? browserState?.externalBySession[browserSessionId]
-    : undefined
-  const order = (view.sideOrder[panel] ?? []).map(kindOfKey)
   const has: Record<SurfaceKind, boolean> = {
     terminal:
       projectPath !== null &&
       terminalAllowed &&
       view.terminalPlacement === 'side' &&
       terminalsOf(useTerminalsStore.getState().byId, panel).length > 0,
-    // The row keeps the place of pages a restart is about to open again.
-    browser:
-      !isWeb &&
-      !!browserSessionId &&
-      (hasOpenBrowserSurfaceTab({
-        builtinTabCount: browserState?.bySession[browserSessionId]?.tabs.length ?? 0,
-        external: externalBrowser,
-        externalTabOpen: browserState?.externalTabOpen[browserSessionId] === true,
-      }) ||
-        (effectiveBrowserPanelEngine(externalBrowser) === 'builtin' && order.includes('browser'))),
     devices:
       !remote && !!sessionId && devicesOf(useDevicesStore.getState().devices, sessionId).length > 0,
   }
@@ -133,26 +112,12 @@ export function reopenSidePanel(panel: string, projectPath: string | null): bool
   return pane === 'surfaces'
 }
 
-/** Opens the row on one terminal, browser tab or device, such as a message's chip names. */
-export function revealSurface(
-  panel: string,
-  kind: 'terminal' | 'page' | 'device',
-  id: string,
-): void {
+/** Reveals a terminal or device referenced by a message. */
+export function revealSurface(panel: string, kind: 'terminal' | 'device', id: string): void {
   const sessionId = panelSession(panel)
-  const browserSessionId = panelBrowserSession(panel)
   if (kind === 'terminal') {
     toggleTerminal(panel, true)
     showTerminal(panel, id)
-  } else if (kind === 'page') {
-    if (!browserSessionId || isWeb) return
-    const hasLocal = useBrowserStore
-      .getState()
-      .bySession[browserSessionId]?.tabs.some((tab) => tab.id === id)
-    if (!hasLocal) return
-    if (!hasSessionSidePanel(panel) && sessionId) openBotBrowser(sessionId)
-    else toggleSidePane(panel, 'browser', true)
-    void window.kettu.browser.selectTab(browserSessionId, id)
   } else if (sessionId && hasSessionSidePanel(panel)) {
     toggleSidePane(panel, 'devices', true)
     selectDevice(sessionId, id)
@@ -161,25 +126,15 @@ export function revealSurface(
 
 /**
  * Picks the nearest live tab in `panel` other than `exclude` across single tabs, docs, terminals,
- * browser pages and devices so undocking keeps other previews open or closes an empty panel.
+ * and devices so undocking keeps other previews open or closes an empty panel.
  */
 function liveFallbackExcluding(panel: string, exclude: 'terminal' | 'board'): SidePanelFallback {
   const view = useViewStore.getState()
   const sessionId = panelSession(panel)
-  const browserSessionId = panelBrowserSession(panel)
   const hasTerminal =
     exclude !== 'terminal' &&
     view.terminalPlacement === 'side' &&
     terminalsOf(useTerminalsStore.getState().byId, panel).length > 0
-  const browserState = browserSessionId ? useBrowserStore.getState() : null
-  const hasBrowser =
-    !isWeb &&
-    !!browserSessionId &&
-    hasOpenBrowserSurfaceTab({
-      builtinTabCount: browserState?.bySession[browserSessionId]?.tabs.length ?? 0,
-      external: browserState?.externalBySession[browserSessionId],
-      externalTabOpen: browserState?.externalTabOpen[browserSessionId] === true,
-    })
   const hasDevices =
     !!sessionId && devicesOf(useDevicesStore.getState().devices, sessionId).length > 0
   const singleTabs = new Set<string>(view.sideTabs[panel] ?? [])
@@ -192,7 +147,6 @@ function liveFallbackExcluding(panel: string, exclude: 'terminal' | 'board'): Si
       if (other.kind === exclude) return false
       if (isDocKind(other.kind)) return docKeys.has(other.key)
       if (other.kind === 'terminal') return hasTerminal
-      if (other.kind === 'browser') return hasBrowser
       if (other.kind === 'devices') return hasDevices
       return singleTabs.has(other.kind)
     })
@@ -202,7 +156,6 @@ function liveFallbackExcluding(panel: string, exclude: 'terminal' | 'board'): Si
   const firstTab = (view.sideTabs[panel] ?? []).find((tab) => tab !== exclude)
   if (firstTab) return firstTab
   if (hasTerminal) return 'terminal'
-  if (hasBrowser) return 'browser'
   if (hasDevices) return 'devices'
   return null
 }

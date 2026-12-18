@@ -591,9 +591,8 @@ export function pathLookup(
 }
 
 /**
- * The environment of a shell: main's own without Electron's variables, plus what terminal
- * programs look for. LANG is set on macOS when unset, as it is for apps started from the Dock,
- * so programs print UTF-8.
+ * The inherited environment plus what terminal programs look for. Set LANG on macOS when
+ * unset, as it is for apps started from the Dock, so programs print UTF-8.
  */
 export function shellEnvironment(
   base: Environment,
@@ -602,8 +601,7 @@ export function shellEnvironment(
 ): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(base)) {
-    if (value === undefined || key.toUpperCase().startsWith('ELECTRON_')) continue
-    env[key] = value
+    if (value !== undefined) env[key] = value
   }
   env.TERM = 'xterm-256color'
   env.COLORTERM = 'truecolor'

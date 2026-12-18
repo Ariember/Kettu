@@ -1,12 +1,12 @@
 // @ts-check
-// Signs a release's update files, the daemon's install script and its packages' checksums with the
+// Signs the daemon's install script and its packages' checksums with the
 // Ed25519 release key in UPDATE_SIGNING_KEY, a PKCS#8 PEM, writing <file>.sig beside each: the
 // standard base64 of the signature of the file's name, a newline and its bytes, and a newline. The
-// app and the daemon take these files only with a signature under a key they have built in, so the
-// release fails without the key, or when the current key would refuse a signature:
+// daemon takes these files only with a signature under a built-in key. Signing fails without the
+// key or when the current key would refuse a signature:
 //
 //   UPDATE_SIGNING_KEY="$(cat release.pem)" node tools/workflow/sign-update-files.mjs \
-//     release/latest*.yml release/install.sh release/kettu-daemon-sha256sums.txt
+//     release/install.sh release/kettu-daemon-sha256sums.txt
 //
 // No dependencies.
 
@@ -20,13 +20,13 @@ function fail(message) {
   process.exit(1)
 }
 
-const SIGNED_NAMES = /^(latest.*\.yml|install\.sh|kettu-daemon-sha256sums\.txt)$/
+const SIGNED_NAMES = new Set(['install.sh', 'kettu-daemon-sha256sums.txt'])
 
 const files = process.argv.slice(2)
 if (files.length === 0) fail('Name the files to sign')
 const pem = process.env.UPDATE_SIGNING_KEY ?? ''
 if (!pem.trim()) {
-  fail('UPDATE_SIGNING_KEY is not set, and a release never ships unsigned update files')
+  fail('UPDATE_SIGNING_KEY is required to sign daemon releases')
 }
 
 /** @type {import('node:crypto').KeyObject} */
@@ -40,7 +40,7 @@ if (key.asymmetricKeyType !== 'ed25519') fail('UPDATE_SIGNING_KEY is not an Ed25
 
 /** @type {{ release: { current: string } }} */
 const keys = JSON.parse(
-  readFileSync(new URL('../../src/main/update-keys.json', import.meta.url), 'utf8'),
+  readFileSync(new URL('../../src/host-services/update-keys.json', import.meta.url), 'utf8'),
 )
 const current = createPublicKey({
   key: {
@@ -52,12 +52,12 @@ const current = createPublicKey({
 })
 
 for (const file of files) {
-  if (!SIGNED_NAMES.test(basename(file))) fail(`${file} is not a file the release signs`)
-  // Signed with its name, as the app checks it, so no file passes as another's.
+  if (!SIGNED_NAMES.has(basename(file))) fail(`${file} is not a file the release signs`)
+  // The daemon verifies the name too, so no file passes as another's.
   const message = Buffer.concat([Buffer.from(`${basename(file)}\n`, 'utf8'), readFileSync(file)])
   const signature = sign(null, message, key)
   if (!verify(null, message, current, signature)) {
-    fail(`The app's current release key does not accept the signature of ${file}`)
+    fail(`The current release key does not accept the signature of ${file}`)
   }
   writeFileSync(`${file}.sig`, `${signature.toString('base64')}\n`)
   console.log(`Signed ${file}`)

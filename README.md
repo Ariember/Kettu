@@ -50,6 +50,10 @@
 
 ## Download & Install
 
+**Native desktop on the `rust` branch.** Install [the prerequisites](./native/desktop/README.md#run), run `pnpm install --frozen-lockfile`, then `pnpm dev`. The desktop uses Rust and GPUI with a Node.js host for local agents. Build an unpacked desktop for this computer with `pnpm package:gpui`. It uses a separate profile. The side browser is deferred. See [desktop features and checks](./docs/gpui-desktop.md) for this branch.
+
+### Upstream downloads
+
 Kettu is free and open source. Everything on your own computers and local network works **without an account**.
 
 | Platform       | Target & Requirements                                              | Download                                                                                                                                                                                                                |

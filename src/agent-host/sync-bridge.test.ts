@@ -43,7 +43,7 @@ import {
   normalizePortableRepoId,
   portableProjectKeyForLabel,
 } from './sync-bridge'
-import { exportPortableWorkspace } from '../main/sync/provider'
+import { exportPortableWorkspace } from '../host-services/sync/provider'
 import { emptyWorkflowsFile, WorkflowLibrary } from './workflow/library'
 
 const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'

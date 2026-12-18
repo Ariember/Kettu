@@ -286,7 +286,6 @@ interface SessionIndex {
   overviewActiveRoots: Set<string>
   runningByHost: Map<string | null, number>
   runningByHostKey: string
-  activeBrowserIds: string[]
   remotePersisted: SessionSummary[]
   remotePersistedIds: Set<string>
   localHarnessCounts: HarnessSessionCount[]
@@ -594,7 +593,6 @@ function indexOf(byId: Record<string, SessionSummary>): SessionIndex {
   const activityRoots = new Set<string>()
   const overviewActiveRoots = new Set<string>()
   const runningByHost = new Map<string | null, number>()
-  const activeBrowserIds: string[] = []
   const remotePersisted: SessionSummary[] = []
   const remotePersistedIds = new Set<string>()
   const countsByHost = new Map<string | null, Map<HarnessId, { total: number; running: number }>>()
@@ -751,7 +749,6 @@ function indexOf(byId: Record<string, SessionSummary>): SessionIndex {
 
     const archived = resolveArchived(s)
     if (!archived) {
-      activeBrowserIds.push(s.id)
       if (!root.archivedAt) {
         if (isActivityOrigin(root) && isActivityActiveNode(s)) {
           activityRoots.add(root.id)
@@ -814,7 +811,6 @@ function indexOf(byId: Record<string, SessionSummary>): SessionIndex {
     overviewActiveRoots,
     runningByHost,
     runningByHostKey: formatRunningByHostKey(runningByHost),
-    activeBrowserIds,
     remotePersisted,
     remotePersistedIds,
     localHarnessCounts,
@@ -974,11 +970,6 @@ export function runningByHostKey(byId: Record<string, SessionSummary>): string {
   return indexOf(byId).runningByHostKey
 }
 
-/** O(1) 获取未归档的活跃浏览器会话 ID 列表，单条原地心跳更新时保持数组引用不变。 */
-export function activeBrowserIdsOf(byId: Record<string, SessionSummary>): readonly string[] {
-  return indexOf(byId).activeBrowserIds
-}
-
 /** O(1) 获取所有需持久化到远端缓存的跨主机列表会话，本地心跳更新时引用不变。 */
 export function remotePersistedSummaries(
   byId: Record<string, SessionSummary>,
@@ -1126,33 +1117,6 @@ function updatePredicateList(
   return {
     list: applyListChanges(prevList, replaced, added, removed),
     ids: nextIds,
-  }
-}
-
-function collectUnarchivedSubtreeIds(
-  byId: Record<string, SessionSummary>,
-  byParent: ReadonlyMap<string, SessionSummary[]>,
-  rootId: string,
-  out: string[],
-  seenOut: Set<string>,
-): void {
-  const stack = [rootId]
-  const visited = new Set<string>()
-  while (stack.length > 0) {
-    const id = stack.pop()!
-    if (visited.has(id)) continue
-    visited.add(id)
-    const summary = byId[id]
-    if (!summary || summary.archivedAt != null) continue
-    if (!seenOut.has(id)) {
-      seenOut.add(id)
-      out.push(id)
-    }
-    const children = byParent.get(id)
-    if (!children) continue
-    for (let i = children.length - 1; i >= 0; i--) {
-      stack.push(children[i]!.id)
-    }
   }
 }
 
@@ -1619,42 +1583,6 @@ function applyIndexChanges(
   }
   if (hostBusyChanged) runningByHostKey = formatRunningByHostKey(runningByHost)
 
-  // Active (unarchived) browser session IDs.
-  const browserAdded: string[] = []
-  const browserAddedSet = new Set<string>()
-  const browserRemoved = new Set<string>()
-  for (const { prev, next } of updated) {
-    if (Boolean(prev.archivedAt) === Boolean(next.archivedAt)) continue
-    if (next.parentId && sessionArchived(nextById, next.parentId)) continue
-    if (next.archivedAt != null) {
-      for (const id of collectSubtreeIdsFromParentMap(nextById, byParent, next.id)) {
-        browserRemoved.add(id)
-      }
-    } else {
-      collectUnarchivedSubtreeIds(nextById, byParent, next.id, browserAdded, browserAddedSet)
-    }
-  }
-  for (const next of added) {
-    if (!sessionArchived(nextById, next.id) && !browserAddedSet.has(next.id)) {
-      browserAddedSet.add(next.id)
-      browserAdded.push(next.id)
-    }
-  }
-  for (const prev of removed) {
-    if (!sessionArchived(prevById, prev.id)) {
-      browserRemoved.add(prev.id)
-    }
-  }
-  let activeBrowserIds = prevIndex.activeBrowserIds
-  if (browserRemoved.size > 0 || browserAdded.length > 0) {
-    const nextIds: string[] = []
-    for (const id of prevIndex.activeBrowserIds) {
-      if (!browserRemoved.has(id)) nextIds.push(id)
-    }
-    for (const id of browserAdded) nextIds.push(id)
-    activeBrowserIds = nextIds
-  }
-
   // Activity and overview active roots, plus incremental activity-tree and archived-activity caches.
   const checkActivityRoots = new Set<string>()
   const bucketCheckActivityRoots = new Set<string>()
@@ -1894,7 +1822,6 @@ function applyIndexChanges(
     overviewActiveRoots,
     runningByHost,
     runningByHostKey,
-    activeBrowserIds,
     remotePersisted: remotePersistedResult.list,
     remotePersistedIds: remotePersistedResult.ids,
     localHarnessCounts,

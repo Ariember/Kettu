@@ -28,7 +28,7 @@ import { RelayHost } from '@shared/remote/relay-host'
 import type { RankedRegion } from '@shared/remote/relay-regions'
 import type { MuxStream } from '@shared/remote/stream-mux'
 import { webSocketTransport } from '@shared/remote/websocket-transport'
-import type { RemoteDesktopLanePortMessage } from '../main/remote-desktop/host-service'
+import type { RemoteDesktopLanePortMessage } from '../host-services/remote-desktop/host-service'
 import { ActivityLog } from './activity'
 import {
   HostClient,

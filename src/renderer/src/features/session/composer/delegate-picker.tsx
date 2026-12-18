@@ -24,7 +24,6 @@ import { GlideHighlight } from '@renderer/components/glide-highlight'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import { errorMessage, host } from '@renderer/lib/host'
-import { menuCollisionPadding } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import { useBackLayer } from '@renderer/stores/back-layers'
@@ -297,8 +296,7 @@ export function DelegateAgentPickerPopover({
             align="start"
             sideOffset={10}
             collisionBoundary={VIEWPORT_BOUNDARY}
-            collisionPadding={menuCollisionPadding}
-            className="isolate z-(--layer-menu) outline-none app-region-no-drag"
+            className="isolate z-(--layer-menu) outline-none"
           >
             <Popover.Popup
               data-kettu-slot="popover"

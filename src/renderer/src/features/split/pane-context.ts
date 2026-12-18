@@ -7,7 +7,7 @@ export interface PaneContextValue {
   view: PaneView
   /** Whether this is the pane in focus, the one the keys and the side panel act for. */
   focused: boolean
-  /** The top pane of the first column in view, which leaves room for the traffic lights. */
+  /** The top pane of the first column in view, which reserves space for navigation controls. */
   cornered: boolean
   /** Whether the main area shows more than one pane, which draws marks and a Close pane. */
   split: boolean

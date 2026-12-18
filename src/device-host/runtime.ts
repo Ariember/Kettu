@@ -6,15 +6,9 @@ import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
 import path from 'node:path'
 import { t } from '@shared/hosts-text'
-import { electronNodeRuntime, type ResolveNodeExecOptions } from '@shared/node-runtime'
-import { deleteEnv, isExecutableFile } from '../agent-host/find-command'
+import { isExecutableFile } from '../agent-host/find-command'
 
 const require = createRequire(__filename)
-
-/** Packaged apps keep native modules and executables outside the archive, where they can run. */
-export function unpacked(file: string): string {
-  return file.replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2')
-}
 
 /**
  * The root folder of an installed npm package, found where Node.js would look for it, since a
@@ -23,34 +17,9 @@ export function unpacked(file: string): string {
 export function packageRoot(name: string): string {
   for (const dir of require.resolve.paths(name) ?? []) {
     const root = path.join(dir, name)
-    if (existsSync(path.join(root, 'package.json'))) return unpacked(root)
+    if (existsSync(path.join(root, 'package.json'))) return root
   }
   throw new Error(t('devices.notInstalled', { name }))
-}
-
-export interface NodeCommandOptions extends ResolveNodeExecOptions {
-  execPath?: string
-  isElectron?: boolean
-}
-
-/** How to run a Node.js script: this process's own runtime, as Node.js under Electron. */
-export function nodeCommand(
-  env: NodeJS.ProcessEnv,
-  options: NodeCommandOptions = {},
-): { file: string; env: NodeJS.ProcessEnv } {
-  const execPath = options.execPath ?? process.execPath
-  const isElectron = options.isElectron ?? Boolean(process.versions.electron)
-  if (isElectron) {
-    const runtime = electronNodeRuntime(execPath, options)
-    const platform = options.platform ?? process.platform
-    const next: NodeJS.ProcessEnv = { ...env }
-    for (const [key, value] of Object.entries(runtime.env)) {
-      deleteEnv(next, key, platform)
-      next[key] = value
-    }
-    return { file: runtime.command, env: next }
-  }
-  return { file: execPath, env }
 }
 
 /** A loopback port nothing listens on now. */
@@ -76,7 +45,7 @@ export async function helperPath(
 ): Promise<string | null> {
   const candidates = [
     ...(resourcesPath ? [path.join(resourcesPath, 'helpers', name)] : []),
-    // Beside the bundle under `out/`: the daemon's `out/daemon`, or the app's `out/main/chunks`.
+    // The bundle can sit directly under out/daemon or in a subfolder.
     path.resolve(__dirname, '..', 'helpers', name),
     path.resolve(__dirname, '..', '..', 'helpers', name),
   ]

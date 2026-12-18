@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url'
 export const SOURCE = 'https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json'
 export const MANIFEST = 'https://download.kettu.sh/harnesses.json'
 export const TARGET = resolve(import.meta.dirname, '../../src/agent-host/harness-versions.json')
-const KEYS = resolve(import.meta.dirname, '../../src/main/update-keys.json')
+const KEYS = resolve(import.meta.dirname, '../../src/host-services/update-keys.json')
 
 const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value)
 

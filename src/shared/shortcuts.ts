@@ -398,7 +398,7 @@ export type GlobalShortcutState = 'disabled' | 'registered' | 'conflict' | 'erro
 export interface ToggleWindowShortcutStatus {
   /** Normalized canonical shortcut currently configured, or empty string when disabled. */
   shortcut: string
-  /** Current OS registration outcome from Electron globalShortcut. */
+  /** Current OS registration outcome for the global shortcut. */
   state: GlobalShortcutState
   /** True on Linux Wayland sessions, where compositors may restrict global shortcuts. */
   wayland: boolean
@@ -681,26 +681,6 @@ export function formatShortcutForPlatform(shortcut: string, platform: string): s
   return caps.join(platform === 'darwin' ? '' : '+')
 }
 
-/** 转换为 Electron `MenuItem.accelerator` 所需字符串。 */
-export function toElectronAccelerator(shortcut: string, platform: string): string {
-  const parsed = parseShortcut(shortcut)
-  if (!parsed) return shortcut
-  const mac = platform === 'darwin'
-  const parts: string[] = []
-  if (mac) {
-    if (parsed.ctrl) parts.push('Control')
-    if (parsed.alt) parts.push('Alt')
-    if (parsed.shift) parts.push('Shift')
-    if (parsed.mod) parts.push('Cmd')
-  } else {
-    if (parsed.mod || parsed.ctrl) parts.push('Control')
-    if (parsed.alt) parts.push('Alt')
-    if (parsed.shift) parts.push('Shift')
-  }
-  parts.push(parsed.key)
-  return parts.join('+')
-}
-
 const ARIA_KEY_MAP: Readonly<Record<string, string>> = {
   Up: 'ArrowUp',
   Down: 'ArrowDown',
@@ -796,13 +776,13 @@ export type ShortcutConflict =
 
 export interface ShortcutConflictOptions {
   desktop?: boolean
-  /** 传入已生效的全局停止 Computer use 快捷键（Electron accelerator 格式）。 */
+  /** Active global shortcut to stop computer use, in accelerator format. */
   stopShortcut?: string
   /** Effective global show/hide main window shortcut (canonical shortcut format). */
   toggleWindowShortcut?: string
 }
 
-/** 将 Computer use 的 Electron accelerator 转为规范快捷键串以参与冲突检测。 */
+/** Convert a stored stop accelerator to the canonical shortcut format for conflict detection. */
 function stopShortcutToCanonical(accelerator: string | undefined, platform: string): string | null {
   if (!accelerator) return null
   const parts = accelerator.split('+')

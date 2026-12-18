@@ -66,7 +66,7 @@ import { chooseWorkflowSelection } from '@renderer/features/session/new-session/
 import { Glyph } from '@renderer/features/shell/glyph'
 import { useNarrowWindow } from '@renderer/features/shell/narrow'
 import { SHEET, SHEET_PANEL } from '@renderer/features/shell/sheet'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { TopBarGroup, TopBar } from '@renderer/features/shell/top-bar'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import { layoutStorage } from '@renderer/lib/storage'
 import { cn } from '@renderer/lib/utils'
@@ -631,7 +631,7 @@ export default function WorkflowEditorPage({
     <div className={cn(SHEET, 'flex h-full min-h-0 flex-1 flex-col')}>
       {/* 52px 瘦身顶栏：左区 overflow-x-clip + 点击编辑自适应标题；右区配合 @container/top-bar 渐进降级零撞车 */}
       <TopBar className="border-b border-(--border-subtle)">
-        <NoDrag className="min-w-0 flex-1 gap-1.5 overflow-x-clip">
+        <TopBarGroup className="min-w-0 flex-1 gap-1.5 overflow-x-clip">
           <Button
             variant="quiet"
             size="icon-sm"
@@ -700,9 +700,9 @@ export default function WorkflowEditorPage({
               <span className="@max-[42rem]/top-bar:hidden">{t('editor.validShort')}</span>
             </span>
           )}
-        </NoDrag>
+        </TopBarGroup>
 
-        <NoDrag className="flex shrink-0 items-center gap-1.5">
+        <TopBarGroup className="flex shrink-0 items-center gap-1.5">
           <SegmentedControl<EditorViewMode>
             aria-label={t('editor.modeVisual')}
             variant="tray"
@@ -802,7 +802,7 @@ export default function WorkflowEditorPage({
           >
             <Glyph icon={SidebarRightIcon} size={15} />
           </Button>
-        </NoDrag>
+        </TopBarGroup>
       </TopBar>
 
       {/* 主编辑区：画布 | 分屏（DAG + 无损 YAML）| YAML */}
@@ -829,7 +829,7 @@ export default function WorkflowEditorPage({
           >
             {dagCanvas}
           </ResizablePanel>
-          <ResizableHandle className="app-region-no-drag bg-(--border-subtle) data-[orientation=horizontal]:w-px data-[orientation=vertical]:h-px" />
+          <ResizableHandle className="bg-(--border-subtle) data-[orientation=horizontal]:w-px data-[orientation=vertical]:h-px" />
           <ResizablePanel
             id="workflow-editor-split-yaml"
             defaultSize="48%"
@@ -955,7 +955,7 @@ export default function WorkflowEditorPage({
       >
         {leftSheet}
       </ResizablePanel>
-      <ResizableHandle className="app-region-no-drag w-2 bg-transparent after:hidden" />
+      <ResizableHandle className="w-2 bg-transparent after:hidden" />
       <ResizablePanel
         id="workflow-editor-props"
         defaultSize="372px"

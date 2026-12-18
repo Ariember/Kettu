@@ -1,7 +1,6 @@
 {
   "name": "kettu",
   "productName": "Kettu",
-  "desktopName": "kettu.desktop",
   "version": "0.0.0",
   "private": true,
   "description": "A beautifully crafted desktop workbench for terminal coding agents.",
@@ -12,13 +11,12 @@
     "type": "git",
     "url": "https://github.com/KettuAI/Kettu.git"
   },
-  "main": "./out/main/index.js",
   "packageManager": "pnpm@10.11.1",
   "engines": {
     "node": ">=22.13"
   },
   "scripts": {
-    "dev": "vite build -c vite.viewers.config.mts && electron-vite dev",
+    "dev": "pnpm desktop",
     "desktop": "cd native/desktop && cargo run --release --locked -- --live",
     "dev:gpui": "cd native/desktop && cargo run --locked --",
     "build:gpui": "cd native/desktop && cargo build --release --locked",
@@ -31,31 +29,30 @@
     "dev:web:relay": "vite build -c vite.viewers.config.mts && vite -c vite.web.config.mts --mode relay",
     "build:web:relay": "vite build -c vite.viewers.config.mts && vite build -c vite.web.config.mts --mode relay",
     "fetch:device-helpers": "node tools/install/device-helpers.mjs",
-    "build:dock-tile": "node native/dock-tile-plugin/build.mjs out/dock-tile",
     "build:bridge": "node native/bridge/build.mjs out/native-plugins",
-    "preview": "electron-vite preview",
+    "preview": "pnpm desktop",
     "build": "pnpm typecheck && pnpm build:only",
-    "build:only": "electron-vite build && vite build -c vite.daemon.config.mts && vite build -c vite.web.config.mts && vite build -c vite.viewers.config.mts",
-    "typecheck": "pnpm typecheck:node && pnpm typecheck:web && pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:plugin-api",
+    "build:only": "pnpm build:gpui && pnpm build:services",
+    "build:services": "vite build -c vite.daemon.config.mts && vite build -c vite.web.config.mts && vite build -c vite.viewers.config.mts",
+    "typecheck": "pnpm typecheck:node && pnpm typecheck:web && pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:plugin-api && pnpm typecheck:gpui",
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile node_modules/.cache/tsbuildinfo/node.tsbuildinfo",
-    "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile node_modules/.cache/tsbuildinfo/web.tsbuildinfo",
+    "typecheck:web": "node --max-old-space-size=8192 node_modules/typescript/bin/tsc --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile node_modules/.cache/tsbuildinfo/web.tsbuildinfo",
     "typecheck:tools": "tsc -p tsconfig.tools.json",
     "typecheck:shared": "tsc -p src/shared/tsconfig.json",
     "typecheck:plugin-api": "tsc -p packages/plugin-api/tsconfig.json",
-    "typecheck:fast": "pnpm typecheck:fast:node && pnpm typecheck:fast:web && pnpm typecheck:fast:tools && pnpm typecheck:fast:shared && pnpm typecheck:fast:plugin-api",
+    "typecheck:gpui": "tsc -p native/desktop/preview/tsconfig.json",
+    "typecheck:fast": "pnpm typecheck:fast:node && pnpm typecheck:fast:web && pnpm typecheck:fast:tools && pnpm typecheck:fast:shared && pnpm typecheck:fast:plugin-api && pnpm typecheck:fast:gpui",
     "typecheck:fast:node": "tsgo --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile node_modules/.cache/tsbuildinfo/tsgo-node.tsbuildinfo",
     "typecheck:fast:web": "tsgo --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile node_modules/.cache/tsbuildinfo/tsgo-web.tsbuildinfo",
     "typecheck:fast:tools": "tsgo -p tsconfig.tools.json",
     "typecheck:fast:shared": "tsgo -p src/shared/tsconfig.json",
     "typecheck:fast:plugin-api": "tsgo -p packages/plugin-api/tsconfig.json",
+    "typecheck:fast:gpui": "tsgo -p native/desktop/preview/tsconfig.json",
     "lint": "eslint --cache . && node tools/lint/css-colors.mjs && node tools/lint/css-vars.mjs && node tools/lint/contrast.mjs && node tools/lint/test-hygiene.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "package": "pnpm build && pnpm build:dock-tile && electron-builder --dir",
-    "dist:mac": "pnpm build && pnpm build:dock-tile && electron-builder --mac",
-    "dist:win": "pnpm build && electron-builder --win",
-    "dist:linux": "pnpm build && electron-builder --linux",
-    "postinstall": "install-electron && node tools/install/app-deps.mjs",
+    "package": "pnpm typecheck && pnpm package:gpui",
+    "postinstall": "node tools/install/app-deps.mjs",
     "fetch:cua-driver": "node tools/install/cua-driver.mjs",
     "test": "vitest run",
     "test:unit": "vitest run --project unit --project isolated",
@@ -64,10 +61,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@electron-toolkit/utils": "^4.0.0",
     "agent-device": "0.21.36",
     "decompress": "4.2.1",
-    "electron-updater": "6.8.9",
     "node-datachannel": "0.33.6",
     "node-pty": "1.1.0"
   },
@@ -139,9 +134,6 @@
     "css-tree": "^3.2.1",
     "docx": "9.15.2",
     "docx-preview": "0.4.1",
-    "electron": "^44.9.2",
-    "electron-builder": "^26.18.0",
-    "electron-vite": "^6.0.0",
     "eslint": "^10.13.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-react-hooks": "^7.1.1",
@@ -189,16 +181,11 @@
     "zustand": "^5.0.15"
   },
   "pnpm": {
-    "ignoredBuiltDependencies": [
-      "electron-winstaller"
-    ],
     "onlyBuiltDependencies": [
       "node-pty"
     ],
     "patchedDependencies": {
-      "app-builder-lib@26.18.0": "patches/app-builder-lib@26.18.0.patch",
       "@pierre/theming@1.0.1": "patches/@pierre__theming@1.0.1.patch",
-      "@electron/notarize@2.5.0": "patches/@electron__notarize@2.5.0.patch",
       "@expo/serve-sim@0.13.3": "patches/@expo__serve-sim@0.13.3.patch",
       "@shadcn/react@0.3.1": "patches/@shadcn__react@0.3.1.patch",
       "streamdown@2.7.1": "patches/streamdown@2.7.1.patch",

@@ -38,12 +38,12 @@ Asked for and being weighed. A thumbs-up on the issue helps:
 
 ### Native desktop interface on the `rust` branch
 
-The [GPUI preview](./native/desktop/README.md) runs alongside Electron. Start `pnpm dev:gpui --live` for [local agents](./docs/gpui-desktop.md#next-milestone-for-local-services) in a separate persistent profile. Sample sessions and the isolated test agent remain available. Electron remains the shipping desktop client and the web client keeps React.
+The [GPUI desktop](./native/desktop/README.md) is the only desktop client on this branch. Start `pnpm dev` for [local agents](./docs/gpui-desktop.md#local-services) in a separate persistent profile. `pnpm package:gpui` bundles the runtime. Sample sessions and the test host stay isolated.
 
 - [x] Build the native sidebar, conversation, composer, split panes, settings and resizable tool panel. Exercise streaming, approvals, side chat and history with the test host.
 - [x] Connect the existing TypeScript services. Choose a local project, agent and model, send a prompt, see live tool results, approve or deny actions and cancel a turn. Reopen the saved session after a restart and continue working.
 - [x] Connect [desktop services](./native/desktop/README.md#desktop-services) in `--live`. Check usage, save preferences, manage the Kettu account, run a terminal, edit project files and review or commit Git changes.
-- [ ] Refine typography, spacing and motion against Electron. Compare typing, scrolling, input methods and accessibility on Windows, macOS and Linux.
+- [ ] Refine typography, spacing and motion against the workbench references. Compare typing, scrolling, input methods and accessibility on Windows, macOS and Linux.
 - [ ] Integrate the side browser separately. Check live previews, docked DevTools, agent control and user takeover while resizing and switching tabs.
 
 ## Later

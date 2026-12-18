@@ -33,11 +33,7 @@ import { Button } from '@renderer/components/ui/button'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Spinner } from '@renderer/components/ui/spinner'
-import {
-  LinkSessionContext,
-  sessionLinkProps,
-  useLinkSessionId,
-} from '@renderer/features/session/open-link'
+import { LinkSessionContext, sessionLinkProps } from '@renderer/features/session/open-link'
 import { longAgo } from '@renderer/lib/format'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
@@ -364,19 +360,10 @@ function Head({
   )
 }
 
-export function Title({
-  url,
-  title,
-  sessionId,
-}: {
-  url: string
-  title: string
-  sessionId?: string | null
-}) {
-  const resolvedSessionId = useLinkSessionId(sessionId)
+export function Title({ url, title }: { url: string; title: string }) {
   return (
     <a
-      {...sessionLinkProps(url, resolvedSessionId)}
+      {...sessionLinkProps(url)}
       title={title}
       className="line-clamp-3 rounded-sm font-heading text-subheading leading-snug font-medium text-primary no-underline underline-offset-2 focus-ring hover:underline"
     >
@@ -553,7 +540,6 @@ function IssueDetails({
   hostId: string | null
 }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const now = useNow()
   const repo = useProjectRepository()
   const at = issue.state === 'open' ? issue.createdAt : issue.closedAt
@@ -584,7 +570,7 @@ function IssueDetails({
         <div className="flex items-center gap-1 text-xs text-secondary">
           {t('ref.closedBy')}
           <a
-            {...sessionLinkProps(closedBy.url, sessionId)}
+            {...sessionLinkProps(closedBy.url)}
             className="inline-flex items-center gap-1 rounded-sm font-medium text-primary no-underline focus-ring hover:underline"
           >
             <PrIcon state={issue.closedBy.state} size={12} />
@@ -633,7 +619,6 @@ function StackDetails({
   stack: PullRequestStack
 }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const now = useNow()
   const at = stack.createdAt ?? stack.updatedAt
   const when = at ? longAgo(at, now) : null
@@ -679,7 +664,7 @@ function StackDetails({
             return (
               <a
                 key={item.number}
-                {...sessionLinkProps(item.url, sessionId)}
+                {...sessionLinkProps(item.url)}
                 title={item.title && item.head ? `${item.title} (${item.head})` : label}
                 className="flex min-w-0 items-center gap-1.75 rounded-md px-1.5 py-1 text-xs text-secondary no-underline outline-none focus-ring hover:bg-hover hover:text-primary"
               >

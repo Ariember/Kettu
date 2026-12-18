@@ -4,7 +4,6 @@ import { useTranslation } from 'react-i18next'
 import { Button } from '@renderer/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@renderer/components/ui/dialog'
 import { Kbd } from '@renderer/components/ui/kbd'
-import { isWeb } from '@renderer/lib/platform'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openSettings, showShortcuts, useViewStore } from '@renderer/stores/view'
 import { keyCaps, shortcutList, type Shortcut, type ShortcutGroupName } from './shortcuts'
@@ -17,17 +16,16 @@ export function ShortcutsDialog() {
   const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
   const runningSend = useSettingsStore((s) => s.settings.general.runningSend)
   const overrides = useSettingsStore((s) => s.settings.shortcuts?.overrides)
-  const toggleWindow = useSettingsStore((s) => s.settings.shortcuts?.toggleWindow ?? '')
   const [query, setQuery] = useState('')
   const rows = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    return shortcutList(sendKey, runningSend, !isWeb, overrides, toggleWindow).filter(
+    return shortcutList(sendKey, runningSend, overrides).filter(
       (row) =>
         needle === '' ||
         t(`shortcuts.${row.action}`).toLowerCase().includes(needle) ||
         keyCaps(row.keys).join(' ').toLowerCase().includes(needle),
     )
-  }, [overrides, query, runningSend, sendKey, t, toggleWindow])
+  }, [overrides, query, runningSend, sendKey, t])
 
   return (
     <Dialog

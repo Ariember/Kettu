@@ -1,7 +1,6 @@
 import {
   isValidElement,
   useContext,
-  useEffect,
   useMemo,
   useRef,
   useState,
@@ -19,10 +18,9 @@ import {
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { githubReferenceFromLink, type GitHubReference } from '@shared/git'
-import type { DefaultBrowser } from '@shared/ipc'
 import type { IconGapProps } from '@shared/markdown-icon-link-gap'
 import type { PluginLinkCard } from '@shared/plugin-refs'
-import { DEFAULT_SETTINGS, type LinkDestination } from '@shared/settings'
+import { DEFAULT_SETTINGS } from '@shared/settings'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -31,7 +29,6 @@ import {
   ContextMenuShortcut,
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
-import { SiteIconImage } from '@renderer/components/site-icon-image'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import {
@@ -40,30 +37,11 @@ import {
   ReferenceText,
 } from '@renderer/features/git/gh-reference'
 import { useNoHover } from '@renderer/hooks/use-no-hover'
-import { formatShortcut, isMod, isWeb } from '@renderer/lib/platform'
+import { formatShortcut, isMod } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { useSettingsStore } from '@renderer/stores/settings'
-import {
-  iconFor,
-  loadSiteIcons,
-  requestSiteIcon,
-  useDefaultBrowser,
-  useSiteIcon,
-  useSiteIconsStore,
-} from '@renderer/stores/site-icons'
-import {
-  bareParts,
-  defaultDestination,
-  isBareLink,
-  isLocalLink,
-  linkHost,
-  markdownLink,
-  planLinkOpen,
-  planLinkOpenIn,
-  type LinkContext,
-  type LinkPlan,
-} from '../link-open'
-import { openLinkIn, rememberDestination, useLinkSessionId } from '../open-link'
+import { bareParts, isBareLink, isLocalLink, linkHost, markdownLink } from '../link-open'
+import { openBrowserLink, openSessionLink, rememberDestination } from '../open-link'
 import { InsideLink } from './live'
 import { LinkCardView, PluginReferenceCard, PluginReferenceText } from './plugin-link'
 import {
@@ -78,45 +56,12 @@ import {
 export interface LinkConfirmProps {
   url: string
   open: boolean
-  /** The place the dialog starts on. */
-  destination: LinkDestination
-  /** The session whose reply holds the link; null outside one, where only the browser opens. */
-  sessionId: string | null
   onClose: () => void
-  onOpen: (destination: LinkDestination, remember: boolean) => void
+  onOpen: (remember: boolean) => void
 }
 
-/** Where a link drawn in this place may open. */
-function useLinkContext(): { sessionId: string | null; context: LinkContext } {
-  const sessionId = useLinkSessionId()
-  // Kettu's browser runs in the desktop app only.
-  return { sessionId, context: { session: sessionId !== null && !isWeb } }
-}
-
-/** The default browser's own icon, or a generic one where it is not known. */
-export function BrowserIcon({
-  browser,
-  className,
-}: {
-  browser: DefaultBrowser
-  className?: string
-}) {
-  if (!browser.icon)
-    return (
-      <HugeiconsIcon icon={LinkSquare02Icon} strokeWidth={1.9} aria-hidden className={className} />
-    )
-  return <img src={browser.icon} alt="" draggable={false} className={cn('shrink-0', className)} />
-}
-
-/**
- * A link's 16 px tile: the session browser's glyph on the fox's tint for a local address, its
- * site's icon, or a bare globe where it has none.
- */
+/** Mark local links with a tinted globe. */
 function SiteTile({ url, inline = true }: { url: string; inline?: boolean }) {
-  const icon = useSiteIcon(url)
-  const unknown = icon === undefined
-  // Asks again when the icon goes, as it does when the browser's data is cleared.
-  useEffect(() => requestSiteIcon(url), [url, unknown])
   const tile = cn(
     'inline-flex size-4 shrink-0 items-center justify-center overflow-hidden rounded-(--link-icon-radius) leading-none',
     inline && 'relative -top-[1.5px] mr-1.5 align-middle',
@@ -133,13 +78,6 @@ function SiteTile({ url, inline = true }: { url: string; inline?: boolean }) {
         )}
       >
         <HugeiconsIcon icon={Globe02Icon} strokeWidth={1.9} aria-hidden className="size-2.5" />
-      </span>
-    )
-  }
-  if (icon) {
-    return (
-      <span aria-hidden data-kettu-slot="link-icon" className={cn(tile, 'bg-(--link-icon-bg)')}>
-        <SiteIconImage src={icon} className="size-full object-contain" />
       </span>
     )
   }
@@ -173,14 +111,12 @@ function WebPreviewText({ url, card }: { url: string; card: PluginLinkCard }) {
 
 /** Automatic metadata preview card for an ordinary public web link. */
 function WebPreviewCard({ card, url }: { card: PluginLinkCard; url: string }) {
-  const siteIcon = useSiteIcon(url)
   return (
     <LinkCardView
       card={card}
       url={url}
       headerMark={<SiteTile url={url} inline={false} />}
       defaultIcon="globe"
-      fallbackFooterImage={siteIcon}
     />
   )
 }
@@ -329,12 +265,7 @@ interface WebLinkProps extends IconGapProps {
   confirm: ComponentType<LinkConfirmProps>
 }
 
-/**
- * A web link in the thread: its site's icon and its text over one line. A click opens it where
- * Settings > Browser says, a Mod-click (Cmd on macOS, Ctrl elsewhere) in the other place, and
- * the "Open link?" dialog asks first where the settings want it to. Its menu offers both places
- * and copies it. Inside another link's text it is only its text, so a click opens one link.
- */
+/** Draw nested links as text so a click opens only the outer link. */
 export function WebLink(props: WebLinkProps) {
   if (useContext(InsideLink)) return props.children ?? props.url
   return <OuterWebLink {...props} />
@@ -349,12 +280,10 @@ function OuterWebLink({
   'data-icon-gap-end': iconGapEnd,
 }: WebLinkProps) {
   const { t } = useTranslation('session')
-  const { sessionId, context } = useLinkContext()
   const thread = useSettingsStore((s) => s.settings.thread)
-  const browser = useDefaultBrowser()
   const [menuOpen, setMenuOpen] = useState(false)
   // The dialog's run: a new key each time, so its choices start afresh.
-  const [ask, setAsk] = useState<{ key: number; destination: LinkDestination; open: boolean }>()
+  const [ask, setAsk] = useState<{ key: number; open: boolean }>()
   const link = useRef<HTMLAnchorElement>(null)
   // A link that wraps has a box per line; the tooltip starts at the first, where the link does.
   const firstLine = useMemo(
@@ -367,7 +296,6 @@ function OuterWebLink({
     }),
     [],
   )
-  useEffect(loadSiteIcons, [])
 
   const label = children ?? url
   const bare = isBareLink(textOf(label), url)
@@ -386,33 +314,19 @@ function OuterWebLink({
     link,
     webLinkPreviews && !reference && !pluginMatched && !isLocalLink(url),
   )
-  const primary = defaultDestination(url, thread, context)
-  const browserName = browser.name ?? t('link.yourBrowser')
-
-  const run = (plan: LinkPlan) => {
-    const { destination } = plan
-    if (plan.ask) setAsk((last) => ({ key: (last?.key ?? 0) + 1, destination, open: true }))
-    else openLinkIn(url, destination, sessionId)
+  const browserName = t('link.yourBrowser')
+  const openFromClick = () => {
+    openSessionLink(url, () => setAsk((last) => ({ key: (last?.key ?? 0) + 1, open: true })))
   }
-  const prefs = () => useSettingsStore.getState().settings.thread
-  // Known once opened from Kettu in either place, as the dialog's "First visit" reads it.
-  const known = () => iconFor(useSiteIconsStore.getState().sites, url) !== undefined
-  const openTo = (destination: LinkDestination) =>
-    run(planLinkOpenIn(url, prefs(), context, known(), destination))
-  const openFromClick = (other: boolean) => run(planLinkOpen(url, prefs(), context, known(), other))
   const copy = (text: string) => void navigator.clipboard.writeText(text)
 
-  // Mod+Enter in the menu takes the other place, as a Mod-click does.
   const onMenuKey = (event: KeyboardEvent) => {
     if (event.key !== 'Enter' || !isMod(event) || event.nativeEvent.isComposing) return
     event.preventDefault()
     event.stopPropagation()
     setMenuOpen(false)
-    openFromClick(true)
+    openFromClick()
   }
-
-  const shortcut = (destination: LinkDestination) =>
-    destination === primary ? formatShortcut('Enter') : formatShortcut('Mod+Enter')
 
   const anchor = (
     <ContextMenuTrigger
@@ -429,12 +343,12 @@ function OuterWebLink({
           data-icon-gap-end={iconGapEnd}
           onClick={(event) => {
             event.preventDefault()
-            openFromClick(isMod(event))
+            openFromClick()
           }}
           onAuxClick={(event) => {
             if (event.button !== 1) return
             event.preventDefault()
-            openFromClick(false)
+            openFromClick()
           }}
           className={cn(
             'thread-link rounded-xs outline-none focus-ring',
@@ -493,25 +407,14 @@ function OuterWebLink({
               {text}
             </TooltipTrigger>
             <TooltipContent anchor={firstLine} align="start" sideOffset={6} className="max-w-md">
-              {primary === 'session' ? (
-                <HugeiconsIcon
-                  icon={Globe02Icon}
-                  strokeWidth={1.9}
-                  aria-hidden
-                  className="size-2.75"
-                />
-              ) : (
-                <HugeiconsIcon
-                  icon={LinkSquare02Icon}
-                  strokeWidth={1.9}
-                  aria-hidden
-                  className="size-2.75"
-                />
-              )}
+              <HugeiconsIcon
+                icon={LinkSquare02Icon}
+                strokeWidth={1.9}
+                aria-hidden
+                className="size-2.75"
+              />
               <span className="min-w-0 [overflow-wrap:anywhere]">
-                {primary === 'session'
-                  ? t('link.opensInSession', { url })
-                  : t('link.opensIn', { url, browser: browserName })}
+                {t('link.opensIn', { url, browser: browserName })}
                 {pluginFailure && (
                   <span className="mt-0.5 line-clamp-3 opacity-70">
                     {t('link.pluginFailed', {
@@ -535,15 +438,15 @@ function OuterWebLink({
             pluginFailure={pluginFailure}
             webPreview={webPreview}
           />
-          <ContextMenuItem onClick={() => openTo('browser')}>
-            <BrowserIcon browser={browser} className="size-3.75" />
+          <ContextMenuItem onClick={openFromClick}>
+            <HugeiconsIcon
+              icon={LinkSquare02Icon}
+              strokeWidth={1.9}
+              aria-hidden
+              className="size-3.75"
+            />
             {t('link.openIn', { browser: browserName })}
-            <ContextMenuShortcut>{shortcut('browser')}</ContextMenuShortcut>
-          </ContextMenuItem>
-          <ContextMenuItem disabled={!context.session} onClick={() => openTo('session')}>
-            <HugeiconsIcon icon={Globe02Icon} strokeWidth={1.9} aria-hidden />
-            {t('link.openInSession')}
-            {context.session && <ContextMenuShortcut>{shortcut('session')}</ContextMenuShortcut>}
+            <ContextMenuShortcut>{formatShortcut('Enter')}</ContextMenuShortcut>
           </ContextMenuItem>
           <ContextMenuSeparator />
           <ContextMenuItem onClick={() => copy(url)}>
@@ -569,12 +472,10 @@ function OuterWebLink({
           key={ask.key}
           url={url}
           open={ask.open}
-          destination={ask.destination}
-          sessionId={context.session ? sessionId : null}
           onClose={() => setAsk((last) => last && { ...last, open: false })}
-          onOpen={(destination, remember) => {
-            if (remember) rememberDestination(url, destination)
-            openLinkIn(url, destination, sessionId)
+          onOpen={(remember) => {
+            if (remember) rememberDestination(url)
+            openBrowserLink(url)
           }}
         />
       )}

@@ -140,7 +140,11 @@ export async function verifyLiveSessions(LiveClient) {
         assert(!JSON.stringify(frame).includes(hidden))
         frames.push(frame)
       },
-      { profile: '', settings: { remember: async (id) => remembered.push(id) } },
+      {
+        profile: '',
+        settings: { remember: async (id) => remembered.push(id) },
+        agentsReady: () => Promise.resolve(),
+      },
     )
     await client.start()
     const catalog = frames.shift()

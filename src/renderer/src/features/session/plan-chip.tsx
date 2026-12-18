@@ -116,7 +116,7 @@ export function PlanChip({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: reduceMotion ? 0 : 0.2, ease: EASE_OUT_QUART }}
-          className="app-region-no-drag flex min-w-0 shrink items-center"
+          className="flex min-w-0 shrink items-center"
         >
           <Chip
             key={sessionId}
@@ -384,7 +384,7 @@ function Chip({
   )
 
   const popoverClassName =
-    'ks-plan-pop app-region-no-drag w-[380px] max-w-[calc(100vw-24px)] bg-transparent p-0 shadow-none'
+    'ks-plan-pop w-[380px] max-w-[calc(100vw-24px)] bg-transparent p-0 shadow-none'
 
   if (tapToOpen) {
     return (

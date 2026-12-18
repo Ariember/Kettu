@@ -15,7 +15,7 @@ import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import { foldersOf } from '@renderer/features/session/composer/mentions'
 import { usePane } from '@renderer/features/split/pane-context'
 import { onHost } from '@renderer/lib/host-paths'
-import { formatShortcut, isMod, isWeb } from '@renderer/lib/platform'
+import { formatShortcut, isMod } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import type { DraftAttachment } from '@renderer/stores/attachments'
 import { ensureFiles, openFile, useFilesStore } from '@renderer/stores/files'
@@ -31,17 +31,12 @@ import { useSessionsStore } from '@renderer/stores/sessions'
 import { useOverlayPresence } from '@renderer/stores/overlays'
 import {
   HOVER_COLLISION_AVOIDANCE,
-  hoverCollisionPadding,
+  HOVER_COLLISION_PADDING,
   resolveHoverCollisionBoundary,
   useOverlayBoundary,
 } from '@renderer/features/shell/overlay-boundary'
 import { revealSurface } from '@renderer/features/shell/open-surfaces'
-import {
-  hasSessionSidePanel,
-  openBot,
-  openSession,
-  panelBrowserSession,
-} from '@renderer/stores/view'
+import { hasSessionSidePanel, openBot, openSession } from '@renderer/stores/view'
 import { openViewer } from '@renderer/stores/viewer'
 import { openAttachmentPath } from '../attachments/open-attachment'
 import { draftKey } from '../media/viewer-items'
@@ -59,7 +54,7 @@ import { useDraftMentions } from './plugin-mentions'
 import { draftSessionMentions, useDraftSessionMentions } from './session-mentions'
 import type { ComposerEditorHandle } from './editor'
 import type { ChipHooks } from './editor-chips'
-import { useLinkOpener } from './link-opener'
+import { openSessionLink } from '../open-link'
 import { commandSourceName } from './command-source'
 import { activeSlashItems } from './slash'
 import { useBoxText, type BoxText } from './use-prompt-box'
@@ -300,7 +295,6 @@ export function usePromptChips({
     editor.current?.focus()
   }
 
-  const links = useLinkOpener(panelBrowserSession(panel))
   const open = (chip: Chip) => {
     setHover(null)
     if (chip.kind === 'command' || chip.kind === 'skill') return
@@ -330,10 +324,11 @@ export function usePromptChips({
       return
     }
     if (chip.kind === 'link') {
-      links.open(chip.url)
+      openSessionLink(chip.url)
       return
     }
     if (isSurfaceMention(chip.kind)) {
+      if (chip.kind === 'page') return
       if (chip.kind === 'device' && !hasSessionSidePanel(panel)) return
       if (chip.surfaceId && panel) revealSurface(panel, chip.kind, chip.surfaceId)
       return
@@ -450,8 +445,6 @@ export function usePromptChips({
   )
   const strip = activeCommand !== null && focused && !popoverOpen && !hover && !pasted
 
-  // Passive previews and status strips can overlap the native browser view, but do not dismiss on
-  // outside clicks and must not suspend window drag regions.
   useOverlayPresence(!!hover)
   useOverlayPresence(!!pasted)
   useOverlayPresence(strip)
@@ -464,7 +457,6 @@ export function usePromptChips({
     contextBoundary,
     pasted ? anchor.current : null,
   )
-  const collisionPadding = hoverCollisionPadding()
 
   const scrollableFileHover =
     !!hover &&
@@ -474,7 +466,6 @@ export function usePromptChips({
 
   const overlays: ReactNode = (
     <>
-      {links.dialog}
       <Popover.Root open={!!hover}>
         <Popover.Portal>
           <HostPopoverTopLayer>
@@ -484,7 +475,7 @@ export function usePromptChips({
               align="start"
               sideOffset={8}
               collisionBoundary={hoverBoundary}
-              collisionPadding={collisionPadding}
+              collisionPadding={HOVER_COLLISION_PADDING}
               collisionAvoidance={HOVER_COLLISION_AVOIDANCE}
               className={cn(
                 'isolate z-(--layer-menu) outline-none',
@@ -529,7 +520,6 @@ export function usePromptChips({
                     sessionId={sessionId}
                     projectPath={projectPath}
                     hostId={hostId}
-                    inSession={!!panelBrowserSession(panel) && !isWeb}
                     onOpen={() => open(hover.chip)}
                   />
                 )}
@@ -549,9 +539,9 @@ export function usePromptChips({
               align="start"
               sideOffset={4}
               collisionBoundary={pastedBoundary}
-              collisionPadding={collisionPadding}
+              collisionPadding={HOVER_COLLISION_PADDING}
               collisionAvoidance={HOVER_COLLISION_AVOIDANCE}
-              className="isolate z-(--layer-menu) outline-none app-region-no-drag"
+              className="isolate z-(--layer-menu) outline-none"
             >
               <Popover.Popup
                 data-overlay-layer=""

@@ -59,4 +59,4 @@
 
 ## 本地开发与 UI 技术栈
 
-完整开发环境搭建（Node.js 22.13+、pnpm 10、`pnpm dev`、Fake agent、Daemon、Hosted Web 客户端）及 UI 技术栈细则，请直接查阅英文版 [CONTRIBUTING.md](./CONTRIBUTING.md#run-from-source) 与 [AGENTS.md](./AGENTS.md)。
+完整开发环境搭建（Rust、Node.js 22.13+、pnpm 10、`pnpm dev`、GPUI 测试场景、Daemon、Hosted Web 客户端）及 UI 技术栈细则，请直接查阅英文版 [CONTRIBUTING.md](./CONTRIBUTING.md#run-from-source) 与 [AGENTS.md](./AGENTS.md)。

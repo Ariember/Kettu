@@ -872,11 +872,7 @@ export function PanoramaView({
 
                     if (row.url) {
                       return (
-                        <a
-                          key={row.key}
-                          className="k-ov-pr-row"
-                          {...sessionLinkProps(row.url, row.sessionId ?? null)}
-                        >
+                        <a key={row.key} className="k-ov-pr-row" {...sessionLinkProps(row.url)}>
                           {inner}
                         </a>
                       )

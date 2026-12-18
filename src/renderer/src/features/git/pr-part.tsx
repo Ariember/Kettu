@@ -17,7 +17,7 @@ import {
   type PullRequest,
 } from '@shared/git'
 import { Button, buttonVariants } from '@renderer/components/ui/button'
-import { sessionLinkProps, useLinkSessionId } from '@renderer/features/session/open-link'
+import { sessionLinkProps } from '@renderer/features/session/open-link'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { longAgo, shortDuration } from '@renderer/lib/format'
 import { hostOfPath } from '@renderer/lib/host-paths'
@@ -47,7 +47,6 @@ export function PullRequestPart({
   onFix: () => void
 }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const hostId = hostOfPath(status.projectPath)
   const gh = useGitStore((s) => ghStateOf(s, hostId))
   const glab = useGitStore((s) => glabStateOf(s, hostId, status.remote?.gitlab))
@@ -62,7 +61,7 @@ export function PullRequestPart({
           label={t('mrPart.label')}
           action={
             <a
-              {...sessionLinkProps(remoteHost.webUrl, sessionId, { onOpen: onClose })}
+              {...sessionLinkProps(remoteHost.webUrl, { onOpen: onClose })}
               tabIndex={-1}
               data-git-row=""
               className={buttonVariants({
@@ -123,7 +122,7 @@ export function PullRequestPart({
         action={
           compare && (
             <a
-              {...sessionLinkProps(compare, sessionId, { onOpen: onClose })}
+              {...sessionLinkProps(compare, { onOpen: onClose })}
               tabIndex={-1}
               data-git-row=""
               className={buttonVariants({
@@ -211,7 +210,6 @@ function PullRequestCard({
   onFix: () => void
 }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const now = useNow()
   const mr = isMergeRequest(pr)
   const prefix = pullRequestNumberPrefix(pr)
@@ -243,7 +241,7 @@ function PullRequestCard({
         <span>{t(mr ? 'mrPart.label' : 'prPart.label')}</span>
         <span className="flex-1" />
         <a
-          {...sessionLinkProps(pr.url, sessionId, { onOpen })}
+          {...sessionLinkProps(pr.url, { onOpen })}
           tabIndex={-1}
           data-git-row=""
           className="-mr-1.5 inline-flex h-5.5 items-center gap-1 rounded-md px-1.5 font-normal text-tertiary outline-none hover:text-primary focus:bg-hover"
@@ -264,7 +262,7 @@ function PullRequestCard({
           {when && <span className="truncate">{when}</span>}
         </div>
         <a
-          {...sessionLinkProps(pr.url, sessionId, { onOpen })}
+          {...sessionLinkProps(pr.url, { onOpen })}
           tabIndex={-1}
           data-git-row=""
           title={pr.title}
@@ -328,7 +326,6 @@ function FailingRow({
   onFix: () => void
 }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const name = <span className="font-medium">{run.name}</span>
   return (
     <div className="mt-2.5 flex items-center gap-1.75 rounded-xl bg-danger-tint py-1.25 pr-1.25 pl-2.5 text-control shadow-[inset_0_0_0_var(--hairline)_var(--danger-border)]">
@@ -336,7 +333,7 @@ function FailingRow({
       <span className="min-w-0 truncate">
         {run.url ? (
           <a
-            {...sessionLinkProps(run.url, sessionId, { onOpen })}
+            {...sessionLinkProps(run.url, { onOpen })}
             tabIndex={-1}
             data-git-row=""
             className="rounded-sm outline-none hover:underline focus:underline"

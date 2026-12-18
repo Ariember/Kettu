@@ -6,12 +6,12 @@
 import '@shared/url-parse-polyfill'
 import './web.css'
 
-import type { KettuApi } from '@shared/ipc'
 import { matchLocale } from '@shared/locale'
 import { isLocalHost } from '@shared/remote/address'
 import { generateKeyPair } from '@shared/remote/noise'
 import type { PairingPayload } from '@shared/remote/pairing'
 import { loadPlatformPrimitives } from '@shared/remote/primitives'
+import type { WebApi } from './api'
 import { devicePlatform, pageAddress } from './browser-env'
 import { installStaleChunkReload, stripRefreshQueryParam } from './cache-refresh'
 import { browserDevice, deviceName } from './device-name'
@@ -53,7 +53,7 @@ window.kettu = {
     update: async (patch) => settings.update(patch),
     onChanged: (listener) => settings.onChanged(listener),
   },
-} as KettuApi
+} as WebApi
 
 const dial = dialWebSocket(channelUrl(location))
 

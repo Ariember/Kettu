@@ -221,7 +221,7 @@ export function PresentStage({
           initialFocus={stage}
           onKeyDown={onKeyDown}
           onPointerMove={wake}
-          className="k-present app-region-no-drag"
+          className="k-present"
           data-bar={bar || undefined}
         >
           <DialogTitle className="sr-only">{t('present.label', { title })}</DialogTitle>

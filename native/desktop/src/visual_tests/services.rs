@@ -41,6 +41,9 @@ pub(super) async fn exercise(
             assert_eq!(app.live_reason(app.active), Some("connecting_project"));
             assert!(commands.is_empty());
             app.fixture_update(session::catalog(), window, cx);
+            assert!(app.live.as_ref().unwrap().agents.is_none());
+            app.fixture_update(session::agents(), window, cx);
+            assert_eq!(app.live.as_ref().unwrap().agents()[0].id, "codex");
             let open = commands.try_recv().expect("missing startup project");
             assert_eq!(open.id, app.active);
             assert!(matches!(open.request, Request::AddProject {path} if path == PROJECT));

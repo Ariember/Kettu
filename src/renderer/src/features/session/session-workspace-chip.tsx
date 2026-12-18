@@ -156,7 +156,7 @@ export function SessionWorkspaceChip({
                   data-workspace-limited={model.limitedToCwd ? '' : undefined}
                   aria-label={chipHint}
                   className={cn(
-                    'ks-chip ks-chip--icon ks-workspace-chip app-region-no-drag',
+                    'ks-chip ks-chip--icon ks-workspace-chip',
                     model.limitedToCwd && 'ks-chip--warn',
                   )}
                 />

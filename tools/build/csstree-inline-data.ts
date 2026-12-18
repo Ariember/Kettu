@@ -1,8 +1,8 @@
 // Redirects css-tree's runtime JSON loaders (`lib/data.js`, `lib/version.js`, and their CJS peers)
 // to the pre-inlined modules css-tree ships under `dist/` (the same mapping its `browser` field
-// declares). Without this, Node/SSR bundles for Electron main and the standalone daemon emit
+// declares). Without this, the bundled services emit
 // `createRequire` calls against `../data/patch.json`, `../package.json`, and `mdn-data/css/*.json`,
-// which do not exist beside `out/main/` or `out/daemon/`.
+// which are absent from standalone packages.
 
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'

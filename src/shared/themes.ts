@@ -2625,7 +2625,7 @@ export function compositeColor(color: Rgba, under: Rgba): Rgba {
   return { r: mix(color.r, under.r), g: mix(color.g, under.g), b: mix(color.b, under.b), a: 1 }
 }
 
-/** `#rrggbb` for a color laid over an opaque `under`, for APIs that take hex, such as Electron's. */
+/** `#rrggbb` for a color laid over an opaque `under`, for APIs that take hex. */
 export function toHex(color: Rgba, under: Rgba = WHITE): string {
   const { r, g, b } = compositeColor(color, under)
   const byte = (channel: number) =>

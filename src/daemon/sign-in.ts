@@ -11,7 +11,7 @@ import {
   submitFailure,
   type AccountApi,
   type ReportUpload,
-} from '../main/account/service'
+} from '../host-services/account/service'
 import {
   openToken,
   readAccount,
@@ -20,8 +20,8 @@ import {
   withAccountRefreshLock,
   writeAccount,
   type StoredAccount,
-} from '../main/account/store'
-import type { IdentityCipher } from '../main/remote-identity'
+} from '../host-services/account/store'
+import type { IdentityCipher } from '../host-services/remote-identity'
 
 class NotSignedIn extends Error {}
 

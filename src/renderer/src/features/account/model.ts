@@ -537,10 +537,6 @@ export function settingsAttention({
   const appDismissed =
     (state?.kind === 'ready' || state?.kind === 'available') && status?.dismissed === state.version
   return (
-    appDismissed ||
-    fleetPending ||
-    items.some(
-      (item) => (item.kind === 'harness' || item.kind === 'browser-extension') && item.skipped,
-    )
+    appDismissed || fleetPending || items.some((item) => item.kind === 'harness' && item.skipped)
   )
 }

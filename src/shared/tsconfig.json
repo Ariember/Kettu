@@ -24,10 +24,9 @@
   "exclude": [
     "node_modules",
     "**/*.test.ts",
-    // Node.js only: the desktop's processes' logs, host sockets, and Electron's Node runtime lookup.
+    // Node.js only: process logs, host sockets and the Antigravity config link.
     "log/**",
     "socket-port.ts",
-    "node-runtime.ts",
     "antigravity-config-link.ts",
     // Runs inside an artifact's page.
     "artifact-runtime/runtime.ts"

@@ -29,7 +29,6 @@ import { useHostHas } from '@renderer/lib/host-features'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { openSessionWithArtifact } from '@renderer/stores/view'
 import { useArtifactPublished } from './artifact-host'
-import { removeCard } from './card-dust'
 import { saveBack, stopSaveBackSync } from './save-back'
 
 /** Whether this browser can save a folder, which exporting a version of several files needs. */
@@ -349,7 +348,7 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
         askArtifactDialog({ kind: 'delete', id: target.id, title: target.title, onDeleted })
         return
       }
-      removeCard(target.id, () => deleteArtifact(target.id)).then(() => {
+      deleteArtifact(target.id).then(() => {
         deletedToast(target.id, target.title)
         onDeleted?.()
       }, failed)

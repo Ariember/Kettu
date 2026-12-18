@@ -627,7 +627,7 @@ export function resolveSplitShownPanes(
   return [focus]
 }
 
-/** The pane at the shown split's top left, which leaves room for the traffic lights. */
+/** The pane at the shown split's top left, which reserves space for navigation controls. */
 export function cornerPane(node: ShownNode): string {
   return node.kind === 'pane' ? node.pane.id : cornerPane(node.children[0]!)
 }

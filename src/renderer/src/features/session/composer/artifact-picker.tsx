@@ -20,7 +20,6 @@ import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import { KIND_ICON } from '@renderer/features/artifacts/kinds'
 import { artifactKind } from '@renderer/features/artifacts/model'
 import { basename, mediumAgo } from '@renderer/lib/format'
-import { menuCollisionPadding } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { artifactListShown, artifactStanding, useArtifactsStore } from '@renderer/stores/artifacts'
 import { useBackLayer } from '@renderer/stores/back-layers'
@@ -299,8 +298,7 @@ export function ArtifactPickerPopover({
             align="start"
             sideOffset={10}
             collisionBoundary={VIEWPORT_BOUNDARY}
-            collisionPadding={menuCollisionPadding}
-            className="isolate z-(--layer-menu) outline-none app-region-no-drag"
+            className="isolate z-(--layer-menu) outline-none"
           >
             <Popover.Popup
               data-kettu-slot="popover"

@@ -7,7 +7,6 @@ import { Button } from '@renderer/components/ui/button'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { errorMessage, reloadAppWindow } from '@renderer/lib/host'
 import { fadeExit } from '@renderer/lib/motion'
-import { hasBand, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { useConnectionStore } from '@renderer/stores/connection'
 import { openReport } from '@renderer/stores/report'
@@ -16,11 +15,7 @@ import { Glyph } from './glyph'
 import { useHostAwaySaid } from './host-notice'
 
 /**
- * The agent host's state while it is away, and a recording of steps to reproduce: small status
- * pills centred over the top bar, or on Windows and Linux in the band above it. They float instead
- * of pushing the window down, so the macOS traffic lights never sit on them. Where a view says
- * itself that the host is away, as the artifact viewer does in its bar's own place, the restart is
- * not said again over that bar, and the stopped host's actions go under it.
+ * Keep connection status above the active view. The artifact viewer has its own restart notice.
  */
 export function HostBanner() {
   const { t } = useTranslation('shell')
@@ -47,15 +42,9 @@ export function HostBanner() {
     <div
       className={cn(
         'pointer-events-none fixed inset-x-0 z-[70] flex justify-center gap-2 px-4',
-        revoked
-          ? hasBand
-            ? 'top-[calc(var(--title-bar)+8px)]'
-            : 'top-[calc(var(--sheet-gap)+var(--top-bar)+8px)]'
-          : said && !hasBand
-            ? 'top-[calc(var(--sheet-gap)+var(--top-bar)+8px)]'
-            : hasBand
-              ? 'top-[calc((var(--title-bar)-26px)/2)]'
-              : 'top-[calc(var(--sheet-gap)+(var(--top-bar)-26px)/2)]',
+        revoked || said
+          ? 'top-[calc(var(--sheet-gap)+var(--top-bar)+8px)]'
+          : 'top-[calc(var(--sheet-gap)+(var(--top-bar)-26px)/2)]',
       )}
     >
       <AnimatePresence initial={false}>
@@ -68,7 +57,7 @@ export function HostBanner() {
             animate={{ opacity: 1, y: 0, transition: { duration: 0.2 } }}
             exit={fadeExit}
             className={cn(
-              'app-region-no-drag pointer-events-auto flex items-center bg-popover text-xs text-secondary shadow-menu',
+              'pointer-events-auto flex items-center bg-popover text-xs text-secondary shadow-menu',
               revoked
                 ? 'min-h-[26px] max-w-full flex-wrap justify-center gap-x-1.5 gap-y-1 rounded-2xl border border-border-default py-1 pr-1.5 pl-3'
                 : 'h-[26px] gap-1.5 rounded-full pr-1 pl-3',
@@ -89,7 +78,7 @@ export function HostBanner() {
                   type="button"
                   variant="default"
                   size="xs"
-                  className="app-region-no-drag shrink-0 rounded-full"
+                  className="shrink-0 rounded-full"
                   onClick={reloadAppWindow}
                 >
                   <Glyph icon={RefreshIcon} size={14} data-icon="inline-start" />
@@ -116,7 +105,7 @@ export function HostBanner() {
                   )}
                   {t('hostBanner.restart')}
                 </Button>
-                {isWeb && <RefreshCacheButton variant="quiet" size="xs" className="rounded-full" />}
+                <RefreshCacheButton variant="quiet" size="xs" className="rounded-full" />
                 <Button
                   variant="quiet"
                   size="xs"

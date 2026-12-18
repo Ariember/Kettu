@@ -44,9 +44,6 @@ function makeBrowserState(sessionId: string, overrides: Partial<BrowserState> = 
     control: { kind: 'idle' },
     originRequest: null,
     notice: null,
-    annotating: false,
-    devtoolsMode: 'closed',
-    consoleErrorCount: 0,
     ...overrides,
   }
 }

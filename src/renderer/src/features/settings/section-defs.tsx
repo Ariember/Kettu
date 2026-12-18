@@ -21,36 +21,18 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { ArtifactConsentRow } from '@shared/artifact-capabilities'
-import { originLabel } from '@shared/browser'
-import { deriveBrowserExtensionUpdateOffer } from '@shared/browser-extension-updates'
 import { isHarnessInstalled } from '@shared/harness-install-state'
 import { hostDisplayName } from '@shared/remote/hosts'
 import { DEFAULT_SETTINGS, USER_FONT_ROLES } from '@shared/settings'
 import type { AgentId, HarnessId } from '@shared/thread'
-import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { basename, mediumAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { useHostContext, useHostHas } from '@renderer/lib/host-features'
 import { useHostPlatform } from '@renderer/lib/host-platform'
-import {
-  formatShortcut,
-  isHosted,
-  isMac,
-  isRelayPage,
-  isWeb,
-  isWindows,
-  platform,
-} from '@renderer/lib/platform'
+import { isHosted, isMac, isRelayPage, isWeb, isWindows } from '@renderer/lib/platform'
 import { useAppInfo } from '@renderer/lib/use-app-info'
 import { agentName, harnessStatuses, usableAgents } from '@renderer/stores/agents'
-import {
-  BrowserDefaultEngine,
-  BrowserExternalConnectionRow,
-  BrowserIdleDetach,
-  BrowserIsolateTabs,
-} from './browser-engine-rows'
-import { BrowserProxyRow } from './browser-proxy-row'
 import { useAccountStore } from '@renderer/stores/account'
 import { artifactListShown, useArtifactsStore } from '@renderer/stores/artifacts'
 import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
@@ -58,8 +40,6 @@ import { useSettingsStore } from '@renderer/stores/settings'
 import { loadHosts, useHostsStore } from '@renderer/stores/hosts'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import { useHostScope } from '@renderer/stores/host-scope'
-import { useFleetCombinedView } from '@renderer/stores/fleet-updates'
-import { useBrowserExtensionUpdatesStore } from '@renderer/stores/browser-extension-updates'
 import { useUpdatesStore } from '@renderer/stores/updates'
 import {
   openAgentSettings,
@@ -67,7 +47,7 @@ import {
   openSettingsItem,
   useViewStore,
 } from '@renderer/stores/view'
-import { canCustomizeToolbarPin, toolbarRow } from '@renderer/features/shell/toolbar-model'
+import { toolbarRow } from '@renderer/features/shell/toolbar-model'
 import { pageRow } from '@renderer/features/sidebar/sidebar-pages'
 import {
   AboutHero,
@@ -84,14 +64,10 @@ import {
   ReleaseChannelRow,
 } from './about-section'
 import { UpdatesHero, UpdatesOverview } from './updates-section'
-import { AppIconTiles } from './app-icon-section'
 import { EffortStyleSection } from './effort-style-section'
-import { TrayIconSection } from './tray-icon-section'
 import { useIdleSessionRows } from './idle-sessions'
-import { IslandManageRow } from './island-row'
 import { NotificationSoundRow } from './notification-sound-row'
 import { usePluginChannelRows } from './plugin-channels'
-import { useIslandDescription } from './island-state'
 import { useStartedSessionRows } from './started-sessions'
 import { useUserCommandsRolesRows } from './user-commands-roles'
 import { useWorkflowRows } from './workflow-settings'
@@ -116,8 +92,6 @@ import { useGitHubOnly } from './use-github-only'
 import { FontFamily, FontsCard } from './font-family'
 import { ConsentRow, ConsentsState } from './artifacts-section'
 import { GroupNote, PageHeader } from './rows'
-import { BROUGHT_SHOWN, useBroughtSites } from './brought-sites'
-import { BringSignInsRow, BroughtMoreRow, BroughtSiteRow } from './sign-ins-rows'
 import { HostPage } from './host-page'
 import { hostLine, mainRelayOrigin, platformName, webHostLine } from './host-text'
 import {
@@ -148,7 +122,6 @@ import {
   SharingAccount,
   SharingPending,
 } from './sharing-section'
-import { useLoginItemStatus } from './use-login-item'
 import { environmentText } from './environment-text'
 import { sendKeyDescription } from './send-key-text'
 import {
@@ -162,9 +135,6 @@ import {
 } from './account-section'
 import type { GroupDef, RowDef, SectionDef } from './model'
 import {
-  AllowedSiteRow,
-  AllowedSitesState,
-  AlwaysOnTop,
   AutoCollapseAfterTurn,
   AutoExpandDepthChoice,
   AutoExpandToolsChoice,
@@ -172,7 +142,6 @@ import {
   AutoHideFloatingBoard,
   BackgroundFetch,
   BoardPlacement,
-  ClearBrowsingData,
   CloseSidePanelWithLastTab,
   CodeBlockExpand,
   CodeBlockWrap,
@@ -194,8 +163,6 @@ import {
   NewSessionListChoice,
   NotificationPreview,
   NotificationSwitch,
-  OpenAtLogin,
-  OpenLinksIn,
   OutlineSummaries,
   PromptCacheDropNotice,
   PromptCacheExpiryNotice,
@@ -216,9 +183,7 @@ import {
   ThoughtExpandChoice,
   NewSessionWorkspaceChoice,
   WorktreeLocation,
-  Zoom,
 } from './sections'
-import { useAllowedSites } from './allowed-sites'
 import { useRemoteDesktopAvailability } from '@renderer/features/remote-desktop/remote-desktop-availability'
 import { SidebarCard } from './sidebar-pages'
 import { ToolbarCard } from './toolbar-settings'
@@ -245,15 +210,9 @@ export function useGeneralSection(): SectionDef {
   const { t } = useTranslation('settings')
   const input = group('input', t('general.groups.input'))
   const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
-  // Devices reach the computer only while Kettu runs, so remote access holds it on.
-  const remoteOn = useSettingsStore((s) => s.settings.remote.enabled)
-  const sessions = group('sessions', t('general.groups.sessions'), {
-    note: remoteOn && <GroupNote>{t('general.background.lockedByRemote')}</GroupNote>,
-    noteFor: 'background',
-  })
+  const sessions = group('sessions', t('general.groups.sessions'))
   const thread = group('thread', t('general.groups.thread'))
   const autoExpandTools = useSettingsStore((s) => s.settings.thread.autoExpandTools)
-  const startup = group('startup', t('general.groups.startup'))
   const tray = group(
     'tray',
     t(
@@ -274,14 +233,6 @@ export function useGeneralSection(): SectionDef {
   const cloud = group('cloud', t('general.groups.cloud'), {
     note: <GroupNote>{t('general.cloud.note')}</GroupNote>,
   })
-  const loginItem = useLoginItemStatus()
-  const openAtLoginDescription = loginItem
-    ? !loginItem.available
-      ? t('general.openAtLogin.unavailable')
-      : loginItem.requiresApproval
-        ? t('general.openAtLogin.approval')
-        : t('general.openAtLogin.description')
-    : t('general.openAtLogin.description')
   return {
     id: 'general',
     title: t('sections.general'),
@@ -333,26 +284,6 @@ export function useGeneralSection(): SectionDef {
         ),
       },
       {
-        id: 'confirm-quit',
-        setting: 'general.confirm-quit',
-        group: sessions,
-        render: () => (
-          <GeneralSwitch field="confirmQuitWhileRunning" label={t('general.confirmQuit.name')} />
-        ),
-      },
-      {
-        id: 'background',
-        setting: 'general.background',
-        group: sessions,
-        render: () => (
-          <GeneralSwitch
-            field="background"
-            label={t('general.background.name')}
-            disabled={remoteOn}
-          />
-        ),
-      },
-      {
         id: 'outline-summaries',
         setting: 'general.outline-summaries',
         group: thread,
@@ -395,15 +326,6 @@ export function useGeneralSection(): SectionDef {
         setting: 'general.web-link-previews',
         group: thread,
         render: () => <WebLinkPreviews label={t('general.webLinkPreviews.name')} />,
-      },
-      {
-        id: 'open-at-login',
-        setting: 'general.open-at-login',
-        description: openAtLoginDescription,
-        group: startup,
-        render: () => (
-          <OpenAtLogin label={t('general.openAtLogin.name')} disabled={!loginItem?.available} />
-        ),
       },
       {
         id: 'tray-icon',
@@ -551,11 +473,8 @@ export function useAppearanceSection(): SectionDef {
     card: () => <FontsCard />,
   })
   const conversation = group('conversation', t('appearance.groups.conversation'))
-  const windowGroup = group('window', t('appearance.groups.window'))
   const toolbar = group('toolbar', t('appearance.groups.toolbar'), {
-    description: t(
-      isMac && !isWeb ? 'appearance.toolbar.description' : 'appearance.toolbar.descriptionBand',
-    ),
+    description: t('appearance.toolbar.descriptionBand'),
     card: (rows) => <ToolbarCard rows={rows} />,
   })
   const sidebar = group('sidebar', t('appearance.groups.sidebar'), {
@@ -568,36 +487,6 @@ export function useAppearanceSection(): SectionDef {
     : sidebarOrder.filter((page) => page !== 'remoteDesktop')
   const toolbarLeft = useHostScope().useSettingsStore((s) => s.settings.appearance.toolbarLeft)
   const toolbarRight = useHostScope().useSettingsStore((s) => s.settings.appearance.toolbarRight)
-  const appIconDescription = t(
-    isMac
-      ? 'appearance.appIcon.description'
-      : isWindows
-        ? 'appearance.appIcon.descriptionWindows'
-        : 'appearance.appIcon.descriptionLinux',
-  )
-  const trayIconGroupLabel = t(
-    isMac
-      ? 'appearance.groups.trayIconMac'
-      : isWindows
-        ? 'appearance.groups.trayIconWindows'
-        : 'appearance.groups.trayIconLinux',
-  )
-  const trayIconDescription = t(
-    isMac
-      ? 'appearance.trayIcon.descriptionMac'
-      : isWindows
-        ? 'appearance.trayIcon.descriptionWindows'
-        : 'appearance.trayIcon.descriptionLinux',
-  )
-  const zoomKeys = [formatShortcut('Mod+='), formatShortcut('Mod+-')] as const
-  const zoomDescription = t('appearance.zoom.description', {
-    zoomIn: zoomKeys[0],
-    zoomOut: zoomKeys[1],
-  })
-  const alwaysOnTopShortcut = useFormattedShortcut('toggleAlwaysOnTop')
-  const alwaysOnTopDescription = t('appearance.alwaysOnTop.description', {
-    shortcut: alwaysOnTopShortcut,
-  })
   return {
     id: 'appearance',
     title: t('sections.appearance'),
@@ -632,39 +521,6 @@ export function useAppearanceSection(): SectionDef {
         setting: 'appearance.effort-glow',
         searchOnly: true,
         render: () => null,
-      },
-      {
-        id: 'app-icon',
-        setting: 'appearance.app-icon',
-        group: group('app-icon', t('appearance.groups.appIcon'), {
-          description: appIconDescription,
-          plain: true,
-        }),
-        layout: 'custom',
-        render: () => <AppIconTiles />,
-      },
-      {
-        id: 'tray-icon-style',
-        setting: 'appearance.tray-icon-style',
-        group: group('tray-icon', trayIconGroupLabel, {
-          description: trayIconDescription,
-          plain: true,
-        }),
-        layout: 'custom',
-        render: () => <TrayIconSection />,
-      },
-      {
-        id: 'tray-icon-color',
-        setting: 'appearance.tray-icon-color',
-        searchOnly: true,
-        render: () => null,
-      },
-      {
-        id: 'zoom',
-        setting: 'appearance.zoom',
-        description: zoomDescription,
-        group: scale,
-        render: () => <Zoom />,
       },
       {
         id: 'text-size',
@@ -712,13 +568,6 @@ export function useAppearanceSection(): SectionDef {
         group: conversation,
         render: () => <CodeBlockExpand label={t('appearance.codeBlockExpand.name')} />,
       },
-      {
-        id: 'always-on-top',
-        setting: 'appearance.always-on-top',
-        description: alwaysOnTopDescription,
-        group: windowGroup,
-        render: () => <AlwaysOnTop label={t('appearance.alwaysOnTop.name')} />,
-      },
       // Drawn by the Toolbar card, which splits them into Left and Right sections.
       {
         id: toolbarRow('toggle'),
@@ -733,7 +582,7 @@ export function useAppearanceSection(): SectionDef {
         render: () => null,
       },
       ...[...toolbarLeft, ...toolbarRight]
-        .filter((item) => canCustomizeToolbarPin || item !== 'pin')
+        .filter((item) => item !== 'pin')
         .map((item) => ({
           id: toolbarRow(item),
           setting: `appearance.toolbar-${item}` as const,
@@ -788,7 +637,6 @@ export function useNotificationsSection(): SectionDef {
   const onHost = useHostContext()
   const when = group('when', t('notifications.groups.when'))
   const how = group('how', t('notifications.groups.how'))
-  const islandDescription = useIslandDescription()
   const channelRows = usePluginChannelRows()
   const rows: RowDef[] = [
     {
@@ -873,27 +721,6 @@ export function useNotificationsSection(): SectionDef {
       render: (text) => <NotificationSoundRow text={text} />,
     },
   ]
-  // 灵动岛仅在 macOS 桌面端显示，统一收口为指向 Marketplace 单一家园的克制状态行。
-  if (isMac && !isWeb) {
-    rows.push({
-      id: 'island',
-      setting: 'notifications.island',
-      group: how,
-      description: islandDescription,
-      layout: 'custom',
-      render: () => <IslandManageRow />,
-    })
-  }
-  // Linux desktops differ in how they show a count, so the row is left out there.
-  if (platform !== 'linux') {
-    const name = isMac ? t('notifications.badge.nameDock') : t('notifications.badge.nameTaskbar')
-    rows.push({
-      id: 'badge',
-      setting: 'notifications.badge',
-      group: how,
-      render: () => <NotificationSwitch field="badge" label={name} />,
-    })
-  }
   rows.push(...channelRows)
   return {
     id: 'notifications',
@@ -1412,110 +1239,9 @@ export function useGitSection(): SectionDef {
 
 export function useBrowserSection(): SectionDef {
   const { t } = useTranslation('settings')
-  const { sites, error, remove, reload } = useAllowedSites()
   const remembered = useSettingsStore((s) => Object.keys(s.settings.thread.alwaysOpenIn).length)
-  const allowed = group('allowed-sites', t('browser.groups.allowedSites'), {
-    count: sites?.length,
-    note: (
-      <>
-        {error && sites !== null && <GroupNote>{error}</GroupNote>}
-        <GroupNote>{t('browser.allowedSites.note')}</GroupNote>
-      </>
-    ),
-  })
   const links = group('links-from-agents', t('browser.groups.links'))
-  const engineGroup = group('engine', t('browser.groups.engine'))
-  const externalSafetyGroup = group('external-safety', t('browser.groups.externalSafety'))
-  const networkGroup = group('network', t('browser.groups.network'))
-  const engineRows: RowDef[] = isWeb
-    ? []
-    : [
-        {
-          id: 'default-engine',
-          setting: 'browser.default-engine',
-          group: engineGroup,
-          render: () => <BrowserDefaultEngine label={t('browser.engine.defaultName')} />,
-        },
-        {
-          id: 'external-connection',
-          setting: 'browser.external-connection',
-          group: engineGroup,
-          layout: 'custom',
-          render: () => <BrowserExternalConnectionRow />,
-        },
-        {
-          id: 'isolate-tabs',
-          setting: 'browser.isolate-tabs',
-          group: externalSafetyGroup,
-          render: () => <BrowserIsolateTabs label={t('browser.externalSafety.isolateTabs.name')} />,
-        },
-        {
-          id: 'idle-detach',
-          setting: 'browser.idle-detach',
-          group: externalSafetyGroup,
-          render: () => <BrowserIdleDetach label={t('browser.externalSafety.idleDetach.name')} />,
-        },
-        {
-          id: 'proxy',
-          setting: 'browser.proxy',
-          description: t('browser.proxy.description'),
-          group: networkGroup,
-          layout: 'block',
-          render: (text) => <BrowserProxyRow label={text} />,
-        },
-      ]
-  const brought = useBroughtSites()
-  const [allBrought, setAllBrought] = useState(false)
-  const signIns = group('sign-ins', t('browser.groups.signIns'))
-  const shownBrought = allBrought ? (brought ?? []) : (brought ?? []).slice(0, BROUGHT_SHOWN)
-  // Kettu's browser, which sign-ins are brought into, runs in the desktop app alone.
-  const signInRows: RowDef[] = isWeb
-    ? []
-    : [
-        {
-          id: 'bring-sign-ins',
-          setting: 'browser.bring-sign-ins',
-          group: signIns,
-          layout: 'custom',
-          render: () => <BringSignInsRow />,
-        },
-        ...shownBrought.map((site): RowDef => ({
-          id: `brought-${site.site}`,
-          setting: 'browser.brought-sites',
-          item: { name: site.site },
-          group: signIns,
-          layout: 'custom',
-          render: () => <BroughtSiteRow site={site} />,
-        })),
-        ...((brought?.length ?? 0) > BROUGHT_SHOWN
-          ? [
-              {
-                id: 'brought-more',
-                setting: 'browser.brought-sites',
-                item: { name: t('browser.signIns.showAll', { count: brought!.length }) },
-                group: signIns,
-                layout: 'custom',
-                render: () => (
-                  <BroughtMoreRow
-                    count={brought!.length}
-                    all={allBrought}
-                    onToggle={() => setAllBrought((all) => !all)}
-                  />
-                ),
-              } satisfies RowDef,
-            ]
-          : []),
-      ]
   const rows: RowDef[] = [
-    ...engineRows,
-    ...signInRows,
-    {
-      id: 'open-links-in',
-      setting: 'browser.open-links-in',
-      description: t('browser.openLinksIn.description', { mod: formatShortcut('Mod') }),
-      group: links,
-      render: () => <OpenLinksIn label={t('browser.openLinksIn.name')} />,
-    },
     {
       id: 'confirm-links',
       setting: 'browser.confirm-links',
@@ -1534,50 +1260,12 @@ export function useBrowserSection(): SectionDef {
           } satisfies RowDef,
         ]
       : []),
-    {
-      id: 'clear-data',
-      setting: 'browser.clear-data',
-      group: group('site-data', t('browser.groups.siteData')),
-      render: () => <ClearBrowsingData />,
-    },
-    {
-      id: 'allowed-sites',
-      setting: 'browser.allowed-sites',
-      searchOnly: !!sites?.length,
-      group: allowed,
-      layout: 'custom',
-      render: () => (
-        <AllowedSitesState
-          loading={sites === null && error === null}
-          error={sites === null ? error : null}
-          onRetry={reload}
-        />
-      ),
-    },
-    // The web client has no built-in browser, so no sites it allows.
-    ...(isWeb ? [] : (sites ?? [])).map((site): RowDef => ({
-      id: `site-${site.origin}`,
-      setting: 'browser.allowed-sites',
-      item: { name: originLabel(site.origin) },
-      group: allowed,
-      layout: 'custom',
-      render: () => <AllowedSiteRow site={site} onRemove={() => remove(site.origin)} />,
-    })),
   ]
-  const extUpdateStatus = useBrowserExtensionUpdatesStore((s) => s.status)
-  const extOffer = !isWeb ? deriveBrowserExtensionUpdateOffer(extUpdateStatus) : null
   return {
     id: 'browser',
     title: t('sections.browser'),
-    // The web client shows only the links rows: the built-in browser runs in the desktop app.
-    description: isWeb ? t('pages.browserWeb') : t('pages.browser'),
+    description: t('pages.browserWeb'),
     icon: Globe02Icon,
-    ...(extOffer
-      ? {
-          mark: t('browser.engine.extensionUpdateNavHint', { version: extOffer.version }),
-          markTone: 'info' as const,
-        }
-      : {}),
     rows,
   }
 }
@@ -1585,33 +1273,13 @@ export function useBrowserSection(): SectionDef {
 export function useUpdatesSection(): SectionDef {
   const { t } = useTranslation(['settings', 'updates'])
   const statusKind = useUpdatesStore((s) => s.status?.state.kind ?? null)
-  const fleet = useFleetCombinedView()
-  const extUpdateStatus = useBrowserExtensionUpdatesStore((s) => s.status)
-  const hasExtUpdate = !isWeb && deriveBrowserExtensionUpdateOffer(extUpdateStatus) !== null
   const updatable = useHostHas('updates')
   const githubOnly = useGitHubOnly()
   const cloudOffHere = useCloudOffHere()
   const onHost = useHostContext()
 
-  const attentionCount = !isWeb
-    ? fleet.combined.totalAttention +
-      fleet.harnesses.counts.manual +
-      fleet.summary.skippedNodes.filter(
-        (n) => (n.skipReason === 'old_daemon' || n.skipReason === 'link_only') && n.targetVersion,
-      ).length
-    : 0
-  const availableCount = !isWeb
-    ? fleet.combined.totalTriggerable + (hasExtUpdate ? 1 : 0)
-    : statusKind === 'available' || statusKind === 'ready'
-      ? 1
-      : 0
-
   return useMemo(() => {
-    const badge =
-      attentionCount > 0 ? attentionCount : availableCount > 0 ? availableCount : undefined
-    const badgeTone: 'attention' | 'info' | undefined =
-      attentionCount > 0 ? 'attention' : availableCount > 0 ? 'info' : undefined
-
+    const available = statusKind === 'available' || statusKind === 'ready'
     const overview = group('updates-overview', t('settings:about.groups.updates'), {
       unlabeled: true,
       plain: true,
@@ -1624,13 +1292,11 @@ export function useUpdatesSection(): SectionDef {
       description: t('settings:pages.updates', onHost),
       icon: RefreshIcon,
       hero: <UpdatesHero />,
-      ...(badge !== undefined ? { badge, badgeTone } : {}),
-      ...(badge !== undefined
+      ...(available
         ? {
-            mark:
-              attentionCount > 0
-                ? t('settings:about.updates.summaryAttention', { count: attentionCount })
-                : t('settings:about.updates.summaryAvailable', { count: availableCount }),
+            badge: 1,
+            badgeTone: 'info' as const,
+            mark: t('settings:about.updates.summaryAvailable', { count: 1 }),
           }
         : {}),
       rows: [
@@ -1677,7 +1343,7 @@ export function useUpdatesSection(): SectionDef {
         },
       ],
     }
-  }, [attentionCount, availableCount, updatable, statusKind, cloudOffHere, githubOnly, onHost, t])
+  }, [updatable, statusKind, cloudOffHere, githubOnly, onHost, t])
 }
 
 export function useAboutSection(): SectionDef {

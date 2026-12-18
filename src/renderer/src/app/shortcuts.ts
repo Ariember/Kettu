@@ -1,12 +1,10 @@
 import { useEffect } from 'react'
 import { canTriggerMarkdownPreviewFind } from '@shared/markdown-find'
 import { canTriggerPromptStashShortcut, isPromptStashShortcutEvent } from '@shared/prompt-stash'
-import { stepZoom, type ZoomStep } from '@shared/settings'
 import {
   CUSTOMIZABLE_SHORTCUT_IDS,
   isCustomizedShortcut,
   matchesShortcutEvent,
-  pageHandlesCustomizableShortcut,
   parseShortcut,
   resolveShortcut,
   shouldAllowShortcutInFocus,
@@ -14,11 +12,9 @@ import {
   type CustomShortcutOverrides,
   type ParsedShortcut,
   type ShortcutFocusContext,
-  type ShortcutKeyEventLike,
 } from '@shared/shortcuts'
 import { recordAction } from '@renderer/lib/action-log'
 import { deepActiveElement, eventOriginTarget } from '@renderer/lib/affect-popover'
-import { errorMessage } from '@renderer/lib/host'
 import { isMac, isMod, platform } from '@renderer/lib/platform'
 import { queryProtectedOverlayLayers } from '@renderer/lib/protected-surface'
 import { isShortcutRecordingActive } from '@renderer/lib/shortcuts'
@@ -52,45 +48,11 @@ import {
   useViewStore,
 } from '@renderer/stores/view'
 import { focusedPane, paneOrder } from '@renderer/features/split/layout'
-import { newSession, newSessionNoProject, openProjectDialog } from './actions'
-import { toggleAlwaysOnTop } from './always-on-top'
+import { newSession, newSessionNoProject } from './actions'
 import { closeCurrent } from './close'
 import { emitAppEvent } from './events'
 import { back, forward, historyKey, navigateHistory, toggleHistory } from './history'
 import { usedPane } from './used-pane'
-
-/**
- * Whether the page handles Mod+O, Mod+N, Mod+Shift+N, Mod+, and Mod+B, and the whole history's
- * key: the desktop app's menu has them on macOS, and a browser has no such menu.
- */
-export function pageHandlesMenuKeys(platform: string, client: 'desktop' | 'web'): boolean {
-  return client === 'web' || platform !== 'darwin'
-}
-
-/** Whether the page zooms on Mod and +, - or 0: not under macOS's menu, nor in a browser's zoom. */
-export function pageHandlesZoomKeys(platform: string, client: 'desktop' | 'web'): boolean {
-  return client === 'desktop' && platform !== 'darwin'
-}
-
-/** 渲染进程是否接管窗口置顶快捷键（仅 Windows/Linux 桌面端；macOS 由原生窗口菜单接管，Web 端无此能力）。 */
-export function pageHandlesAlwaysOnTopKey(platform: string, client: 'desktop' | 'web'): boolean {
-  return client === 'desktop' && platform !== 'darwin'
-}
-
-/** 渲染进程是否接管退出快捷键（仅 Windows/Linux 桌面端按 Ctrl+Q；macOS 由原生菜单 Cmd+Q 接管，Web 端无退出能力）。 */
-export function pageHandlesQuitKey(platform: string, client: 'desktop' | 'web'): boolean {
-  return client === 'desktop' && platform !== 'darwin'
-}
-
-/** 判断键盘事件是否为当前平台的退出快捷键（macOS 为 Cmd+Q，Windows/Linux 为 Ctrl+Q）。 */
-export function isQuitKey(event: ShortcutKeyEventLike, platformName: string): boolean {
-  return matchesShortcutEvent(event, 'Mod+Q', platformName)
-}
-
-/** 判断按键事件是否为窗口置顶切换快捷键（需已满足 Mod 且未按 Alt）。 */
-export function isAlwaysOnTopKey(event: Pick<KeyboardEvent, 'key' | 'code' | 'shiftKey'>): boolean {
-  return event.shiftKey && (event.code === 'KeyP' || event.key.toLowerCase() === 'p')
-}
 
 /** Whether a key event is the new-session-without-project shortcut (Mod already checked, no Alt). */
 export function isNewSessionNoProjectKey(
@@ -175,24 +137,15 @@ interface CompiledShortcut {
   parsed: ParsedShortcut
   wantMeta: boolean
   wantCtrl: boolean
-  pageHandles: boolean
   customized: boolean
 }
 
 type CompiledShortcutTable = Record<CustomizableShortcutId, CompiledShortcut | null>
 
-const compiledByClient = new Map<
-  string,
-  {
-    defaults: CompiledShortcutTable | null
-    overrides: WeakMap<CustomShortcutOverrides, CompiledShortcutTable>
-  }
->()
+const compiledOverrides = new WeakMap<CustomShortcutOverrides, CompiledShortcutTable>()
+let defaultShortcuts: CompiledShortcutTable | undefined
 
-function buildCompiledShortcuts(
-  overrides: CustomShortcutOverrides | null | undefined,
-  client: 'desktop' | 'web',
-): CompiledShortcutTable {
+function buildCompiledShortcuts(overrides?: CustomShortcutOverrides): CompiledShortcutTable {
   const mac = platform === 'darwin'
   const table = {} as CompiledShortcutTable
   for (const id of CUSTOMIZABLE_SHORTCUT_IDS) {
@@ -204,7 +157,6 @@ function buildCompiledShortcuts(
           parsed,
           wantMeta: mac ? parsed.mod : false,
           wantCtrl: mac ? parsed.ctrl : parsed.mod || parsed.ctrl,
-          pageHandles: pageHandlesCustomizableShortcut(id, overrides, platform, client),
           customized: isCustomizedShortcut(id, overrides, platform),
         }
       : null
@@ -214,34 +166,19 @@ function buildCompiledShortcuts(
 
 function compiledShortcutsFor(
   overrides: CustomShortcutOverrides | null | undefined,
-  client: 'desktop' | 'web',
 ): CompiledShortcutTable {
-  let bucket = compiledByClient.get(client)
-  if (!bucket) {
-    bucket = { defaults: null, overrides: new WeakMap() }
-    compiledByClient.set(client, bucket)
-  }
-  if (!overrides) {
-    if (!bucket.defaults) bucket.defaults = buildCompiledShortcuts(undefined, client)
-    return bucket.defaults
-  }
-  let cached = bucket.overrides.get(overrides)
+  if (!overrides) return (defaultShortcuts ??= buildCompiledShortcuts())
+  let cached = compiledOverrides.get(overrides)
   if (!cached) {
-    cached = buildCompiledShortcuts(overrides, client)
-    bucket.overrides.set(overrides, cached)
+    cached = buildCompiledShortcuts(overrides)
+    compiledOverrides.set(overrides, cached)
   }
   return cached
 }
 
-/**
- * 全局应用快捷键分发器：
- * - 核心 15 项操作基于 `@shared/shortcuts` 可覆写注册表动态解析并执行严格焦点隔离；
- * - 录制态、IME 输入法组合态、内置终端、代码编辑器及表单输入框按焦点上下文隔离，避免劫持输入或终端控制键；
- * - 未自定义的 macOS 原生菜单快捷键保持由系统菜单处理，自定义或非 Mod 键由页面统一接管。
- */
+/** Respect IME composition, shortcut recording and the focused control's own keys. */
 export function useKeyboardShortcuts(): void {
   useEffect(() => {
-    const client = window.kettu.client
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return
       if (event.isComposing || event.keyCode === 229) {
@@ -271,12 +208,12 @@ export function useKeyboardShortcuts(): void {
 
       const view = useViewStore.getState()
       const overrides = useSettingsStore.getState().settings.shortcuts?.overrides
-      const compiled = compiledShortcutsFor(overrides, client)
+      const compiled = compiledShortcutsFor(overrides)
       const inTerminal = focus.inTerminal
 
       const matchCustom = (id: CustomizableShortcutId): boolean => {
         const entry = compiled[id]
-        if (!entry || !entry.pageHandles) return false
+        if (!entry) return false
         if (
           event.metaKey !== entry.wantMeta ||
           event.ctrlKey !== entry.wantCtrl ||
@@ -309,7 +246,7 @@ export function useKeyboardShortcuts(): void {
         return view.main.kind === 'bot' ? shownPanel(view) : null
       }
 
-      // 1. 切换终端（可自定义，默认 Ctrl+`）。
+      // Toggle the terminal (Ctrl+` by default).
       if (matchCustom('toggleTerminal')) {
         // A session's More menu opens its own session's terminal on Ctrl+`.
         if (
@@ -329,7 +266,7 @@ export function useKeyboardShortcuts(): void {
         return
       }
 
-      // 固定内置：新建终端（Ctrl+Shift+`）。
+      // Create a terminal (Ctrl+Shift+`).
       if (
         event.ctrlKey &&
         event.shiftKey &&
@@ -344,28 +281,14 @@ export function useKeyboardShortcuts(): void {
         return
       }
 
-      // 2. 固定内置：历史后退 / 前进。
+      // Navigate back or forward in history.
       const step = historyStep(event, platform)
       if (step) {
         if (popupOpen()) return
         return run(event, step === 'back' ? back : forward)
       }
 
-      // 3. 固定内置：内置浏览器 DevTools。
-      const inBrowser =
-        closestMatch(event.target, '[data-browser-panel]') ||
-        closestMatch(document.activeElement, '[data-browser-panel]')
-      if (
-        isDevToolsShortcut(event, platform) &&
-        !inTerminal &&
-        !view.settings.open &&
-        !layerOpen() &&
-        (inBrowser || usedPane()?.kind === 'browser')
-      ) {
-        return run(event, () => emitAppEvent({ kind: 'toggle-browser-devtools' }))
-      }
-
-      // 4. Customizable: toggle Swarm panel (default Alt+S).
+      // Toggle the Swarm panel (Alt+S by default).
       if (
         matchCustom('toggleSwarm') &&
         !view.settings.open &&
@@ -417,16 +340,7 @@ export function useKeyboardShortcuts(): void {
         }
       }
 
-      // 5. 可自定义：窗口置顶（仅桌面端）。
-      if (client === 'desktop' && matchCustom('toggleAlwaysOnTop')) {
-        if (event.repeat) {
-          event.preventDefault()
-          return
-        }
-        return run(event, toggleAlwaysOnTop)
-      }
-
-      // 6. 可自定义：新建无项目会话。
+      // Start a session without a project.
       if (matchCustom('newSessionNoProject')) {
         if (event.repeat) {
           event.preventDefault()
@@ -435,12 +349,12 @@ export function useKeyboardShortcuts(): void {
         return run(event, newSessionNoProject)
       }
 
-      // 7. 可自定义：快捷键一览弹窗。
+      // Show the shortcut list.
       if (matchCustom('showShortcuts')) {
         return run(event, () => toggleShortcuts(popupOpen()))
       }
 
-      // 8. 可自定义：全局搜索 / 命令面板。
+      // Open global search or the command palette.
       if (matchCustom('searchSessions')) {
         if (event.repeat) {
           event.preventDefault()
@@ -449,10 +363,6 @@ export function useKeyboardShortcuts(): void {
         return run(event, () => toggleSearch(layerOpen()))
       }
 
-      // 9. 可自定义：打开项目 / 新建会话 / 设置 / 侧边栏。
-      if (client === 'desktop' && matchCustom('openProject')) {
-        return run(event, () => void openProjectDialog())
-      }
       if (matchCustom('newSession')) {
         return run(event, newSession)
       }
@@ -463,7 +373,7 @@ export function useKeyboardShortcuts(): void {
         return run(event, toggleSidebar)
       }
 
-      // 10. 可自定义：上一会话 / 下一会话。
+      // Move to the previous or next session.
       if (matchCustom('previousSession')) {
         return run(event, () => stepSession(-1))
       }
@@ -471,12 +381,12 @@ export function useKeyboardShortcuts(): void {
         return run(event, () => stepSession(1))
       }
 
-      // 11. 可自定义：聚焦输入框（终端内保持由下方固定 Mod+L 处理选中询问）。
+      // In a terminal, leave Mod+L to the selection handler below.
       if (!inTerminal && matchCustom('focusComposer')) {
         return run(event, () => emitAppEvent({ kind: 'focus-composer' }))
       }
 
-      // 12. 可自定义：侧聊开关 / 聚焦。
+      // Toggle or focus the side chat.
       if (matchCustom('sideChat') && view.main.kind === 'session' && !view.settings.open) {
         const { sessionId } = view.main
         const origin = useSessionsStore.getState().byId[sessionId]?.origin
@@ -486,7 +396,7 @@ export function useKeyboardShortcuts(): void {
         }
       }
 
-      // 13. 可自定义：消息大纲 / 跳转消息。
+      // Show the message outline.
       if (
         matchCustom('jumpToMessage') &&
         view.main.kind === 'session' &&
@@ -497,7 +407,7 @@ export function useKeyboardShortcuts(): void {
         return run(event, () => emitAppEvent({ kind: 'toggle-outline' }))
       }
 
-      // 13.5 固定内置：暂存草稿 / 展开收起当前输入框暂存托盘（Alt+Shift+S）。
+      // Stash a draft or toggle the current composer's stash tray (Alt+Shift+S).
       if (
         isPromptStashKey(event) &&
         canTriggerPromptStashShortcut({
@@ -512,14 +422,7 @@ export function useKeyboardShortcuts(): void {
         return run(event, () => emitAppEvent({ kind: 'stash-prompt' }))
       }
 
-      // 14. 以下为固定内置的 Mod 组合快捷键（缩放、分屏 1-9、查找、关闭、历史、附件等）。
       if (!isMod(event) || event.altKey) return
-      const inSheetZoom =
-        closestMatch(event.target, '[data-sheet-zoom]') ||
-        closestMatch(document.activeElement, '[data-sheet-zoom]')
-      const zoom =
-        pageHandlesZoomKeys(platform, client) && !inSheetZoom ? zoomStep(event.key) : null
-      if (zoom !== null) return run(event, () => zoomBy(zoom))
 
       if (inTerminal && !isMac) {
         const lower = event.key.toLowerCase()
@@ -542,10 +445,6 @@ export function useKeyboardShortcuts(): void {
       }
 
       const key = event.key.toLowerCase()
-      // A new tab in the browser the user used last; elsewhere the key is left alone.
-      if (key === 't' && !event.shiftKey && usedPane()?.kind === 'browser' && !layerOpen()) {
-        return run(event, () => emitAppEvent({ kind: 'new-browser-tab' }))
-      }
       // Find a file in the active Files workspace, even when focus is outside the pane or on a
       // non-editable preview (empty state, rendered Markdown, images, etc.).
       if (
@@ -566,22 +465,13 @@ export function useKeyboardShortcuts(): void {
           return run(event, () => emitAppEvent({ kind: 'focus-files-search', panel }))
         }
       }
-      if (pageHandlesMenuKeys(platform, client) && !event.shiftKey) {
+      if (!event.shiftKey) {
         if (key === historyKey(platform)) return run(event, () => toggleHistory(layerOpen()))
-        // A tab or the session; with none to close the key is the window's, or the browser's.
+        // Leave the key to the browser if the page has nothing to close.
         if (key === 'w') {
           if (closeCurrent()) event.preventDefault()
           return
         }
-      }
-      // Windows/Linux 桌面端按 Ctrl+Q 触发与 macOS Cmd+Q 一致的二次按键退出提示；终端聚焦已在上方放行。
-      if (pageHandlesQuitKey(platform, client) && isQuitKey(event, platform)) {
-        if (event.repeat) {
-          event.preventDefault()
-          event.stopPropagation()
-          return
-        }
-        return run(event, () => window.kettu.app.quitByShortcut())
       }
       // The Files pane's editor keeps Mod+U.
       const editing = focus.inCodeEditor
@@ -606,18 +496,6 @@ export function useKeyboardShortcuts(): void {
         const terminalId = terminalHost.getAttribute('data-terminal') || undefined
         return run(event, () => emitAppEvent({ kind: 'find-in-terminal', terminalId }))
       }
-      // Finding in the built-in browser when the browser panel was used last or holds focus.
-      if (
-        key === 'f' &&
-        !event.shiftKey &&
-        !editing &&
-        !inTerminal &&
-        !view.settings.open &&
-        !layerOpen() &&
-        (inBrowser || usedPane()?.kind === 'browser')
-      ) {
-        return run(event, () => emitAppEvent({ kind: 'find-in-browser' }))
-      }
       // Finding in the Files pane's Markdown preview when Files holds focus or was used last.
       // Edit mode (`editing`) stays untouched so CodeMirror handles its own search panel.
       if (key === 'f') {
@@ -636,7 +514,6 @@ export function useKeyboardShortcuts(): void {
             shiftKey: event.shiftKey,
             inCodeEditor: editing,
             inTerminal,
-            inBrowser,
             settingsOpen: view.settings.open,
             layerOpen: layerOpen(),
             inFilesPanel: focusedFilesPanel !== null,
@@ -647,8 +524,7 @@ export function useKeyboardShortcuts(): void {
           return run(event, () => emitAppEvent({ kind: 'find-in-file', target }))
         }
       }
-      // Finding in the session on screen; the Files pane's editor, a terminal and the browser keep
-      // the key when they were used last, and Settings has its own search.
+      // The Files editor, terminal and Settings handle their own find shortcuts.
       if (
         key === 'f' &&
         !event.shiftKey &&
@@ -689,56 +565,12 @@ export function useKeyboardShortcuts(): void {
     window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('keydown', onHistoryKey)
     window.addEventListener('mouseup', onMouseUp)
-    // An artifact's page keeps the keys typed in it; main passes on the app's own shortcuts.
-    const offForwarded = window.kettu.app.onShortcut((key) => {
-      const event = new KeyboardEvent('keydown', { ...key, cancelable: true })
-      // Mod+L in a browser page goes to that page's address, as in a browser.
-      const address = key.key.toLowerCase() === 'l' && isMod(event) && !key.shiftKey
-      if (key.browserSession && address && !key.altKey) {
-        emitAppEvent({ kind: 'focus-browser-address', sessionId: key.browserSession })
-        return
-      }
-      // Mod+F in a browser page opens that browser pane's in-page find bar.
-      const findInBrowser =
-        key.key.toLowerCase() === 'f' && isMod(event) && !key.shiftKey && !key.altKey
-      if (key.browserSession && findInBrowser) {
-        emitAppEvent({ kind: 'find-in-browser', sessionId: key.browserSession })
-        return
-      }
-      // 内置浏览器聚焦时主窗口的 activeElement 可能仍停留在终端上，这里直接响应 Windows/Linux 的 Ctrl+Q。
-      if (
-        key.browserSession &&
-        pageHandlesQuitKey(platform, client) &&
-        isQuitKey(event, platform)
-      ) {
-        if (!key.repeat && !isShortcutRecordingActive()) {
-          recordAction('shortcut', { key: 'q', mod: true, shift: false, alt: false })
-          window.kettu.app.quitByShortcut()
-        }
-        return
-      }
-      onKeyDown(event)
-    })
     return () => {
       window.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('keydown', onHistoryKey)
       window.removeEventListener('mouseup', onMouseUp)
-      offForwarded()
     }
   }, [])
-}
-
-/** Whether a keyboard event is the platform's browser DevTools shortcut (Alt+Cmd+I / Ctrl+Shift+I). */
-export function isDevToolsShortcut(
-  event: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>,
-  platformName: string,
-): boolean {
-  const isKeyI = event.code === 'KeyI' || event.key.toLowerCase() === 'i'
-  if (!isKeyI) return false
-  if (platformName === 'darwin') {
-    return event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey
-  }
-  return event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey
 }
 
 const BRACKETS: Record<string, 'back' | 'forward'> = {
@@ -815,20 +647,6 @@ function focusComposerOfPane(): void {
     const composer = pane?.querySelector<HTMLElement>('.cm-content, [contenteditable=true]')
     ;(composer ?? pane)?.focus()
   })
-}
-
-/** = or + zooms in, - or _ out and 0 resets, with Shift or without, as in Chrome. */
-function zoomStep(key: string): ZoomStep | null {
-  if (key === '=' || key === '+') return 1
-  if (key === '-' || key === '_') return -1
-  return key === '0' ? 0 : null
-}
-
-function zoomBy(step: ZoomStep): void {
-  const { settings, update } = useSettingsStore.getState()
-  update({ appearance: { zoom: stepZoom(settings.appearance.zoom, step) } }).catch(
-    (error: unknown) => console.warn(`Could not change the zoom: ${errorMessage(error)}`),
-  )
 }
 
 function closestElement(target: EventTarget | null, selector: string): Element | null {

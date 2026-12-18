@@ -1,12 +1,10 @@
 import { memo, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
-import { activeBrowserControl } from '@shared/browser'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import { duration, tokens } from '@renderer/lib/format'
 import { isPageHidden, subscribePageVisibility } from '@renderer/lib/page-visibility'
 import { cn } from '@renderer/lib/utils'
-import { useBrowserStore } from '@renderer/stores/browser'
 import { deviceInUse, useDevicesStore } from '@renderer/stores/devices'
 import { terminalInUse, useTerminalsStore } from '@renderer/stores/terminals'
 import { useThreadsStore } from '@renderer/stores/threads'
@@ -64,13 +62,7 @@ export function TurnClock({ since }: { since: number }) {
   return <span className="tabular">{duration(elapsed - (elapsed % 1000))}</span>
 }
 
-/**
- * The running turn's status, the thread's last line at the left, where the reply will start: how
- * long it has run, its tokens and its phase, with the attention dot in place of the running dots
- * while it waits for you: to answer, to do a step it asked for, or to hand back the page or the
- * app you took over. While the agent writes a message, that message's own label carries the
- * turn, so this line steps aside: two turn marks never show at once.
- */
+/** Shows the running phase or the action the user needs to take. */
 export const TurnStatus = memo(function TurnStatus({
   sessionId,
   afterSent,
@@ -89,12 +81,6 @@ export const TurnStatus = memo(function TurnStatus({
   )
   const writing = useThreadsStore((s) => replicaWritingId(s.replicas[sessionId]) !== null)
   const asked = useThreadsStore((s) => askedStep(s.replicas[sessionId]?.state))
-  // The session's page on this computer: the user holds it, or a call of the agent's acts on it.
-  const page = useBrowserStore((s) => {
-    const control = activeBrowserControl(s.bySession[sessionId])
-    if (control?.kind === 'you') return 'you'
-    return control?.kind === 'agent' && control.acting ? 'using' : null
-  })
   // The app the session uses on its computer: the user holds it, or the agent works in it.
   const computer = useThreadsStore((s) => s.replicas[sessionId]?.state?.session.computer ?? null)
   // A device of the session's: the user holds it, or a call of the agent's acts on it.
@@ -122,31 +108,22 @@ export const TurnStatus = memo(function TurnStatus({
   // The device or terminal the user holds, which the turn waits for.
   const holding = device.state === 'you' ? device.name : terminal
   const waiting =
-    phase === 'approval' ||
-    phase === 'question' ||
-    asked !== null ||
-    page === 'you' ||
-    appHeld ||
-    holding !== null
+    phase === 'approval' || phase === 'question' || asked !== null || appHeld || holding !== null
   // While an agent message carries the turn's writing indicator (or whenever the phase is writing
   // without a user-hold prompt taking precedence), step aside so only AIAnswer renders Writing.
   if (!waiting && (writing || phase === 'writing')) return null
   const separator = <i aria-hidden>·</i>
   const text = asked
     ? t(`control:status.asks.${asked}`)
-    : page === 'you'
-      ? t('control:status.you.tab')
-      : appHeld
-        ? t('control:status.you.app', { target: app ?? t('control:held.computer') })
-        : holding !== null
-          ? t('control:status.you.app', { target: holding })
-          : page === 'using'
-            ? t('control:status.using.browser')
-            : appUsed
-              ? t('control:status.using.app', { target: app })
-              : device.state === 'using'
-                ? t('control:status.using.app', { target: device.name })
-                : t(`thread.phase.${phase}`, { count })
+    : appHeld
+      ? t('control:status.you.app', { target: app ?? t('control:held.computer') })
+      : holding !== null
+        ? t('control:status.you.app', { target: holding })
+        : appUsed
+          ? t('control:status.using.app', { target: app })
+          : device.state === 'using'
+            ? t('control:status.using.app', { target: device.name })
+            : t(`thread.phase.${phase}`, { count })
   return (
     <div role="status" className="ks-status" data-after-sent={afterSent ? '' : undefined}>
       {waiting ? <span aria-hidden className="ks-status__attn" /> : <TurnDots phase={phase} />}
@@ -170,7 +147,6 @@ export const TurnStatus = memo(function TurnStatus({
       <span
         key={
           asked ??
-          page ??
           (appHeld ? 'app-held' : holding !== null ? 'held' : appUsed ? 'app' : device.state) ??
           phase
         }

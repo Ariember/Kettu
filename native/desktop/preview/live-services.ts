@@ -19,6 +19,7 @@ import type { HostRequester } from './replica'
 export interface DesktopRuntime {
   profile: string
   settings: LiveSettings
+  agentsReady(): Promise<void>
 }
 
 interface Bindings {
@@ -90,7 +91,7 @@ export class LiveServices {
         return new SessionsService(context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new SettingsService(context, runtime.settings)
+        return new SettingsService(context, runtime.settings, runtime.agentsReady)
       case 'account':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new AccountService(context)

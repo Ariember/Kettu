@@ -114,7 +114,7 @@ export function TerminalFolderPicker({
                   <button
                     type="button"
                     aria-label={t('panel.newTerminalIn')}
-                    className="kp-tool kp-tool--sm app-region-no-drag w-4.5 px-0"
+                    className="kp-tool kp-tool--sm w-4.5 px-0"
                   />
                 )
               }

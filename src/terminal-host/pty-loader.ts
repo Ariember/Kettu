@@ -26,13 +26,9 @@ export interface LoadNodePtyDeps {
 
 const moduleRequire = createRequire(typeof __filename === 'string' ? __filename : import.meta.url)
 
-function unpackedAsar(file: string): string {
-  return file.replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2')
-}
-
 function defaultResolveNodePtyDir(): string | null {
   try {
-    return unpackedAsar(path.dirname(moduleRequire.resolve('node-pty/package.json')))
+    return path.dirname(moduleRequire.resolve('node-pty/package.json'))
   } catch {
     return null
   }

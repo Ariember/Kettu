@@ -1,18 +1,5 @@
-// A Vite plugin that writes out/third-party-notices.txt: every third-party package the app ships,
-// each once, with its version, its license and the text of the license and notice files it ships.
-// The packages are the ones with code in the main, preload and renderer bundles, the bundles main
-// imports with `?modulePath`, which electron-vite builds with main's plugins, the runtime
-// dependencies electron-builder packs, and Electron. A build that ships on its own, as the daemon and
-// the web client do in the daemon's package, writes its own file with its own packages.
-
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  writeFileSync,
-} from 'node:fs'
+// Each independently shipped bundle lists its own modules and external runtime packages.
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import type { Plugin } from 'vite'
 
@@ -94,23 +81,6 @@ function locate(from: string, name: string): string | null {
   }
 }
 
-/**
- * The folders of the packages electron-builder packs: the root's `dependencies` and, in turn, the
- * dependencies and optional dependencies of each, as installed. An optional one not installed, as
- * for another platform, is not packed either.
- */
-export function packedPackages(root: string): string[] {
-  const found = new Set<string>()
-  const pkg = readPackage(root)
-  addInstalled(
-    found,
-    root,
-    Object.keys(pkg.dependencies ?? {}),
-    Object.keys(pkg.optionalDependencies ?? {}),
-  )
-  return [...found]
-}
-
 /** Adds to `found` the named packages as installed from `from`, with what each depends on. */
 function addInstalled(
   found: Set<string>,
@@ -169,22 +139,6 @@ export function readNotice(dir: string): Notice {
   return { name, version, license, files, lines: [] }
 }
 
-/**
- * Cua Driver's program, which tools/install/cua-driver.mjs puts in resources/cua-driver with its
- * license and notices; null for a build without it.
- */
-function cuaDriverNotice(root: string): Notice | null {
-  const dir = path.join(root, 'resources', 'cua-driver')
-  const stamp = path.join(dir, 'version')
-  if (!existsSync(stamp)) return null
-  const files = ['LICENSE.md', 'THIRD_PARTY_NOTICES.md'].map((name) => ({
-    name,
-    text: readFileSync(path.join(dir, name), 'utf8').trim(),
-  }))
-  const version = readFileSync(stamp, 'utf8').split(' ')[0]!.trim()
-  return { name: 'cua-driver', version, license: 'MIT', files, lines: [] }
-}
-
 /** The licenses of the adapted SVG marks shipped by the renderer. */
 export function agentMarkNotice(root: string): Notice {
   const file = 'src/renderer/src/components/agents/marks/LICENSES.txt'
@@ -211,33 +165,8 @@ export function protocolBridgeNotice(root: string): Notice {
   }
 }
 
-/** The notices for the bundled packages, the packed ones and Electron, each package once. */
-export function collectNotices(root: string, bundled: Iterable<string>): Notice[] {
-  const dirs = new Set([...bundled].map((dir) => realpathSync(dir)))
-  for (const dir of packedPackages(root)) dirs.add(dir)
-  const notices = [...dirs].map((dir) => {
-    const notice = readNotice(dir)
-    // node-pty's Windows binaries include winpty, whose license the packaged app leaves out.
-    const winpty = path.join(dir, 'deps', 'winpty', 'LICENSE')
-    if (notice.name === 'node-pty' && existsSync(winpty)) {
-      notice.files.push({ name: 'deps/winpty/LICENSE', text: readFileSync(winpty, 'utf8').trim() })
-    }
-    return notice
-  })
-  const driver = cuaDriverNotice(root)
-  if (driver) notices.push(driver)
-  const electron = locate(root, 'electron')
-  if (!electron) throw new Error('electron is not installed')
-  const notice = readNotice(electron)
-  notice.lines.push(
-    'Chromium and the libraries it uses: see LICENSES.chromium.html, installed with Kettu.',
-  )
-  notices.push(notice, agentMarkNotice(root), protocolBridgeNotice(root))
-  return notices
-}
-
 /**
- * The notices for a build that ships outside the app: its bundled packages and the `external` ones
+ * The notices for a standalone build: its bundled packages and the `external` ones
  * it loads from beside the bundle, with what they depend on as installed, each package once.
  */
 export function standaloneNotices(
@@ -281,38 +210,7 @@ function compare(a: string, b: string): number {
 }
 
 /**
- * The plugin for each of the three builds. They share what they saw, and each production build
- * writes the file afresh, so the last one's holds all three; a development run, which builds main
- * and the preload script for the dev server, writes nothing.
- */
-export function thirdPartyNotices(root: string): () => Plugin {
-  const bundled = new Set<string>()
-  return () => {
-    let write = false
-    return {
-      name: 'kettu:third-party-notices',
-      apply: 'build',
-      configResolved(config) {
-        write = config.mode === 'production' && !config.build.watch
-      },
-      generateBundle(_, bundle) {
-        for (const dir of bundledPackages(bundle)) bundled.add(dir)
-      },
-      closeBundle() {
-        if (!write) return
-        const out = path.join(root, 'out')
-        mkdirSync(out, { recursive: true })
-        writeFileSync(
-          path.join(out, 'third-party-notices.txt'),
-          renderNotices(collectNotices(root, bundled)),
-        )
-      },
-    }
-  }
-}
-
-/**
- * The plugin for a build that ships outside the app, as in the daemon's package: it writes
+ * The plugin for a standalone build: it writes
  * third-party-notices.txt into the build's own folder.
  */
 export function standaloneThirdPartyNotices(

@@ -90,11 +90,7 @@ export function PanelButton({
             data-skip-autosave={skipAutoSave || undefined}
             onMouseDown={onMouseDown}
             onClick={unavailable ? undefined : onClick}
-            className={cn(
-              'kp-tool app-region-no-drag',
-              size === 'icon-xs' && 'kp-tool--sm',
-              className,
-            )}
+            className={cn('kp-tool', size === 'icon-xs' && 'kp-tool--sm', className)}
           />
         }
       >

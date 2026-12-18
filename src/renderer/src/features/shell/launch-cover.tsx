@@ -26,7 +26,7 @@ export function LaunchCover({ onExitComplete }: { onExitComplete?: () => void })
           role="status"
           exit={{ opacity: 0 }}
           transition={{ duration: SLOW, ease: EASE }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-sidebar pb-10 app-region-drag"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-sidebar pb-10"
         >
           <BrandFox className="size-14 animate-breathe" />
           <span className="sr-only">{t('launch.starting')}</span>
@@ -36,16 +36,12 @@ export function LaunchCover({ onExitComplete }: { onExitComplete?: () => void })
   )
 }
 
-/**
- * Once the cover first lifts: tells main, for the launch budget, on the frame that shows the
- * shell, then loads the thread's renderers while the window is idle.
- */
+/** Load the thread renderers when idle after the first launch. */
 function useLifted(shown: boolean) {
   const lifted = useRef(false)
   useEffect(() => {
     if (shown || lifted.current) return
     lifted.current = true
-    requestAnimationFrame(() => requestAnimationFrame(() => window.kettu.app.reportInteractive()))
     preloadWhenIdle()
   }, [shown])
 }

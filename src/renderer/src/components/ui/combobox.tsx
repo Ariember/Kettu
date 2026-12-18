@@ -9,7 +9,6 @@ import { ArrowDown01Icon, Cancel01Icon, Tick02Icon } from '@hugeicons/core-free-
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useOverlayControl } from '@renderer/stores/back-layers'
 import { useOverlayRoot } from '@renderer/stores/overlays'
-import { menuCollisionPadding } from '@renderer/lib/platform'
 import { GlideHighlight } from '@renderer/components/glide-highlight'
 
 import { Button } from '@renderer/components/ui/button'
@@ -142,8 +141,7 @@ function ComboboxContent({
           align={align}
           alignOffset={alignOffset}
           anchor={anchor}
-          collisionPadding={menuCollisionPadding}
-          className="isolate z-(--layer-menu) outline-none app-region-no-drag"
+          className="isolate z-(--layer-menu) outline-none"
         >
           <ComboboxPrimitive.Popup
             data-slot="combobox-content"

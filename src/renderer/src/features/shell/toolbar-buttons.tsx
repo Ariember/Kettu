@@ -3,14 +3,12 @@ import {
   Activity01Icon,
   ArrowLeftRightIcon,
   MoreHorizontalIcon,
-  PinIcon,
   Search01Icon,
   Settings02Icon,
   ViewOffSlashIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { ToolbarItem, ToolbarSide } from '@shared/settings'
-import { toggleAlwaysOnTop } from '@renderer/app/always-on-top'
 import { Icon } from '@renderer/components/affect/app-shell'
 import {
   ContextMenu,
@@ -23,7 +21,6 @@ import {
 } from '@renderer/components/ui/context-menu'
 import {
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
@@ -46,7 +43,6 @@ import {
   useShortcutOverrides,
 } from '@renderer/lib/shortcuts'
 import { cn } from '@renderer/lib/utils'
-import { useSettingsStore } from '@renderer/stores/settings'
 import { showSearch, toggleSidebarActivity, useViewStore } from '@renderer/stores/view'
 import {
   activityDotToneClass,
@@ -134,45 +130,11 @@ export function ToolbarButtonShell({
 
 /** One customizable button in either the left corner group or the right sidebar head group. */
 export function ToolbarItemButton({ item, side }: { item: ToolbarItem; side: ToolbarSide }) {
-  if (item === 'pin') return <PinToolbarButton side={side} />
+  if (item === 'pin') return null
   if (item === 'search') return <SearchToolbarButton side={side} />
   if (item === 'activity') return <ActivityToolbarButton side={side} />
   if (item === 'terminal') return <TerminalToolbarButton side={side} />
   return <ActionToolbarButton item={item} side={side} />
-}
-
-function PinToolbarButton({ side }: { side: ToolbarSide }) {
-  const { t } = useTranslation('shell')
-  const pinned = useSettingsStore((s) => s.settings.appearance.alwaysOnTop)
-  const shortcut = useFormattedShortcut('toggleAlwaysOnTop')
-  const ariaKey = useAriaShortcut('toggleAlwaysOnTop')
-  const label = pinned ? t('topBar.unpinWindow') : t('topBar.pinWindow')
-  return (
-    <ToolbarButtonShell
-      item="pin"
-      side={side}
-      tooltip={
-        <span>
-          {label} <span className="opacity-60">{shortcut}</span>
-        </span>
-      }
-      button={
-        <button
-          type="button"
-          data-toolbar-item="pin"
-          data-toolbar-side={side}
-          data-pin-window=""
-          aria-label={label}
-          aria-pressed={pinned}
-          aria-keyshortcuts={ariaKey}
-          onClick={toggleAlwaysOnTop}
-          className={TITLE_BUTTON}
-        />
-      }
-    >
-      <Icon icon={PinIcon} size={16} />
-    </ToolbarButtonShell>
-  )
 }
 
 function SearchToolbarButton({ side }: { side: ToolbarSide }) {
@@ -353,7 +315,6 @@ export function ToolbarMoreButton({ folded }: { folded: readonly ToolbarItem[] }
 function ToolbarMoreButtonMenu({ folded }: { folded: readonly ToolbarItem[] }) {
   const { t } = useTranslation('shell')
   const { t: ts } = useTranslation('sidebar')
-  const pinned = useSettingsStore((s) => s.settings.appearance.alwaysOnTop)
   const overrides = useShortcutOverrides()
   const counts = useActivityCounts()
   const terminalPanel = useFocusedTerminalPanel()
@@ -402,24 +363,6 @@ function ToolbarMoreButtonMenu({ folded }: { folded: readonly ToolbarItem[] }) {
         {folded.map((item) => {
           const shortcutToken = toolbarItemShortcut(item, overrides)
           const shortcut = shortcutToken ? formatShortcut(shortcutToken) : null
-          if (item === 'pin') {
-            if (pinned) {
-              return (
-                <DropdownMenuCheckboxItem key={item} checked onCheckedChange={toggleAlwaysOnTop}>
-                  <MenuGlyph icon={PinIcon} />
-                  <span>{t('topBar.unpinWindow')}</span>
-                  {shortcut && <DropdownMenuShortcut>{shortcut}</DropdownMenuShortcut>}
-                </DropdownMenuCheckboxItem>
-              )
-            }
-            return (
-              <DropdownMenuItem key={item} onClick={toggleAlwaysOnTop}>
-                <MenuGlyph icon={PinIcon} />
-                <span>{t('toolbar.items.pin')}</span>
-                {shortcut && <DropdownMenuShortcut>{shortcut}</DropdownMenuShortcut>}
-              </DropdownMenuItem>
-            )
-          }
           if (item === 'activity') {
             return (
               <DropdownMenuItem key={item} onClick={toggleSidebarActivity}>

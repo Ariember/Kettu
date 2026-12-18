@@ -70,7 +70,7 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
     }))
 }
 
-/// Where the desktop app keeps its data by default, as Electron names its folder.
+/// Where the desktop app keeps its data by default.
 fn default_data() -> Option<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from);
     if cfg!(target_os = "macos") {

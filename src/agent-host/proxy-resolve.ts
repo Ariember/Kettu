@@ -1,7 +1,6 @@
 // Unified proxy resolution and HTTP/HTTPS/SOCKS5 agent factory for the agent host and plugins.
 // Resolves proxies in order: explicit environment / Settings › Advanced overrides (honoring
-// HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY), then the OS system proxy when configured
-// (via Electron's session.resolveProxy in the desktop app, or native OS queries in the daemon).
+// HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY), then the OS proxy when configured.
 
 import { execFile } from 'node:child_process'
 import http from 'node:http'
@@ -171,8 +170,8 @@ export function matchesNoProxy(url: URL, noProxy: string | undefined): boolean {
 }
 
 /**
- * Parses a PAC proxy string (such as Electron `session.resolveProxy(url)` output) into the first
- * usable normalized proxy URL, or null for `DIRECT` / no supported entry.
+ * Returns the first usable normalized proxy URL in a PAC result, or null for `DIRECT` or no
+ * supported entry.
  *
  * Examples:
  * - `"DIRECT"` -> `null`
@@ -260,7 +259,7 @@ export function resolveProxyFromEnv(
  * 2. Environment variables (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`, which also carry Settings ›
  *    Advanced custom proxy overrides) win and strictly honor `NO_PROXY`.
  * 3. When no environment proxy is configured (and `NO_PROXY` did not exclude the host), queries
- *    the optional `resolveSystemProxy` callback (Electron's Chromium proxy stack or OS query).
+ *    the optional `resolveSystemProxy` callback.
  */
 export async function resolveProxyForUrl(
   url: URL,
@@ -285,7 +284,7 @@ export async function resolveProxyForUrl(
 }
 
 // ---------------------------------------------------------------------------
-// Native OS system proxy readers (fallback for headless daemon outside Electron)
+// Native OS system proxy readers
 // ---------------------------------------------------------------------------
 
 export interface WindowsInternetSettings {
@@ -428,7 +427,7 @@ let cachedOsProxy: {
 } | null = null
 
 /**
- * Reads the host OS proxy configuration directly without Electron (used by the headless daemon).
+ * Reads the host OS proxy configuration for the daemon.
  * Cached briefly to avoid spawning OS tools on every single HTTP request.
  */
 export async function readOsSystemProxy(

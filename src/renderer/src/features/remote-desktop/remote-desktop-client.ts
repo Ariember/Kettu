@@ -36,19 +36,12 @@ function normalizeEvent(raw: unknown): RemoteDesktopEvent | null {
   return raw as RemoteDesktopEvent
 }
 
-/**
- * Opens a zero-base64 binary Data Lane viewer session (`rd/control` + `rd/video`) when supported
- * by the platform bridge (Desktop remote hosts and Web clients). Returns null for local desktop
- * preview so the caller uses the local MessagePort RPC path directly.
- */
+/** Uses a binary Data Lane when the connected host supports it. */
 export function openRemoteDesktopBinaryViewer(
   hostId: string | null,
   params?: RemoteDesktopBinaryViewerOpenParams,
 ): RemoteDesktopBinaryViewerHandle | null {
-  const opener = window.kettu.remoteDesktop.openBinaryViewer
-  if (!opener) return null
-  if (hostId === null && window.kettu.client === 'desktop') return null
-  return opener(hostId, params)
+  return window.kettu.remoteDesktop.openBinaryViewer?.(hostId, params) ?? null
 }
 
 export async function requestRemoteDesktop<M extends RemoteDesktopMethod>(

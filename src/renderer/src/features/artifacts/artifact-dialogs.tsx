@@ -48,7 +48,6 @@ import {
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { artifactSharing } from './artifact-host'
 import { runBatchErase, runBatchSoftDelete } from './batch-ops'
-import { removeCard } from './card-dust'
 import { deletedToast } from './menu-entries'
 
 /** Renaming and deleting permanently, asked from any artifact's menu. */
@@ -386,10 +385,9 @@ function DeleteDialog({
     } finally {
       setBusy(false)
     }
-    // Closed first, since the card's dust is read from the window the dialog covers.
     onClose()
     try {
-      await removeCard(shown.id, () => deleteArtifact(shown.id))
+      await deleteArtifact(shown.id)
       deletedToast(shown.id, shown.title)
       shown.onDeleted?.()
     } catch (failure) {
@@ -584,7 +582,7 @@ function EraseDialog({
     }
     onClose()
     try {
-      await removeCard(shown.id, () => eraseArtifact(shown.id))
+      await eraseArtifact(shown.id)
     } catch (failure) {
       toast(errorMessage(failure))
     }

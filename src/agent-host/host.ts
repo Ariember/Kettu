@@ -6,9 +6,8 @@ import type {
   McpDiscoveryRow,
   McpImportChoice,
 } from '@shared/mcp-discovery'
-// The agent host, assembled: state, agents, sessions, git and the ports. start.ts runs it in
-// the utility process or under Node.js; tests run it in-process with fakes for the launcher,
-// shell and git.
+// The agent host assembles state, agents, sessions, git and client ports. The daemon forks
+// the host while the native desktop adapter runs it in-process.
 
 import { DEVICE_ACCESS_WAIT_MS, type DeviceCall, type DeviceCallAnswer } from '@shared/device-agent'
 import { projectScriptCommandProblem } from '@shared/project-scripts'
@@ -707,7 +706,7 @@ export interface HostOptions {
   threadWorker?: ThreadWorkerFactory
   /** Starts the worker that owns the usage database; without it no usage is kept. */
   usageWorker?: UsageWorkerFactory
-  /** 可选跨机调度桥覆盖（测试可直接直连另一台 TestHost，无需经过 Electron 主进程）。 */
+  /** Tests can route calls directly to another TestHost. */
   hostBridge?: (call: HostBridgeCall) => Promise<HostBridgeAnswer>
   /** 可选插件远程数据原语调用覆盖（便于单元测试直连模拟端，无需经主进程转发）。 */
   pluginRemote?: (pluginId: string, call: PluginRemoteCall) => Promise<PluginRemoteAnswer>
@@ -736,9 +735,9 @@ export interface HostOptions {
   canResolveSystemProxy?: boolean
   /** Optional injected OS system proxy resolver (primarily for tests); defaults to `host:resolve-proxy`. */
   resolveSystemProxy?: SystemProxyResolver
-  /** 当前宿主主进程是否自带内置浏览器（桌面端为 true，无头 daemon 为 false）。 */
+  /** Whether the parent provides an embedded browser. */
   hasMainBrowser?: boolean
-  /** True when hosted by the Electron desktop app; false/absent under the headless daemon. */
+  /** Whether the parent provides desktop file access prompts. */
   isDesktopApp?: boolean
   /** Whether a consumer reads `host:live-activity` snapshots; defaults to true when omitted. */
   liveActivityEnabled?: boolean

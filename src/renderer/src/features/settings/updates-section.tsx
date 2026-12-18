@@ -7,7 +7,6 @@ import { useContext, useEffect, useState } from 'react'
 import { ArrowRight01Icon, ComputerTerminal01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
-import { deriveBrowserExtensionUpdateOffer } from '@shared/browser-extension-updates'
 import {
   deriveFleetCardGroups,
   FLEET_UPDATE_ROW,
@@ -63,11 +62,6 @@ import {
   useFleetCombinedView,
   useFleetUpdatesStore,
 } from '@renderer/stores/fleet-updates'
-import {
-  checkBrowserExtensionUpdates,
-  openBrowserExtensionUpdateDialog,
-  useBrowserExtensionUpdatesStore,
-} from '@renderer/stores/browser-extension-updates'
 import {
   checkForUpdates,
   openReleaseNotes,
@@ -218,8 +212,6 @@ export function UpdatesHero() {
   const hasRemoteHosts = !isWeb && fleet.summary.nodes.some((n) => !n.isSelf)
   const view = deriveFleetViewModel(fleet, { now, t: tUpdates })
   const localChecking = localStatus?.state.kind === 'checking'
-  const extUpdateStatus = useBrowserExtensionUpdatesStore((s) => s.status)
-  const extChecking = !isWeb && extUpdateStatus?.checking === true
   const marketChecking = useMarketplaceStore((s) => s.checkingUpdates)
   const [checkingLocal, setCheckingLocal] = useState(false)
   const showActions = shouldShowUpdatesHeroActions({
@@ -233,11 +225,9 @@ export function UpdatesHero() {
       void checkAllFleetUpdates()
     } else {
       setCheckingLocal(true)
-      const tasks: Promise<unknown>[] = [checkForUpdates().catch(() => {})]
-      if (!isWeb && useBrowserExtensionUpdatesStore.getState().status?.hasOfflineExtension) {
-        tasks.push(checkBrowserExtensionUpdates().catch(() => {}))
-      }
-      void Promise.allSettled(tasks).finally(() => setCheckingLocal(false))
+      void checkForUpdates()
+        .catch(() => {})
+        .finally(() => setCheckingLocal(false))
     }
     const hasSkills = useSettingsStore.getState().settings.marketplace.skills.length > 0
     void useMarketplaceStore.getState().checkAllUpdates({
@@ -257,9 +247,7 @@ export function UpdatesHero() {
             variant="secondary"
             size="md"
             loading={
-              (hasRemoteHosts ? view.checking : localChecking || checkingLocal) ||
-              extChecking ||
-              marketChecking
+              (hasRemoteHosts ? view.checking : localChecking || checkingLocal) || marketChecking
             }
             onClick={handleCheckAll}
           >
@@ -453,104 +441,6 @@ function isExpandableTask(task: FleetTaskItem): boolean {
   )
 }
 
-/** Quiet summary row for connected offline Kettu browser extensions; hidden for built-in-only users. */
-function BrowserExtensionUpdatesGroup() {
-  const { t } = useTranslation('updates')
-  const status = useBrowserExtensionUpdatesStore((s) => s.status)
-  if (isWeb || !status?.hasOfflineExtension) return null
-  const offer = deriveBrowserExtensionUpdateOffer(status)
-
-  if (offer) {
-    const first = offer.instances[0]
-    const sub =
-      offer.instances.length === 1 && first
-        ? t('browserExtension.newVersionSub', {
-            browser: `${first.browserName} · ${first.profileName}`,
-          })
-        : t('browserExtension.newVersionSubMany', {
-            browsers: offer.browsers.join(t('fleet.hostSeparator')),
-            count: offer.instances.length,
-          })
-    return (
-      <section className="k-group" aria-label={t('browserExtension.groupTitle')}>
-        <GroupLabel
-          group={{
-            id: 'browser-extension-updates',
-            label: t('browserExtension.groupTitle'),
-          }}
-        />
-        <div className="ui-sg-card k-fleet-card">
-          <div className="k-row">
-            <div className="ui-sg-row">
-              <div className="ui-sg-label">
-                <b className="k-row-title">
-                  <span className="k-dot" data-tone="new" aria-hidden="true" />
-                  <span>{t('browserExtension.newVersionAvailable')}</span>
-                  <span className="k-fleet-ver">{offer.versionsText}</span>
-                </b>
-                <small>{sub}</small>
-              </div>
-              <div className="ui-sg-control k-fleet-actions">
-                <SetButton variant="ghost" size="sm" onClick={() => openSettings('browser')}>
-                  {t('browserExtension.browserSettings')}
-                </SetButton>
-                <SetButton
-                  variant="primary"
-                  size="sm"
-                  onClick={() => openBrowserExtensionUpdateDialog(offer.primaryTarget)}
-                >
-                  {t('browserExtension.updateToVersion', { version: offer.version })}
-                </SetButton>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-    )
-  }
-
-  return (
-    <section className="k-group" aria-label={t('browserExtension.groupTitle')}>
-      <GroupLabel
-        group={{
-          id: 'browser-extension-updates',
-          label: t('browserExtension.groupTitle'),
-        }}
-      />
-      <div className="ui-sg-card k-fleet-card">
-        <div className="k-row">
-          <div className="ui-sg-row">
-            <div className="ui-sg-label">
-              <b className="k-row-title">
-                <span className="k-ok">
-                  <Icon icon={Tick02Icon} size={14} />
-                </span>
-                <span>{t('browserExtension.upToDate')}</span>
-                {status.latest && <span className="k-fleet-ver">v{status.latest.version}</span>}
-              </b>
-              <small>
-                {status.checkedAt !== null
-                  ? t('browserExtension.upToDateSub')
-                  : t('browserExtension.upToDateUncheckedSub')}
-              </small>
-            </div>
-            <div className="ui-sg-control">
-              <SetButton
-                variant="secondary"
-                size="sm"
-                iconRight={<Icon icon={ArrowRight01Icon} size={13} />}
-                onClick={() => openSettings('browser')}
-              >
-                {t('browserExtension.browserSettings')}
-              </SetButton>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-  )
-}
-
 /** Quiet summary card cross-linking to Marketplace › Installed without duplicating extension management. */
 function MarketplaceExtensionsGroup() {
   const { t } = useTranslation('updates')
@@ -700,7 +590,6 @@ export function UpdatesOverview() {
             </div>
           </div>
         </div>
-        <BrowserExtensionUpdatesGroup />
         <MarketplaceExtensionsGroup />
       </div>
     )
@@ -1329,8 +1218,7 @@ export function UpdatesOverview() {
         </div>
       </section>
 
-      {/* 4. Offline browser extension & Marketplace extensions summary */}
-      <BrowserExtensionUpdatesGroup />
+      {/* 4. Marketplace extensions summary */}
       <MarketplaceExtensionsGroup />
     </div>
   )

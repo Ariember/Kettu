@@ -14,7 +14,7 @@ import { HarnessPageButton } from '@renderer/features/agents/fix-button'
 import { harnessAtFault } from '@renderer/features/agents/problem-fix'
 import { openHostSettings } from '@renderer/features/settings/host-sections'
 import { HeaderTools } from '@renderer/features/shell/header-tools'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { TopBarGroup, TopBar } from '@renderer/features/shell/top-bar'
 import { usePane } from '@renderer/features/split/pane-context'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
 import { routeOf } from '@renderer/lib/host'
@@ -140,7 +140,7 @@ export function PendingSessionView({ pending }: { pending: PendingSession }) {
   return (
     <div className="ks-session flex h-full min-h-0 flex-col">
       <TopBar cornered={usePane()?.cornered}>
-        <NoDrag className="min-w-0 gap-1.5">
+        <TopBarGroup className="min-w-0 gap-1.5">
           {error && (
             <Button
               variant="quiet"
@@ -160,7 +160,7 @@ export function PendingSessionView({ pending }: { pending: PendingSession }) {
             <AgentMark agent={pending.agentId} size={12} hostId={hostId} />
             {name}
           </span>
-        </NoDrag>
+        </TopBarGroup>
         <span className="flex-1" />
         <HeaderTools projectPath={pending.projectPath} panel={panel} />
       </TopBar>

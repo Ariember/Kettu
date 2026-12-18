@@ -2,9 +2,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AccountApi, type AccountFetch } from '../main/account/service'
-import { accountFile, readAccount, writeAccount } from '../main/account/store'
-import type { IdentityCipher } from '../main/remote-identity'
+import { AccountApi, type AccountFetch } from '../host-services/account/service'
+import { accountFile, readAccount, writeAccount } from '../host-services/account/store'
+import type { IdentityCipher } from '../host-services/remote-identity'
 import { DaemonSignIn } from './sign-in'
 
 const plainCipher: IdentityCipher = {

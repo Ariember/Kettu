@@ -35,7 +35,6 @@ import { isMac } from '@renderer/lib/platform'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { cn } from '@renderer/lib/utils'
 import { useDevicesStore } from '@renderer/stores/devices'
-import { useBrowserStore } from '@renderer/stores/browser'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
@@ -48,7 +47,6 @@ import {
   isFloatingBoardOpen,
   isNewSessionPanel,
   newSessionPanelHost,
-  panelBrowserSession,
   panelSession,
   shownPanel,
   toggleBoard,
@@ -61,7 +59,7 @@ import { usePhoneWindow } from './narrow'
 import { reopenSidePanel } from './open-surfaces'
 import { requestSurfaceListFocus, SURFACE_ICON } from './surface-rows'
 import { PaneIcon } from './panel-button'
-import { NoDrag } from './top-bar'
+import { TopBarGroup } from './top-bar'
 import {
   computeTopBarToolSlots,
   subscribeTopBarOuterMetrics,
@@ -136,7 +134,7 @@ export function HeaderTools({
   const hidden = tools.filter((tool) => !buttons.includes(tool))
   useGlideRows(ref, '.kp-tool')
   return (
-    <NoDrag ref={ref} className="kp-bar-tools ks-glide-zone">
+    <TopBarGroup ref={ref} className="kp-bar-tools ks-glide-zone">
       <GlideHighlight className="rounded-lg bg-hover" />
       {summary && onRename && onNewSubSession && (
         <SessionMoreMenu
@@ -155,7 +153,7 @@ export function HeaderTools({
       ))}
       <ClosePaneButton />
       <SidePanelButton panel={panel} projectPath={projectPath} hiddenTools={hidden} />
-    </NoDrag>
+    </TopBarGroup>
   )
 }
 
@@ -366,9 +364,7 @@ export function SidePanelButton({
   const { t } = useTranslation(['common', 'shell'])
   const context = usePane()
   const sessionId = panelSession(panel)
-  const browserSessionId = panelBrowserSession(panel)
   const shown = useShownVisiblePane(panel, projectPath) !== undefined
-  const pageNews = useBrowserStore((s) => (browserSessionId ? !!s.unseen[browserSessionId] : false))
   const deviceNews = useDevicesStore((s) => (sessionId ? !!s.unseen[sessionId] : false))
   const chatNews = useSideChatNews(sessionId)
   if (shown) return null
@@ -378,11 +374,7 @@ export function SidePanelButton({
       ? 'news'
       : undefined
   const mark: 'news' | 'needs' | undefined =
-    hiddenDot === 'needs'
-      ? 'needs'
-      : hiddenDot || chatNews || pageNews || deviceNews
-        ? 'news'
-        : undefined
+    hiddenDot === 'needs' ? 'needs' : hiddenDot || chatNews || deviceNews ? 'news' : undefined
   const notices: string[] = []
   for (const tool of hiddenTools) {
     if (tool.dot) notices.push(tool.label)
@@ -392,7 +384,7 @@ export function SidePanelButton({
       `${t('shell:surfaces.list.sideChat')} \u00b7 ${t('shell:headerTools.sideChatNews')}`,
     )
   }
-  if (pageNews || deviceNews) notices.push(t('shell:surfaces.news'))
+  if (deviceNews) notices.push(t('shell:surfaces.news'))
   return (
     <BarButton
       label={t('common:pane.open')}

@@ -106,7 +106,11 @@ export async function verifyLivePanels(LiveClient) {
       }
     },
   }
-  const client = new LiveClient(port, (frame) => frames.push(frame))
+  const planReady = Promise.withResolvers()
+  const client = new LiveClient(port, (frame) => {
+    frames.push(frame)
+    if (frame.op === 'thread' && frame.info.plan) planReady.resolve()
+  })
   const send = (data) => client.processLine(JSON.stringify({ v: 1, id: 0, ...data }))
   const take = () => {
     assert(!JSON.stringify(frames).includes(privateText), 'private provider data on the pipe')
@@ -130,8 +134,22 @@ export async function verifyLivePanels(LiveClient) {
       { entry: 'file', text: 'notes.md' },
       { entry: 'managed', text: 'notes.md' },
     ])
-    assert.equal(thread.info.plan.label, 'Pro')
-    assert.equal(thread.info.plan.limits[0].usedPercent, 25)
+    // A saved conversation can open before discovery. Its plan should arrive
+    // without reopening the conversation or replaying the message history.
+    assert.equal(thread.info.plan, null)
+    await client.loadAgents()
+    const timeout = setTimeout(() => planReady.reject(new Error('Missing plan update')), 3000)
+    try {
+      await planReady.promise
+    } finally {
+      clearTimeout(timeout)
+    }
+    const [agents, updated] = take()
+    assert.equal(agents.op, 'agents')
+    assert.equal(updated.epoch, 1)
+    assert.deepEqual(updated.messages, [])
+    assert.equal(updated.info.plan.label, 'Pro')
+    assert.equal(updated.info.plan.limits[0].usedPercent, 25)
     assert.equal(side.epoch, 1)
     assert.equal(side.chat.route, 'codex')
     assert.equal(side.chat.entries.length, 1)

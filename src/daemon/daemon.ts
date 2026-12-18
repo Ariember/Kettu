@@ -56,46 +56,60 @@ import {
 } from '@shared/remote/own-relay'
 import { orderedEnabledOwnRelays, type OwnRelayConfig } from '@shared/settings'
 import { BUILTIN_THEME_ID } from '@shared/themes'
-import { addOwnRelay, removeOwnRelay, updateOwnRelay, useOwnRelay } from '../main/own-relay'
-import { deleteAccessKeyFor, loadAccessKeys, setAccessKeyFor } from '../main/remote-identity'
+import {
+  addOwnRelay,
+  removeOwnRelay,
+  updateOwnRelay,
+  useOwnRelay,
+} from '../host-services/own-relay'
+import {
+  deleteAccessKeyFor,
+  loadAccessKeys,
+  setAccessKeyFor,
+} from '../host-services/remote-identity'
 import { checkRelayHere, createPinnedRelayFetch } from '../remote-host/relay-net'
-import type { HostAdmin } from '../main/host-admin'
-import { Account, NotSignedIn } from '../main/account'
-import { accountBaseUrl, AccountApi, clientInfo, DAEMON_CLIENT } from '../main/account/service'
-import { accountFile, loadAccountDeviceId } from '../main/account/store'
-import { MarketUnauthorized, runMarketCall } from '../main/market-api'
-import { locale as currentLocale, setLocale, t } from '../main/i18n'
-import { createLogger } from '../main/log'
-import { MarketKeys, marketKeysFile } from '../main/market-keys'
+import type { HostAdmin } from '../host-services/host-admin'
+import { Account, NotSignedIn } from '../host-services/account'
+import {
+  accountBaseUrl,
+  AccountApi,
+  clientInfo,
+  DAEMON_CLIENT,
+} from '../host-services/account/service'
+import { accountFile, loadAccountDeviceId } from '../host-services/account/store'
+import { MarketUnauthorized, runMarketCall } from '../host-services/market-api'
+import { locale as currentLocale, setLocale, t } from '../host-services/i18n'
+import { createLogger } from '../host-services/log'
+import { MarketKeys, marketKeysFile } from '../host-services/market-keys'
 import {
   ensureProtocolBridge,
   registerProtocolBridge,
-} from '../main/native-plugins/protocol-bridge'
-import { SshAuditLog, sshAuditFile } from '../main/ssh-audit'
-import { SshSecretsStore, sshSecretsFile } from '../main/ssh-secrets'
-import { SshVault, sshVaultFile } from '../main/ssh-vault'
-import { findAccounts } from '../main/sharing/cloudflare'
-import { SharingStore } from '../main/sharing/store'
-import { KettuCloudSyncBackend } from '../main/sync/cloud-backend'
-import { DesktopLocalSyncAdapter } from '../main/sync/local-adapter'
-import { PluginSyncStorageBackend } from '../main/sync/plugin-backend'
-import { ConfigSyncService, resolveOwnRelaySyncConfigs } from '../main/sync/service'
+} from '../host-services/native-plugins/protocol-bridge'
+import { SshAuditLog, sshAuditFile } from '../host-services/ssh-audit'
+import { SshSecretsStore, sshSecretsFile } from '../host-services/ssh-secrets'
+import { SshVault, sshVaultFile } from '../host-services/ssh-vault'
+import { findAccounts } from '../host-services/sharing/cloudflare'
+import { SharingStore } from '../host-services/sharing/store'
+import { KettuCloudSyncBackend } from '../host-services/sync/cloud-backend'
+import { DesktopLocalSyncAdapter } from '../host-services/sync/local-adapter'
+import { PluginSyncStorageBackend } from '../host-services/sync/plugin-backend'
+import { ConfigSyncService, resolveOwnRelaySyncConfigs } from '../host-services/sync/service'
 import {
   readPluginThemes,
   readThemeFolder,
   readThemeSources,
   readThemeTweaksFolder,
   ThemeStore,
-} from '../main/themes'
-import { installDiscoveredMcp } from '../main/mcp-install'
-import { watchClockJump } from '../main/clock-jump'
-import { RelayFeatures, RelayToken, readRelayFeatures } from '../main/relay-token'
-import { nodeSystemNameForRun, nodeSystemReleaseForRun } from '../main/system-name'
-import type { RemoteIdentity } from '../main/remote-identity'
-import { SettingsStore } from '../main/settings'
-import { answerSettingsCall } from '../main/settings-call'
-import { answerThemeCall } from '../main/theme-call'
-import { SettingsError } from '../main/settings-schema'
+} from '../host-services/themes'
+import { installDiscoveredMcp } from '../host-services/mcp-install'
+import { watchClockJump } from '../host-services/clock-jump'
+import { RelayFeatures, RelayToken, readRelayFeatures } from '../host-services/relay-token'
+import { nodeSystemNameForRun, nodeSystemReleaseForRun } from '../host-services/system-name'
+import type { RemoteIdentity } from '../host-services/remote-identity'
+import { SettingsStore } from '../host-services/settings'
+import { answerSettingsCall } from '../host-services/settings-call'
+import { answerThemeCall } from '../host-services/theme-call'
+import { SettingsError } from '../host-services/settings-schema'
 import { createDaemonAccountAttacher } from './account'
 import { startDaemonAdmin } from './admin'
 import {
@@ -135,7 +149,7 @@ import { clearReports, daemonReport, reportsFolder, submitBundle } from './probl
 import { RESUME_CACHE_DIR_NAME } from './package-download'
 import { DaemonUpdater } from './remote-updater'
 import { readSshPort, writeSshPort } from './ssh-port'
-import { createStorageCleanupService } from '../main/storage-cleanup'
+import { createStorageCleanupService } from '../host-services/storage-cleanup'
 
 const log = createLogger('daemon')
 

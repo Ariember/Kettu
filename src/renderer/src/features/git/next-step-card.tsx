@@ -33,7 +33,7 @@ import {
 import { Button, buttonVariants } from '@renderer/components/ui/button'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
-import { sessionLinkProps, useLinkSessionId } from '@renderer/features/session/open-link'
+import { sessionLinkProps } from '@renderer/features/session/open-link'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { longAgo, shortDuration } from '@renderer/lib/format'
 import { useNow, useSeconds } from '@renderer/lib/use-now'
@@ -639,7 +639,6 @@ function ActionButton({
   onRun: () => void
 }): ReactNode {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const isPushAction = button.action === 'push' || button.action === 'publishBranch'
   const mine =
     (running !== null && (RUNS[button.action]?.includes(running.kind) ?? false)) ||
@@ -649,7 +648,7 @@ function ActionButton({
   if (href) {
     return (
       <a
-        {...sessionLinkProps(href, sessionId, { onOpen: onClose })}
+        {...sessionLinkProps(href, { onOpen: onClose })}
         tabIndex={-1}
         data-git-row=""
         className={buttonVariants({ variant, size: 'sm', className })}

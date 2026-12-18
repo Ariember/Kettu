@@ -19,13 +19,11 @@ import type {
 } from '@shared/settings'
 import { resolveShortcut, type CustomShortcutOverrides } from '@shared/shortcuts'
 import { newSession } from '@renderer/app/actions'
-import { toggleAlwaysOnTop } from '@renderer/app/always-on-top'
 import { HISTORY_SHORTCUTS, showHistory } from '@renderer/app/history'
 import { toast } from '@renderer/components/ui/toast'
 import { focusedPane } from '@renderer/features/split/layout'
 import type { ActivityBucket } from '@renderer/features/sidebar/activity-sessions'
 import { errorMessage } from '@renderer/lib/host'
-import { hasBand, isWeb } from '@renderer/lib/platform'
 import { readJson } from '@renderer/lib/storage'
 import { SIDEBAR_WIDTH_DEFAULT, clampSidebarWidth } from '@renderer/lib/toolbar-fold'
 import { useProjectsStore } from '@renderer/stores/projects'
@@ -47,12 +45,6 @@ import {
 /** Storage key shared with Workbench for persisting the sidebar width. */
 export const SIDEBAR_WIDTH_STORAGE_KEY = 'sidebar-width'
 
-/**
- * Whether Always on top belongs in the customizable toolbar: macOS desktop only.
- * Windows and Linux keep it beside the window controls in TitleBandActions; Web has none.
- */
-export const canCustomizeToolbarPin = !isWeb && !hasBand
-
 /** Each movable toolbar item's Hugeicon glyph, matching its action elsewhere in the app. */
 export const TOOLBAR_ITEM_ICON: Record<ToolbarItem, IconSvgElement> = {
   pin: PinIcon,
@@ -72,7 +64,7 @@ export function toolbarItemShortcut(
 ): string | null {
   switch (item) {
     case 'pin':
-      return resolveShortcut('toggleAlwaysOnTop', overrides)
+      return null
     case 'search':
       return resolveShortcut('searchSessions', overrides)
     case 'activity':
@@ -134,9 +126,6 @@ export function useFocusedTerminalPanel(): string | null {
 /** Runs the action for a movable toolbar item. */
 export function runToolbarItem(item: ToolbarItem): void {
   switch (item) {
-    case 'pin':
-      toggleAlwaysOnTop()
-      return
     case 'search':
       showSearch(true)
       return
@@ -172,8 +161,7 @@ export function visibleToolbarItems(
   showHistory: boolean
 } {
   const hidden = new Set<ToolbarHideableItem>(appearance.toolbarHidden)
-  const available = (item: ToolbarItem): boolean =>
-    (canCustomizeToolbarPin || item !== 'pin') && !hidden.has(item)
+  const available = (item: ToolbarItem): boolean => item !== 'pin' && !hidden.has(item)
   return {
     left: appearance.toolbarLeft.filter(available),
     right: appearance.toolbarRight.filter(available),

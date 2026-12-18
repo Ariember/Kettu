@@ -16,7 +16,6 @@ import {
   Delete02Icon,
   Edit02Icon,
   File02Icon,
-  Globe02Icon,
   Key01Icon,
   Link01Icon,
   RefreshIcon,
@@ -52,13 +51,8 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
-import { openLinkIn } from '@renderer/features/session/open-link'
-import {
-  canOpenForwardInBuiltInBrowser,
-  formatForwardRemoteTarget,
-} from '@renderer/features/session/ssh-forwards-model'
+import { formatForwardRemoteTarget } from '@renderer/features/session/ssh-forwards-model'
 import { TurnDots } from '@renderer/features/session/turn-dots'
-import { isWeb } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { refreshSshVault, useHostSshState } from '@renderer/stores/ssh-vault'
@@ -557,13 +551,7 @@ export function SshServersPage() {
     }
   }
 
-  const canPreviewForward = canOpenForwardInBuiltInBrowser(scope.hostId, isWeb)
-
-  const handleOpenForward = (forward: SshPortForward): void => {
-    if (canPreviewForward) {
-      openLinkIn(forward.previewUrl, 'session', forward.sessionId)
-      return
-    }
+  const handleCopyForward = (forward: SshPortForward): void => {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(forward.previewUrl).then(
         () => toast(t('sshServers.toast.forwardCopied', { url: forward.previewUrl })),
@@ -971,14 +959,10 @@ export function SshServersPage() {
                         type="button"
                         variant="secondary"
                         size="sm"
-                        icon={
-                          <Icon icon={canPreviewForward ? Globe02Icon : Copy01Icon} size={13} />
-                        }
-                        onClick={() => handleOpenForward(forward)}
+                        icon={<Icon icon={Copy01Icon} size={13} />}
+                        onClick={() => handleCopyForward(forward)}
                       >
-                        {canPreviewForward
-                          ? t('sshServers.forwards.open')
-                          : t('sshServers.forwards.copyUrl')}
+                        {t('sshServers.forwards.copyUrl')}
                       </SetButton>
                       <SetButton
                         type="button"

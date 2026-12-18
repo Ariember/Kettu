@@ -172,7 +172,7 @@ mod win {
     }
 
     pub(super) fn icon(path: &str) -> Option<Arc<RenderImage>> {
-        // The link dialog draws at 16 logical pixels. Keep a 2x raster like Electron.
+        // The link dialog draws at 16 logical pixels. Keep a 2x raster for HiDPI clarity.
         const SIDE: i32 = 32;
         const BYTES: usize = (SIDE * SIDE * 4) as usize;
         let path: Vec<_> = path.encode_utf16().chain([0]).collect();

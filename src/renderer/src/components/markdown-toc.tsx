@@ -54,7 +54,7 @@ export function MarkdownTocTrigger({
             data-markdown-toc-trigger=""
             data-variant={variant}
             data-compact={compact || undefined}
-            className="k-toc-trigger app-region-no-drag"
+            className="k-toc-trigger"
             aria-label={`${actionLabel} (${countLabel})`}
             aria-expanded={open}
             aria-pressed={open}

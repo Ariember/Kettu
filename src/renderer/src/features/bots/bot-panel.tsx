@@ -491,7 +491,7 @@ export const BotProfileColumn = memo(function BotProfileColumn({
       }}
       onDrop={(event) => void handleSpaceDrop(event)}
     >
-      <div className="kbp-tools app-region-no-drag">
+      <div className="kbp-tools">
         <Tooltip>
           <TooltipTrigger
             render={
@@ -545,7 +545,7 @@ export const BotProfileColumn = memo(function BotProfileColumn({
                 />
               ) : (
                 <>
-                  <div className="kbp-subhead app-region-no-drag">
+                  <div className="kbp-subhead">
                     <button
                       type="button"
                       className="kbp-subhead__back"
@@ -2793,7 +2793,7 @@ function TaskDetail({
 
   return (
     <div className="kbp-td-shell">
-      <div className="kbp-subhead app-region-no-drag">
+      <div className="kbp-subhead">
         <button type="button" className="kbp-subhead__back" onClick={onBack}>
           <Glyph icon={ArrowLeft01Icon} size={14} />
           <span>{t('panel.tasks')}</span>
@@ -2955,7 +2955,7 @@ function WorkflowDetail({
   if (!task) {
     return (
       <div className="kbp-td-shell">
-        <div className="kbp-subhead app-region-no-drag">
+        <div className="kbp-subhead">
           <button type="button" className="kbp-subhead__back" onClick={onBack}>
             <Glyph icon={ArrowLeft01Icon} size={14} />
             <span>{t('panel.tasks')}</span>
@@ -2988,7 +2988,7 @@ function WorkflowDetail({
 
   return (
     <div className="kbp-td-shell">
-      <div className="kbp-subhead app-region-no-drag">
+      <div className="kbp-subhead">
         <button type="button" className="kbp-subhead__back" onClick={onBack}>
           <Glyph icon={ArrowLeft01Icon} size={14} />
           <span>{t('panel.tasks')}</span>

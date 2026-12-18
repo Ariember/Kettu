@@ -165,7 +165,7 @@ pub(super) fn title(text: impl Into<SharedString>, t: Theme) -> Div {
         .child(text.into())
 }
 
-/// Compact 3x3 working grid matching `TurnDots` in Electron; honors `t.reduce_motion`.
+/// Compact 3x3 working grid (`TurnDots`); honors `t.reduce_motion`.
 pub(super) fn working_dots(color: Hsla, t: Theme) -> Div {
     let mut grid = col().flex_none().gap(px(1.5)).justify_center();
     for r in 0..3 {

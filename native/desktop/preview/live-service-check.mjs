@@ -23,7 +23,23 @@ async function check() {
   process.env.GIT_CONFIG_NOSYSTEM = '1'
   process.env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null'
   const bundle = await buildLiveBundle(true)
-  const { startLiveService } = await import(bundle)
+  const { startLiveService, answerDesktopCall } = await import(bundle)
+  step = 'unsupported browser calls'
+  const replies = []
+  const receiver = {
+    browserResult: (...args) => replies.push(args),
+    openBrowserResult: (...args) => replies.push(args),
+  }
+  answerDesktopCall(receiver, { type: 'host:browser-call', callId: 11, tool: 'browser_snapshot' })
+  answerDesktopCall(receiver, { type: 'host:open-browser', callId: 12 })
+  assert.deepEqual(
+    replies.map(([id]) => id),
+    [11, 12],
+  )
+  assert.equal(replies[0][1], undefined)
+  assert.equal(replies[0][2].code, 'unavailable')
+  assert.match(replies[0][2].message, /browser is unavailable/)
+  assert.equal(replies[1][1], false)
   const start = () => startLiveService(() => {})
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gpui-live-check-')))
   const project = join(root, 'project')
@@ -62,7 +78,7 @@ async function check() {
     process.env.KETTU_GPUI_DATA_DIR = other
     await assert.rejects(start, { code: 'host_start_failed' })
     assert.deepEqual(await readdir(unrelated), ['keep'])
-    step = 'reject Electron profile'
+    step = 'reject reserved profile'
     process.env.KETTU_USER_DATA = project
     process.env.KETTU_GPUI_DATA_DIR = project
     await assert.rejects(start, { code: 'host_start_failed' })
@@ -178,7 +194,14 @@ async function check() {
       )
       step = 'private host pipe'
       desktop.stdin.write(JSON.stringify({ v: 1, op: 'addproject', id: 9, path: another }) + '\n')
-      const added = await read()
+      // CLI discovery and adding a project proceed independently.
+      const replies = [await read(), await read()]
+      const installed = replies.find((reply) => reply.op === 'agents')
+      assert.equal(installed.v, 1)
+      for (const id of ['codex', 'antigravity']) {
+        assert(installed.agents.some((agent) => agent.id === id))
+      }
+      const added = replies.find((reply) => reply.op === 'project')
       assert.equal(added.op, 'project')
       assert.equal(added.id, 9)
       assert.equal(added.project.path, another)

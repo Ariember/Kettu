@@ -125,8 +125,8 @@ pub(super) fn section(this: &mut Workbench, cx: &mut Context<Workbench>) -> Opti
                 section.icon(),
                 title,
                 t.tr(
-                    "This section is available in the Electron desktop app.",
-                    "此项设置可在 Electron 桌面版中使用。",
+                    "This section is not currently supported.",
+                    "当前不支持此项设置。",
                 ),
                 None,
             )),
@@ -136,10 +136,7 @@ pub(super) fn section(this: &mut Workbench, cx: &mut Context<Workbench>) -> Opti
 fn agents(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let s = &this.settings;
-    let list = this
-        .live
-        .as_ref()
-        .map_or(&[][..], |live| live.agents.as_slice());
+    let list = this.live.as_ref().map_or(&[][..], |live| live.agents());
     let mut rows = card(t, false);
     for (n, agent) in list.iter().enumerate() {
         let (tone, label) = match agent.state {
@@ -174,11 +171,13 @@ fn agents(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         );
     }
     if list.is_empty() {
-        rows = rows.child(
-            div()
-                .p(px(16.))
-                .child(t.tr("No local agents detected.", "未检测到本机智能体。")),
-        );
+        rows = rows.child(div().p(px(16.)).child(
+            if this.live.as_ref().is_some_and(|live| live.agents.is_none()) {
+                t.tr("Detecting agents…", "正在检测智能体…")
+            } else {
+                t.tr("No local agents detected.", "未检测到本机智能体。")
+            },
+        ));
     }
     let content = col()
         .child(page_header(
@@ -437,7 +436,7 @@ fn usage(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             let name = this
                 .live
                 .as_ref()
-                .and_then(|live| live.agents.iter().find(|a| a.id == log.agent_id))
+                .and_then(|live| live.agents().iter().find(|a| a.id == log.agent_id))
                 .map_or(log.agent_id.as_str(), |a| a.name.as_str());
             logs = logs.child(
                 row()

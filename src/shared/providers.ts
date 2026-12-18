@@ -1,4 +1,4 @@
-// Model provider contracts shared across main, agent host, daemon, preload, and clients.
+// Model provider contracts shared by the agent host, daemon and clients.
 // Secrets never travel in these views; clients only receive masked key state.
 
 import type { AgentId, HarnessId } from './agents'

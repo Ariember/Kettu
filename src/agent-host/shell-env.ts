@@ -109,13 +109,10 @@ export function parseProbeOutput(stdout: string, mark: string): Env | null {
   }
 }
 
-/** Removes Electron's variables, which would make an agent's Node.js behave like Electron. */
-export function withoutElectronVars(env: Env, platform: Platform): Env {
-  const out: Env = {}
+function inheritedEnv(env: Env): Record<string, string> {
+  const out: Record<string, string> = {}
   for (const [key, value] of Object.entries(env)) {
-    const upper = platform === 'win32' ? key.toUpperCase() : key
-    if (upper.startsWith('ELECTRON_') || value === undefined) continue
-    out[key] = value
+    if (value !== undefined) out[key] = value
   }
   return out
 }
@@ -567,7 +564,7 @@ export async function resolveShellEnvironment(options: ResolveOptions): Promise<
   const started = Date.now()
   const { platform, baseEnv } = options
   if (platform === 'win32') {
-    const inherited = withoutElectronVars(baseEnv, platform)
+    const inherited = inheritedEnv(baseEnv)
     const result = (env: Env, warning: HostMessage): ShellEnvironment => ({
       env,
       source: 'inherited',
@@ -615,7 +612,7 @@ export async function resolveShellEnvironment(options: ResolveOptions): Promise<
   try {
     const env = await runProbe(shell, options, options.timeoutMs ?? SHELL_ENV_TIMEOUT_MS)
     return {
-      env: await withPosixToolchainPaths(withoutElectronVars(env, platform), posixToolchain),
+      env: await withPosixToolchainPaths(env, posixToolchain),
       source: 'login-shell',
       shell,
       durationMs: Date.now() - started,
@@ -623,7 +620,7 @@ export async function resolveShellEnvironment(options: ResolveOptions): Promise<
     }
   } catch (error) {
     return {
-      env: await withPosixToolchainPaths(withoutElectronVars(baseEnv, platform), posixToolchain),
+      env: await withPosixToolchainPaths(inheritedEnv(baseEnv), posixToolchain),
       source: 'fallback',
       shell,
       durationMs: Date.now() - started,
@@ -811,13 +808,13 @@ export class EnvironmentService {
   }
 
   /**
-   * The environment for agents and git: resolved, without Electron's variables, with the proxy.
+   * The resolved environment for agents and git, with the proxy applied.
    * An agent's own adds its per-agent proxy override and configuration folder; git, commands,
    * harness installs/updates and the terminal use only the global proxy.
    */
   agentEnv(agentId?: AgentId): Env {
     const { platform } = this.deps
-    const base = this.resolved?.env ?? withoutElectronVars(this.deps.baseEnv, platform)
+    const base = this.resolved?.env ?? inheritedEnv(this.deps.baseEnv)
     const proxyOptions =
       this.ownRelayUrls.length > 0
         ? { ownRelayUrl: this.ownRelayUrls[0], ownRelayUrls: this.ownRelayUrls }

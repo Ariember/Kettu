@@ -122,7 +122,8 @@ pub(crate) struct Live {
     pub projects: Vec<Project>,
     startup_project: Option<(usize, String)>,
     project_pins: HashMap<u32, projects::PinTarget>,
-    pub agents: Vec<Agent>,
+    /// None until the host has finished checking the local CLI installations.
+    pub agents: Option<Vec<Agent>>,
     pub error: Option<String>,
     pub archives: sessions::Archives,
     rows: HashMap<String, usize>,
@@ -130,6 +131,10 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    pub(crate) fn agents(&self) -> &[Agent] {
+        self.agents.as_deref().unwrap_or_default()
+    }
+
     pub(super) fn token(&mut self) -> u32 {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         self.next_token
@@ -512,17 +517,12 @@ impl Workbench {
         let live = self.live.as_mut().ok_or("unsupported_version")?;
         let host = self.host.as_mut().ok_or("host_start_failed")?;
         match update {
-            Update::Catalog {
-                projects,
-                sessions,
-                agents,
-            } => {
+            Update::Catalog { projects, sessions } => {
                 if host.ready {
                     return Err("unsupported_version");
                 }
                 live.update_project_catalog(projects)?;
                 host.ready = true;
-                live.agents = agents;
                 let selected = live.startup_project.take();
                 self.update_session_catalog(sessions, window, cx)?;
                 self.sync_live_sessions(cx);
@@ -530,6 +530,12 @@ impl Workbench {
                     self.send_host_for(id, Request::AddProject { path }, cx);
                 }
                 self.load_live_settings(cx);
+            }
+            Update::Agents { agents } => {
+                if !host.ready || live.agents.is_some() {
+                    return Err("unsupported_version");
+                }
+                live.agents = Some(agents);
             }
             Update::Project { id, project } => {
                 let path = project.path.clone();
@@ -825,8 +831,7 @@ mod tests {
         let payload = json!({
             "v": 1, "op": "catalog", "projects": [{"name":"project","path":"/project","missing":false}],
             "sessions": [{"id":"saved","agentId":"codex","projectPath":"/project","title":"Earlier",
-                "createdAt":2000, "updatedAt":4000,"permissionCount":2,"status":"awaiting_permission"}],
-            "agents": []
+                "createdAt":2000, "updatedAt":4000,"permissionCount":2,"status":"awaiting_permission"}]
         });
         let Update::Catalog {
             mut sessions,

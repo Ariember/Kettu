@@ -118,7 +118,7 @@ export interface ComputerUseSettings {
   allowedApps: ComputerApp[]
   /** A click or key of the user's in the app an agent uses takes it over, and the agent waits. */
   pauseOnUse: boolean
-  /** The global shortcut that stops using the computer from anywhere, as an Electron accelerator. */
+  /** The global shortcut that stops using the computer from anywhere, as a keyboard accelerator. */
   stopShortcut: string
 }
 

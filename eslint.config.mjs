@@ -8,10 +8,18 @@ import tseslint from 'typescript-eslint'
 import kettu from './tools/lint/eslint-plugin.mjs'
 
 const SDK_MESSAGE = 'Load the SDK with loadClaudeSdk from src/agent-host/claude/sdk.ts.'
-const SDK_PATHS = [{ name: '@anthropic-ai/claude-agent-sdk', message: SDK_MESSAGE }]
-const SDK_PATTERNS = [{ group: ['@anthropic-ai/claude-agent-sdk/*'], message: SDK_MESSAGE }]
-const HOST_MESSAGE =
-  "The hosts and the daemon run under Node.js; only the hosts' index.ts adapts Electron to them."
+const DESKTOP_MESSAGE = 'Keep the desktop native. The host services run under Node.js.'
+const RESTRICTED_PATHS = [
+  { name: '@anthropic-ai/claude-agent-sdk', message: SDK_MESSAGE },
+  { name: 'electron', message: DESKTOP_MESSAGE },
+]
+const RESTRICTED_PATTERNS = [
+  { group: ['@anthropic-ai/claude-agent-sdk/*'], message: SDK_MESSAGE },
+  {
+    group: ['electron/*', '@electron/*', '@electron-toolkit/*', 'electron-*'],
+    message: DESKTOP_MESSAGE,
+  },
+]
 const TRANS_MESSAGE =
   "Import Trans from '@renderer/components/trans' instead of 'react-i18next' so TypeScript and tsgo do not expand every locale namespace."
 
@@ -30,14 +38,14 @@ export default defineConfig([
   },
   {
     files: [
-      'electron.vite.config.ts',
       'vitest.config.mts',
       'vite.daemon.config.mts',
       'vite.web.config.mts',
       'vite.viewers.config.mts',
-      'src/main/**/*.ts',
-      'src/preload/**/*.ts',
+      'src/host-services/**/*.ts',
       'src/agent-host/**/*.ts',
+      'src/device-host/**/*.ts',
+      'native/desktop/preview/**/*.{ts,mts,mjs}',
       'src/terminal-host/**/*.ts',
       'src/plugin-host/**/*.ts',
       'src/remote-host/**/*.ts',
@@ -51,33 +59,9 @@ export default defineConfig([
     // and loads it from there with its own types; an import would bundle it or need it installed.
     files: ['**/*.{ts,tsx,mts,mjs}'],
     rules: {
-      'no-restricted-imports': ['error', { paths: SDK_PATHS, patterns: SDK_PATTERNS }],
-    },
-  },
-  {
-    // The hosts run under Node.js too, so only their utility-process entries may use Electron, and
-    // the daemon never does. A later config replaces the rule's options, so this one repeats the
-    // SDK's.
-    files: [
-      'src/agent-host/**/*.ts',
-      'src/terminal-host/**/*.ts',
-      'src/plugin-host/**/*.ts',
-      'src/remote-host/**/*.ts',
-      'src/daemon/**/*.ts',
-    ],
-    ignores: [
-      'src/agent-host/index.ts',
-      'src/terminal-host/index.ts',
-      'src/plugin-host/index.ts',
-      'src/remote-host/index.ts',
-    ],
-    rules: {
       'no-restricted-imports': [
         'error',
-        {
-          paths: [...SDK_PATHS, { name: 'electron', message: HOST_MESSAGE }],
-          patterns: [...SDK_PATTERNS, { group: ['electron/*'], message: HOST_MESSAGE }],
-        },
+        { paths: RESTRICTED_PATHS, patterns: RESTRICTED_PATTERNS },
       ],
     },
   },
@@ -97,10 +81,10 @@ export default defineConfig([
         'error',
         {
           paths: [
-            ...SDK_PATHS,
+            ...RESTRICTED_PATHS,
             { name: 'react-i18next', importNames: ['Trans'], message: TRANS_MESSAGE },
           ],
-          patterns: SDK_PATTERNS,
+          patterns: RESTRICTED_PATTERNS,
         },
       ],
     },

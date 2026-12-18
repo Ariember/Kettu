@@ -59,38 +59,34 @@ You are welcome to use Kettu or any coding assistant while working on a contribu
 
 ## Run from source
 
-You need Node.js 22.13 or later and pnpm 10:
+Install Node.js 22.13 or newer, pnpm 10 and the [Rust toolchain and native prerequisites](./native/desktop/README.md).
 
 ```bash
 pnpm install
 pnpm dev
 ```
 
-`pnpm dev` keeps its data in its own folder, `Kettu Dev`, so it never touches the sessions of an installed Kettu. To run several worktrees at once, give each one a folder of its own with `KETTU_USER_DATA`, such as `KETTU_USER_DATA=/tmp/kettu-feature-x pnpm dev`; a second run on the same folder quits.
+`pnpm dev` starts the Rust and GPUI desktop with local services. Set `KETTU_GPUI_DATA_DIR` to an absolute parent directory to isolate the `Kettu GPUI Dev` profile for each worktree. The host uses the local CLI's existing authentication.
 
-Debug mode, which an installed Kettu starts with `--debug`, starts in development with `KETTU_DEBUG=1 pnpm dev`, or `KETTU_DEBUG=<port>` for its DevTools port, since Electron hands `--debug` to Node.js there. A debug run opens the renderer's Chrome DevTools Protocol port and main's and every host's Node.js inspector on `127.0.0.1`, lists them in `debug-ports.json` in the logs folder and in Settings › Advanced, and shows a mark in the window's corner. `REMOTE_DEBUGGING_PORT` alone stays a plain development port, without the mark.
-
-Development builds also list a **Fake agent**, which needs no account or network and plays scripted scenarios such as a long answer, a burst of tool calls or three approvals at once. Type `/` in its composer to see them; they are written in [`tools/fake-agent/scenarios.ts`](./tools/fake-agent/scenarios.ts).
+Use `pnpm dev:gpui --demo` for an offline workbench and `pnpm dev:gpui --test-host` for scripted interactions. See the [native desktop guide](./native/desktop/README.md) for live sessions, testing and packaging.
 
 Computer use runs Cua Driver's `cua-driver` program, which is not an npm package: `pnpm fetch:cua-driver` downloads the pinned release for your platform into `resources/cua-driver/` and checks its SHA-256. Without it, Settings › Computer use says the build has no driver. The Fake agent's `/computer` scenario calls the `computer_*` tools, for trying the checks, cards and label without a model: calls separated by `;` run in turn, and `wait <ms>` holds the turn between them, such as `/computer computer_get_window_state {"pid": 123, "window_id": 4} ; wait 20000`. Turn computer use off in Settings to see the setup card.
 
-On macOS the Dynamic Island runs a native helper, which `node native/island/build.mjs out/helpers` builds where a development run looks for it; without it, Settings › Notifications says the build has none and notifications show as before. `KETTU_ISLAND_DEBUG=log pnpm dev` has the helper log every row and request it receives; [its README](./native/island/README.md) lists the other development options.
+| Command                                        | What it does                                                     |
+| ---------------------------------------------- | ---------------------------------------------------------------- |
+| `pnpm dev` or `pnpm desktop`                   | Run the native release build with local services                 |
+| `pnpm dev:web`                                 | Serve the web client with hot reload                             |
+| `pnpm test`                                    | Run the core tests                                               |
+| `pnpm lint` / `pnpm typecheck` / `pnpm format` | Lint, type-check and format the code                             |
+| `pnpm build`                                   | Type-check and build the desktop, daemon, web client and viewers |
+| `pnpm package`                                 | Build an unpacked app into `dist/` for local testing             |
+| `pnpm test:gpui`                               | Run native tests and verify the service adapter                  |
 
-| Command                                               | What it does                                         |
-| ----------------------------------------------------- | ---------------------------------------------------- |
-| `pnpm dev`                                            | Start the app in development mode with hot reload    |
-| `pnpm dev:web`                                        | Serve the web client with hot reload                 |
-| `pnpm test`                                           | Run the core tests                                   |
-| `pnpm lint` / `pnpm typecheck` / `pnpm format`        | Lint, type-check and format the code                 |
-| `pnpm build`                                          | Type-check and build the app into `out/`             |
-| `pnpm package`                                        | Build an unpacked app into `dist/` for local testing |
-| `pnpm dist:mac` / `pnpm dist:win` / `pnpm dist:linux` | Build installers for each platform                   |
+`pnpm package:gpui` builds an unpacked desktop for the current platform without running the type checks. Its destination in `dist/` must be new.
 
-Packaging on macOS also needs Xcode 26 or later, whose `actool` compiles the app icon.
+`pnpm build` also builds the daemon into `out/daemon/`: the `kettu` CLI and the hosts it runs under Node.js. Give it a data folder of its own and run it in the foreground, such as `KETTU_DAEMON_DATA=/tmp/kettu-daemon node out/daemon/main.cjs run`; `status` with the same folder asks the running daemon, `direct` shows the port and the addresses devices connect to directly, which `direct port`, `direct add` and `direct remove` change, `terminal` says whether devices may use the terminal, which `terminal on` and `terminal off` change, and `KETTU_FAKE_AGENT=tools/fake-agent/main.ts` adds the Fake agent. `kettu service install` sets up a real system service, so never run it on a contributor's computer.
 
-`pnpm build` also builds the daemon into `out/daemon/`: the `kettu` CLI and the hosts it runs under Node.js, without Electron. Give it a data folder of its own and run it in the foreground, such as `KETTU_DAEMON_DATA=/tmp/kettu-daemon node out/daemon/main.cjs run`; `status` with the same folder asks the running daemon, `direct` shows the port and the addresses devices connect to directly, which `direct port`, `direct add` and `direct remove` change, `terminal` says whether devices may use the terminal, which `terminal on` and `terminal off` change, and `KETTU_FAKE_AGENT=tools/fake-agent/main.ts` adds the Fake agent. `kettu service install` sets up a real system service, so never run it on a contributor's computer.
-
-It builds the web client into `out/web/` as well, which the app and the daemon serve on the direct port while remote access is on: a browser pairs from the link in Settings › Remote access › Add device › Browser or from `kettu pair`. `pnpm dev:web` serves it with hot reload; `KETTU_WEB_HOST=http://localhost:<direct port> pnpm dev:web` passes its channel on to a running host.
+It builds the web client into `out/web/` as well, which the daemon serves on the direct port while remote access is on: a browser pairs from `kettu pair`. `pnpm dev:web` serves it with hot reload; `KETTU_WEB_HOST=http://localhost:<direct port> pnpm dev:web` passes its channel on to a running host.
 
 The hosted web client is the same page built with `--mode hosted`: it signs in to a Kettu account as the OAuth client `kettu-web` and reaches its hosts through the Kettu relay, from any network. `pnpm build:web:hosted` builds it into `out/web-hosted/`, which a release ships as `kettu-web.tar.gz` with `kettu-web-sha256sums.txt`, and `pnpm dev:web:hosted` serves it with hot reload. `KETTU_ACCOUNT_URL` and `KETTU_RELAY_URL`, set when it is built or served, point it at local copies of the account service and the relay, which need its origin as the web client's; a host signed in to the same account with `KETTU_RELAY_URL` set the same way pairs with it from Add device.
 
@@ -115,7 +111,7 @@ pnpm typecheck
 pnpm test
 ```
 
-## UI stack
+## Web UI stack
 
 Each concern has exactly one library. Build with these instead of adding an alternative; if one of them really does not fit, open an issue first.
 
@@ -148,4 +144,4 @@ Each concern has exactly one library. Build with these instead of adding an alte
 
 ## Dependencies
 
-Libraries used only by the renderer go in `devDependencies`: Vite bundles them, while everything in `dependencies` is copied into the packaged app. Only modules a process loads at runtime instead of from the bundle belong in `dependencies`, such as `node-pty`, a native module the terminal host loads, and `electron-updater`, which main loads. `pnpm shadcn add` installs into `dependencies`, so move what it adds.
+Put libraries bundled by Vite in `devDependencies`. Reserve `dependencies` for modules loaded at runtime, such as `node-pty`. The desktop package includes its own Node.js runtime, local services and native terminal module. `pnpm shadcn add` installs into `dependencies`, so move what it adds.

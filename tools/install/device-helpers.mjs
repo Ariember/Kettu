@@ -68,5 +68,4 @@ try {
 if (process.platform === 'darwin') {
   build('ios-usb-capture')
   build('ios-device')
-  build('dock-tile-plugin', path.join(path.dirname(out), 'dock-tile'))
 }

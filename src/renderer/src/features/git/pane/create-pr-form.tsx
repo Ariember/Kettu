@@ -45,7 +45,6 @@ import {
   useGitStore,
   type PullRequestForm,
 } from '@renderer/stores/git'
-import { panelSession } from '@renderer/stores/view'
 import { pushRequest, showCreatedPr } from '../steps'
 import { lastLine, pullRequestHead, pushTargetOf } from '../sync'
 import { committable } from './commit-selection'
@@ -352,7 +351,7 @@ function CreatePullRequestForm({ status, panel }: { status: GitStatus; panel: st
         draft: form.draft,
       })
       clearPullRequestForm(projectPath)
-      showCreatedPr(projectPath, pr.number, panelSession(panel))
+      showCreatedPr(projectPath, pr.number)
     } catch (failure) {
       setError(errorMessage(failure))
     } finally {

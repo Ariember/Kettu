@@ -407,11 +407,6 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       showSync ? [syncPage] : [],
     )
 
-    const browserPage: SectionDef = {
-      ...browser,
-      rows: without(browser, ['proxy', 'allowed-sites']),
-    }
-
     // ---- The host's
     const remotePage = joined(
       {
@@ -538,7 +533,6 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
           take(agents, ['agent-passwords']),
         ),
         ...part(projectConfig),
-        ...here(take(browser, ['allowed-sites'])),
         ...here(part(devices)),
         ...part(artifacts, without(artifacts, ['document-project-files'])),
       ],
@@ -593,13 +587,6 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       ...advanced,
       rows: [
         ...take(advanced, ['proxy']),
-        ...here(
-          take(browser, ['proxy']).map((row) => ({
-            ...row,
-            id: 'browser-proxy',
-            group: advanced.rows.find((r) => r.id === 'proxy')?.group,
-          })),
-        ),
         ...without(advanced, [
           'proxy',
           'scratch-root',
@@ -618,7 +605,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         notifications,
         shortcuts,
         accountPage,
-        browserPage,
+        browser,
       ],
       [
         remotePage,

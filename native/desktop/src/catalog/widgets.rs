@@ -60,7 +60,7 @@ pub(crate) enum BtnSize {
     Md,
 }
 
-// Mirrors Electron's theme.css @font-face rule on Windows, where CSS weight 450..549 maps
+// Mirrors the web client's theme.css @font-face rule on Windows, where CSS weight 450..549 maps
 // Chinese glyphs to Microsoft YaHei Regular rather than DirectWrite's heavier medium/bold stroke.
 pub(crate) fn text_medium(text: &str) -> FontWeight {
     if cfg!(target_os = "windows") && !text.is_ascii() {

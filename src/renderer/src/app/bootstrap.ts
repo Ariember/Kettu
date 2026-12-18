@@ -2,9 +2,7 @@ import type { HostEvent } from '@shared/agent-host'
 import { hasValidAgentId, type AgentId } from '@shared/agents'
 import { botChats } from '@shared/bots'
 import { FrontSessionsTracker } from '@shared/front-sessions'
-import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
 import {
-  closeUnlistedPanes,
   followShownSession,
   removeEmptySessions,
   sessionRemoved,
@@ -20,7 +18,6 @@ import { openCatalogRow } from '@renderer/features/marketplace/plugin-landing'
 import {
   botHost,
   errorMessage,
-  followRemoteHosts,
   forgetSessionHost,
   fromLocalHostEvent,
   host,
@@ -32,19 +29,15 @@ import {
 import { whenHostHas } from '@renderer/lib/host-features'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { syncPlatformStyles } from '@renderer/lib/conditional-styles'
-import { isHosted, isWeb, platform } from '@renderer/lib/platform'
+import { isHosted, platform } from '@renderer/lib/platform'
 import {
   followPageVisibility,
   followWindowFocus,
   isWindowBlurred,
   subscribeWindowBlurred,
 } from '@renderer/lib/page-visibility'
-import { setWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { initAccount, useAccountStore } from '@renderer/stores/account'
-import { initConfigSync } from '@renderer/stores/config-sync'
 import { loadAgentOptions, receiveAgentOptions } from '@renderer/stores/agent-options'
-import { initDevices } from '@renderer/stores/devices'
-import { initBrowser } from '@renderer/stores/browser'
 import { clearPlaceOutlineCache } from '@renderer/features/artifacts/place-outline'
 import { saveBackSyncStopped } from '@renderer/features/artifacts/save-back'
 import { clearArtifactThumbnailsCache } from '@renderer/features/artifacts/thumbnails'
@@ -75,8 +68,6 @@ import { clearArtifactViewerState } from '@renderer/stores/artifact-viewer'
 import {
   artifactsAccountChanged,
   artifactsChanged,
-  artifactsHostClosed,
-  artifactsHostOpened,
   onHiddenArtifacts,
   receiveArtifactEvent,
   refreshLocalArtifacts,
@@ -84,7 +75,6 @@ import {
 import { useConnectionStore } from '@renderer/stores/connection'
 import { filesChanged, refreshWatchedFiles, rewatchFiles } from '@renderer/stores/files'
 import {
-  gitHostClosed,
   loadGitTools,
   receiveCurrentPr,
   receiveGitStatus,
@@ -119,16 +109,12 @@ import { loadPluginRefs } from '@renderer/stores/plugin-refs'
 import { memoryChanged } from '@renderer/stores/memory'
 import { findProjectForSession, projectFolders, useProjectsStore } from '@renderer/stores/projects'
 import { sessionFolder } from '@renderer/lib/session-folder'
-import { botsHostClosed, botsHostOpened, followBotHosts, useBotsStore } from '@renderer/stores/bots'
-import { routinesHostClosed, routinesHostOpened, useRoutinesStore } from '@renderer/stores/routines'
+import { useBotsStore } from '@renderer/stores/bots'
+import { useRoutinesStore } from '@renderer/stores/routines'
 import { useIdleReleaseStore } from '@renderer/stores/idle-release'
 import { useProtocolBridgeStore } from '@renderer/stores/protocol-bridge'
-import {
-  autoFixHostClosed,
-  loadAutoFixSnapshot,
-  receiveAutoFixWatch,
-} from '@renderer/stores/autofix'
-import { hostLoadClosed, hostLoadOpened, receiveLoad } from '@renderer/stores/host-load'
+import { loadAutoFixSnapshot, receiveAutoFixWatch } from '@renderer/stores/autofix'
+import { hostLoadOpened, receiveLoad } from '@renderer/stores/host-load'
 import { useWorkflowsStore } from '@renderer/stores/workflows'
 import {
   forgetInboxSession,
@@ -136,13 +122,9 @@ import {
   observeInboxSessionSummary,
   receiveInboxSuggestion,
 } from '@renderer/features/overview/use-inbox-requests'
-import {
-  agentInboxHostClosed,
-  agentInboxHostOpened,
-  useAgentInboxStore,
-} from '@renderer/stores/agent-inbox'
+import { useAgentInboxStore } from '@renderer/stores/agent-inbox'
 import { suggestionsHostOpened, useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
-import { tasksHostClosed, tasksHostOpened, useTasksStore } from '@renderer/stores/tasks'
+import { useTasksStore } from '@renderer/stores/tasks'
 import { cancelPendingSummary, enqueueSessionSummary } from '@renderer/stores/frame-batch'
 import {
   hostSupportsArchivedLazy,
@@ -155,23 +137,10 @@ import {
   loadHostModelProviders,
   receiveAgentProviderHostEvent,
 } from '@renderer/stores/agent-providers'
-import { hostScopeEvent, hostScopeOpened } from '@renderer/stores/host-scope'
-import {
-  fleetHostClosed,
-  fleetHostEvent,
-  fleetHostOpened,
-  initFleetUpdates,
-} from '@renderer/stores/fleet-updates'
-import {
-  initHosts,
-  loadHosts,
-  otherHosts,
-  resolveHostLabel,
-  useHostsStore,
-} from '@renderer/stores/hosts'
+import { hostScopeEvent } from '@renderer/stores/host-scope'
+import { fleetHostEvent } from '@renderer/stores/fleet-updates'
 import { receiveProvidersChanged } from '@renderer/stores/providers'
 import { initRemote } from '@renderer/stores/remote'
-import { initRemoteDataServices } from '@renderer/stores/remote-data-services'
 import { initSharing } from '@renderer/stores/sharing'
 import { initTerminals } from '@renderer/stores/terminals'
 import {
@@ -188,8 +157,6 @@ import {
 } from '@renderer/stores/session-browser-tabs'
 import { forgetViewers, receiveViewers } from '@renderer/stores/viewers'
 import { initUpdates } from '@renderer/stores/updates'
-import { initBrowserExtensionUpdates } from '@renderer/stores/browser-extension-updates'
-import { initDebug } from '@renderer/stores/debug'
 import {
   followUsageHosts,
   loadToday,
@@ -212,13 +179,7 @@ import {
   shownLayoutSessions,
   useViewStore,
 } from '@renderer/stores/view'
-import {
-  hostRequestEvent,
-  hostRequestsClosed,
-  hostRequestsOpened,
-} from '@renderer/features/settings/host-requests'
-import { goneHosts, hostListed, initHostSessions } from './host-sessions'
-import { followWindowTitle } from './window-title'
+import { hostRequestEvent } from '@renderer/features/settings/host-requests'
 
 /** Refreshes a host's plugin-backed commands, roles, surfaces and link/mention refs. */
 export function refreshHostPlugins(
@@ -594,8 +555,6 @@ export async function retryHostState(): Promise<void> {
 }
 
 let launched = false
-// The sessions of the panes a launch kept for hosts not listed yet.
-const waitingSessions = new Set<string>()
 
 /** Hydrates local saved split/last sessions that are absent from `byId` (e.g. archived sessions). */
 async function hydrateSavedLaunchSessions(): Promise<void> {
@@ -642,26 +601,8 @@ function finishLaunch(): void {
     lastSessionId,
     main: over ? over.back : main,
     byId,
-    // A pane of another host not read since launch waits for it, until its lists say otherwise.
-    waiting: ({ projectPath }) => {
-      const hostId = hostOfPath(projectPath)
-      return (
-        !isWeb &&
-        hostId !== null &&
-        !hostListed(hostId) &&
-        goneHosts([hostId], useHostsStore.getState().status?.hosts ?? null).length === 0
-      )
-    },
   })
   if (target?.kind === 'layout') {
-    for (const pane of allPanes(target.layout)) {
-      const view = pane.view
-      const hostId = view.kind === 'session' ? hostOfPath(view.projectPath) : null
-      if (view.kind === 'session' && hostId !== null && !byId[view.sessionId]) {
-        learnSessionHosts(hostId, [view.sessionId])
-        waitingSessions.add(view.sessionId)
-      }
-    }
     restoreLayout(target.layout)
   } else if (target?.kind === 'session') {
     resetLayout(target.summary.projectPath, null)
@@ -681,18 +622,8 @@ let shownBot: string | null | undefined = undefined
 let shownBotChat: string | null = null
 /** The host told last which of its Bots is shown, null being this computer. */
 let shownBotHost: string | null = null
-// 主窗口处于隐藏、最小化或应用隐藏态时页面仍保活，但不上报前台查看的会话，直到恢复可见。
-let windowHidden = false
-
-/** 同步主窗口的隐藏/恢复可见状态，刷新当前前台会话上报。 */
-export function setWindowHidden(hidden: boolean): void {
-  if (windowHidden === hidden) return
-  windowHidden = hidden
-  showFront(true)
-}
 
 function visibleFrontSessionIds(): string[] {
-  if (windowHidden) return []
   const state = useViewStore.getState()
   const activeBotId = shownBotId(state)
   const botsState = useBotsStore.getState()
@@ -716,7 +647,7 @@ function visibleFrontSessionIds(): string[] {
  */
 function showFront(again = false): void {
   const state = useViewStore.getState()
-  const activeBotId = windowHidden ? null : shownBotId(state)
+  const activeBotId = shownBotId(state)
   const botsState = useBotsStore.getState()
   const activeBot = activeBotId ? botsState.byId[activeBotId] : undefined
   // The Bot's page shows one of its chats, the main one unless another was picked.
@@ -737,9 +668,8 @@ function showFront(again = false): void {
     learnSessionHosts(botHome, [botMainSessionId])
   }
   const layoutShown = shownLayoutSessions(state)
-  const sessionIds = windowHidden
-    ? []
-    : botMainSessionId && !layoutShown.includes(botMainSessionId)
+  const sessionIds =
+    botMainSessionId && !layoutShown.includes(botMainSessionId)
       ? [...layoutShown, botMainSessionId]
       : layoutShown
   const layoutIds = layoutSessions(state.layout)
@@ -748,15 +678,15 @@ function showFront(again = false): void {
       ? [...layoutIds, botMainSessionId]
       : layoutIds,
   )
-  const focused = !windowHidden && !isWindowBlurred()
+  const focused = !isWindowBlurred()
   const key =
     sessionIds.length === 0
       ? ''
       : `${focused ? '1' : '0'}\n${sessionIds.map((id) => `${sessionHost(id) ?? ''}\0${id}`).join('\n')}`
   const sessionsState = useSessionsStore.getState()
-  const unreadShownSessions = windowHidden
-    ? []
-    : sessionIds.filter((id) => sessionsState.byId[id]?.attention === 'unread')
+  const unreadShownSessions = sessionIds.filter(
+    (id) => sessionsState.byId[id]?.attention === 'unread',
+  )
   const shownChatUnread =
     activeBotId !== null &&
     botMainSessionId !== null &&
@@ -811,15 +741,6 @@ function showFront(again = false): void {
         : { botId: activeBotId },
     ).catch(() => {})
   }
-}
-
-function remoteHostNamesKey(hosts: readonly HostStatus[] | null): string {
-  if (!hosts || hosts.length === 0) return ''
-  return hosts
-    .filter((host) => !host.removed)
-    .map((host) => `${host.id}\0${hostDisplayName(host)}`)
-    .sort()
-    .join('\n')
 }
 
 let wasDisconnected = false
@@ -877,7 +798,6 @@ export function bootstrap(): Promise<unknown> {
   })
   useViewStore.subscribe(() => showFront())
   useSessionsStore.subscribe((state, prev) => {
-    if (windowHidden) return
     const visibleIds = visibleFrontSessionIds()
     if (
       visibleIds.some(
@@ -888,7 +808,7 @@ export function bootstrap(): Promise<unknown> {
     }
   })
   useBotsStore.subscribe((state, prev) => {
-    const activeBotId = windowHidden ? null : shownBotId(useViewStore.getState())
+    const activeBotId = shownBotId(useViewStore.getState())
     if (!activeBotId) return
     const nextBot = state.byId[activeBotId]
     const prevBot = prev.byId[activeBotId]
@@ -940,101 +860,6 @@ export function bootstrap(): Promise<unknown> {
   whenHostHas('updates', () => {
     initUpdates().catch((error: unknown) => console.error('Could not read the updates', error))
   })
-  // What the desktop app's main does for its windows; the web client has none of it.
-  if (!isWeb) {
-    window.kettu.app.onFullScreen?.(setWindowFullScreen)
-    initDebug().catch((error: unknown) => console.error('Could not read debug mode', error))
-    initHosts()
-    const knowsRemoteHost = (id: string) =>
-      otherHosts(useHostsStore.getState()).some((h) => h.id === id)
-    followRemoteHosts(knowsRemoteHost)
-    followBotHosts(knowsRemoteHost)
-    initFleetUpdates()
-    initBrowserExtensionUpdates()
-    void loadHosts()
-    initHostSessions({
-      event: (hostId, event) => onHostEvent(event, hostId),
-      opened: (hostId) => {
-        hostBrowserTabsOpened(hostId)
-        artifactsHostOpened(hostId)
-        routinesHostOpened(hostId)
-        botsHostOpened(hostId)
-        tasksHostOpened(hostId)
-        suggestionsHostOpened(hostId)
-        inboxHostOpened(hostId)
-        agentInboxHostOpened(hostId)
-        hostScopeOpened(hostId)
-        fleetHostOpened(hostId)
-        hostRequestsOpened(hostId)
-        hostRestarted(hostId)
-        hostLoadOpened(hostId)
-        refreshHostPlugins(hostId, { loadSurfaces: true })
-        rewatchAll((sessionId) => sessionHost(sessionId) === hostId)
-        showFront(true)
-        rewatchGit(hostId)
-        void loadGitTools(hostId)
-        void loadAutoFixSnapshot(hostId)
-        void loadHostSshForwards(hostId)
-        rewatchFiles(hostId)
-        if (waitingSessions.size > 0) closeUnlistedPanes(waitingSessions)
-      },
-      closed: (hostId) => {
-        clearHostSessionBrowserTabs(hostId)
-        hostRequestsClosed(hostId)
-        artifactsHostClosed(hostId)
-        routinesHostClosed(hostId)
-        botsHostClosed(hostId)
-        tasksHostClosed(hostId)
-        agentInboxHostClosed(hostId)
-        hostLoadClosed(hostId)
-        fleetHostClosed(hostId)
-        gitHostClosed(hostId)
-        receiveSshForwards(hostId, [])
-        autoFixHostClosed(hostId)
-      },
-      resync: (hostId) => {
-        rewatchAll((sessionId) => sessionHost(sessionId) === hostId)
-        showFront(true)
-        rewatchGit(hostId)
-        rewatchFiles(hostId)
-      },
-    })
-    useHostsStore.subscribe((state, previous) => {
-      if (waitingSessions.size > 0 && state.status !== previous.status) {
-        closeUnlistedPanes(waitingSessions)
-      }
-      if (state.status !== null) {
-        const selfNameChanged =
-          previous.status === null || state.status.self.name !== previous.status.self.name
-        const remoteNamesChanged =
-          previous.status !== null &&
-          remoteHostNamesKey(state.status.hosts) !== remoteHostNamesKey(previous.status.hosts)
-        const initialHostsLoaded = previous.status === null && (state.status.hosts?.length ?? 0) > 0
-        if (selfNameChanged || remoteNamesChanged || initialHostsLoaded) {
-          const bots = useBotsStore.getState()
-          if (bots.targets.length > 0) {
-            const home = bots.targetsHome
-            const names = new Map<string | null, string>()
-            for (const target of bots.targets) {
-              const resolved = resolveHostLabel(target.hostId, target.name, {
-                homeHostId: home,
-                state,
-              })
-              if (resolved) names.set(target.hostId, resolved)
-            }
-            bots.syncTargetNames(home, names)
-            if (remoteNamesChanged && home === null) void bots.refreshTargets(null)
-          }
-        }
-      }
-    })
-    initBrowser()
-    initDevices()
-    void initAccount()
-    void initRemoteDataServices()
-    void initConfigSync()
-    followWindowTitle()
-  }
   if (isHosted) void initAccount()
   initTerminals()
   // The terminal command exiting is the only signal a sign-in finished. Read the account again,
@@ -1069,19 +894,9 @@ export function bootstrap(): Promise<unknown> {
     }),
   )
 
-  // 同步页面遮挡/隐藏态到 DOM 属性及主进程，驱动按窗口独立的流式补丁节流。
-  followPageVisibility((hidden) => {
-    window.kettu.app?.setPageVisibility?.(hidden)
-  })
-  const onDesktopWindowFocus = !isWeb ? window.kettu.app?.onWindowFocus : undefined
-  subscribeWindowBlurred(() => {
-    showFront()
-  })
-  followWindowFocus(
-    onDesktopWindowFocus
-      ? (listener) => onDesktopWindowFocus.call(window.kettu.app, listener)
-      : undefined,
-  )
+  followPageVisibility()
+  subscribeWindowBlurred(() => showFront())
+  followWindowFocus()
   window.addEventListener('online', () => {
     refreshOpenCodeLimits({ force: true, onlyWhenNeedsRecovery: true, includeRemote: true })
   })

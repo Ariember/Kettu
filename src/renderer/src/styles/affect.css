@@ -236,13 +236,11 @@
   background: var(--scrim);
 }
 
-/* The window: the desk shows through the frame, which keeps no color of its own. */
 .kettu-frame.ui-as-app {
   --page: transparent;
   min-height: 0;
 }
-/* The main area holds the sheets (features/shell/sheet.ts) on the desk: its gaps are padding, so
-   the desk around them drags the window, and it draws no panel of its own. */
+/* The main area supplies the gaps between sheets. */
 .kettu-frame.ui-as-app > .ui-as-main {
   min-height: 0;
   margin: 0;
@@ -251,40 +249,6 @@
   border: 0;
   border-radius: 0;
   background: none;
-}
-/* As DESK in features/shell/sheet.ts: drawn first, so the sheets' own regions over it win. */
-.kettu-frame.ui-as-app > .ui-as-main::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  -webkit-app-region: drag;
-}
-:root[data-overlay-open] .kettu-frame.ui-as-app > .ui-as-main::before {
-  -webkit-app-region: no-drag;
-}
-/* Leaving the onboarding, whose stage drew this window: the main area grows into place and the
-   sidebar slides in beside it. The main area settles last, which ends it. */
-[data-arriving] .kettu-frame.ui-as-app > .ui-as-main {
-  animation: kettu-arrive-main calc(480ms * var(--motion-scale)) var(--ease-out-quint)
-    calc(80ms * var(--motion-scale)) backwards;
-}
-[data-arriving] .kettu-frame.ui-as-app > .ui-as-side {
-  animation: kettu-arrive-side calc(400ms * var(--motion-scale)) var(--ease-out-quint)
-    var(--duration-sm) backwards;
-}
-@keyframes kettu-arrive-main {
-  from {
-    opacity: 0;
-    filter: blur(4px);
-    transform: scale(0.955);
-  }
-}
-@keyframes kettu-arrive-side {
-  from {
-    opacity: 0;
-    transform: translateX(-14px);
-  }
 }
 /* 侧栏滚动导航区隔离绘制与层叠边界，防止行内微动画与悬停态触发主内容区或整窗重绘。 */
 .kettu-frame.ui-as-app > .ui-as-side > .ui-as-side__nav {
@@ -300,12 +264,10 @@
    far as the list starts under it; App Shell's 50px left it floating halfway. When compact head
    actions replace the search field, align them vertically with the corner controls (y: 21..49px)
    on the right side of the sidebar head so the navigation starts directly below. */
-.kettu-frame.ui-as-app:not(.kettu-band) > .ui-as-side > .ui-as-side__head[data-chrome='mac'] {
+.kettu-frame.ui-as-app > .ui-as-side > .ui-as-side__head[data-chrome='mac'] {
   height: 33px;
 }
-.kettu-frame.ui-as-app:not(.kettu-band)
-  > .ui-as-side
-  > .ui-as-side__head[data-chrome='mac'][data-has-actions] {
+.kettu-frame.ui-as-app > .ui-as-side > .ui-as-side__head[data-chrome='mac'][data-has-actions] {
   height: 39px;
   padding-top: 11px;
   margin-bottom: 0;
@@ -316,7 +278,6 @@
   display: inline-flex;
   align-items: center;
   gap: calc(2px * var(--spacing-scale));
-  -webkit-app-region: no-drag;
 }
 .kettu-side-head-actions .ui-as-icon-btn {
   flex: none;
@@ -329,13 +290,11 @@
   background: var(--hover);
   color: var(--ink);
 }
-:is(.ui-as-corner__tools, .kettu-side-head-actions, .kettu-band-actions)
-  .ui-as-icon-btn:not([data-pin-window])[aria-pressed='true'] {
+:is(.ui-as-corner__tools, .kettu-side-head-actions) .ui-as-icon-btn[aria-pressed='true'] {
   background: var(--select);
   color: var(--ink);
 }
-:is(.ui-as-corner__tools, .kettu-side-head-actions, .kettu-band-actions)
-  .ui-as-icon-btn:not([data-pin-window])[aria-pressed='true']:hover {
+:is(.ui-as-corner__tools, .kettu-side-head-actions) .ui-as-icon-btn[aria-pressed='true']:hover {
   background: var(--select);
   color: var(--ink);
 }
@@ -399,9 +358,6 @@
   }
   .kettu-frame.ui-as-app > .ui-as-side {
     background: var(--bg-sidebar);
-  }
-  .kettu-frame.kettu-band.ui-as-app > :is(.ui-as-side, .ui-as-scrim) {
-    top: var(--title-bar);
   }
   .kettu-frame.ui-as-app > .ui-as-corner {
     z-index: 51;
@@ -467,9 +423,6 @@
 .kettu-frame.ui-as-app[data-peek] > .ui-as-main {
   grid-column: 2;
 }
-.kettu-frame.kettu-band.ui-as-app[data-peek] > .ui-as-side {
-  top: var(--title-bar);
-}
 .kettu-frame.ui-as-app[data-peek] > .ui-as-corner {
   z-index: 51;
 }
@@ -517,9 +470,7 @@
 .ui-as-side__group.ui-as-chats {
   display: none;
 }
-/* The corner sits on the frame, not the screen, and leaves the traffic lights their room when the
-   window draws its own. Its controls keep clear of the lights, and the sidebar toggle stands apart
-   from Back and Forward, which go together. */
+/* Keep the sidebar toggle separate from Back and Forward. */
 .kettu-frame .ui-as-corner {
   position: absolute;
   gap: var(--corner-gap);
@@ -536,24 +487,8 @@
 .ui-as-corner__tools > [data-history] {
   width: 24px;
 }
-.ui-as-corner__tools > [data-pin-window] {
-  width: 24px;
+.ui-as-corner__tools > [data-toolbar-item] {
   margin-left: 2px;
-}
-.ui-as-corner__tools > [data-toolbar-item]:not([data-pin-window]) {
-  margin-left: 2px;
-}
-/* Active Always on top uses the theme's accent tint so it stays visible while working in other apps. */
-:is(.ui-as-corner__tools, .kettu-side-head-actions, .kettu-band-actions)
-  > [data-pin-window][aria-pressed='true'] {
-  background: var(--control-on-tint);
-  box-shadow: inset 0 0 0 var(--hairline) color-mix(in srgb, var(--control-on) 30%, transparent);
-  color: var(--control-on);
-}
-:is(.ui-as-corner__tools, .kettu-side-head-actions, .kettu-band-actions)
-  > [data-pin-window][aria-pressed='true']:hover {
-  background: color-mix(in srgb, var(--control-on) 12%, transparent);
-  color: var(--control-on);
 }
 /* 调试模式标记保留待用户处理状态的狐狸橙，悬停时维持同色。 */
 .ui-as-corner__tools > [data-debug-marker],
@@ -562,13 +497,6 @@
   margin-left: 2px;
   color: var(--attention);
 }
-.ui-as-corner[data-lights='window'] .ui-as-lights {
-  width: var(--traffic-lights);
-  height: 12px;
-}
-.ui-as-corner .ui-as-icon-btn {
-  -webkit-app-region: no-drag;
-}
 .ui-as-corner .ui-as-icon-btn:disabled {
   opacity: 0.4;
   cursor: default;
@@ -576,83 +504,6 @@
 .ui-as-corner .ui-as-icon-btn[data-popup-open] {
   background: var(--hover);
   color: var(--ink);
-}
-/* The sidebar's title bar drags the window; drawn first, so the corner's buttons over it win. */
-.kettu-frame.ui-as-app::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: var(--side-col);
-  height: 60px;
-  pointer-events: none;
-  -webkit-app-region: drag;
-}
-:root[data-overlay-open] .kettu-frame.ui-as-app::before {
-  -webkit-app-region: no-drag;
-}
-.kettu-frame > .ui-as-resizer {
-  -webkit-app-region: no-drag;
-}
-/* Windows and Linux: the band across the window's top holds the corner's controls, the sidebar's
-   Search and Activity at its right edge, and the window's own, one row as the traffic lights' row
-   is on macOS; the frame starts under it. */
-.kettu-frame.kettu-band {
-  padding-top: var(--title-bar);
-}
-.kettu-frame.kettu-band::before {
-  display: none;
-}
-.kettu-frame.kettu-band .ui-as-corner {
-  top: 0;
-  height: var(--title-bar);
-  padding-left: var(--frame-gap);
-}
-.kettu-frame.kettu-band .ui-as-lights {
-  display: none;
-}
-.kettu-frame.kettu-band .ui-as-side__head[data-chrome='mac'] {
-  height: 0;
-  margin-bottom: 0;
-}
-.kettu-frame.kettu-band .ui-as-side__head[data-chrome='mac'][data-has-actions] {
-  position: relative;
-  z-index: 1;
-  height: var(--title-bar);
-  margin-top: calc(-1 * var(--title-bar));
-  margin-bottom: 0;
-  align-items: center;
-  justify-content: flex-end;
-}
-.kettu-frame.kettu-band .ui-as-side:has(> .ui-as-side__head[data-has-actions]) > .ui-as-side__nav {
-  margin-top: 4px;
-}
-.kettu-frame.kettu-band .ui-as-side__ws:has(> .kettu-host-switcher) {
-  margin-top: 4px;
-}
-.kettu-frame.kettu-band .ui-as-side {
-  padding-top: 0;
-}
-.kettu-frame.kettu-band .ui-as-side__search {
-  margin-top: 4px;
-}
-.kettu-frame.kettu-band > .ui-as-resizer {
-  top: calc(var(--title-bar) + var(--frame-gap));
-}
-/* Windows 与 Linux 标题带右侧窗口操作区：位于 AppShell 之后以确保 no-drag 点击优先级，并避让系统三钮。 */
-.kettu-band-actions {
-  position: absolute;
-  top: 0;
-  right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 6px);
-  z-index: 21;
-  display: flex;
-  align-items: center;
-  gap: calc(2px * var(--spacing-scale));
-  height: var(--title-bar);
-  -webkit-app-region: no-drag;
-}
-.kettu-band-actions .ui-as-icon-btn {
-  -webkit-app-region: no-drag;
 }
 /* The account row's Settings button marks what needs you there with a fox dot. */
 .ui-as-user-action {
@@ -1164,10 +1015,6 @@
     .kettu-pg-head__tools
   ) {
   transition: none !important;
-}
-/* A deleted row's dust is drawn over it from its own pixels (lib/dust.ts). */
-li[data-row-exit='dust'] > * {
-  visibility: hidden;
 }
 .ui-as-chat-row__rename:has(input[aria-invalid='true']) {
   box-shadow:
@@ -3006,9 +2853,6 @@ li[data-row-exit='dust'] > * {
   min-width: 0;
   height: 28px;
 }
-.kp-head__main > * {
-  -webkit-app-region: no-drag;
-}
 .kp-head__tools {
   display: flex;
   flex: none;
@@ -3171,30 +3015,6 @@ li[data-row-exit='dust'] > * {
 .kp-tool[aria-expanded='true'] {
   background: var(--bg-hover);
   color: var(--text-primary);
-}
-.kp-tool--annotate[aria-pressed='true'],
-.kp-tool--browser-toggle[aria-pressed='true'] {
-  background: var(--control-on-tint);
-  box-shadow: inset 0 0 0 var(--hairline) color-mix(in srgb, var(--control-on) 30%, transparent);
-  color: var(--control-on);
-}
-.kp-tool--annotate[aria-pressed='true']:hover,
-.kp-tool--browser-toggle[aria-pressed='true']:hover {
-  background: color-mix(in srgb, var(--control-on) 12%, transparent);
-  color: var(--control-on);
-}
-.kp-tool--browser-toggle {
-  position: relative;
-}
-.kp-tool__dot {
-  position: absolute;
-  top: 3px;
-  right: 3px;
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--danger);
-  pointer-events: none;
 }
 .kp-tool--stop,
 .kp-tool--stop:hover {
@@ -3362,10 +3182,6 @@ li[data-row-exit='dust'] > * {
 .kp-stab[data-editing] {
   background: var(--tab-active-bg);
   box-shadow: inset 0 0 0 var(--border-width-strong) var(--focus);
-}
-.kp-stab[data-dim] :is(.kp-stab__icon, .kp-stab__name) {
-  opacity: 0.5;
-  filter: grayscale(1);
 }
 .kp-stab__btn {
   position: relative;
@@ -4173,434 +3989,6 @@ li[data-row-exit='dust'] > * {
     opacity: 0;
     translate: 0 -4px;
   }
-}
-
-/* ---------- panes: Browser ---------- */
-.kp-addr-row {
-  position: relative;
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: calc(2px * var(--spacing-scale));
-  container-type: inline-size;
-}
-.kp-addr {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: calc(7px * var(--spacing-scale));
-  min-width: 0;
-  height: 30px;
-  margin-left: 4px;
-  padding: 0 10px;
-  border-radius: calc(var(--radius) * 1.5);
-  background: var(--bg-surface);
-  box-shadow:
-    inset 0 0 0 var(--hairline) var(--border-default),
-    var(--elevation-control);
-  color: var(--text-disabled);
-  transition: box-shadow var(--duration-sm) ease;
-}
-/* In the context bar the address is a quiet field of the bar's height. */
-.kp-ctx .kp-addr {
-  height: 24px;
-  margin: 0 4px;
-  padding: 0 9px;
-  border-radius: calc(var(--radius) * 7 / 6);
-  background: var(--bg-hover);
-  box-shadow: none;
-}
-.kp-addr:focus-within {
-  box-shadow:
-    inset 0 0 0 1px var(--border-default),
-    0 0 0 3px var(--bg-hover);
-}
-.kp-addr[data-invalid] {
-  box-shadow: inset 0 0 0 1px var(--danger);
-}
-.kp-addr input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  outline: 0;
-  background: none;
-  font: inherit;
-  font-size: calc(12.5px * var(--type-scale-small));
-  color: var(--text-primary);
-}
-.kp-addr input::placeholder {
-  color: var(--text-disabled);
-}
-.kp-addr-row--empty {
-  width: min(100%, 300px);
-  margin-top: 14px;
-}
-.kp-addr-row--empty .kp-addr {
-  margin: 0;
-}
-.kp-annotate-bar {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: calc(10px * var(--spacing-scale));
-  padding: 6px 12px;
-  border-bottom: var(--hairline) solid var(--border-subtle);
-  background: var(--control-on-tint);
-  color: var(--text-secondary);
-  font-size: var(--text-small);
-  line-height: 1.4;
-}
-.kp-annotate-bar__text {
-  display: flex;
-  align-items: center;
-  gap: calc(7px * var(--spacing-scale));
-  min-width: 0;
-}
-.kp-annotate-bar__icon {
-  color: var(--control-on);
-}
-.kp-load {
-  position: absolute;
-  right: 0;
-  bottom: -5px;
-  left: 0;
-  height: 2px;
-  overflow: hidden;
-  border-radius: calc(var(--radius) / 6);
-  background: var(--bg-hover);
-}
-.kp-load::after {
-  content: '';
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 40%;
-  border-radius: inherit;
-  background: var(--pane-fox);
-  animation: kp-load calc(1.1s * var(--motion-scale)) cubic-bezier(0.4, 0, 0.2, 1) infinite;
-}
-@keyframes kp-load {
-  from {
-    translate: -100% 0;
-  }
-  to {
-    translate: 250% 0;
-  }
-}
-.kp-origin {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2) calc(10px * var(--spacing-scale));
-  padding: 10px 10px 10px 12px;
-  border-radius: calc(var(--radius) * 5 / 3);
-  background: var(--bg-surface);
-  box-shadow:
-    0 0 0 var(--hairline) var(--border-default),
-    var(--elevation-control);
-  font-size: calc(12.5px * var(--type-scale-small));
-  color: var(--text-tertiary);
-  animation: kp-rise var(--duration-slow) var(--ease-out-quint);
-}
-.kp-origin b {
-  font-weight: var(--weight-medium);
-  color: var(--text-primary);
-}
-.kp-origin__text {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-.kp-origin__text > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.kp-origin__acts {
-  display: flex;
-  flex: 1 0 100%;
-  gap: calc(6px * var(--spacing-scale));
-}
-.kp-origin__gap {
-  flex: 1;
-}
-.kp-origin[data-answered] {
-  padding-block: 8px;
-  background: var(--bg-hover);
-  box-shadow: 0 0 0 var(--hairline) var(--border-subtle);
-}
-.kp-origin[data-answered] svg {
-  color: var(--pane-added);
-}
-.kp-origin[data-answered][data-denied] svg {
-  color: var(--text-tertiary);
-}
-.kp-origin .kp-link {
-  margin-left: auto;
-  color: var(--text-primary);
-  text-decoration: underline;
-  text-decoration-color: var(--border-strong);
-  text-underline-offset: 3px;
-}
-/* The page itself is a view main draws over this frame, so the frame's ring and the glow of an
-   agent driving it sit outside it. */
-.kp-view {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-  background: var(--bg-app);
-}
-.kp-view[data-devtools-docked] {
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
-}
-/* Compact floating-style find bar placed above the native WebContentsView so it is never occluded. */
-.kp-bfind-wrap {
-  display: flex;
-  flex: none;
-  justify-content: flex-end;
-  align-items: center;
-  padding: 6px 10px;
-  border-bottom: var(--hairline) solid var(--border-subtle);
-  background: var(--bg-app);
-}
-.kp-bfind {
-  position: static;
-  top: auto;
-  right: auto;
-  z-index: auto;
-  max-width: 100%;
-}
-/* Vertical split between the browser page and docked Chromium DevTools. */
-.kp-browser-split {
-  flex: 1;
-  min-height: 0;
-}
-.kp-browser-split__pane {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-  overflow: hidden;
-}
-.kp-devtools-handle {
-  height: var(--hairline);
-  background: var(--border-subtle);
-}
-.kp-devtools-handle:is([data-separator='hover'], [data-separator='active']) {
-  background: var(--border-strong);
-}
-.kp-devtools {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-  background: var(--bg-surface);
-}
-.kp-devtools__header {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  height: 30px;
-  padding: 0 6px 0 10px;
-  border-bottom: var(--hairline) solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: var(--text-small);
-}
-.kp-devtools__title {
-  display: flex;
-  align-items: center;
-  gap: calc(6px * var(--spacing-scale));
-  min-width: 0;
-  font-weight: var(--weight-medium);
-  color: var(--text-primary);
-}
-.kp-devtools__icon {
-  color: var(--text-tertiary);
-}
-.kp-devtools__actions {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: calc(2px * var(--spacing-scale));
-}
-.kp-devtools__errors-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  height: 20px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 999px;
-  background: var(--danger-tint);
-  box-shadow: inset 0 0 0 var(--hairline) var(--danger-border);
-  color: var(--danger);
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  line-height: 1;
-  cursor: pointer;
-  transition: background-color var(--duration-fast) var(--ease-standard);
-}
-.kp-devtools__errors-toggle:hover {
-  background: var(--destructive-tint-hover);
-}
-.kp-devtools__errors {
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  max-height: 112px;
-  overflow-y: auto;
-  border-bottom: var(--hairline) solid var(--border-subtle);
-  background: var(--bg-app);
-}
-.kp-devtools__error-row {
-  display: flex;
-  align-items: center;
-  gap: calc(6px * var(--spacing-scale));
-  min-height: 28px;
-  padding: 4px 8px 4px 10px;
-  border-bottom: var(--hairline) solid var(--border-subtle);
-  background: color-mix(in srgb, var(--danger-tint) 45%, transparent);
-  font-size: calc(11.5px * var(--type-scale-caption));
-  line-height: 1.35;
-}
-.kp-devtools__error-row:last-child {
-  border-bottom: 0;
-}
-.kp-devtools__error-icon {
-  flex: none;
-  color: var(--danger);
-}
-.kp-devtools__error-main {
-  display: flex;
-  flex: 1;
-  align-items: baseline;
-  gap: calc(6px * var(--spacing-scale));
-  min-width: 0;
-}
-.kp-devtools__error-text {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-  color: var(--text-primary);
-}
-.kp-devtools__error-count {
-  flex: none;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: var(--danger-tint);
-  color: var(--danger);
-  font-size: calc(10.5px * var(--type-scale-caption));
-  font-weight: var(--weight-medium);
-}
-.kp-devtools__error-loc {
-  flex: none;
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-  font-size: var(--text-caption);
-  color: var(--text-tertiary);
-}
-.kp-devtools__send {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-1);
-  height: 22px;
-  padding: 0 7px;
-  border: 0;
-  border-radius: var(--radius);
-  background: var(--bg-surface);
-  box-shadow: inset 0 0 0 var(--hairline) var(--border-default);
-  color: var(--text-secondary);
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard),
-    box-shadow var(--duration-fast) var(--ease-standard);
-}
-.kp-devtools__send:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-.kp-devtools__send[data-sent] {
-  background: color-mix(in srgb, var(--success) 14%, transparent);
-  box-shadow: inset 0 0 0 var(--hairline) color-mix(in srgb, var(--success) 35%, transparent);
-  color: var(--success);
-}
-.kp-devtools__body {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  border-bottom-left-radius: var(--sheet-inside-radius);
-  border-bottom-right-radius: var(--sheet-inside-radius);
-  background: var(--bg-app);
-}
-@media (prefers-reduced-motion: reduce) {
-  .kp-devtools__errors-toggle,
-  .kp-devtools__send {
-    transition: none;
-  }
-}
-:root[data-reduce-motion='always'] :is(.kp-devtools__errors-toggle, .kp-devtools__send) {
-  transition: none;
-}
-.kp-view__still {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  border-radius: inherit;
-  object-fit: fill;
-  pointer-events: none;
-}
-/* A page that keeps its own size shows whole and scaled, on the tray a window in the Computer
-   pane lies on; main draws the page over the box. */
-.kp-view[data-fitted] {
-  background:
-    repeating-linear-gradient(45deg, transparent 0 10px, var(--shell-line-soft) 10px 11px),
-    var(--shell-tray);
-  box-shadow: inset 0 0 0 var(--hairline) var(--border-strong);
-}
-.kp-view__page {
-  position: absolute;
-  top: 0;
-  border-radius: inherit;
-  background: var(--bg-app);
-  box-shadow: 0 0 0 var(--hairline) var(--border-default);
-}
-.kp-view__size {
-  position: absolute;
-  left: 50%;
-  margin-top: 10px;
-  padding: 0 6px;
-  font-size: var(--text-small);
-  line-height: 16px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  color: var(--text-tertiary);
-  translate: -50% 0;
-}
-.kp-sitemark {
-  flex: none;
-  width: 14px;
-  height: 14px;
-  border-radius: calc(var(--radius) * 0.5);
 }
 
 .kp-tabcount {
@@ -6226,7 +5614,6 @@ li[data-row-exit='dust'] > * {
   width: var(--panel-resizer-hit);
   translate: -50% 0;
   cursor: col-resize;
-  -webkit-app-region: no-drag;
 }
 .kp-resizer::before {
   content: '';
@@ -6524,25 +5911,6 @@ li[data-row-exit='dust'] > * {
     padding: 36px 16px 40px;
   }
 }
-/* Narrow desktop windows (640-759 px): tighten outer margins and nav width so Settings stays
-   unclipped beside its section list without disturbing the web phone sheet. */
-@media (max-width: 759px) {
-  :root[data-client='desktop'] .kettu-settings.ui-as[data-settings-dialog] {
-    top: 24px;
-    width: min(1060px, calc(100% - 24px));
-    height: calc(100% - 48px);
-  }
-  :root[data-client='desktop']:not([data-platform='darwin'])
-    .kettu-settings.ui-as[data-settings-dialog] {
-    top: calc(var(--title-bar) + 12px);
-    height: calc(100% - var(--title-bar) - 24px);
-  }
-  :root[data-client='desktop'] .kettu-settings .kettu-settings__nav {
-    width: 184px;
-    padding: 12px 8px 10px 10px;
-  }
-}
-
 /* Every page starts at the same left edge; the wider Harnesses page grows to the right only. */
 .kettu-settings .kettu-settings__body[data-section='harnesses'] {
   max-width: 800px;
@@ -6663,20 +6031,8 @@ li[data-row-exit='dust'] > * {
   left: 0;
   display: flex;
   align-items: center;
-  gap: var(--corner-gap);
-  padding-left: 20px;
-}
-:is(.kettu-settings, .kettu-sd) .k-tb-preview--band .k-tb-preview__corner {
-  gap: 0;
-  padding-left: var(--frame-gap);
-}
-:is(.kettu-settings, .kettu-sd) .k-tb-preview--web .k-tb-preview__corner {
   gap: 0;
   padding-left: calc(20px + var(--corner-gap));
-}
-:is(.kettu-settings, .kettu-sd) .k-tb-preview__lights {
-  width: var(--traffic-lights);
-  height: 12px;
 }
 :is(.kettu-settings, .kettu-sd) .k-tb-preview__corner > .ui-as-corner__tools {
   gap: 0;

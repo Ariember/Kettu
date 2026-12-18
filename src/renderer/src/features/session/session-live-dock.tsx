@@ -16,7 +16,6 @@ import {
   ComputerIcon,
   Cursor02Icon,
   DashboardSquare01Icon,
-  Globe02Icon,
   KeyboardIcon,
   Layers01Icon,
   StopCircleIcon,
@@ -25,7 +24,6 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import { useShallow } from 'zustand/react/shallow'
-import { activeBrowserControl } from '@shared/browser'
 import { stopShortcutText } from '@shared/computer-use'
 import type { ControlAgent, ControlAsk } from '@shared/control'
 import type { AgentId, ComputerUseView } from '@shared/thread'
@@ -36,8 +34,6 @@ import { errorMessage, host } from '@renderer/lib/host'
 import { isWeb, platform } from '@renderer/lib/platform'
 import { useSeconds } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { openBotBrowser } from '@renderer/stores/bot-panel'
-import { useBrowserStore } from '@renderer/stores/browser'
 import { controlDevice, useDevicesStore } from '@renderer/stores/devices'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
@@ -217,10 +213,6 @@ interface DockHandlers {
   onComputerHandBack: () => void
   onComputerStop: () => void
   onOpenRemoteScreen: (remoteHost: { hostId: string; hostName: string }) => void
-  onBrowserTakeOver: () => void
-  onBrowserHandBack: () => void
-  onBrowserDone: () => void
-  onOpenBrowser?: () => void
   onDeviceTakeOver: (id: string) => void
   onDeviceHandBack: (id: string) => void
   onTerminalTakeOver: (id: string) => void
@@ -292,7 +284,6 @@ function DockEntryRow({
   const { t: tControl } = useTranslation('control')
   const { t: tSession } = useTranslation('session')
   const { t: tTerminal } = useTranslation('terminal')
-  const { t: tBots } = useTranslation('bots')
   const textId = useId()
   const agentName = handlers.agent?.name ?? tControl('agent')
   const b = <b dir="auto" />
@@ -424,40 +415,6 @@ function DockEntryRow({
           <HugeiconsIcon icon={KeyboardIcon} strokeWidth={1.9} className="size-3.5" aria-hidden />
           {tTerminal('password.go')}
         </button>
-      )
-      break
-
-    case 'browser-asks':
-      mark = <TurnDots phase="edit" className="ks-row__dots" />
-      title = entry.ask.target ?? tControl('target.browser')
-      text = <AskText ask={entry.ask} agentName={agentName} fallback={tControl('target.browser')} />
-      actions = (
-        <>
-          {handlers.onOpenBrowser && (
-            <button
-              type="button"
-              className="ks-tray-btn ks-tray-btn--quiet"
-              aria-describedby={textId}
-              onClick={handlers.onOpenBrowser}
-            >
-              <HugeiconsIcon
-                icon={Globe02Icon}
-                strokeWidth={1.9}
-                className="size-3.5"
-                aria-hidden
-              />
-              {tBots('browser.open')}
-            </button>
-          )}
-          <button
-            type="button"
-            className="ks-tray-btn ks-tray-btn--asks"
-            aria-describedby={textId}
-            onClick={handlers.onBrowserDone}
-          >
-            {tControl('actions.done')}
-          </button>
-        </>
       )
       break
 
@@ -664,37 +621,6 @@ function DockEntryRow({
       break
     }
 
-    case 'browser-you': {
-      const held = tControl('held.tab')
-      mark = <HugeiconsIcon icon={Cursor02Icon} strokeWidth={1.9} className="size-3.5" />
-      title = held
-      text = (
-        <Trans
-          t={tControl}
-          i18nKey="label.you"
-          values={{ agent: agentName, held }}
-          components={{ b, i: <i aria-hidden /> }}
-        />
-      )
-      actions = (
-        <button
-          type="button"
-          className="ks-tray-btn ks-tray-btn--ink"
-          aria-describedby={textId}
-          onClick={handlers.onBrowserHandBack}
-        >
-          <HugeiconsIcon
-            icon={ArrowTurnBackwardIcon}
-            strokeWidth={1.9}
-            className="size-3.5"
-            aria-hidden
-          />
-          {tControl('actions.handBack')}
-        </button>
-      )
-      break
-    }
-
     case 'device-you':
       mark = <HugeiconsIcon icon={Cursor02Icon} strokeWidth={1.9} className="size-3.5" />
       title = entry.name
@@ -752,32 +678,6 @@ function DockEntryRow({
         </button>
       )
       break
-
-    case 'browser-agent': {
-      const target = tControl('target.browser')
-      mark = <TurnDots phase="working" className="ks-row__dots" />
-      title = target
-      text = (
-        <Trans
-          t={tControl}
-          i18nKey="label.agent"
-          values={{ agent: agentName, target }}
-          components={{ b }}
-        />
-      )
-      actions = (
-        <button
-          type="button"
-          className="ks-tray-btn ks-tray-btn--agent"
-          aria-describedby={textId}
-          onClick={handlers.onBrowserTakeOver}
-        >
-          <HugeiconsIcon icon={Cursor02Icon} strokeWidth={1.9} className="size-3.5" aria-hidden />
-          {tControl('actions.takeOver')}
-        </button>
-      )
-      break
-    }
 
     case 'device-agent':
       mark = <TurnDots phase="working" className="ks-row__dots" />
@@ -879,7 +779,7 @@ export const SessionLiveDock = memo(function SessionLiveDock({
   hostId: string | null
   /** Active computer use view when computer controls may render; null otherwise. */
   computerView: ComputerUseView | null
-  /** Whether browser, device and terminal controls may render (user session, online, unarchived). */
+  /** Whether device and terminal controls may render for this session. */
   showSurfaces: boolean
   /** Whether active background work may render (hidden when the floating board is already open). */
   showBackground: boolean
@@ -908,11 +808,6 @@ export const SessionLiveDock = memo(function SessionLiveDock({
   const stopShortcut = useSettingsStore((s) => s.settings.computerUse.stopShortcut)
   const sidePanelAvailable = useViewStore(
     (s) => s.main.kind !== 'bot' && !isBotBoardPanel(s, sessionId),
-  )
-  const browserOpen = useViewStore((s) => s.sidePane[sessionId] === 'browser')
-
-  const browser = useBrowserStore((s) =>
-    showSurfaces ? activeBrowserControl(s.bySession[sessionId]) : null,
   )
   const rawDevices = useDevicesStore(
     useShallow((s) =>
@@ -983,13 +878,12 @@ export const SessionLiveDock = memo(function SessionLiveDock({
         computer: computerView,
         computerWaitingApp: waitingApp,
         computerStopping: stopping,
-        browser,
         devices,
         terminals,
         background,
         hasAgent: agent !== null,
       }),
-    [computerView, waitingApp, stopping, browser, devices, terminals, background, agent],
+    [computerView, waitingApp, stopping, devices, terminals, background, agent],
   )
 
   const primary = entries[0] ?? null
@@ -1024,14 +918,6 @@ export const SessionLiveDock = memo(function SessionLiveDock({
     hostId === null
       ? `${tSession('computerBar.stopLabel')}  ${stopShortcutText(stopShortcut, platform)}`
       : tSession('computerBar.stopLabel')
-
-  const browserFailed = useCallback(
-    (caught: unknown) => {
-      console.error('Could not reach the page', caught)
-      onError(errorMessage(caught))
-    },
-    [onError],
-  )
 
   const onComputerStop = useCallback(async () => {
     setStopping(true)
@@ -1079,27 +965,6 @@ export const SessionLiveDock = memo(function SessionLiveDock({
       onComputerHandBack: () => onComputerControl('computer.handBack'),
       onComputerStop: () => void onComputerStop(),
       onOpenRemoteScreen,
-      onBrowserTakeOver: () => {
-        onError(null)
-        if (!isWeb && !sidePanelAvailable) openBotBrowser(sessionId)
-        window.kettu.browser.takeOver(sessionId).catch(browserFailed)
-      },
-      onBrowserHandBack: () => {
-        onError(null)
-        window.kettu.browser.handBack(sessionId).catch(browserFailed)
-      },
-      onBrowserDone: () => {
-        onError(null)
-        window.kettu.browser.answerAsk(sessionId, 'done').catch(browserFailed)
-      },
-      ...(!isWeb && !sidePanelAvailable && !browserOpen
-        ? {
-            onOpenBrowser: () => {
-              close()
-              openBotBrowser(sessionId)
-            },
-          }
-        : {}),
       onDeviceTakeOver: (id) => controlDevice('devices.takeOver', id, sessionId),
       onDeviceHandBack: (id) => controlDevice('devices.handBack', id, sessionId),
       onTerminalTakeOver: (id) => takeOverTerminal(id),
@@ -1112,13 +977,10 @@ export const SessionLiveDock = memo(function SessionLiveDock({
     }),
     [
       agent,
-      browserFailed,
-      browserOpen,
       close,
       computerIcon,
       onComputerControl,
       onComputerStop,
-      onError,
       onOpenRemoteScreen,
       openBoard,
       scheduleHint,

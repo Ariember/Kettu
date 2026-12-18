@@ -1126,7 +1126,6 @@ export default function ArtifactsPage({ deleted }: { deleted: boolean }) {
   return (
     <div className="k-arts-shell">
       <div ref={scroller} onScroll={handleScroll} className="k-arts-scroll">
-        <div aria-hidden className="k-arts-drag app-region-drag" />
         <div
           ref={pageContent}
           className="ui-as-page k-arts"

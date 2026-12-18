@@ -84,7 +84,7 @@ import { dialStops, type SelectOption } from '@renderer/features/session/compose
 import { tightestLimit } from '@shared/session-groups'
 import { useHostLabel } from '@renderer/features/sidebar/host-label'
 import { HeaderTools } from '@renderer/features/shell/header-tools'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { TopBarGroup, TopBar } from '@renderer/features/shell/top-bar'
 import { usePane } from '@renderer/features/split/pane-context'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { basename, limitPhrase, longAgo, resetTime } from '@renderer/lib/format'
@@ -428,12 +428,12 @@ export function NewSessionView({
           phantom bottom overflow. */}
       <TopBar className="shadow-none" cornered={cornered}>
         {parent && (
-          <NoDrag className="min-w-0 gap-0.5">
+          <TopBarGroup className="min-w-0 gap-0.5">
             <ParentLink parent={parent} />
             <span className="shrink-0 truncate px-1.5 text-ui font-medium">
               {t('newSession.subSessionTitle')}
             </span>
-          </NoDrag>
+          </TopBarGroup>
         )}
         <span className="flex-1" />
         <HeaderTools projectPath={toolsPath} panel={panel} />

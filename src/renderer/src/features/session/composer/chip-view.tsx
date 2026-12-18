@@ -13,7 +13,6 @@ import {
   SparklesIcon,
 } from '@hugeicons/core-free-icons'
 import { githubReferenceFromLink, type GitHubReference } from '@shared/git'
-import { SiteIconImage } from '@renderer/components/site-icon-image'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { ProjectPathContext } from '@renderer/features/files/file-refs'
 import { FileTypeIcon } from '@renderer/features/files/file-type-icon'
@@ -29,7 +28,6 @@ import {
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
 import { loadReference, referenceSummaryOf, useGitStore } from '@renderer/stores/git'
-import { loadSiteIcons, useSiteIcon } from '@renderer/stores/site-icons'
 import { shortLinkPath, type Chip } from './chips'
 import { Glyph } from '@renderer/features/shell/glyph'
 
@@ -102,14 +100,6 @@ export function ChipView({
   )
 }
 
-/** The site's icon where Kettu's browser recorded one, which is never fetched for a chip. */
-function SiteIcon({ url }: { url: string }) {
-  const icon = useSiteIcon(url)
-  useEffect(loadSiteIcons, [])
-  if (!icon) return <Glyph icon={GlobalIcon} className="size-3.5 shrink-0 text-tertiary" />
-  return <SiteIconImage src={icon} className="size-3.5 shrink-0 rounded-sm object-contain" />
-}
-
 /** A GitHub issue, pull request, or stack as the thread's reference: its state, number and title. */
 function ReferenceBody({ reference }: { reference: GitHubReference }) {
   const { t } = useTranslation('git')
@@ -146,7 +136,7 @@ function LinkBody({ chip }: { chip: Extract<Chip, { kind: 'link' }> }) {
           <Glyph icon={BrowserIcon} className="size-2.25" />
         </span>
       ) : (
-        <SiteIcon url={chip.url} />
+        <Glyph icon={GlobalIcon} className="size-3.5 shrink-0 text-tertiary" />
       )}
       <span className="min-w-0 truncate">
         <span className="font-medium">{chip.host}</span>

@@ -1,7 +1,6 @@
 // Opening the app over a host's link, which the served page and the hosted one share: the link,
 // `window.kettu` on it, the media worker, and following the host's names and version.
 
-import type { KettuApi } from '@shared/ipc'
 import type { KeyPair } from '@shared/remote/noise'
 import type { P2pFailureReason, PeerSystem } from '@shared/remote/p2p'
 import { WebDataLane, type WebDataLaneOptions } from '@shared/remote/web-data-lane'
@@ -12,7 +11,7 @@ import {
   type Hello,
   type Welcome,
 } from '@shared/remote/protocol'
-import { webApi } from './api'
+import { webApi, type WebApi } from './api'
 import { refreshWebCache } from './cache-refresh'
 import { hello, HostLink, type Dial, type LinkRoute } from '@shared/remote/link'
 import { startMediaWorker } from './media'
@@ -68,7 +67,7 @@ export interface LaunchOptions {
   /** The browser's push subscription went to the host. */
   pushSynced?(): void
   /** What the hosted build puts in place of the served page's own, given the link and that API. */
-  overrides?: (link: HostLink, api: KettuApi) => Partial<KettuApi>
+  overrides?: (link: HostLink, api: WebApi) => Partial<WebApi>
   /** Hosted and relay web clients cannot reach a host's direct port and render live artifacts via virtual sandboxed frames instead. */
   virtualFrames?: boolean
   /** Called once `window.kettu` is set, before the app starts. */
@@ -127,7 +126,7 @@ export async function launchApp(options: LaunchOptions, root: HTMLElement): Prom
     dataLane,
     officialRelayOnly: options.officialRelayOnly === true,
   })
-  const mergedApi: KettuApi = virtualFrames
+  const mergedApi: WebApi = virtualFrames
     ? {
         ...api,
         artifacts: {

@@ -2,7 +2,7 @@
 
 This is the native workbench on the local `rust` branch. GPUI draws the window, editor input, conversation, menus, panels and settings.
 
-Use `pnpm desktop --zh` for a [local agent session](../../docs/gpui-desktop.md#next-milestone-for-local-services) in a separate GPUI profile. Use `pnpm package:gpui` to build a desktop folder that runs outside the checkout. `pnpm dev` still starts Electron with its own profile.
+Use `pnpm desktop --zh` for a [local agent session](../../docs/gpui-desktop.md#local-services) in a separate GPUI profile. Use `pnpm package:gpui` to build a desktop folder that runs outside the checkout. `pnpm dev` and `pnpm preview` also start the native desktop with local services.
 
 ## Run
 
@@ -34,7 +34,7 @@ Run `pnpm package:gpui` on the target computer. On Windows x64 the first build c
 
 Open **Kettu.exe**, choose the language and select **Connect to this computer** or press Enter. The welcome page opens without starting a service. Launch with `--live` to connect immediately. A language selected on the welcome screen is saved in the GPUI profile. `--en` and `--zh` apply to a single launch. `Kettu.exe --version` reports the app version and build type.
 
-The packaged client starts the adjacent Node runtime, prebuilt local adapter and workers. It needs no Electron, development checkout or global Node installation. Git, a shell and the selected agent's CLI must be available on the destination computer for their respective features. The test host remains a development feature.
+The packaged client starts the adjacent Node runtime, prebuilt local adapter and workers. It runs without a development checkout or a global Node installation. Git, a shell and the selected agent's CLI must be available on the destination computer for their respective features. The test host remains a development feature.
 
 Packaging uses the current standalone Node executable. If its license is missing beside the executable, packaging fetches the matching version's LICENSE from the Node.js repository. Set `KETTU_NODE_LICENSE` to the matching local license file to build offline.
 
@@ -48,7 +48,7 @@ Install and sign in to the agent's CLI first. From the repository root run `pnpm
 4. Open the model menu to change supported model, reasoning and speed options. Permission changes require confirmation. A queued change takes effect when the host applies it. Use Ctrl+J for a side question on supported agents and **Requests** for recent model and token summaries.
 5. Use Ctrl+K to search saved conversations, including unopened sessions. Rename, pin and archive sessions from the sidebar. **Archived sessions** lists conversations you can restore. Reopen the same profile to continue. After a disconnect, check the restored history before resending anything. Reconnecting never repeats a prompt. **Retry failed turn** explicitly asks the host to run a failed turn again.
 
-The default profile is `Kettu GPUI Dev` inside the platform application data directory, for example `%APPDATA%\Kettu GPUI Dev` on Windows. To isolate a test, set `KETTU_GPUI_DATA_DIR` to an absolute **parent** directory before launch. The host owns storage and uses the agent's normal CLI authentication. No Electron session data is imported.
+The default profile is `Kettu GPUI Dev` inside the platform application data directory, for example `%APPDATA%\Kettu GPUI Dev` on Windows. To isolate a test, set `KETTU_GPUI_DATA_DIR` to an absolute **parent** directory before launch. The host owns storage and uses the agent's normal CLI authentication. No other application's session data is imported.
 
 Only one process can write to a profile at a time. After the last window closes, the desktop waits for its local host to stop the agents and release the profile. This can take a few seconds during startup. When switching builds, wait for the previous process to exit before connecting again.
 
@@ -61,7 +61,7 @@ The local client supports notes, questions and structured MCP forms. URL-based a
 Start `pnpm dev:gpui --live` from the repository root. Open **Usage** or **Settings** from the sidebar. For project tools, open a folder and use its sidebar menu to choose **Files**, **Git** or **Open in terminal**. You can use these tools before sending a message to an agent.
 
 - **Usage** reads host totals, limits and activity. Importing local agent logs is opt-in. Clearing the record requires confirmation.
-- **Settings** saves supported preferences in the locked GPUI profile. Restoring a session opens the last selected conversation without sending a prompt. Some sections still require Electron.
+- **Settings** saves supported preferences in the locked GPUI profile. Restoring a session opens the last selected conversation without sending a prompt. Sections without a native implementation are unavailable.
 - **Account** shows local CLI availability separately from Kettu sign-in. Sign-in opens a browser on request. Windows protects the refresh token with DPAPI. Other platforms use the daemon's private file storage.
 - **Files** lets you search by name, create or rename entries, edit text files up to 1 MiB and preview Markdown. Ctrl+S on Windows and Linux or Cmd+S on macOS saves against the version read. If another program changes the file, the editor keeps your draft. Masked content is read-only. **Confirmed deletion is permanent.**
 - **Git** shows the working tree, file diffs, local branches and commit history. Review the selection and confirm before committing or switching branches.
@@ -92,7 +92,7 @@ The profile isolates GPUI settings and conversations. Files, Git and terminal co
 
 The sample scenes keep session data in memory and answer locally. The opt-in [preview adapter](./preview/test-host.ts) launches the repository's existing test host with a temporary data directory and the fake agent. It needs the source checkout and development dependencies at runtime. The versioned standard I/O protocol carries snapshots, ordered updates, older pages, queued prompts, approvals, cancellation, context summaries, recent requests, temporary file comparisons and independent side questions. The [side chat adapter](./preview/side.ts) shows up to 50 recent entries within a limit of 131,072 UTF-16 code units and up to 20 queued questions. The question and quote can each contain up to 16,000 UTF-16 code units. For each expanded request, [the adapter](./preview/records.ts) limits the redacted records to 160 entries, 64 KiB and 4,096 lines. It reports omitted entries. Closing the app shuts the host down and requests cleanup of its temporary data.
 
-The sample and test-host scenes leave saved sessions, credentials and the Electron profile alone. Settings changes in those scenes last only for the current run. In `--live`, the host saves supported preferences in `settings.json` inside the GPUI profile. The side browser is outside this phase. The Electron and web clients keep their current entry points.
+The sample and test-host scenes leave saved sessions, credentials and the live profile alone. Settings changes in those scenes last only for the current run. In `--live`, the host saves supported preferences in `settings.json` inside the GPUI profile. The side browser is outside this phase.
 
 [build.rs](./build.rs) and [assets.mjs](./assets.mjs) compile the existing font files, icon paths, translations, shortcut definitions and light and dark color tokens into the executable. GPUI uses native font rasterization and platform fallback fonts. CSS selectors, custom DOM rules and third-party web themes have no native equivalent here. Check line wrapping and UI scale on the target display.
 
@@ -136,9 +136,9 @@ pnpm test:gpui:visual --services
 
 The default suite exercises Chinese and English, both palettes, onboarding and the test host. The matrix adds narrow windows, reduced motion, history, permissions, a second test-host run with vertically stacked panes and the four service layouts. Use `--host` for repeated host measurements. Use `--services` for the service layouts alone. Those layouts use fixed responses in an empty scene and never open a live profile.
 
-Each run stores the GPUI window's own frames in a fresh directory under `out/gpui-visual/`. The full suite dispatches events to that window, checks the resulting state, exercises side questions, panel selection and tab management, and tests workflow YAML with the existing host parser. Compare captures with Electron at the same logical size, display scale and language.
+Each run stores the GPUI window's own frames in a fresh directory under `out/gpui-visual/`. The full suite dispatches events to that window, checks the resulting state, exercises side questions, panel selection and tab management, and tests workflow YAML with the existing host parser. Compare captures with reference images at the same logical size, display scale and language.
 
-To check a pair of actual window captures, use `cargo run --locked --example compare -- electron.png gpui.png` from this directory. Supply 8-bit PNGs of the same scene, cropped to the same client area with matching display scale. The tool prints JSON with the image dimensions and counts mismatched RGB pixels, mismatched alpha values and pixels where at least one RGB channel differs by 32 or more. It aligns the top left corners and reports unmatched edges separately, without resizing. The example exits with 0 for identical images, 1 for any difference including size and 2 for invalid input. Inspect differences in antialiasing, timing and sample data separately from layout changes.
+To check a pair of actual window captures, use `cargo run --locked --example compare -- reference.png gpui.png` from this directory. Supply 8-bit PNGs of the same scene, cropped to the same client area with matching display scale. The tool prints JSON with the image dimensions and counts mismatched RGB pixels, mismatched alpha values and pixels where at least one RGB channel differs by 32 or more. It aligns the top left corners and reports unmatched edges separately, without resizing. The example exits with 0 for identical images, 1 for any difference including size and 2 for invalid input. Inspect differences in antialiasing, timing and sample data separately from layout changes.
 
 On Windows, run `pwsh -NoProfile -File native/desktop/preview/windows-uia.ps1` from the repository root to exercise the accessible tree in a debug build. The script connects Windows UI Automation only to its own test window and starts an isolated 40-tool session. The normal streaming benchmark runs separately. The search test checks that accessibility stays active as it expands a tool result below the sticky header. Duplicate accessibility nodes fail the debug run.
 
@@ -148,4 +148,4 @@ On Windows the ordinary captures open without taking foreground focus. Host benc
 
 The `typedKeyToPaint` measurement starts before a simulated keystroke and ends in the GPUI paint pass containing the updated draft. GPUI's separate `inputToPresent` profiler can have fewer samples when text is committed after dispatch. The approval and cancellation measurements include the host round trip and polling interval. These measurements exclude physical display latency.
 
-A passing run checks interactions and data integrity. Visual parity still requires inspection of the frames, hardware IME composition and candidate placement, assistive technology, platform window controls and behavior on macOS, Windows and Linux. The unpacked build has no installer, update channel or automatic migration of an Electron profile.
+A passing run checks interactions and data integrity. Visual parity still requires inspection of the frames, hardware IME composition and candidate placement, assistive technology, platform window controls and behavior on macOS, Windows and Linux. The unpacked build has no installer, update channel or automatic migration of an older desktop profile.

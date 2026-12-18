@@ -10,25 +10,25 @@ import { ARTIFACT_RECORDS } from '@shared/remote/host-admin'
 import { AGENTS_FOLDER, KETTU_HOME_FOLDER } from '@shared/storage'
 import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import { BUILTIN_THEME_ID } from '@shared/themes'
-import { AgentFolders } from '../main/agent-folders'
-import { Avatars } from '../main/avatars'
+import { AgentFolders } from '../host-services/agent-folders'
+import { Avatars } from '../host-services/avatars'
 import {
   AdminError,
   HostAdmin,
   type AdminRemote,
   type AdminUpdates,
   type HostAdminDeps,
-} from '../main/host-admin'
-import { t } from '../main/i18n'
-import type { SettingsStore } from '../main/settings'
-import { nodeSystemNameForRun } from '../main/system-name'
+} from '../host-services/host-admin'
+import { t } from '../host-services/i18n'
+import type { SettingsStore } from '../host-services/settings'
+import { nodeSystemNameForRun } from '../host-services/system-name'
 import {
   readPluginThemes,
   readThemeFolder,
   readThemeSources,
   readThemeTweaksFolder,
   ThemeStore,
-} from '../main/themes'
+} from '../host-services/themes'
 import { ControlError } from './control'
 import type { Hosts } from './hosts'
 import { ownRelayBypassUrls, proxiedFetch } from './proxy'

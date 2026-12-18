@@ -3,10 +3,6 @@
 
 import type { TFunction } from 'i18next'
 import {
-  deriveBrowserExtensionUpdateOffer,
-  type BrowserExtensionDownloadTarget,
-} from '@shared/browser-extension-updates'
-import {
   fleetHarnessHostKey,
   fleetTaskRowId,
   type FleetHarnessItem,
@@ -24,14 +20,10 @@ import type { FleetSidebarState } from '@renderer/stores/fleet-updates'
 export type FleetCardState = 'available' | 'updating' | 'attention' | 'done'
 
 export interface FleetProgramDetail {
-  id: 'kettu' | 'browser-extension' | HarnessId
+  id: 'kettu' | HarnessId
   agentId: AgentId | null
   name: string
   version: string | null
-  /** Optional version transition label (e.g. `0.1.1 → 0.1.3`) for browser extension rows. */
-  versionsText?: string | null
-  /** Optional browser package target for opening the extension update dialog. */
-  extensionTarget?: BrowserExtensionDownloadTarget
   hosts: string[]
 }
 
@@ -191,20 +183,6 @@ function collectPrograms(
       entry.version = item.to
     }
     appendHost(entry.hosts, item.isSelf, item.hostName, t)
-  }
-
-  const extOffer = deriveBrowserExtensionUpdateOffer(fleet.browserExtension)
-  if (extOffer && !extOffer.skipped) {
-    involvedHosts.add(hostKeyOf(null))
-    programs.push({
-      id: 'browser-extension',
-      agentId: null,
-      name: t('browserExtension.name'),
-      version: extOffer.version,
-      versionsText: extOffer.versionsText,
-      extensionTarget: extOffer.primaryTarget,
-      hosts: [t('fleet.thisComputer')],
-    })
   }
 
   return { programs, hostCount: Math.max(1, involvedHosts.size) }
@@ -756,9 +734,7 @@ export function deriveFleetViewModel(
   const { programs, hostCount } = collectPrograms(fleet, false, t)
   if (programs.length > 0 && canUpdateAll) {
     const hasKettu = programs.some((p) => p.id === 'kettu')
-    const harnessCount = programs.filter(
-      (p) => p.id !== 'kettu' && p.id !== 'browser-extension',
-    ).length
+    const harnessCount = programs.filter((p) => p.id !== 'kettu').length
     const computers = t('fleet.computers', { count: hostCount })
     const sub =
       hasKettu && harnessCount > 0

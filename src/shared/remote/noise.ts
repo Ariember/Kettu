@@ -1,6 +1,6 @@
 // The Noise handshakes a device and a computer run, Noise_IK_25519_AESGCM_SHA256 for a paired
 // device and Noise_IKpsk1_25519_AESGCM_SHA256 for pairing, as revision 34 of the Noise Protocol
-// Framework defines them. On WebCrypto, so Node.js, Electron and browsers run the same code, or on
+// Framework defines them. On WebCrypto, so Node.js and browsers run the same code, or on
 // noble where a page has no `crypto.subtle` (primitives.ts).
 
 import {

@@ -217,7 +217,7 @@ export function BotColumnResizer({
       aria-valuenow={preferredWidth}
       title={t('panel.resizeHint')}
       data-separator={dragging ? 'active' : undefined}
-      className="kbp-divider-handle app-region-no-drag"
+      className="kbp-divider-handle"
       onFocus={onFocus}
       onPointerDown={onPointerDown}
       onDoubleClick={onDoubleClick}

@@ -19,13 +19,13 @@ import { PLUGIN_STREAM_BUS_PROTOCOL_VERSION } from '@shared/plugin-stream-bus'
 import {
   createDynamicIslandManifestEntry,
   type ManagedNativeProcess,
-} from '../main/native-plugins/host'
+} from '../host-services/native-plugins/host'
 import {
   exportRawEd25519PublicKey,
   pluginRootDir,
   signReleaseManifest,
   type NativePluginFetchResponse,
-} from '../main/native-plugins/manifest'
+} from '../host-services/native-plugins/manifest'
 import { createDaemonNativePlugins, DAEMON_NATIVE_PLUGINS_DIR } from './native-plugins'
 
 const tempDirs: string[] = []

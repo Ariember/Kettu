@@ -15,7 +15,6 @@ const baseContext: MarkdownPreviewFindContext = {
   shiftKey: false,
   inCodeEditor: false,
   inTerminal: false,
-  inBrowser: false,
   settingsOpen: false,
   layerOpen: false,
   inFilesPanel: false,
@@ -49,7 +48,7 @@ describe('canTriggerMarkdownPreviewFind', () => {
     ).toBe(false)
   })
 
-  it('does not interfere with main session, terminal, browser, shift shortcuts, settings, or overlays', () => {
+  it('leaves search to the active session, editor, terminal, settings or overlay', () => {
     expect(canTriggerMarkdownPreviewFind(baseContext)).toBe(false)
     expect(
       canTriggerMarkdownPreviewFind({ ...baseContext, inFilesPanel: true, shiftKey: true }),
@@ -58,7 +57,7 @@ describe('canTriggerMarkdownPreviewFind', () => {
       canTriggerMarkdownPreviewFind({ ...baseContext, usedFilesPane: true, inTerminal: true }),
     ).toBe(false)
     expect(
-      canTriggerMarkdownPreviewFind({ ...baseContext, usedFilesPane: true, inBrowser: true }),
+      canTriggerMarkdownPreviewFind({ ...baseContext, usedFilesPane: true, inCodeEditor: true }),
     ).toBe(false)
     expect(
       canTriggerMarkdownPreviewFind({ ...baseContext, inFilesPanel: true, settingsOpen: true }),

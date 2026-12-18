@@ -4,7 +4,7 @@
 // and the desktop app's install over SSH both start from here, so no place can have a computer
 // run a script of its own or take a package of its own.
 
-import { RELEASE_KEYS, verifyUpdateFile } from '../main/update-sources'
+import { RELEASE_KEYS, verifyUpdateFile } from '../host-services/update-sources'
 
 export const INSTALL_SCRIPT = 'install.sh'
 export const CHECKSUMS = 'kettu-daemon-sha256sums.txt'

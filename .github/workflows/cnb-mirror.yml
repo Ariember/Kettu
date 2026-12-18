@@ -1,6 +1,6 @@
 name: CNB Mirror
 
-# 在 GitHub Release 正式发布后自动镜像桌面端 28 资产与多架构 Docker 镜像至腾讯云 CNB；
+# 在 GitHub Release 正式发布后自动镜像桌面端发行资产与多架构 Docker 镜像至腾讯云 CNB；
 # 同时每小时自动巡检 KettuAI/android 最新正式版并以独立标签 `android-v<ver>`（绝不影响桌面端 latest）同步至 CNB。
 on:
   release:

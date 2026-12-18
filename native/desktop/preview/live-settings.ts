@@ -5,13 +5,13 @@ import { join } from 'node:path'
 import type { HostEvent } from '@shared/agent-host'
 import { resolveLocale, type Locale } from '@shared/locale'
 import { DEFAULT_SETTINGS, type SettingsFile, type HostSettings } from '@shared/settings'
-import { readJsonFile, writeFileAtomic } from '../../../src/main/json-file'
+import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-file'
 import {
   hostSettings,
   mergeSettings,
   validateSettingsPatch,
   withFirstStart,
-} from '../../../src/main/settings-schema'
+} from '../../../src/host-services/settings-schema'
 import { PreviewError } from './protocol'
 import type { ServiceContext } from './live-services'
 
@@ -220,6 +220,7 @@ export class SettingsService {
   constructor(
     private readonly ctx: ServiceContext,
     private readonly settings: LiveSettings,
+    private readonly agentsReady: () => Promise<void>,
   ) {}
 
   receive(event: HostEvent): void {
@@ -230,6 +231,8 @@ export class SettingsService {
   async handle(id: number, token: number, data: unknown): Promise<unknown> {
     if (!object(data)) throw new PreviewError('invalid_request')
     const { action } = data
+    // Registration installs settings.apply. Reads can restore the workspace while it runs.
+    if (action === 'remember' || action === 'patch') await this.agentsReady()
     if (action === 'remember') {
       const session = data.session
       if (

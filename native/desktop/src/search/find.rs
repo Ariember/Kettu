@@ -185,7 +185,7 @@ impl FindState {
                 occurrence: clamped,
             });
         } else {
-            // Position at the newest matching message (first occurrence), matching Electron FindInSession.
+            // Position at the newest matching message (first occurrence) on a new search.
             let newest = self.matches.len() - 1;
             self.cursor = Some(FindCursor {
                 match_slot: newest,

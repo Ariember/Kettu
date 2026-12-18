@@ -59,10 +59,7 @@ export function SettingsDialogFrame({
       }}
     >
       <DialogPortal>
-        <DialogPrimitive.Backdrop
-          data-overlay-layer=""
-          className="kettu-settings-scrim app-region-no-drag"
-        />
+        <DialogPrimitive.Backdrop data-overlay-layer="" className="kettu-settings-scrim" />
         <DialogPrimitive.Popup
           // The section in the list takes the focus, so Tab starts from it, without scrolling the
           // list down to a section near its end, which would hide the search above it.
@@ -78,7 +75,7 @@ export function SettingsDialogFrame({
           data-kettu-region="settings"
           data-overlay-layer=""
           data-settings-dialog=""
-          className="ui-as kettu-settings app-region-no-drag"
+          className="ui-as kettu-settings"
         >
           {children}
         </DialogPrimitive.Popup>

@@ -1,9 +1,4 @@
 import type { AgentStatus, SessionSummary } from '@shared/agent-host'
-import {
-  deriveBrowserExtensionUpdateOffer,
-  type BrowserExtensionUpdateOffer,
-  type BrowserExtensionUpdateStatus,
-} from '@shared/browser-extension-updates'
 import { harnessOf, type AgentId, type HarnessId } from '@shared/thread'
 import { i18n } from '@renderer/lib/i18n'
 import type { HarnessSessionCount } from '@renderer/stores/sessions'
@@ -34,14 +29,7 @@ export interface HarnessItem {
   skipped: boolean
 }
 
-/** An offline browser extension update on offer, as one entry of the card and review list. */
-export interface BrowserExtensionItem {
-  kind: 'browser-extension'
-  offer: BrowserExtensionUpdateOffer
-  skipped: boolean
-}
-
-export type UpdateItem = AppItem | HarnessItem | BrowserExtensionItem
+export type UpdateItem = AppItem | HarnessItem
 
 /** Where one update of the batch the card follows is. */
 export type BatchState = 'queued' | 'installing' | 'waiting' | 'updated' | 'failed'
@@ -88,8 +76,6 @@ export interface UpdatesInput {
   /** The update the queue runs now, before its agent reports the task. */
   installing: AgentId | null
   batch: readonly HarnessBatchEntry[]
-  /** Offline browser extension update snapshot for connected unpacked builds. */
-  browserExtension?: BrowserExtensionUpdateStatus | null
 }
 
 /** The sessions of each harness with a turn running, which a harness update waits for. */
@@ -143,11 +129,7 @@ export function updateItems(input: UpdatesInput): UpdateItem[] {
   // Sorting is stable, so harnesses used as often keep the agents' order.
   harnesses.sort((a, b) => (used[b.harnessId] ?? 0) - (used[a.harnessId] ?? 0))
   const app: UpdateItem[] = input.app ? [{ kind: 'app', notice: input.app }] : []
-  const extOffer = deriveBrowserExtensionUpdateOffer(input.browserExtension)
-  const extension: UpdateItem[] = extOffer
-    ? [{ kind: 'browser-extension', offer: extOffer, skipped: extOffer.skipped }]
-    : []
-  return [...app, ...harnesses, ...extension]
+  return [...app, ...harnesses]
 }
 
 /** The batch the card follows, each update where it is now. */
@@ -262,10 +244,8 @@ export function harnessRowNote(item: HarnessItem): string {
   return i18n.t('updates:review.background')
 }
 
-/** An update's name: Kettu, a harness, or the browser extension. */
 export function itemName(item: UpdateItem): string {
   if (item.kind === 'app') return 'Kettu'
-  if (item.kind === 'browser-extension') return i18n.t('updates:browserExtension.name')
   return item.offer.name
 }
 
@@ -298,9 +278,6 @@ export function updateCardLabel(card: UpdateCard): string {
       })
     case 'one':
       if (card.item.kind === 'app') return appUpdateText(card.item.notice).title
-      if (card.item.kind === 'browser-extension') {
-        return i18n.t('updates:browserExtension.offerLabel', { version: card.item.offer.version })
-      }
       return i18n.t('updates:harness.offerLabel', {
         name: card.item.offer.name,
         version: card.item.offer.to,

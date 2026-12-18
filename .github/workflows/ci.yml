@@ -36,6 +36,7 @@ jobs:
       code: ${{ steps.changes.outputs.code }}
       lint: ${{ steps.changes.outputs.lint }}
       go: ${{ steps.changes.outputs.go }}
+      gpui: ${{ steps.changes.outputs.gpui }}
     steps:
       - name: Check draft state
         id: state
@@ -54,8 +55,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      # Images have nothing to check, and styles and docs only lint, which checks their formatting,
-      # so downstream jobs skip what is unneeded while the final CI check still reports passing.
+      # The desktop also compiles assets that would otherwise only need formatting checks.
       - name: Look for changes
         if: steps.state.outputs.draft == 'false'
         id: changes
@@ -65,6 +65,11 @@ jobs:
             echo "go=true" >> "$GITHUB_OUTPUT"
           else
             echo "go=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -qE '^(native/desktop/.*\.(rs|toml|lock|rc)|tools/workflow/gpui-linux-deps\.sh|build/icon\.ico|src/renderer/src/(assets/kettu-fox\.svg|styles/tokens\.css))$' <<< "$changed"; then
+            echo "gpui=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "gpui=false" >> "$GITHUB_OUTPUT"
           fi
           if grep -qE '\.(ts|tsx|mts|cts|js|mjs|cjs|json|yaml|yml)$' <<< "$changed"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
@@ -91,7 +96,7 @@ jobs:
         with:
           node-version: 24
           cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER != '' && '' || 'pnpm' }}
-      # Type checking only reads declarations and needs neither Electron nor native rebuilds.
+      # Type checking only reads declarations.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - uses: actions/cache@v6
         with:
@@ -124,7 +129,7 @@ jobs:
           # The renderer type check needs ~4.4 GB and node exceeds 2 GB in constrained containers.
           run_check web env NODE_OPTIONS=--max-old-space-size=8192 pnpm exec tsc --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile .tsbuildinfo/web.tsbuildinfo
           run_check node env NODE_OPTIONS=--max-old-space-size=4096 pnpm exec tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile .tsbuildinfo/node.tsbuildinfo
-          run_check other bash -c 'pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:plugin-api'
+          run_check other bash -c 'pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:plugin-api && pnpm typecheck:gpui'
 
           failed=0
           for entry in "${pids[@]}"; do
@@ -149,7 +154,7 @@ jobs:
         with:
           node-version: 24
           cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER != '' && '' || 'pnpm' }}
-      # Linting runs purely in Node.js and needs neither Electron nor native rebuilds.
+      # Linting needs no native rebuilds.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - uses: actions/cache@v6
         with:
@@ -191,12 +196,29 @@ jobs:
         with:
           node-version: 24
           cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER != '' && '' || 'pnpm' }}
-      # Vitest runs purely in Node.js and needs neither Electron nor native rebuilds (node-pty is faked).
+      # Vitest runs in Node.js with a fake node-pty.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - name: Run tests
         run: >-
           pnpm exec vitest run
           ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER != '' && '--maxWorkers=6' || '' }}
+
+  gpui:
+    name: GPUI desktop
+    needs: prepare
+    # The adapter and its workers share the Node host, so code changes also run the desktop tests.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.prepare.outputs.draft == 'false' && (needs.prepare.outputs.gpui == 'true' || needs.prepare.outputs.code == 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: bash tools/workflow/gpui-linux-deps.sh
+      - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
+      - run: pnpm test:gpui
 
   bridge:
     name: Protocol bridge
@@ -218,7 +240,7 @@ jobs:
   # could merge before the run that marking it ready starts has reported. GitHub shows a skipped
   # job's name unevaluated; evaluated, it would read `CI (draft)`. Neither is CI.
   check:
-    needs: [prepare, typecheck, lint, test, bridge]
+    needs: [prepare, typecheck, lint, test, gpui, bridge]
     name: ${{ github.event.pull_request.draft && needs.prepare.outputs.draft != 'false' && 'CI (draft)' || 'CI' }}
     if: ${{ always() && !cancelled() && (!github.event.pull_request.draft || needs.prepare.outputs.draft == 'false') }}
     runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_LINUX_RUNNER || vars.LINUX_RUNNER) || 'ubuntu-24.04' }}
@@ -229,13 +251,14 @@ jobs:
           TYPECHECK_RESULT: ${{ needs.typecheck.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          GPUI_RESULT: ${{ needs.gpui.result }}
           BRIDGE_RESULT: ${{ needs.bridge.result }}
         run: |
           if [ "$PREPARE_RESULT" != "success" ]; then
             echo "::error::prepare job ended with $PREPARE_RESULT"
             exit 1
           fi
-          for pair in "typecheck:$TYPECHECK_RESULT" "lint:$LINT_RESULT" "test:$TEST_RESULT" "bridge:$BRIDGE_RESULT"; do
+          for pair in "typecheck:$TYPECHECK_RESULT" "lint:$LINT_RESULT" "test:$TEST_RESULT" "gpui:$GPUI_RESULT" "bridge:$BRIDGE_RESULT"; do
             name="${pair%%:*}"
             result="${pair#*:}"
             if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then

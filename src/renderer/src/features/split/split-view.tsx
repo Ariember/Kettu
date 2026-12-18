@@ -146,7 +146,7 @@ function Part({
   node: ShownNode
   focus: string
   split: boolean
-  /** The pane at the top left, which leaves room for the traffic lights. */
+  /** The pane at the top left, which reserves space for navigation controls. */
   corner: string
 }) {
   if (node.kind === 'pane') {
@@ -177,9 +177,7 @@ function Part({
           {index > 0 && (
             <ResizableHandle
               withHandle
-              // The handle lies on the desk, which drags the window. The handle's own height for a
-              // stacked split is set under the same variant.
-              className={`app-region-no-drag ${row ? 'w-(--sheet-gap)' : 'aria-[orientation=horizontal]:h-(--sheet-gap)'}`}
+              className={row ? 'w-(--sheet-gap)' : 'aria-[orientation=horizontal]:h-(--sheet-gap)'}
             />
           )}
           <ResizablePanel

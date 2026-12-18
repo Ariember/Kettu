@@ -65,7 +65,7 @@ function ContextMenuContent({
     <ContextMenuPrimitive.Portal container={protectedContainer ?? undefined}>
       <HostPopoverTopLayer>
         <ContextMenuPrimitive.Positioner
-          className="isolate z-(--layer-menu) outline-none app-region-no-drag"
+          className="isolate z-(--layer-menu) outline-none"
           align={align}
           alignOffset={alignOffset}
           side={side}

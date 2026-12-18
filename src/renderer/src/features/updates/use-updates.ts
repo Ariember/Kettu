@@ -6,7 +6,6 @@ import {
   isLocalUpdateDismissed,
 } from '@shared/fleet-harness-updates'
 import { usableAgents, useAgentsStore } from '@renderer/stores/agents'
-import { useBrowserExtensionUpdatesStore } from '@renderer/stores/browser-extension-updates'
 import { useFleetUpdatesStore } from '@renderer/stores/fleet-updates'
 import { localHarnessCounts, useSessionsStore } from '@renderer/stores/sessions'
 import { useUpdatesStore } from '@renderer/stores/updates'
@@ -28,7 +27,6 @@ export function useUpdates() {
   const queued = useUpdatesStore((s) => s.harnessQueued)
   const installing = useUpdatesStore((s) => s.harnessInstalling)
   const batch = useUpdatesStore((s) => s.harnessBatch)
-  const browserExtension = useBrowserExtensionUpdatesStore((s) => s.status)
   const dismissedTaskIds = useFleetUpdatesStore((s) => s.dismissedTaskIds)
   // Harness updates are this computer's, so only its per-harness counts matter.
   const sessionCounts = useSessionsStore(useShallow((s) => localHarnessCounts(s.byId)))
@@ -42,7 +40,6 @@ export function useUpdates() {
     queued,
     installing,
     batch,
-    browserExtension,
   }
   const items = updateItems(input)
   const rawCard = updateCard(input)
@@ -54,9 +51,6 @@ export function useUpdates() {
   const localIds = items.flatMap((item) => {
     if (item.kind === 'app') {
       return item.notice.kind === 'updated' ? [] : [fleetClientDismissId(null, item.notice.version)]
-    }
-    if (item.kind === 'browser-extension') {
-      return item.skipped ? [] : [item.offer.dismissId]
     }
     return item.skipped ? [] : [fleetHarnessDismissId(null, item.offer.agentId, item.offer.to)]
   })

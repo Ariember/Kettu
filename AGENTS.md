@@ -6,13 +6,13 @@ Guidance for coding agents working in this repository. `CLAUDE.md` imports this 
 
 This repository is an independently maintained fork of Kettu. The project owner sets priorities, approves changes and chooses branches here. The upstream issue, approval, CLA, release and pull request workflows in the contributing guides apply only when contributing upstream. Preserve the licenses, notices and attribution of the code, fonts and artwork.
 
-Kettu is a desktop GUI for terminal coding agents. The Electron client and web client use React. The native desktop client in [native/desktop](./native/desktop) uses Rust and GPUI. See [README.md](./README.md) and [ROADMAP.md](./ROADMAP.md) for the product and [the desktop migration](./docs/gpui-desktop.md) for the native work.
+Kettu is a workbench for terminal coding agents. The [native desktop](./native/desktop) uses Rust and GPUI. The web client uses React. See [README.md](./README.md), [ROADMAP.md](./ROADMAP.md) and [the desktop guide](./docs/gpui-desktop.md).
 
 ### Native desktop work
 
 - Work on the local `rust` branch for the migration. Check the current branch and `git status --short` before editing. Preserve existing work, keep `main` unchanged and review the diff before handing it back.
-- Draw the desktop UI in GPUI. Use the running Electron client, its theme tokens, translations and the workbench images as references. Keep the Electron launch path available for comparison and recovery.
-- The [next milestone](./docs/gpui-desktop.md#next-milestone-for-local-services) is a usable local agent session in GPUI. Reuse the existing TypeScript services and their host contract. Keep the backend implementation and the side browser untouched. Defer visual polish until sending, approvals, cancellation and session recovery work with a real agent.
+- Draw the desktop UI in GPUI. Use the shared theme tokens, translations and workbench images as visual references.
+- Reuse the existing TypeScript services and their host contract. The side browser remains out of scope for the native desktop.
 - Keep the demo and `--test-host` isolated. Real service access must be explicit. Let the host own credentials and persisted sessions, surface connection failures and never substitute a simulated answer for a failed request.
 - Keep I/O and expensive parsing off the UI thread. Virtualize long lists, preserve scroll anchors across updates and respect native input methods, keyboard focus and accessibility preferences.
 - Scope the React, DOM, CSS and IPC implementation rules below to the clients that use them. Match their visible behavior in GPUI.
@@ -23,7 +23,7 @@ Kettu is only a GUI: it implements no agent. It drives Claude Code through the C
 
 ### Performance
 
-- Never block the main process: no synchronous file system, child process or network calls there. Move heavy work off the UI thread.
+- Never block the UI or host event loop: no synchronous file system, child process or network calls there. Move heavy work off the UI thread.
 - Keep the renderer smooth: stream agent output incrementally, virtualize long lists (sessions, transcripts, diffs), and subscribe to Zustand through narrow selectors so a change re-renders only what uses it.
 - Never animate properties that trigger layout, except disclosures. Prefer `transform` and `opacity`, and hold the display's frame rate (60 Hz, or 120 Hz on ProMotion displays).
 - Keep startup fast: load heavy modules (syntax highlighting, diff engines, terminals) lazily with dynamic `import()`.
@@ -45,11 +45,11 @@ Kettu is only a GUI: it implements no agent. It drives Claude Code through the C
 
 ## Tech stack
 
-The native desktop crate pins its Rust toolchain and GPUI versions in `native/desktop`. Use `pnpm dev:gpui` to run it and see [native/desktop/README.md](./native/desktop/README.md) for isolated test scenes and visual checks.
+The native desktop crate pins its Rust toolchain and GPUI versions in `native/desktop`. Use `pnpm dev` for a local agent session. See [native/desktop/README.md](./native/desktop/README.md) for isolated test scenes and visual checks.
 
-Electron 44, electron-vite 6 (Vite 8), React 19, TypeScript 6 in strict mode, Tailwind CSS v4, pnpm 10, electron-builder. TypeScript stays on 6.0 until typescript-eslint supports 7.
+The web client and services use Vite 8, React 19, TypeScript 6 in strict mode, Tailwind CSS v4 and pnpm 10. TypeScript stays on 6.0 until typescript-eslint supports 7.
 
-Beyond the UI stack: `@agentclientprotocol/sdk` for ACP (protocol v1 through the SDK's `unstable` entrypoint, whose schema carries the subagent updates), `@modelcontextprotocol/sdk` for the artifacts service's MCP server, `electron-updater` for updates, Vitest for tests, `react-day-picker` for the usage page's date range picker, `uqr` for the pairing QR code in Settings › Remote access, `perfect-freehand` for the strokes of the artifact canvas's pen, `tldts` for the registrable domain the link confirmation names and the public names a link's site icon is asked for, `country-flag-icons` for the flags of the interface languages in Settings › General, `pdfjs-dist` for PDF previews in the Files pane, `docx-preview` for Word previews there, SheetJS Community Edition (`xlsx`, installed from SheetJS's own distribution since npm's copy is old) for Excel previews, `semver` for matching harness versions against the npm ranges of Kettu's signed harness compatibility manifest, `jsonc-parser` and `@decimalturn/toml-patch` for changing one key of a harness's JSONC or TOML configuration file while keeping the user's comments, and the Inter, Manrope, Source Serif 4 and JetBrains Mono faces from `@fontsource-variable`: the built-in theme sets the interface and replies in Inter, page and dialog titles in Manrope and code in JetBrains Mono, and a theme may choose others.
+Beyond the UI stack: `@agentclientprotocol/sdk` for ACP (protocol v1 through the SDK's `unstable` entrypoint, whose schema carries the subagent updates), `@modelcontextprotocol/sdk` for the artifacts service's MCP server, Vitest for tests, `react-day-picker` for the usage page's date range picker, `uqr` for the pairing QR code in Settings › Remote access, `perfect-freehand` for the strokes of the artifact canvas's pen, `tldts` for the registrable domain the link confirmation names and the public names a link's site icon is asked for, `country-flag-icons` for the flags of the interface languages in Settings › General, `pdfjs-dist` for PDF previews in the Files pane, `docx-preview` for Word previews there, SheetJS Community Edition (`xlsx`, installed from SheetJS's own distribution since npm's copy is old) for Excel previews, `semver` for matching harness versions against the npm ranges of Kettu's signed harness compatibility manifest, `jsonc-parser` and `@decimalturn/toml-patch` for changing one key of a harness's JSONC or TOML configuration file while keeping the user's comments, and the Inter, Manrope, Source Serif 4 and JetBrains Mono faces from `@fontsource-variable`: the built-in theme sets the interface and replies in Inter, page and dialog titles in Manrope and code in JetBrains Mono, and a theme may choose others.
 
 Plugins' scripts run in the plugin host on QuickJS compiled to WebAssembly (`quickjs-emscripten-core` with `@jitl/quickjs-wasmfile-release-sync`), one instance per plugin. A script reaches only the host functions listed in `src/plugin-host/host-functions.ts` and `src/agent-host/plugin-runtime/functions.ts`; nothing else of the host is passed in, and every value crosses as JSON.
 
@@ -59,7 +59,7 @@ Claude Code's `@anthropic-ai/claude-agent-sdk` is never a dependency: Kettu inst
 
 Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs into its data folder brings it, and a process of Kettu's own (`src/agent-host/cline/cline-host.ts`) loads it from there, so the SDK always has its CLI's version. It is Cline's preferred interface: a version outside the range the catalog takes it on that the harness compatibility manifest does not let through, one the manifest holds back, or a start over it that fails, runs `cline --acp` instead.
 
-### Electron and web UI stack
+### Web UI stack
 
 | Concern                     | Library                                                               |
 | --------------------------- | --------------------------------------------------------------------- |
@@ -80,79 +80,61 @@ Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs
 
 affectUI items come from its registry with `pnpm shadcn add @affectui/<item> -p src/renderer/src/components/affect`, which needs `AFFECTUI_TOKEN` for Pro items. Pro files keep the license notice at their top and are not under this project's license; change them only where wiring and translated copy need it, and point their color variables at the theme's tokens in `styles/affect.css`.
 
-Reuse these libraries in the Electron and web clients. Read the UI guidance in [CONTRIBUTING.md](./CONTRIBUTING.md) before UI work.
+Reuse these libraries in the web client. Read the UI guidance in [CONTRIBUTING.md](./CONTRIBUTING.md) before UI work.
 
 ## Architecture
 
-The top of the tree:
+| Path                                 | Responsibility                                                           |
+| ------------------------------------ | ------------------------------------------------------------------------ |
+| `native/desktop/src`                 | GPUI window, workbench and native input                                  |
+| `native/desktop/preview`             | Isolated test scenes, local service adapter and worker builds            |
+| `src/host-services`                  | Account, settings, SSH, synchronization and other reusable host services |
+| `src/agent-host`                     | Agents, sessions, projects and Git                                       |
+| `src/terminal-host`                  | Local shells through node-pty                                            |
+| `src/plugin-host`                    | Plugins in isolated QuickJS engines                                      |
+| `src/device-host`, `src/remote-host` | Device and remote connections                                            |
+| `src/daemon`                         | The headless CLI and host coordinator                                    |
+| `src/renderer/src`                   | React web client and standalone viewers                                  |
+| `src/shared`                         | Shared models, protocols and translations                                |
+| `tools/fake-agent`                   | Scripted ACP agent for development and tests                             |
+| `tools/workflow`                     | Release packaging and signing                                            |
 
-```text
-src/
-├── main/              Main process: lifecycle, windows, menus, IPC, settings, updates
-├── preload/           Sandboxed bridges exposed as window.kettu: the window's and the menu bar panel's
-├── agent-host/        Utility process: agents, sessions, projects, git
-├── terminal-host/     Utility process: the terminal's shells through node-pty
-├── plugin-host/       Utility process: plugins' scripts, each in a QuickJS engine of its own
-├── remote-host/       Utility process: paired devices' encrypted connections to the agent host
-├── daemon/            The `kettu` CLI: runs the hosts under Node.js on a computer without the app
-├── renderer/src/      React UI
-│   ├── app/           Bootstrap, actions, shortcuts, menu commands
-│   ├── features/      One folder per area: session, sidebar, settings, git, terminal, ...
-│   ├── stores/        Zustand stores, one per domain
-│   ├── components/ui  shadcn/ui components (managed by the shadcn CLI)
-│   ├── lib/           Helpers (cn, format, host requests)
-│   └── styles/        globals.css: Tailwind entry and theme tokens
-└── shared/            Shared across processes and clients: the IPC and host contracts, the thread
-                       model, the encrypted channel and the host link
-tools/
-├── fake-agent/        Scripted ACP agent for development and tests
-└── workflow/          The release run's signing steps: macOS and the update files
-```
+### Service boundaries
 
-### Adding an IPC call
-
-1. Declare the channel in `IpcInvokeContract` and the method in `KettuApi`, both in `src/shared/ipc.ts`. Channel names are `domain:action` in kebab-case, e.g. `app:get-info`.
-2. Register the handler in `src/main/ipc.ts` with `handle()`, which rejects senders outside the app.
-3. Expose the method in `src/preload/index.ts` through `invoke()`.
-
-### Security rules
-
-Kettu drives agents that run shell commands, so these are not negotiable:
-
-- Keep `sandbox: true`, `contextIsolation: true` and `nodeIntegration: false`.
-- Never expose `ipcRenderer` or Node APIs to the renderer; expose narrow, typed methods only.
-- Treat every IPC argument as untrusted input and validate it in the main process.
-- Keep the permission handlers in `src/main/permissions.ts`: only the app's own page gets a web permission, the clipboard, and while an agent uses the computer a capture of the window it uses for the Computer pane, which the display media handler in `src/main/computer-use.ts` picks. Add another only with a stated reason.
-- Navigation away from the app and new windows stay blocked; external `http(s)` links open in the system browser.
-- The sandboxed preload can only `require('electron')`. Bundled source and type-only imports from `@shared` are fine; Node built-ins and npm packages are not.
-- Do not loosen the CSP in `src/renderer/index.html`, `src/renderer/tray.html` and `src/renderer/computer-overlay.html` without a stated reason. The menu bar panel's page gets only what `src/preload/tray.ts` exposes, main takes from it only the channels `PANEL_CHANNELS` in `src/main/ipc.ts` lists, and its `tray:*` calls from that page alone. Computer use's overlay pages get only what `src/preload/computer-overlay.ts` exposes, and main takes from them only `OVERLAY_CHANNELS`, the actions from the label's page alone.
+- Keep UI requests narrow and typed. Validate untrusted arguments, project paths, permissions and responses at the service boundary. Use scoped channels for each session.
+- Keep the host process responsible for credentials and persistent state. Do not expose Node APIs, filesystem handles or secrets to the web client.
+- Preserve the web client's origin checks, content security policies and external link restrictions. Review any new permission explicitly.
+- Run the live service under Node.js. Bundle its workers with the native package and test them without a development checkout.
 
 ## Commands
 
-| Command                 | What it does                                              |
-| ----------------------- | --------------------------------------------------------- |
-| `pnpm dev`              | Run the app with hot reload                               |
-| `pnpm format:check`     | Check formatting (`pnpm format` fixes it)                 |
-| `pnpm lint`             | ESLint                                                    |
-| `pnpm typecheck`        | Type-check main, preload and renderer (incremental `tsc`) |
-| `pnpm typecheck:fast`   | Fast local type-check using `tsgo` (CI gates on `tsc`)    |
-| `pnpm test`             | Run full test suite (capped locally to 50% cores)         |
-| `pnpm test:unit`        | Run fast unit & isolated unit tests                       |
-| `pnpm test:integration` | Run heavy forked integration tests                        |
-| `pnpm test:changed`     | Run tests affected by local git changes                   |
-| `pnpm build`            | Type-check and build into `out/`                          |
-| `pnpm build:only`       | Build into `out/` without re-running `pnpm typecheck`     |
-| `pnpm package`          | Build an unpacked app into `dist/`                        |
-| `pnpm shadcn add x`     | Add a shadcn/ui component                                 |
+| Command                      | What it does                                                           |
+| ---------------------------- | ---------------------------------------------------------------------- |
+| `pnpm dev` or `pnpm desktop` | Run the native desktop with local services                             |
+| `pnpm dev:gpui`              | Run isolated debug scenes                                              |
+| `pnpm dev:web`               | Run the web client with hot reload                                     |
+| `pnpm format:check`          | Check formatting (`pnpm format` fixes it)                              |
+| `pnpm lint`                  | ESLint                                                                 |
+| `pnpm typecheck`             | Check services, clients, shared packages and tools                     |
+| `pnpm typecheck:fast`        | Fast local type-check using `tsgo` (CI gates on `tsc`)                 |
+| `pnpm test`                  | Run full test suite (capped locally to 50% cores)                      |
+| `pnpm test:unit`             | Run fast unit & isolated unit tests                                    |
+| `pnpm test:integration`      | Run heavy forked integration tests                                     |
+| `pnpm test:changed`          | Run tests affected by local git changes                                |
+| `pnpm build`                 | Type-check and build the native client, daemon, web client and viewers |
+| `pnpm build:only`            | Run the same builds without rechecking types                           |
+| `pnpm build:services`        | Build the daemon, web client and viewers into `out/`                   |
+| `pnpm package`               | Build an unpacked app into `dist/`                                     |
+| `pnpm shadcn add x`          | Add a shadcn/ui component                                              |
 
-`pnpm dev` keeps its data in a folder of its own, `Kettu Dev`, so it never touches the installed app's sessions and can run beside it. To run several worktrees at once, give each its own folder and debugging port, such as `KETTU_USER_DATA=/tmp/kettu-feature-x REMOTE_DEBUGGING_PORT=9223 pnpm dev` (set the variables as your shell does on Windows). Electron's `--user-data-dir` is not needed.
+`pnpm dev` uses `Kettu GPUI Dev` in the platform application data directory. For isolated checkouts, set `KETTU_GPUI_DATA_DIR` to a separate absolute parent directory for each checkout. The local agent CLI still uses its own authentication.
 
 ## Definition of done
 
 - For native desktop changes run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` and `cargo build --locked` from `native/desktop`. Exercise the changed interactions and add tests for new behavior and regressions. Compare both themes and languages at narrow and wide sizes. Report any unverified platforms or differences.
-- For Electron, web or shared code run `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and `pnpm test`. Also run `pnpm build` when you touch config, the main process or the preload.
+- For service, web or shared code run `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and `pnpm test`. Also run `pnpm build` when you touch config, services or entry points.
 - The TypeScript test suite covers security boundaries, stored data and agent protocols. Follow `tools/lint/test-hygiene.mjs` for test placement and `tools/testing/projects.mjs` for isolation. Keep failures visible and fix their causes.
-- For UI changes, run the app and look at the result in light and dark themes before reporting the work as done. In development, `REMOTE_DEBUGGING_PORT=9222 pnpm dev` exposes the renderer over the Chrome DevTools Protocol for inspection and screenshots.
+- For UI changes, run the app and inspect light and dark themes. Use `pnpm test:gpui:visual --matrix` for the native workbench.
 
 ## Conventions
 
@@ -168,8 +150,7 @@ Kettu drives agents that run shell commands, so these are not negotiable:
 ## Gotchas
 
 - shadcn/ui here is built on Base UI, not Radix: components take a `render` prop instead of `asChild`. To make a link look like a button, put `buttonVariants()` on a plain `<a>` rather than `<Button render={<a />}>`.
-- `BACKGROUND_COLOR` in `src/main/window.ts` must match `--bg-sidebar` in `tokens.css` on every platform (including macOS), or the window flashes on load or theme changes.
-- On macOS the title bar is hidden: the top header is the drag region (`app-region-drag`) and leaves room for the traffic lights. Give interactive elements inside it `app-region-no-drag`. What lies under the columns drags the window too, so a column takes `SHEET` from `features/shell/sheet.ts`, which opts out.
+- Match native window colors to `--bg-sidebar` in `tokens.css` to avoid flashes on load or theme changes. Keep native window controls and interactive title bar elements out of the drag region.
 - `@dnd-kit/react` is still 0.x; read its changelog before bumping the minor version, and never mix in the legacy `@dnd-kit/core` packages.
 - Enter-to-send handlers must ignore IME composition (`event.nativeEvent.isComposing`, or `keyCode` 229), or Chinese, Japanese and Korean input sends half-typed text.
 - macOS, Windows and Linux are equal targets. Code that spawns processes, resolves executables or compares paths handles each: a minimal `PATH` when the app starts from the macOS or Linux desktop, `PATHEXT` and `.cmd` shims on Windows, and paths compared only after `path.resolve` and `fs.realpath.native`, case-insensitively on Windows.

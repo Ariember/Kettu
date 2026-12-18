@@ -53,7 +53,7 @@ export const SwarmHeaderChip = memo(function SwarmHeaderChip({
         render={
           <button
             type="button"
-            className="ksw-header-chip app-region-no-drag"
+            className="ksw-header-chip"
             data-open={swarmOpen ? 'true' : undefined}
             data-needs={needsYouCount > 0 ? 'true' : undefined}
             aria-pressed={swarmOpen}

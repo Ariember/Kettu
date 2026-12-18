@@ -1621,27 +1621,12 @@ export function isWindowRevokedError(error: unknown): boolean {
   return UNTRUSTED_IPC_ERROR.test(rawErrorMessage(error))
 }
 
-/**
- * Reloads the current app window via Electron's dedicated recovery IPC on desktop (which hides
- * browser views and bypasses subframe revocation), falling back to `window.location.reload()`.
- */
 export function reloadAppWindow(): void {
-  if (typeof window === 'undefined') return
-  const kettu = window.kettu
-  if (kettu?.client !== 'web' && typeof kettu?.app?.reloadWindow === 'function') {
-    try {
-      kettu.app.reloadWindow()
-      return
-    } catch {
-      // Fall through to a renderer-side reload if the preload bridge is unavailable.
-    }
-  }
-  window.location.reload()
+  if (typeof window !== 'undefined') window.location.reload()
 }
 
 /** What to show for a failed request: the host's own words, or the port's in the user's language. */
 export function errorMessage(error: unknown): string {
-  // The preload cannot translate, so its one error a user meets is worded here.
   if (errorCode(error) === 'window_revoked') return i18n.t('errors.windowRevoked')
   if (errorCode(error) === 'host_restarted') return i18n.t('errors.hostRestarted')
   if (errorCode(error) === 'host_offline') return i18n.t('errors.hostOffline')

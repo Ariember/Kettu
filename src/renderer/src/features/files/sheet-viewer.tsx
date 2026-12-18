@@ -217,11 +217,7 @@ export default function SheetStage({
               </TabsTrigger>
             ))}
           </TabsList>
-          <div
-            role="group"
-            aria-label={t('preview.sheetZoom')}
-            className="kp-sheet__zoom app-region-no-drag"
-          >
+          <div role="group" aria-label={t('preview.sheetZoom')} className="kp-sheet__zoom">
             <Tooltip>
               <TooltipTrigger
                 render={

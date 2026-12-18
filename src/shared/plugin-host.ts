@@ -179,11 +179,9 @@ export type MainToPluginHost =
       type: 'plugin-host:init'
       /** The engine's WebAssembly file. */
       wasmPath: string
-      // Under Node.js, the local socket the host takes its port on; the desktop app hands it over.
+      // The local socket the agent host connects to.
       socketPath?: string
     }
-  // The agent host's port, which travels in the transfer list.
-  | { type: 'plugin-host:connect' }
   | { type: 'plugin-host:ping'; id: number }
   | { type: 'plugin-host:shutdown' }
 

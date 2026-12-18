@@ -40,7 +40,7 @@ pub(super) fn content(
         .line_height(px(18.))
         .text_color(t.c("text-tertiary"));
 
-    // Electron's scroller reserves a gutter when the detail adds a second viewport.
+    // Reserve a scrollbar gutter when the detail adds a second viewport.
     let gutter = if data.expanded.is_some() {
         SCROLLBAR_WIDTH
     } else {

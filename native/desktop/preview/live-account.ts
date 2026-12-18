@@ -8,16 +8,16 @@ import type { AccountStatus } from '@shared/account'
 import type { HostEvent } from '@shared/agent-host'
 import { version } from '../../../package.json'
 import { NO_SYSTEM_ENCRYPTION, privateFolder } from '../../../src/daemon/key'
-import { Account } from '../../../src/main/account'
-import { ACCOUNT_URL, AccountApi, clientInfo } from '../../../src/main/account/service'
+import { Account } from '../../../src/host-services/account'
+import { ACCOUNT_URL, AccountApi, clientInfo } from '../../../src/host-services/account/service'
 import {
   accountDeviceIdFile,
   accountFile,
   loadAccountDeviceId,
   peekAccount,
-} from '../../../src/main/account/store'
-import type { IdentityCipher } from '../../../src/main/remote-identity'
-import { nodeSystemReleaseForRun } from '../../../src/main/system-name'
+} from '../../../src/host-services/account/store'
+import type { IdentityCipher } from '../../../src/host-services/remote-identity'
+import { nodeSystemReleaseForRun } from '../../../src/host-services/system-name'
 import { LiveAgents, type LiveAgent } from './live-agents'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'

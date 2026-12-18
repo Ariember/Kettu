@@ -49,6 +49,14 @@ export async function startLiveHost(): Promise<void> {
     client = new LiveClient(service.port, write, service.runtime)
     await client.start()
     if (stopped) return
+    // Serve workspace requests while CLI discovery runs. A failed discovery must
+    // still report the startup error, never an empty list of installed agents.
+    void client.loadAgents().catch(() => {
+      if (stopped) return
+      failed = true
+      write({ v: 1, op: 'error', error: 'host_start_failed' })
+      stop()
+    })
     process.stdin.setEncoding('utf8')
     let buffered = ''
     for await (const chunk of process.stdin) {

@@ -25,8 +25,14 @@ pub(super) fn catalog() -> Value {
     };
     json!({
         "op": "catalog", "projects": [{"path":PROJECT,"name":"Orbit","missing":false}],
-        "agents": [{"id":"codex","name":"Codex","state":"available","models":[],"modes":[]}],
         "sessions":[row("release","Prepare the release",false),row("build","Build settings",true)]
+    })
+}
+
+pub(super) fn agents() -> Value {
+    json!({
+        "op": "agents",
+        "agents": [{"id":"codex","name":"Codex","state":"available","models":[],"modes":[]}]
     })
 }
 

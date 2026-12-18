@@ -11,11 +11,6 @@
   scrollbar-gutter: stable;
   container: k-arts / inline-size;
 }
-.k-arts-drag {
-  position: absolute;
-  inset: 0 0 auto;
-  height: 40px;
-}
 .k-arts-corner {
   position: absolute;
   top: 0;

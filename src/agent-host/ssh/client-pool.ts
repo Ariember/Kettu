@@ -37,7 +37,7 @@ import {
   type SshSecretsPush,
   type SshTestResult,
 } from '@shared/ssh-vault'
-import { formatHostKeyFingerprint, parseSshPublicKeyFilter } from '../../main/ssh-secrets'
+import { formatHostKeyFingerprint, parseSshPublicKeyFilter } from '../../host-services/ssh-secrets'
 import { SystemSshTransport, type SystemSshTransportOptions } from './system-transport'
 import {
   appendBounded,

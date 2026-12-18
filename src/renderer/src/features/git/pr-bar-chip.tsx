@@ -47,11 +47,7 @@ export function PrBarChip({
   })
   const reference = githubReferenceOf(pr.url)
   const chip = (
-    <a
-      {...sessionLinkProps(pr.url, resolvedSessionId)}
-      aria-label={label}
-      className="ks-chip ks-pr-chip app-region-no-drag"
-    >
+    <a {...sessionLinkProps(pr.url)} aria-label={label} className="ks-chip ks-pr-chip">
       <PrIcon state={pr.state} kind={mr ? 'mr' : 'pr'} size={14} />
       <span className="ks-chip__num tabular">
         {prefix}
@@ -69,18 +65,10 @@ export function PrBarChip({
       />
     )
   }
-  return <MergeRequestHoverCard pr={pr} sessionId={resolvedSessionId} trigger={chip} />
+  return <MergeRequestHoverCard pr={pr} trigger={chip} />
 }
 
-function MergeRequestHoverCard({
-  pr,
-  sessionId,
-  trigger,
-}: {
-  pr: PullRequest
-  sessionId: string | null | undefined
-  trigger: ReactElement
-}) {
+function MergeRequestHoverCard({ pr, trigger }: { pr: PullRequest; trigger: ReactElement }) {
   const { t } = useTranslation('git')
   const now = useNow()
   const done = pr.state === 'merged' || pr.state === 'closed'
@@ -111,7 +99,7 @@ function MergeRequestHoverCard({
           </span>
         </div>
         <a
-          {...sessionLinkProps(pr.url, sessionId)}
+          {...sessionLinkProps(pr.url)}
           title={pr.title}
           className="mt-1.5 block rounded-sm text-control leading-snug font-medium text-primary outline-none hover:underline focus:underline"
         >

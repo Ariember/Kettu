@@ -29,7 +29,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/compone
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import {
   HOVER_COLLISION_AVOIDANCE,
-  hoverCollisionPadding,
+  HOVER_COLLISION_PADDING,
   resolveHoverCollisionBoundary,
   useOverlayBoundary,
 } from '@renderer/features/shell/overlay-boundary'
@@ -182,7 +182,7 @@ export function FileHoverPreview({
         side="bottom"
         sideOffset={6}
         collisionBoundary={collisionBoundary}
-        collisionPadding={hoverCollisionPadding()}
+        collisionPadding={HOVER_COLLISION_PADDING}
         collisionAvoidance={HOVER_COLLISION_AVOIDANCE}
         className={cn('flex flex-col overflow-hidden p-0', FILE_HOVER_POPUP_SIZE)}
       >

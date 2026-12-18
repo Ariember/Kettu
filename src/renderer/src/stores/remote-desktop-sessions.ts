@@ -1327,7 +1327,7 @@ export async function setRemoteDesktopMode(
   }
 }
 
-/** Pauses or resumes video delivery when the browser tab or Electron window hides/shows. */
+/** Pause video delivery while the browser tab is hidden. */
 export function setRemoteDesktopDocumentHidden(hostId: string | null, hidden: boolean): void {
   const entry = managed.get(remoteDesktopSessionKey(hostId))
   if (!entry) return

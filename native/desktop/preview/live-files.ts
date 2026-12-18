@@ -177,7 +177,7 @@ export class FilesService {
             body.permanently !== true
           )
             throw new PreviewError('operation_restricted')
-          // The development host has no Electron trash bridge. Only the
+          // The host does not support moving items to the trash. Only the
           // explicitly labelled permanent action may reach this operation.
           await port.request('files.delete', { projectPath, paths: [path], permanently: true })
           return null

@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { BoundedMap } from '@renderer/lib/bounded-map'
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
-import { useLinkOpener } from '@renderer/features/session/composer/link-opener'
-import { useLinkSessionId } from '@renderer/features/session/open-link'
+import { openSessionLink } from '@renderer/features/session/open-link'
 import type { PictureControls } from '@renderer/features/session/media/picture-zoom'
 import { MAX_ZOOM, stepZoom } from '@renderer/features/session/media/zoom'
 import type { Picture } from './file-preview'
@@ -46,12 +45,10 @@ export default function PdfStage({
   const scroll = useRef<HTMLDivElement>(null)
   const pages = useRef<HTMLDivElement>(null)
   const [ready, setReady] = useState(false)
-  const sessionId = useLinkSessionId()
-  const links = useLinkOpener(sessionId)
   // The page's handlers outlive a render, so they follow the latest ones.
-  const latest = useRef({ open: links.open, onPicture, onFailed })
+  const latest = useRef({ onPicture, onFailed })
   useEffect(() => {
-    latest.current = { open: links.open, onPicture, onFailed }
+    latest.current = { onPicture, onFailed }
   })
 
   useEffect(() => {
@@ -150,7 +147,7 @@ export default function PdfStage({
         event.stopPropagation()
         const target = URL.parse(link.href)
         if (target?.protocol === 'https:' || target?.protocol === 'http:') {
-          latest.current.open(target.href)
+          openSessionLink(target.href)
         }
       }
       container.addEventListener('click', onLink, true)
@@ -192,7 +189,6 @@ export default function PdfStage({
           <Lines />
         </div>
       )}
-      {links.dialog}
     </div>
   )
 }

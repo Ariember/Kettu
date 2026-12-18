@@ -19,7 +19,6 @@ import { usePane } from '@renderer/features/split/pane-context'
 import { errorMessage } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
 import { startArtifactPick } from '@renderer/stores/artifact-pick'
-import { useBrowserStore } from '@renderer/stores/browser'
 import { isHostOnline, otherHosts, useHostsStore } from '@renderer/stores/hosts'
 import { hasSessionSidePanel, openSingleTab } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
@@ -53,7 +52,6 @@ import {
   type DelegateTarget,
 } from './delegation'
 import {
-  attachBrowserPage,
   attachFiles,
   attachImages,
   attachPastedFiles,
@@ -376,25 +374,7 @@ export function usePromptBox({
         picking.current = false
       })
   })
-  // No tile shows until the capture returns, so a second click meanwhile is a no-op.
-  const capturing = useRef(false)
   const resolvedSidePanel = sidePanel !== undefined ? sidePanel : sessionId
-  const browserId = resolvedSidePanel
-  const screenshot = useStableCallback(() => {
-    if (disabled || !browserId || capturing.current) return
-    if (full) {
-      setError(t('attachments.limit'))
-      return
-    }
-    capturing.current = true
-    onActivity?.()
-    const url = useBrowserStore.getState().bySession[browserId]?.url ?? null
-    attachBrowserPage(draft, browserId, url, hostId)
-      .then(limitError, (e: unknown) => setError(errorMessage(e)))
-      .finally(() => {
-        capturing.current = false
-      })
-  })
   const onEvent = useEffectEvent((event: AppEvent) => {
     if (event.kind === 'add-attachments' && focused.current) pick('files')
     if (event.kind === 'open-add-menu' && focused.current) setAddRequest((n) => n + 1)
@@ -778,7 +758,6 @@ export function usePromptBox({
       hostId,
       remote,
       pick,
-      screenshot,
       onPaste,
       pasteAsText: pasteBack,
       onActivity: onActivity ? stableActivity : undefined,
@@ -822,7 +801,6 @@ export function usePromptBox({
       hostId,
       remote,
       pick,
-      screenshot,
       onPaste,
       pasteBack,
       onActivity,

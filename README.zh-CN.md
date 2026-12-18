@@ -50,6 +50,10 @@
 
 ## 下载与安装
 
+**`rust` 分支使用原生桌面端。** 按[开发环境说明](./native/desktop/README.md#run)装好工具，执行 `pnpm install --frozen-lockfile`，再运行 `pnpm dev --zh`。Rust 和 GPUI 负责桌面界面，Node.js 服务连接本机智能体。执行 `pnpm package:gpui` 可生成自带运行时的独立目录。桌面端使用独立配置，暂不支持侧边浏览器。详见[本分支的桌面功能和验证说明](./docs/gpui-desktop.md)。
+
+### 上游版本下载
+
 Kettu 开源免费。本机与局域网内的全部功能**无需注册账号**即可直接使用。
 
 | 平台           | 架构与环境要求                                                          | 获取方式                                                                                                                                                                                                                |

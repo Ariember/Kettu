@@ -4,8 +4,8 @@
 
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { AccountAttachParams, AccountAttachResult } from '@shared/remote/host-admin'
-import type { Account } from '../main/account'
-import type { IdentityCipher } from '../main/remote-identity'
+import type { Account } from '../host-services/account'
+import type { IdentityCipher } from '../host-services/remote-identity'
 import {
   AccountNetworkError,
   AccountServiceError,
@@ -14,7 +14,7 @@ import {
   type ClientInfo,
   type Me,
   type TokenSet,
-} from '../main/account/service'
+} from '../host-services/account/service'
 import {
   openToken,
   readAccount,
@@ -22,7 +22,7 @@ import {
   sealToken,
   writeAccount,
   type StoredAccount,
-} from '../main/account/store'
+} from '../host-services/account/store'
 import { terminalQr } from './qr'
 
 export interface AccountCommandDeps {

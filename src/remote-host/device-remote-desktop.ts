@@ -13,7 +13,7 @@ import {
   REMOTE_DESKTOP_VIDEO_CHANNEL,
 } from '@shared/remote-desktop'
 import type { LogFn } from '../agent-host/storage'
-import type { RemoteDesktopLanePortMessage } from '../main/remote-desktop/host-service'
+import type { RemoteDesktopLanePortMessage } from '../host-services/remote-desktop/host-service'
 import type { DataLaneRouter, IncomingLaneRequest } from './data-lane'
 
 const MAX_WAITING = 1024

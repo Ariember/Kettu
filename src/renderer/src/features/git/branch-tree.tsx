@@ -19,7 +19,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/compone
 import { Separator } from '@renderer/components/ui/separator'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Spinner } from '@renderer/components/ui/spinner'
-import { sessionLinkProps, useLinkSessionId } from '@renderer/features/session/open-link'
+import { sessionLinkProps } from '@renderer/features/session/open-link'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { fullTime, longAgo } from '@renderer/lib/format'
 import { hostOfPath } from '@renderer/lib/host-paths'
@@ -336,7 +336,6 @@ export function CommitRow({
   panelProjectPath?: string
 }) {
   const { t } = useTranslation('git')
-  const sessionId = useLinkSessionId()
   const now = useNow()
   const [copied, setCopied] = useState(false)
   const open = cards.open.has(commit.oid)
@@ -457,7 +456,7 @@ export function CommitRow({
             <>
               <ContextMenuSeparator />
               <ContextMenuItem
-                render={<a {...sessionLinkProps(commitUrl, sessionId, { onOpen: onOpened })} />}
+                render={<a {...sessionLinkProps(commitUrl, { onOpen: onOpened })} />}
               >
                 <Glyph icon={LinkSquare02Icon} />
                 {t(

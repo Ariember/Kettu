@@ -88,12 +88,7 @@ import {
   useTerminalsStore,
   type TerminalState,
 } from '@renderer/stores/terminals'
-import {
-  closeBottomTerminal,
-  newSessionPanelPath,
-  panelBrowserSession,
-  panelSession,
-} from '@renderer/stores/view'
+import { closeBottomTerminal, newSessionPanelPath, panelSession } from '@renderer/stores/view'
 import { TabMark } from '@renderer/features/shell/tab-mark'
 import { useTabRowFit } from '@renderer/features/shell/tab-row-fit'
 import { requestCloseAllTerminals } from './close-all-terminals-model'
@@ -314,7 +309,7 @@ export function TerminalBottomDock({
         title={t('panel.resizeHint')}
         data-slot="resizable-handle"
         data-separator={dragging ? 'active' : undefined}
-        className="kp-dock-resizer app-region-no-drag"
+        className="kp-dock-resizer"
         onMouseDown={(event) => {
           if (event.button === 0) event.preventDefault()
         }}
@@ -331,7 +326,7 @@ export function TerminalBottomDock({
         className={cn('kp-pane kp-bottom-dock', SHEET)}
         style={{ height }}
       >
-        <LinkSessionContext value={panelBrowserSession(panel)}>
+        <LinkSessionContext value={panelSession(panel)}>
           <TerminalBottomHeader
             panel={panel}
             projectPath={projectPath}
@@ -588,7 +583,7 @@ function TerminalBottomHeader({
           </>
         )}
       </div>
-      <div className="kp-head__tools app-region-no-drag">
+      <div className="kp-head__tools">
         {tight && <DockCountMenu items={items} onSelect={(item) => showTerminal(panel, item.id)} />}
         {!readOnly && items.length > 0 && (
           <PanelButton
@@ -911,7 +906,7 @@ function DockCountMenu({
                 <button
                   type="button"
                   aria-label={t('browser:tabs.all')}
-                  className="kp-tool kp-tool--sm kp-tabcount app-region-no-drag"
+                  className="kp-tool kp-tool--sm kp-tabcount"
                 />
               }
             />
@@ -959,7 +954,7 @@ function EndBottomTerminal({
   return (
     <AlertDialog open={!!closing} onOpenChange={(open) => !open && onCancel()}>
       <AlertDialogPrimitive.Portal container={container}>
-        <AlertDialogPrimitive.Backdrop className="kp-confirm app-region-no-drag" />
+        <AlertDialogPrimitive.Backdrop className="kp-confirm" />
         <AlertDialogPrimitive.Popup className="kp-confirm__card" data-overlay-layer="">
           <AlertDialogPrimitive.Title>{t('closeDialog.title')}</AlertDialogPrimitive.Title>
           <AlertDialogPrimitive.Description>

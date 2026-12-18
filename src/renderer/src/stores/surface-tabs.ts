@@ -11,14 +11,14 @@ import {
   type SingleTab,
 } from './view'
 
-/** The kinds a session has several tabs of: terminals, browser pages and devices. */
-export type SurfaceKind = 'terminal' | 'browser' | 'devices'
+/** Session resources that can each have multiple tabs. */
+export type SurfaceKind = 'terminal' | 'devices'
 
 /** A tab's kind: one of the three, a file, diff or artifact, or a kind a session has one of. */
 export type TabKind = SurfaceKind | DocKind | SingleTab
 
 export function isSurfaceKind(pane: SidePane | null | undefined): pane is SurfaceKind {
-  return pane === 'terminal' || pane === 'browser' || pane === 'devices'
+  return pane === 'terminal' || pane === 'devices'
 }
 
 /** A tab's place in the row: its kind and its id within that kind, empty for a kind of one. */

@@ -5,12 +5,7 @@ import { Tooltip as TooltipPrimitive } from '@base-ui/react/tooltip'
 import { useProtectedContainer } from '@renderer/components/ui/protected-surface'
 import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import { cn } from 'cn'
-import { hasBand } from '@renderer/lib/platform'
 import { useOverlayRoot } from '@renderer/stores/overlays'
-
-// The window's own controls lie over the top band on Windows and Linux, above any page content, so
-// a tooltip keeps out of it: the band is --title-bar high, and the rest stays at Base UI's 5.
-const CLEAR_OF_BAND = { top: 40, right: 5, bottom: 5, left: 5 }
 
 interface TooltipPresence {
   open: boolean
@@ -123,7 +118,6 @@ function TooltipContentPortal({
           side={side}
           sideOffset={sideOffset}
           disableAnchorTracking={disableAnchorTracking}
-          collisionPadding={hasBand ? CLEAR_OF_BAND : undefined}
           className="isolate z-(--layer-menu)"
         >
           <TooltipPrimitive.Popup

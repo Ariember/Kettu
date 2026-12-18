@@ -60,7 +60,7 @@ import { ThreadSkeleton } from '@renderer/features/session/session-states'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { useNarrowWindow } from '@renderer/features/shell/narrow'
 import { SHEET, SHEET_PANEL } from '@renderer/features/shell/sheet'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { TopBarGroup, TopBar } from '@renderer/features/shell/top-bar'
 import { useRenaming } from '@renderer/features/sidebar/use-renaming'
 import { errorMessage, host, hostAt } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
@@ -338,8 +338,7 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
       >
         {leftSheet}
       </ResizablePanel>
-      {/* 补齐 app-region-no-drag，修复 #4110 任务工作台分隔条在标题栏区域无法拖动的问题。 */}
-      <ResizableHandle className="app-region-no-drag w-2 bg-transparent after:hidden" />
+      <ResizableHandle className="w-2 bg-transparent after:hidden" />
       <ResizablePanel
         id="task-inspector"
         defaultSize={PANEL_DEFAULT_SIZE}
@@ -405,7 +404,7 @@ function TaskBar({
   const progress = progressText(task)
   return (
     <TopBar>
-      <NoDrag className="min-w-0 gap-2 overflow-x-clip">
+      <TopBarGroup className="min-w-0 gap-2 overflow-x-clip">
         <span className="grid w-4 shrink-0 place-items-center">
           <TaskRing task={task} size={16} />
         </span>
@@ -469,9 +468,9 @@ function TaskBar({
           {progress && <span className="ks-chip__dim tabular-nums">{progress}</span>}
         </span>
         <TaskState task={task} />
-      </NoDrag>
+      </TopBarGroup>
       <span className="flex-1" />
-      <NoDrag className="flex shrink-0 items-center gap-1.5">
+      <TopBarGroup className="flex shrink-0 items-center gap-1.5">
         <SegmentedControl
           aria-label={t('page.view')}
           variant="tray"
@@ -500,7 +499,7 @@ function TaskBar({
             />
           )}
         </Button>
-      </NoDrag>
+      </TopBarGroup>
       <CancelTaskDialog task={task} open={cancelling} onOpenChange={setCancelling} />
       <DeleteTaskDialog
         task={task}

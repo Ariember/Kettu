@@ -57,7 +57,6 @@ vi.mock('@renderer/lib/platform', () => ({
   isWeb: false,
   platform: 'darwin',
   hostPlatform: () => 'darwin',
-  hasBand: false,
   formatShortcut: (shortcut: string) => shortcut,
 }))
 
@@ -168,7 +167,6 @@ function makeDiff(path: string, newText: string): FileDiff {
 }
 
 describe('renderer store async synchronization races', () => {
-  let setUnsavedMock: ReturnType<typeof vi.fn>
   let kettuClient: 'desktop' | 'web'
 
   beforeEach(() => {
@@ -181,16 +179,12 @@ describe('renderer store async synchronization races', () => {
     notifyTerminalMock.mockReset()
     attachmentHosts.clear()
     terminalHosts.clear()
-    setUnsavedMock = vi.fn()
     kettuClient = 'desktop'
     vi.stubGlobal('localStorage', createMemoryStorage())
     vi.stubGlobal('window', {
       kettu: {
         get client() {
           return kettuClient
-        },
-        app: {
-          setUnsaved: setUnsavedMock,
         },
       },
     })
@@ -200,6 +194,46 @@ describe('renderer store async synchronization races', () => {
     vi.clearAllTimers()
     vi.useRealTimers()
     vi.unstubAllGlobals()
+  })
+
+  it('retains working side tabs when restoring an older browser pane layout', async () => {
+    localStorage.setItem(
+      'view:v1',
+      JSON.stringify({
+        sidePanes: { s1: 'browser', s2: 'files' },
+        sideLast: { s1: 'git', s2: 'browser' },
+        sideTabs: { s1: ['files', 'browser', 'git'] },
+        sideOrder: { s1: ['files:', 'browser:t1', 'git:', 'browser:'] },
+      }),
+    )
+    const { useViewStore } = await import('./view')
+    const state = useViewStore.getState()
+    expect(state.sidePane).toEqual({ s2: 'files' })
+    expect(state.sideLast).toEqual({ s1: 'git' })
+    expect(state.sideTabs.s1).toEqual(['files', 'git'])
+    expect(state.sideOrder.s1).toEqual(['files:', 'git:'])
+  })
+
+  it('offers host-reported pages only in the owning session and removes closed pages', async () => {
+    kettuClient = 'web'
+    const { loadSessionBrowserTabs, receiveSessionBrowserTabs } =
+      await import('./session-browser-tabs')
+    const { mentionSurfacesOf, matchBrowserTabMentions } =
+      await import('../features/session/composer/mention-surfaces')
+    const { newSessionPanel } = await import('./view')
+    const url = 'https://example.org/guide'
+    const tab = { id: 't1', title: 'Guide', url, active: true, by: 'agent', allowed: true } as const
+    hostMock.mockResolvedValueOnce({ tabs: [tab] })
+    const tabs = await loadSessionBrowserTabs('s1')
+    expect(hostMock).toHaveBeenCalledWith('browser.tabs', { sessionId: 's1' })
+    expect(mentionSurfacesOf('s1').page).toEqual([{ id: 't1', name: 'Guide' }])
+    expect(mentionSurfacesOf('s2').page).toEqual([])
+    expect(mentionSurfacesOf(newSessionPanel('/project')).page).toEqual([])
+    expect(matchBrowserTabMentions(tabs, 'EXAMPLE.ORG')).toEqual([
+      { browserTab: true, id: 't1', name: 'Guide', url, active: true, mention: 'page:t1' },
+    ])
+    receiveSessionBrowserTabs('s1', [])
+    expect(mentionSurfacesOf('s1').page).toEqual([])
   })
 
   describe('files store autosave close race (#5991)', () => {
@@ -267,13 +301,15 @@ describe('renderer store async synchronization races', () => {
 
       expect(closedTab).toBe(false)
       expect(filesMod.getBuffer(project, path)?.state.sliceDoc()).toBe('unsaved edit')
-      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.dirty).toBe(true)
+      expect(filesMod.useFilesStore.getState().open).toEqual({
+        [project]: [expect.objectContaining({ path, dirty: true, saving: false })],
+      })
       expect(filesMod.useFilesStore.getState().pending).toEqual({
         projectPath: project,
         panel,
         path,
       })
-      expect(filesMod.unsavedFiles()).toEqual([{ projectPath: project, path }])
+      expect(filesMod.unsavedUnder(project, [path])).toEqual([path])
     })
 
     it('re-saves edits typed during an in-flight autosave before resolving true', async () => {
@@ -1380,9 +1416,6 @@ describe('renderer store async synchronization races', () => {
         )
         expect(sortIds(sessionsMod.runningNowSessionSummaries(live))).toEqual(
           sortIds(sessionsMod.runningNowSessionSummaries(fresh)),
-        )
-        expect([...sessionsMod.activeBrowserIdsOf(live)].sort()).toEqual(
-          [...sessionsMod.activeBrowserIdsOf(fresh)].sort(),
         )
         expect(sessionsMod.runningByHostKey(live)).toBe(sessionsMod.runningByHostKey(fresh))
         expect([...sessionsMod.runningByHostCounts(live).entries()].sort()).toEqual(

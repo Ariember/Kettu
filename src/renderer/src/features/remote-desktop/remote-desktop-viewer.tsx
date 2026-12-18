@@ -822,9 +822,9 @@ export function RemoteDesktopViewer({ hostId, hostName }: RemoteDesktopViewerPro
 
   return (
     <div className="k-rd-page">
-      <header className="k-rd-header app-region-drag" data-cornered={cornered || undefined}>
+      <header className="k-rd-header" data-cornered={cornered || undefined}>
         {cornered && <CornerControlsSpace />}
-        <div className="k-rd-header__left app-region-no-drag">
+        <div className="k-rd-header__left">
           <button
             type="button"
             className="k-rd-back-pill"
@@ -906,7 +906,7 @@ export function RemoteDesktopViewer({ hostId, hostName }: RemoteDesktopViewerPro
           </div>
         </div>
 
-        <div className="k-rd-header__right app-region-no-drag">
+        <div className="k-rd-header__right">
           {displays.length > 1 && (
             <Segmented<string>
               size="sm"

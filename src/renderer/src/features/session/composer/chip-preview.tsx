@@ -16,8 +16,6 @@ import { hostOfPath } from '@renderer/lib/host-paths'
 import { hostPlatform, isMac } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import type { DraftAttachment } from '@renderer/stores/attachments'
-import { useSettingsStore } from '@renderer/stores/settings'
-import { defaultDestination } from '../link-open'
 import type { Chip } from './chips'
 import { commandSourceName } from './command-source'
 
@@ -30,7 +28,6 @@ export function ChipPreview({
   sessionId,
   projectPath,
   hostId,
-  inSession,
   onOpen,
 }: {
   chip: Chip
@@ -41,12 +38,10 @@ export function ChipPreview({
   projectPath: string | null
   hostId?: string | null
   /** A session's composer, whose links may open in its page in Kettu's browser. */
-  inSession: boolean
   /** Opens the referenced file/image from the scrollable preview card's header action. */
   onOpen?: (() => void) | null
 }) {
   const { t } = useTranslation('composer')
-  const thread = useSettingsStore((s) => s.settings.thread)
   if (chip.kind === 'command') return null
   if (chip.kind === 'quote') {
     const canJump = Boolean(chip.quote.entryId && onOpen)
@@ -172,11 +167,7 @@ export function ChipPreview({
         </div>
         <div className="text-hint break-all text-secondary">{chip.url}</div>
         <div className="flex gap-3 text-caption text-tertiary">
-          <span>
-            {defaultDestination(chip.url, thread, { session: inSession }) === 'session'
-              ? t('chips.opensInSession')
-              : t('chips.opensInBrowser')}
-          </span>
+          <span>{t('chips.opensInBrowser')}</span>
           <span>{t('chips.sentAsLink')}</span>
         </div>
       </div>

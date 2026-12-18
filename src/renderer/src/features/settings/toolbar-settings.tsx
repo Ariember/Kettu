@@ -19,7 +19,6 @@ import {
 import { Icon } from '@renderer/components/affect/app-shell'
 import {
   activityDotToneClass,
-  canCustomizeToolbarPin,
   TOOLBAR_ITEM_ICON,
   toolbarRow,
   useToolbarStore,
@@ -30,7 +29,6 @@ import {
 } from '@renderer/features/sidebar/activity-sessions'
 import { SortableGroup, SortableList } from '@renderer/features/sidebar/sortable-list'
 import { useActivityCounts } from '@renderer/features/sidebar/use-activity-sessions'
-import { hasBand, isMac, isWeb } from '@renderer/lib/platform'
 import {
   computeToolbarFold,
   reorderToolbarLists,
@@ -39,7 +37,6 @@ import {
   type ToolbarSortEntry,
 } from '@renderer/lib/toolbar-fold'
 import { cn } from '@renderer/lib/utils'
-import { useWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { useDebugStore } from '@renderer/stores/debug'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { ControlError, SetButton, SettingSwitch } from './controls'
@@ -74,20 +71,20 @@ export function ToolbarCard({ rows }: { rows: RowDef[] }) {
     return row ? rowText(row).name : t(`appearance.toolbar.items.${id}`)
   }
 
-  const keep = (item: ToolbarItem): boolean => canCustomizeToolbarPin || item !== 'pin'
+  const keep = (item: ToolbarItem): boolean => item !== 'pin'
   const visibleLeft = toolbarLeft.filter(keep)
   const visibleRight = toolbarRight.filter(keep)
   const entries: ToolbarSortEntry[] = [...visibleLeft, TOOLBAR_RIGHT_DIVIDER, ...visibleRight]
 
   const previewSides = dragPreview
     ? reorderToolbarLists(toolbarLeft, toolbarRight, dragPreview.from, dragPreview.to, {
-        includePin: canCustomizeToolbarPin,
+        includePin: false,
       })
     : { toolbarLeft, toolbarRight }
 
   const move = (from: number, to: number) => {
     const next = reorderToolbarLists(toolbarLeft, toolbarRight, from, to, {
-      includePin: canCustomizeToolbarPin,
+      includePin: false,
     })
     apply({ appearance: next })
   }
@@ -111,9 +108,7 @@ export function ToolbarCard({ rows }: { rows: RowDef[] }) {
     })
   }
 
-  const leftNote = t(
-    isMac && !isWeb ? 'appearance.toolbar.leftNote' : 'appearance.toolbar.leftNoteBand',
-  )
+  const leftNote = t('appearance.toolbar.leftNoteBand')
   const historyName = labelOf('history')
   const toggleName = labelOf('toggle')
 
@@ -229,7 +224,7 @@ export function ToolbarCard({ rows }: { rows: RowDef[] }) {
           <SetButton
             disabled={isDefaultToolbar(
               { toolbarLeft, toolbarRight, toolbarHidden },
-              { includePin: canCustomizeToolbarPin },
+              { includePin: false },
             )}
             onClick={restore}
           >
@@ -295,21 +290,15 @@ function ToolbarPreview({
   hidden: readonly ToolbarHideableItem[]
 }) {
   const sidebarWidth = useToolbarStore((s) => s.sidebarWidth)
-  const pinned = useAppearance().alwaysOnTop
   const zoom = useAppearance().zoom
   const debug = useDebugStore((s) => s.status.on)
-  const fullScreen = useWindowFullScreen()
   const counts = useActivityCounts()
   const activityTone = activityButtonTone(counts)
 
   const hiddenSet = new Set<ToolbarHideableItem>(hidden)
   const showHistory = !hiddenSet.has('history')
-  const activeLeft = left.filter(
-    (id) => (canCustomizeToolbarPin || id !== 'pin') && !hiddenSet.has(id),
-  )
-  const activeRight = right.filter(
-    (id) => (canCustomizeToolbarPin || id !== 'pin') && !hiddenSet.has(id),
-  )
+  const activeLeft = left.filter((id) => id !== 'pin' && !hiddenSet.has(id))
+  const activeRight = right.filter((id) => id !== 'pin' && !hiddenSet.has(id))
   const leftKey = activeLeft.join(',')
   const rightKey = activeRight.join(',')
 
@@ -413,29 +402,21 @@ function ToolbarPreview({
         ? current
         : result.folded,
     )
-  }, [sidebarWidth, leftKey, rightKey, showHistory, zoom, debug, fullScreen, folded.length])
+  }, [sidebarWidth, leftKey, rightKey, showHistory, zoom, debug, folded.length])
 
   const foldedSet = new Set(folded)
   const shownLeft = activeLeft.filter((id) => !foldedSet.has(id))
   const shownRight = activeRight.filter((id) => !foldedSet.has(id))
-  const showLights = isMac && !isWeb && !fullScreen
 
   return (
     <div
       ref={rootRef}
       aria-hidden
-      className={cn('k-tb-preview', hasBand && 'k-tb-preview--band', isWeb && 'k-tb-preview--web')}
+      className="k-tb-preview"
       style={{ width: `${sidebarWidth + 68}px` }}
     >
       <div className="k-tb-preview__side" style={{ width: `${sidebarWidth}px` }}>
         <div className="k-tb-preview__corner">
-          {showLights && (
-            <span className="ui-as-lights k-tb-preview__lights">
-              <i />
-              <i />
-              <i />
-            </span>
-          )}
           <span className="ui-as-corner__tools">
             <span data-sidebar-toggle="" className="ui-as-icon-btn">
               <Icon icon={SidebarLeftIcon} size={16} />
@@ -451,7 +432,7 @@ function ToolbarPreview({
               </>
             )}
             {shownLeft.map((item) => (
-              <PreviewGlyph key={item} item={item} pinned={pinned} activityTone={activityTone} />
+              <PreviewGlyph key={item} item={item} activityTone={activityTone} />
             ))}
             {debug && (
               <span data-debug-marker="" className="ui-as-icon-btn">
@@ -477,7 +458,7 @@ function ToolbarPreview({
               </span>
             )}
             {shownRight.map((item) => (
-              <PreviewGlyph key={item} item={item} pinned={pinned} activityTone={activityTone} />
+              <PreviewGlyph key={item} item={item} activityTone={activityTone} />
             ))}
           </div>
         </div>
@@ -491,20 +472,13 @@ function ToolbarPreview({
 
 function PreviewGlyph({
   item,
-  pinned,
   activityTone,
 }: {
   item: ToolbarItem
-  pinned: boolean
   activityTone: ActivityBucket | null
 }) {
   return (
-    <span
-      data-toolbar-item={item}
-      data-pin-window={item === 'pin' ? '' : undefined}
-      aria-pressed={item === 'pin' ? pinned : undefined}
-      className="ui-as-icon-btn relative"
-    >
+    <span data-toolbar-item={item} className="ui-as-icon-btn relative">
       <Icon icon={TOOLBAR_ITEM_ICON[item]} size={16} />
       {item === 'activity' && activityTone && (
         <span

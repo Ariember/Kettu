@@ -1,5 +1,5 @@
 // The menu bar panel's customizable 4-column widgets: their kinds, allowed sizes, defaults,
-// presets, and validation helpers shared across main, preload and renderer.
+// presets, and validation helpers for reading saved layouts.
 
 export const TRAY_WIDGET_KINDS = [
   'new-session',

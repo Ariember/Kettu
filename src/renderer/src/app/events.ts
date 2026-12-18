@@ -2,12 +2,10 @@
 
 export type AppEvent =
   | { kind: 'focus-composer'; sessionId?: string | null; paneId?: string | null }
-  | { kind: 'focus-browser-address'; sessionId: string } // Mod+L typed in a session's browser page
   | { kind: 'ask-selection' } // Mod+L with text selected in the terminal
   | { kind: 'new-terminal'; panel?: string }
   | { kind: 'close-side-tab' } // Mod+W with the side panel used last
   | { kind: 'close-bottom-terminal-tab' } // Mod+W with the bottom terminal dock used last
-  | { kind: 'new-browser-tab' } // Mod+T with the browser used last
   | { kind: 'insert-into-composer'; sessionId: string | null; text: string; paneId?: string | null }
   // A selected passage quoted into the session's composer as an inline quote chip.
   | {
@@ -56,9 +54,7 @@ export type AppEvent =
     }
   | { kind: 'find-in-session' } // Mod+F: the find bar of the session in focus
   | { kind: 'find-in-terminal'; terminalId?: string } // Cmd+F / Ctrl+Shift+F: the find bar of the focused terminal
-  | { kind: 'find-in-browser'; sessionId?: string | null } // Mod+F: the find bar of the built-in browser
   | { kind: 'find-in-file'; target: string } // Mod+F: the find bar of the active Markdown preview in Files
-  | { kind: 'toggle-browser-devtools'; sessionId?: string | null } // Alt+Cmd+I / Ctrl+Shift+I: built-in browser DevTools
   | { kind: 'focus-files-search'; panel: string } // Mod+P: expand and focus search in the active Files workspace
   | { kind: 'toggle-outline' } // Mod+Shift+J: the message outline's list of the session in focus
   | { kind: 'drop-attachments'; draft: string; files: File[] } // a session's id, or New session's draft

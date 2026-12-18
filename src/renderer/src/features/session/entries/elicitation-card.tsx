@@ -25,7 +25,7 @@ import { Spinner } from '@renderer/components/ui/spinner'
 import { cn } from '@renderer/lib/utils'
 import { useFindRevealNonce } from '@renderer/stores/find'
 import { SettingSelect } from '@renderer/features/settings/controls'
-import { openLinkIn } from '../open-link'
+import { openBrowserLink } from '../open-link'
 import { respondToPermission, respondWithValues } from './helpers'
 import { useAnswering } from './use-answering'
 
@@ -481,7 +481,7 @@ function LinkCard({
     const sent = await send(accept.id, () =>
       respondToPermission(targetSessionId, permission.requestId, accept.id),
     )
-    if (sent) openLinkIn(request.url, 'browser', null)
+    if (sent) openBrowserLink(request.url)
   }
 
   return (
@@ -583,7 +583,7 @@ export function ElicitationSettled({ sessionId, entry }: { sessionId: string; en
             <button
               type="button"
               className="ks-answered__toggle"
-              onClick={() => openLinkIn(url, 'browser', null)}
+              onClick={() => openBrowserLink(url)}
             >
               <Icon icon={LinkSquare02Icon} size={14} />
               {t('elicitation.openAgain')}

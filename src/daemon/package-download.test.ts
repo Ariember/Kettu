@@ -22,7 +22,11 @@ import {
   STAGE_DIR_PREFIX,
   type PackageDownloadProgress,
 } from './package-download'
-import { partFilePaths, UnsafeResumePathError, writePartMeta } from '../main/update-range-resume'
+import {
+  partFilePaths,
+  UnsafeResumePathError,
+  writePartMeta,
+} from '../host-services/update-range-resume'
 
 const FILE_NAME = 'kettu-daemon-linux-x64.tar.gz'
 const SOURCE_A = 'https://download.kettu.sh'

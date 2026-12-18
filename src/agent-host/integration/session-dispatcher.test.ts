@@ -15,7 +15,7 @@ import type { HostBridgeCall } from '@shared/host-dispatch'
 import type { FromPort } from '@shared/port-rpc'
 import type { HostStatus } from '@shared/remote/hosts'
 import type { RemoteDelegationEntry, ThreadEntry } from '@shared/thread'
-import { handleHostBridgeCall } from '../../main/host-bridge'
+import { handleHostBridgeCall } from '../../host-services/host-bridge'
 import { startTestHost, type TestHost, type TestPort } from '../testing/harness'
 
 type UserEntry = Extract<ThreadEntry, { kind: 'user' }>

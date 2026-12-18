@@ -5,17 +5,11 @@ import { DEBUG_OFF } from '@shared/debug'
 import { toast } from '@renderer/components/ui/toast'
 import { errorMessage } from '@renderer/lib/host'
 import { useHostContext } from '@renderer/lib/host-features'
-import { isWeb } from '@renderer/lib/platform'
-import { confirmDebugRestart } from '@renderer/stores/debug'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { ControlError, IconAction, Pill, SetButton } from './controls'
 import { BlockLine } from './rows'
 
-/**
- * Settings › Advanced's debug mode: on this computer, Restart in debug mode while it is off; on
- * paired devices, turning debug mode on stays on the host itself while an active debug run shows
- * its ports and (on desktop hosts) Restart normally.
- */
+/** Only the host can enable debugging. A paired browser can request a normal restart. */
 export function DebugModeRow({
   text,
   hostName: givenHostName,
@@ -25,36 +19,26 @@ export function DebugModeRow({
 }) {
   const { t } = useTranslation('settings')
   const scope = useHostScope()
-  const remote = isWeb || scope.hostId !== null
   const contextHost = useHostContext().host ?? ''
   const hostName = givenHostName ?? contextHost
   const diagnostics = scope.useDiagnosticsStore((s) => s.status)
   const status = diagnostics?.debug ?? DEBUG_OFF
-  const canRestartNormally = diagnostics?.canRestartNormally ?? !remote
+  const canRestartNormally = diagnostics?.canRestartNormally ?? false
   const [error, setError] = useState<string | null>(null)
   const [restarting, setRestarting] = useState(false)
 
   if (!status.on) {
-    if (remote) {
-      return (
-        <>
-          <BlockLine text={text}>
-            <Pill>{t('advanced.debugMode.off')}</Pill>
-          </BlockLine>
-          <p className="k-subnote">
-            {t(hostName ? 'advanced.debugMode.localOnly' : 'advanced.debugMode.localOnlyGeneric', {
-              host: hostName,
-            })}
-          </p>
-        </>
-      )
-    }
     return (
-      <BlockLine text={text}>
-        <SetButton onClick={() => confirmDebugRestart()}>
-          {t('advanced.debugMode.restart')}
-        </SetButton>
-      </BlockLine>
+      <>
+        <BlockLine text={text}>
+          <Pill>{t('advanced.debugMode.off')}</Pill>
+        </BlockLine>
+        <p className="k-subnote">
+          {t(hostName ? 'advanced.debugMode.localOnly' : 'advanced.debugMode.localOnlyGeneric', {
+            host: hostName,
+          })}
+        </p>
+      </>
     )
   }
 
@@ -65,13 +49,11 @@ export function DebugModeRow({
       .restartNormally()
       .then(
         () => {
-          if (remote) {
-            toast(
-              t(hostName ? 'advanced.debugMode.restarted' : 'advanced.debugMode.restartedGeneric', {
-                host: hostName,
-              }),
-            )
-          }
+          toast(
+            t(hostName ? 'advanced.debugMode.restarted' : 'advanced.debugMode.restartedGeneric', {
+              host: hostName,
+            }),
+          )
         },
         (e: unknown) => setError(errorMessage(e)),
       )

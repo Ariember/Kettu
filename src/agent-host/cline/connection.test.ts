@@ -198,7 +198,7 @@ function context(host: ReturnType<typeof fakeHost>, spawned: HostedSpawnOptions[
       display: { command: 'node', args: [], env: {} },
     },
     env: { HOME: '/home/u' },
-    nodeRuntime: { command: '/app/kettu', env: { ELECTRON_RUN_AS_NODE: '1' } },
+    nodeRuntime: { command: '/app/node', env: { NODE_NO_WARNINGS: '1' } },
     clineHostPath: '/app/out/cline-host.js',
     spawn: (options: HostedSpawnOptions) => {
       spawned.push(options)
@@ -282,12 +282,12 @@ describe('Cline connection', () => {
   it("runs the SDK's process on Kettu's own runtime, from the installed package", async () => {
     const { init, spawned, logs } = await started()
     expect(spawned[0]).toMatchObject({
-      command: '/app/kettu',
+      command: '/app/node',
       // The variables that only start the process are named, for it to drop before the SDK loads.
       args: [
         '/app/out/cline-host.js',
         '/data/harnesses/cline/3.0.74/node_modules/@cline/sdk/dist/index.js',
-        'ELECTRON_RUN_AS_NODE',
+        'NODE_NO_WARNINGS',
         'NODE_COMPILE_CACHE',
       ],
     })
@@ -295,7 +295,7 @@ describe('Cline connection', () => {
       HOME: '/home/u',
       // The launch's own variables, such as the one that keeps Cline from updating itself.
       CLINE_NO_AUTO_UPDATE: '1',
-      ELECTRON_RUN_AS_NODE: '1',
+      NODE_NO_WARNINGS: '1',
       NODE_COMPILE_CACHE: '/data/harnesses/cline/3.0.74/node_modules/.cache/kettu-compile',
     })
     expect(init.capabilities).toMatchObject({

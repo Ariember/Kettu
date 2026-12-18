@@ -12,8 +12,8 @@ import { SurfaceLight } from '@renderer/components/control/surface-light'
 import { SurfacePill } from '@renderer/components/control/surface-pill'
 import { useControlAgent } from '@renderer/components/control/use-control-agent'
 import { useHeldBubble } from '@renderer/components/control/use-held-bubble'
-import { addressText } from '@renderer/features/browser/address'
-import { openLinkIn } from '@renderer/features/session/open-link'
+import { addressText } from '@renderer/lib/web-address'
+import { openBrowserLink } from '@renderer/features/session/open-link'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
 import { longAgo } from '@renderer/lib/format'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
@@ -39,12 +39,12 @@ export function OwnerBar({ terminal, owner }: { terminal: TerminalState; owner: 
   const sessionId = terminal.sessionId ?? owner.sessionId
   const readOnly = useSessionBotWorkReadOnly(sessionId)
   const running = terminal.busy && terminal.exitCode === null && !terminal.stale
-  // Another host's localhost is not this computer's, which the session's browser runs on.
+  // A loopback URL only reaches the local machine.
   const url = hostId === null ? terminal.localUrl : null
 
   const openInBrowser = () => {
     if (!sessionId || !url || readOnly) return
-    openLinkIn(url, 'session', sessionId)
+    openBrowserLink(url)
   }
 
   return (

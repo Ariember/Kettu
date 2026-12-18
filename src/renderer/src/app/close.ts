@@ -12,18 +12,18 @@ import { bottomTerminalUsed, sidePanelUsed } from './used-pane'
  * which the window's own close takes. A dialog keeps the key, so a second press cannot close the
  * window under it.
  */
-export function closeCurrent(browserFocused = false): boolean {
+export function closeCurrent(): boolean {
   if (dialogOpen()) return true
   const { settings, main, layout } = useViewStore.getState()
   if (settings.open) {
     closeSettings()
     return true
   }
-  if (bottomTerminalUsed(browserFocused)) {
+  if (bottomTerminalUsed()) {
     emitAppEvent({ kind: 'close-bottom-terminal-tab' })
     return true
   }
-  if (sidePanelUsed(browserFocused)) {
+  if (sidePanelUsed()) {
     emitAppEvent({ kind: 'close-side-tab' })
     return true
   }

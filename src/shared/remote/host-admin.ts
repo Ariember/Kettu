@@ -1,6 +1,6 @@
 // What an owner's device asks of a host beyond its sessions: the host's part of the settings and the
-// host-level actions of the Settings page. The remote host hands each call to its parent, the
-// desktop app's main process or the daemon, which runs it with the checks of the local page.
+// host-level actions of the Settings page. The remote host hands each call to its parent,
+// which runs it with the checks of the local page.
 
 import type { ThumbnailPage, ThumbnailPart } from '../artifacts'
 import { isComputerApp, isStopShortcut, type ComputerUseStatus } from '../computer-use'

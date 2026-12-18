@@ -20,9 +20,9 @@
       "@shared/*": ["./src/shared/*"]
     }
   },
-  "include": ["src/renderer/src/**/*", "src/preload/*.d.ts", "src/shared/**/*"],
-  // Node.js only: the socket a host listens on outside Electron, and the processes' log files. The
-  // shared package's own globals are for its own check alone; the DOM's types replace them here.
+  "include": ["src/renderer/src/**/*", "src/shared/**/*"],
+  // The host socket, process runtime and logs need Node.js. The shared package checks its own
+  // globals separately. The browser gets its globals from the DOM.
   "exclude": [
     "src/shared/socket-port.ts",
     "src/shared/node-runtime.ts",

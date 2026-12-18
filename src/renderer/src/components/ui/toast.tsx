@@ -1,12 +1,4 @@
-import {
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type RefObject,
-} from 'react'
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { Alert02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
@@ -40,7 +32,6 @@ import {
   nextTopLayerId,
   subscribeTopLayerChange,
 } from '@renderer/lib/top-layer'
-import { useOverlayStore } from '@renderer/stores/overlays'
 import { prefersReducedMotion } from '@renderer/stores/settings'
 
 /** What a toast reports, which picks its icon and its color. */
@@ -56,7 +47,7 @@ export interface ToastOptions {
   description?: string
 }
 
-// The toasts on screen, so the layer can tell the browser pane it is covered.
+// Only active toasts need a top-layer host.
 const open = new Set<ToastId>()
 const listeners = new Set<() => void>()
 const changed = () => listeners.forEach((listener) => listener())
@@ -387,7 +378,6 @@ function createToastHostRecord(): ToastHostRecord {
 /** The toasts' layer, mounted once at the app's root. */
 export function Toaster() {
   const { t } = useTranslation('common')
-  const id = useId()
   const shown = useSyncExternalStore(subscribe, anyOpen)
   const area = useSyncExternalStore(subscribeArea, currentArea)
   const floorElements = useSyncExternalStore(subscribeFloor, currentFloors)
@@ -431,13 +421,6 @@ export function Toaster() {
       hideTopLayer(record.topLayer)
     }
   }, [shown, portalRoot])
-
-  // A toast can cover the browser pane's native view when it overlaps it, without holding a
-  // hover-peeking sidebar open.
-  useEffect(() => {
-    useOverlayStore.getState().set(id, shown, { passive: true })
-    return () => useOverlayStore.getState().set(id, false)
-  }, [id, shown])
 
   // Position the zero-height anchor strip over the active area, shifting to top-center whenever an
   // elevated inline approval card occupies the bottom toast zone.
@@ -581,7 +564,7 @@ export function Toaster() {
         label={t('toasts.region')}
         closeLabel={t('actions.dismiss')}
         overlayLayer={shown}
-        className="pointer-events-auto app-region-no-drag"
+        className="pointer-events-auto"
       />
     </div>,
     portalRoot,

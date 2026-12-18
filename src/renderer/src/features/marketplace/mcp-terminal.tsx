@@ -32,7 +32,6 @@ import { Button } from '@renderer/components/affect/button'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import { RadioGroup } from '@renderer/components/ui/radio-group'
-import { SiteIconImage } from '@renderer/components/site-icon-image'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { toast } from '@renderer/components/ui/toast'
 import { Diff } from '@renderer/features/session/markdown'
@@ -48,7 +47,6 @@ import { mediumAgo } from '@renderer/lib/format'
 import { errorCode, errorMessage } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
-import { loadSiteIcons, requestSiteIcon, useSiteIcon } from '@renderer/stores/site-icons'
 import { useAgentName } from './hooks'
 import { McpConfirmation } from './mcp-confirmation'
 import { homeShort } from './model'
@@ -106,37 +104,19 @@ function useWording(): {
   }
 }
 
-/** The site whose icon an app shows, for apps with no mark of their own here. */
-const APP_SITES: Partial<Record<McpTerminalApp, string>> = {
-  vscode: 'https://code.visualstudio.com',
-  windsurf: 'https://windsurf.com',
-  devin: 'https://devin.ai',
-  zed: 'https://zed.dev',
-}
-
 const APP_MARKS: Partial<Record<McpTerminalApp, AgentId>> = {
   'claude-desktop': 'claude-code',
   cursor: 'cursor',
 }
 
-/** An agent's mark, or an app's: Claude's and Cursor's own, else its site's icon. */
 function TargetIcon({ target }: { target: McpTerminalTarget }) {
   const { hostId } = useHostScope()
   const app = terminalApp(target)
   const mark = app ? APP_MARKS[app] : (target as AgentId)
-  const site = app ? (APP_SITES[app] ?? null) : null
-  const icon = useSiteIcon(site ?? '')
-  useEffect(() => {
-    if (!site || icon) return
-    loadSiteIcons()
-    requestSiteIcon(site)
-  }, [site, icon])
   return (
     <span className="k-mcp-found-icon">
       {mark ? (
         <AgentMark agent={mark} size={20} hostId={hostId} dot={null} />
-      ) : icon ? (
-        <SiteIconImage className="k-mcp-terminal-app-icon" src={icon} />
       ) : (
         <Icon icon={ComputerIcon} size={19} />
       )}

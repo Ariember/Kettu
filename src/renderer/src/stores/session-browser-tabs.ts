@@ -2,9 +2,7 @@ import { create } from 'zustand'
 import { sameSessionBrowserTabs, type SessionBrowserTab } from '@shared/browser'
 import { errorCode, host, sessionHost } from '@renderer/lib/host'
 
-// Browser tabs reported to each session's agent host by a desktop window, kept separate from
-// `useBrowserStore.bySession` (which tracks only local Electron WebContentsViews of this window).
-// Paired clients (web, remote desktop) read and follow these tabs to list and reference pages.
+// Host-reported tabs used for session page references and mentions.
 
 interface SessionBrowserTabsStore {
   bySession: Record<string, SessionBrowserTab[]>

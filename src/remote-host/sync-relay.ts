@@ -22,7 +22,7 @@ import {
   encodeKeyHandoff,
   SyncCryptoError,
   SYNC_DEFAULT_HANDOFF_TTL_MS,
-} from '../main/sync/crypto'
+} from '../host-services/sync/crypto'
 import type { DataLaneRouter, IncomingLaneRequest, OpenDataStreamOptions } from './data-lane'
 
 /** 单次变更通知 JSON 载荷最大允许字节数（4 MiB，兼容携带小体积内联密文）。 */

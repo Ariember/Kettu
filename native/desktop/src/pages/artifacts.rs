@@ -30,7 +30,7 @@ enum ArtifactKind {
 }
 
 impl ArtifactKind {
-    // Exact order from Electron NoArtifacts: Document, Slides, Sheet, Page, Canvas.
+    // Canonical empty-state order: Document, Slides, Sheet, Page, Canvas.
     const ALL: [Self; 5] = [
         Self::Document,
         Self::Slides,

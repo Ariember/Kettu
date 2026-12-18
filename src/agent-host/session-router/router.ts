@@ -1224,7 +1224,6 @@ export class SessionRouter {
       let proc: ChildProcess
       try {
         proc = spawn(command, args, {
-          env: this.childEnv(),
           stdio: ['ignore', 'pipe', 'pipe'],
           shell: this.childShell,
           windowsHide: true,
@@ -1302,17 +1301,6 @@ export class SessionRouter {
 
   // Child processes.
 
-  /** A child's environment: the router's, without what must reach no child. */
-  private childEnv(): NodeJS.ProcessEnv {
-    const base = { ...process.env }
-    // The runtime the router runs on may be Electron as Node.js; a program of another kind must
-    // not pass that on to the commands it runs.
-    if (path.resolve(this.childCommand) !== path.resolve(process.execPath)) {
-      delete base.ELECTRON_RUN_AS_NODE
-    }
-    return base
-  }
-
   private spawnChild(
     cwd = process.cwd(),
     extra: string[] = [],
@@ -1322,7 +1310,6 @@ export class SessionRouter {
     const startedAt = Date.now()
     const proc = spawn(command, args, {
       cwd,
-      env: this.childEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: this.childShell,
       windowsHide: true,

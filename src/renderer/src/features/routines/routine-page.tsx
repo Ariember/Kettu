@@ -1006,7 +1006,7 @@ function RoutineShell({
     >
       <SettingsStyles />
       <div className="k-routine">
-        <header className="k-routine__bar app-region-drag" data-cornered={cornered || undefined}>
+        <header className="k-routine__bar" data-cornered={cornered || undefined}>
           {cornered && <CornerControlsSpace />}
           <button type="button" className="k-back" onClick={leaveRoutine}>
             <Icon icon={ArrowLeft01Icon} size={15} />

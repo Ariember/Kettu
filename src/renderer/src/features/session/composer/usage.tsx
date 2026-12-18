@@ -97,7 +97,6 @@ import {
 } from '@renderer/lib/format'
 import { errorMessage, host, sessionHost } from '@renderer/lib/host'
 import { limitPercent, shownPercent, type LimitView } from '@renderer/lib/plan-limit'
-import { menuCollisionPadding } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
@@ -600,7 +599,6 @@ export function ContextButton({
           side="top"
           align="end"
           sideOffset={8}
-          collisionPadding={menuCollisionPadding}
           collisionAvoidance={{ fallbackAxisSide: 'none' }}
           positionerClassName="kettu-ctx__pos"
           className="kettu-pop max-h-[calc(var(--available-height)-8px)] w-80 overflow-y-auto overscroll-contain"

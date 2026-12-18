@@ -26,7 +26,7 @@ export function Pane({
   focused: boolean
   /** Whether the main area shows more than one pane. */
   split: boolean
-  /** The top pane of the first column in view, which leaves room for the traffic lights. */
+  /** The top pane of the first column in view, which reserves space for navigation controls. */
   cornered: boolean
   className?: string
   children: ReactNode

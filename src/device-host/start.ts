@@ -1,6 +1,4 @@
-// The device host's process, whatever runs it: main's messages in over the control channel, the
-// host's out, and each client's port as it connects. index.ts runs it in Electron's utility
-// process, node-main.ts under Node.js.
+// The device host receives control messages from its parent and a port for each client.
 
 import { CONTROL_WAIT_MS, ControlWait } from '@shared/control'
 import type {

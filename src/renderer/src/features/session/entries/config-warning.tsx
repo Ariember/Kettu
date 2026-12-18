@@ -161,7 +161,7 @@ export const ConfigWarningEntry = memo(function ConfigWarningEntry({
         <a
           className={buttonVariants({ variant: 'quiet', size: 'xs' })}
           data-config-action="open-docs"
-          {...sessionLinkProps(docsUrl, sessionId)}
+          {...sessionLinkProps(docsUrl)}
         >
           <HugeiconsIcon icon={LinkSquare02Icon} strokeWidth={1.9} aria-hidden />
           {t('thread.configWarning.docs')}

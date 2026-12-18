@@ -1,13 +1,3 @@
-import {
-  DEFAULT_BOT_BROWSER_WIDTH,
-  MAX_BOT_BROWSER_WIDTH,
-  MIN_BOT_BROWSER_CHAT_WIDTH,
-  MIN_BOT_BROWSER_WIDTH,
-  resolveBotBrowserButtonState,
-  resolveBotBrowserLayout,
-  type BotBrowserButtonState,
-  type BotBrowserLayout,
-} from '@shared/bot-open-targets'
 import { botChats } from '@shared/bots'
 import { create } from 'zustand'
 import { markSwarmAutoOpenDismissed } from '@renderer/features/swarm/swarm-store'
@@ -51,17 +41,6 @@ export const ICONS_ONLY_BOT_PANEL_WIDTH = 360
 
 /** Single keyboard Arrow step in px; Shift moves four times as far. */
 export const BOT_PANEL_WIDTH_KEY_STEP = 32
-
-export {
-  DEFAULT_BOT_BROWSER_WIDTH,
-  MAX_BOT_BROWSER_WIDTH,
-  MIN_BOT_BROWSER_CHAT_WIDTH,
-  MIN_BOT_BROWSER_WIDTH,
-  resolveBotBrowserButtonState,
-  resolveBotBrowserLayout,
-  type BotBrowserButtonState,
-  type BotBrowserLayout,
-}
 
 /** Bot 工作台单卡片容器的派生布局状态（仅在真正跨阈值或宽度被夹紧变化时才需要重渲）。 */
 export interface BotSheetLayout {
@@ -323,7 +302,7 @@ export function setBotPanelView(botId: string, view: BotPanelView): void {
 /** Opens `botId`'s column (docked or floating) and optionally selects a section. */
 export function openBotColumn(botId: string, view?: BotPanelView): void {
   closeBotManage()
-  closeBotRightDrawer(activeBotPanel(botId), { markDismissed: true })
+  closeBotSwarm(activeBotPanel(botId), { markDismissed: true })
   useBotPanelStore.setState((s) => {
     const closed = { ...s.closed }
     delete closed[botId]
@@ -346,7 +325,7 @@ export function openBotSpaceFile(botId: string, path: string, line: number | nul
   const normalized = path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
   if (!normalized) return
   closeBotManage()
-  closeBotRightDrawer(activeBotPanel(botId), { markDismissed: true })
+  closeBotSwarm(activeBotPanel(botId), { markDismissed: true })
   const seq = ++fileFocusSeq
   useBotPanelStore.setState((s) => {
     const closed = { ...s.closed }
@@ -379,7 +358,7 @@ export function openBotSpaceFolder(botId: string, path: string): void {
     return
   }
   closeBotManage()
-  closeBotRightDrawer(activeBotPanel(botId), { markDismissed: true })
+  closeBotSwarm(activeBotPanel(botId), { markDismissed: true })
   const seq = ++folderFocusSeq
   useBotPanelStore.setState((s) => {
     const closed = { ...s.closed }
@@ -401,26 +380,6 @@ export function openBotSpaceFolder(botId: string, path: string): void {
 /** Clears the pending workspace folder focus once the Bot column consumes it. */
 export function takeBotFolderFocus(): void {
   useBotPanelStore.setState({ folderFocus: null })
-}
-
-/** Opens the Bot built-in browser drawer for `sessionId` and dismisses competing sheet views. */
-export function openBotBrowser(sessionId: string, botId?: string | null): void {
-  closeBotManage()
-  useBotPanelStore.setState((s) => ({
-    overlay: botId ? (s.overlay === botId ? null : s.overlay) : null,
-    record: botId ? (s.record === botId ? null : s.record) : null,
-    memoryDoc: botId ? (s.memoryDoc?.botId === botId ? null : s.memoryDoc) : null,
-    diffPreview: botId ? (s.diffPreview?.botId === botId ? null : s.diffPreview) : null,
-  }))
-  toggleSidePane(sessionId, 'browser', true)
-}
-
-/** Hides the Bot built-in browser drawer while keeping its tabs alive in the background. */
-export function closeBotBrowser(sessionId: string | null | undefined): void {
-  if (!sessionId) return
-  if (useViewStore.getState().sidePane[sessionId] === 'browser') {
-    closeSidePanel(sessionId)
-  }
 }
 
 /** Opens the Bot Swarm drawer for `sessionId` and dismisses competing sheet views. */
@@ -445,15 +404,6 @@ export function closeBotSwarm(
     if (options?.markDismissed) markSwarmAutoOpenDismissed(sessionId)
     closeSidePanel(sessionId)
   }
-}
-
-/** Closes whichever Bot right-side drawer (browser or Swarm) is currently open on `sessionId`. */
-export function closeBotRightDrawer(
-  sessionId: string | null | undefined,
-  options?: { markDismissed?: boolean },
-): void {
-  closeBotBrowser(sessionId)
-  closeBotSwarm(sessionId, options)
 }
 
 /** Opens a read-only diff sheet in the Bot workbench for a direct workspace/repo change. */
@@ -490,7 +440,7 @@ export function activeBotPanel(botId: string): string {
 /** Opens a task detail in `botId`'s own column and closes any full-sheet overlay. */
 export function openBotTask(botId: string, kind: BotTaskFocus['kind'], id: string): void {
   closeBotManage()
-  closeBotRightDrawer(activeBotPanel(botId), { markDismissed: true })
+  closeBotSwarm(activeBotPanel(botId), { markDismissed: true })
   useBotPanelStore.setState((s) => {
     const closed = { ...s.closed }
     delete closed[botId]

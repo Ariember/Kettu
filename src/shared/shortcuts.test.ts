@@ -6,7 +6,6 @@ import {
   findToggleWindowConflict,
   isValidToggleWindowShortcut,
   sanitizeToggleWindowShortcut,
-  toElectronAccelerator,
   validateGlobalShortcut,
 } from './shortcuts'
 
@@ -171,12 +170,5 @@ describe('global toggle window shortcut validation and conflict detection (#4242
         toggleWindowShortcut: 'Alt+Space',
       }),
     ).toBeNull()
-  })
-
-  it('formats canonical toggleWindow shortcuts into Electron globalShortcut accelerators', () => {
-    expect(toElectronAccelerator('Alt+Space', 'darwin')).toBe('Alt+Space')
-    expect(toElectronAccelerator('Mod+Shift+Space', 'darwin')).toBe('Shift+Cmd+Space')
-    expect(toElectronAccelerator('Mod+Shift+Space', 'win32')).toBe('Control+Shift+Space')
-    expect(toElectronAccelerator('Mod+Ctrl+Alt+K', 'darwin')).toBe('Control+Alt+Cmd+K')
   })
 })

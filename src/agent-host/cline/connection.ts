@@ -313,8 +313,7 @@ export class ClineConnection implements AgentConnection {
     if (!nodeRuntime || !clineHostPath || !bin) {
       throw new ClineSdkUnavailable('Kettu has no process to run the SDK in')
     }
-    // What only starts the process is named to it, to keep from the commands the agent runs: an
-    // Electron app one of them starts would otherwise run as Node.js.
+    // Tell the host which startup variables to drop before the SDK runs any commands.
     const own = { ...nodeRuntime.env, [COMPILE_CACHE]: compileCacheDir(bin) }
     const child = this.context.spawn({
       command: nodeRuntime.command,

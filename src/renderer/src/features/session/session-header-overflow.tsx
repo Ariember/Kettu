@@ -23,7 +23,7 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { SWARM_ICON } from '@renderer/features/swarm/swarm-icon'
 import { cn } from '@renderer/lib/utils'
 import { BranchNavigatorPopoverContent } from './branch-navigator'
-import { sessionLinkProps, useLinkSessionId } from './open-link'
+import { sessionLinkProps } from './open-link'
 import { PlanChipPopoverContent, PlanRing } from './plan-chip'
 import { SessionFamilyPopoverContent } from './session-family-menu'
 import { summarizeFamilyTrigger, type SessionFamily } from './session-family-model'
@@ -77,7 +77,6 @@ export function SessionHeaderOverflow({
   const { t: tg } = useTranslation('git')
   const [open, setOpen] = useState(false)
   const [subView, setSubView] = useState<OverflowSubView | null>(null)
-  const resolvedSessionId = useLinkSessionId(summary.id)
 
   if (hiddenIds.length === 0) return null
 
@@ -105,7 +104,7 @@ export function SessionHeaderOverflow({
                   type="button"
                   aria-label={triggerLabel}
                   data-testid="session-header-overflow"
-                  className="ks-chip ks-chip--overflow app-region-no-drag"
+                  className="ks-chip ks-chip--overflow"
                 >
                   <span className="tabular">+{hiddenIds.length}</span>
                 </button>
@@ -119,7 +118,7 @@ export function SessionHeaderOverflow({
         align="end"
         sideOffset={8}
         className={cn(
-          'ks-overflow-pop app-region-no-drag gap-0 overflow-hidden p-0',
+          'ks-overflow-pop gap-0 overflow-hidden p-0',
           subView === 'family' || subView === 'plan'
             ? 'w-[368px] max-w-[min(400px,calc(100vw-24px))]'
             : subView === 'branch'
@@ -398,7 +397,7 @@ export function SessionHeaderOverflow({
                   return (
                     <a
                       key={id}
-                      {...sessionLinkProps(pr.url, resolvedSessionId)}
+                      {...sessionLinkProps(pr.url)}
                       className="ks-overflow-row"
                       data-testid="header-overflow-pr"
                       onClick={closeAll}

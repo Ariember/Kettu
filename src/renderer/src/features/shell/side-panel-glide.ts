@@ -3,9 +3,6 @@ import type { SidePane, TerminalPlacement } from '@renderer/stores/view'
 /** Matches App Shell's column glide duration. */
 export const SIDE_PANEL_GLIDE_MS = 420
 
-/** Selector matching any descendant inside a gliding right-hand side panel. */
-export const SIDE_PANEL_GLIDE_SELECTOR = '.kettu-pane-area[data-glide] > [data-panel]:not(#content)'
-
 export type PaneGlideDirection = 'open' | 'close'
 export type PaneGlideMode = 'split' | 'overlay'
 
@@ -170,37 +167,6 @@ export function finishPaneGlideState(current: PaneGlideState): PaneGlideState {
     glide: null,
     wasMaximized: current.wasMaximized,
   }
-}
-
-/** Whether `element` currently sits inside a gliding right-hand side panel. */
-export function isInGlidingSidePanel(element: Pick<Element, 'closest'> | null): boolean {
-  return element !== null && element.closest(SIDE_PANEL_GLIDE_SELECTOR) !== null
-}
-
-/**
- * Observes `data-glide` changes on the nearest `.kettu-pane-area` ancestor for an element mounted
- * inside the right-hand side panel. Returns an unsubscribe cleanup.
- */
-export function observeSidePanelGlide(
-  element: Element | null,
-  onChange: (gliding: boolean) => void,
-): () => void {
-  if (!element || typeof MutationObserver === 'undefined') return () => {}
-  const inSidePanel =
-    element.closest('[data-side-panel]') !== null ||
-    element.closest('[data-panel]:not(#content)') !== null
-  if (!inSidePanel) return () => {}
-  const area = element.closest('.kettu-pane-area')
-  if (!area) return () => {}
-  let last = isInGlidingSidePanel(element)
-  const observer = new MutationObserver(() => {
-    const next = isInGlidingSidePanel(element)
-    if (next === last) return
-    last = next
-    onChange(next)
-  })
-  observer.observe(area, { attributes: true, attributeFilter: ['data-glide'] })
-  return () => observer.disconnect()
 }
 
 /** Extracts the horizontal translation in pixels from a CSS `transform` matrix string. */

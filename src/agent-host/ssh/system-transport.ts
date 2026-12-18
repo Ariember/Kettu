@@ -30,7 +30,7 @@ import {
   resolveSshConfigAlias,
   type Resolve,
   type ResolvedSshConfig,
-} from '../../main/ssh-config'
+} from '../../host-services/ssh-config'
 import {
   buildEffectiveKnownHostsFiles,
   defaultUserKnownHostsFiles,
@@ -41,8 +41,8 @@ import {
   parseKnownHostsText,
   shortenHomePath,
   sshKnownHostsFile,
-} from '../../main/ssh-known-hosts'
-import { writeFileAtomic } from '../../main/json-file'
+} from '../../host-services/ssh-known-hosts'
+import { writeFileAtomic } from '../../host-services/json-file'
 import { CLOSE_GRACE_MS } from '../../remote-host/limits'
 import {
   lastLines,

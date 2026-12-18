@@ -1,5 +1,5 @@
 //! GPUI owns edits and presentation. The live host validates, applies and persists
-//! the small projection of desktop settings shared with the Electron client.
+//! the projected subset of desktop settings from the shared settings schema.
 use crate::{
     Options, Page, Theme, Workbench,
     settings::{

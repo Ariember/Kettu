@@ -139,13 +139,19 @@ export async function verifyLiveClient(LiveClient) {
   }
   await client.start()
   const [catalog] = frames.splice(0)
+  assert.equal(catalog.op, 'catalog')
+  assert.equal(paramsFor('agents.list').length, 0)
+  assert(!Object.hasOwn(catalog, 'agents'))
   assert.deepEqual(catalog.projects, [])
   assert.deepEqual(
     catalog.sessions.map((s) => s.id),
     ['saved'],
   )
+  await client.loadAgents()
+  const [installed] = frames.splice(0)
+  assert.equal(installed.op, 'agents')
   assert.deepEqual(
-    catalog.agents.map((a) => a.id),
+    installed.agents.map((a) => a.id),
     ['codex'],
   )
 

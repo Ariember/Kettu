@@ -172,11 +172,7 @@ export default function MarketplacePage({
       if (!resizeObserver) return
       resizeObserver.observe(view)
       for (const child of view.children) {
-        if (
-          child instanceof HTMLElement &&
-          child.tagName !== 'STYLE' &&
-          !child.classList.contains('k-mkt-drag')
-        ) {
+        if (child instanceof HTMLElement && child.tagName !== 'STYLE') {
           resizeObserver.observe(child)
         }
       }
@@ -228,7 +224,6 @@ export default function MarketplacePage({
               rememberScroll(key, top)
             }}
           >
-            <div aria-hidden className="k-mkt-drag app-region-drag" />
             {item ? (
               <Suspense fallback={null}>
                 <ListingPage

@@ -136,10 +136,9 @@ export class LiveClient {
   }
 
   async start(): Promise<void> {
-    const [projects, sessions, agents] = await Promise.all([
+    const [projects, sessions] = await Promise.all([
       this.port.request('projects.list', undefined),
       this.port.request('sessions.list', { excludeArchived: true }),
-      new LiveAgents(this.port).list((status) => this.replicas.receiveAgentStatus(status, true)),
     ])
     const visible = sessions.filter(listed)
     this.emit({
@@ -147,8 +146,14 @@ export class LiveClient {
       op: 'catalog',
       projects: this.projects.catalog(projects),
       sessions: visible.map((session) => this.sessions.track(session)),
-      agents,
     })
+  }
+
+  async loadAgents(): Promise<void> {
+    const agents = await new LiveAgents(this.port).list((status) => {
+      if (!this.closing) this.replicas.receiveAgentStatus(status, true)
+    })
+    if (!this.closing) this.emit({ v: 1, op: 'agents', agents })
   }
 
   receive(event: HostEvent): void {

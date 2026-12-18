@@ -7,8 +7,8 @@
 import satisfies from 'semver/functions/satisfies'
 import valid from 'semver/functions/valid'
 import validRange from 'semver/ranges/valid'
-import { verifySignature } from '../main/update-sources'
-import KEYS from '../main/update-keys.json'
+import { verifySignature } from '../host-services/update-sources'
+import KEYS from '../host-services/update-keys.json'
 import type { Fetch } from './proxy-fetch'
 import { readLimited } from './registry'
 

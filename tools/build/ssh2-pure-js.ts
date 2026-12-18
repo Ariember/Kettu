@@ -1,5 +1,5 @@
 // Strips ssh2's optional native addons (`cpu-features` and `sshcrypto.node`) during bundling so
-// both Electron main and the standalone Node daemon stay strictly pure-JS with zero native ABI risk.
+// the Node hosts and daemon can run the same JavaScript on all supported platforms.
 
 import type { Plugin } from 'vite'
 

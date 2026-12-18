@@ -358,7 +358,7 @@ export function HomeAgentMessageBody({
           )}
 
           {item.link && (
-            <a className="k-ov-link-card" {...sessionLinkProps(item.link.url, item.sessionId)}>
+            <a className="k-ov-link-card" {...sessionLinkProps(item.link.url)}>
               <span className="k-ov-link-card__icon" aria-hidden="true">
                 <Icon icon={Link01Icon} size={15} />
               </span>

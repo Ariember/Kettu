@@ -25,7 +25,7 @@ import {
   UnsafeResumePathError,
   writePartMeta,
   type PartResumeMeta,
-} from '../main/update-range-resume'
+} from '../host-services/update-range-resume'
 
 /** Prefix for exclusive staging directories holding verified packages (shared with cleanup). */
 export const STAGE_DIR_PREFIX = 'kettu-daemon-stage-'

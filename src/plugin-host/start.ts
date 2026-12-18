@@ -1,6 +1,4 @@
-// The plugin host's process, whatever runs it: the control channel of the process that started
-// it, and the agent host's port. index.ts runs it in Electron's utility process, node-main.ts
-// under Node.js.
+// The plugin host receives control messages from its parent and a port to the agent host.
 
 import { readFile } from 'node:fs/promises'
 import { writeLog } from '@shared/log/process-log'

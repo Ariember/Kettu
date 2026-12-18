@@ -2,7 +2,7 @@ import { Popover } from '@base-ui/react/popover'
 import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import {
   HOVER_COLLISION_AVOIDANCE,
-  hoverCollisionPadding,
+  HOVER_COLLISION_PADDING,
 } from '@renderer/features/shell/overlay-boundary'
 import { cn } from '@renderer/lib/utils'
 import { useOverlayPresence } from '@renderer/stores/overlays'
@@ -43,7 +43,7 @@ export function AnchoredFileHoverPopover({
             side={side}
             align={align}
             sideOffset={8}
-            collisionPadding={hoverCollisionPadding()}
+            collisionPadding={HOVER_COLLISION_PADDING}
             collisionAvoidance={HOVER_COLLISION_AVOIDANCE}
             className="isolate z-(--layer-menu) outline-none"
           >

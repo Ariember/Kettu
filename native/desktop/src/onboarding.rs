@@ -643,8 +643,8 @@ impl Workbench {
             .child(fine_line(
                 "SecurityCheckIcon",
                 if local { t.tr(
-                    "Uses local CLI sign-ins. Sessions are saved separately from Electron.",
-                    "沿用本机命令行登录，会话与 Electron 版分开保存。",
+                    "Uses local CLI sign-ins. Sessions are saved in a separate local profile.",
+                    "沿用本机命令行登录，会话保存在独立的本机配置中。",
                 ) } else { t.tr(
                     "Free and open source. Your work stays on this computer.",
                     "免费、开源，你的工作留在这台电脑上",

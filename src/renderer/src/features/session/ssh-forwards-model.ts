@@ -34,8 +34,3 @@ export function formatForwardMapping(
       : `${forward.remoteHost}:${forward.remotePort}`
   return `${forward.serverAlias} ${remote} → ${forward.localHost}:${forward.localPort}`
 }
-
-/** 判断当前运行环境是否可直接通过内置浏览器打开该隧道的 127.0.0.1 预览地址。 */
-export function canOpenForwardInBuiltInBrowser(hostId: string | null, web: boolean): boolean {
-  return hostId === null && !web
-}

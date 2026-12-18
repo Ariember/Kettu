@@ -1870,7 +1870,7 @@ mod tests {
             assert_eq!(featured.contains(&id), item.featured, "{}", item.id);
             assert!(item.version.is_empty() && !item.installed);
         }
-        let manifest = include_str!("../../../../src/main/native-plugins/host.ts");
+        let manifest = include_str!("../../../../src/host-services/native-plugins/host.ts");
         let plugin = items
             .iter()
             .find(|it| it.tile == TileBrand::RemoteDesktop)

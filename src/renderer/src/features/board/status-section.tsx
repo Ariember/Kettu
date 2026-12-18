@@ -172,7 +172,7 @@ export const BoardStatusRow = memo(function BoardStatusRow({
     <span className="kb-sub-seg kb-sub-seg--flex">{`${reference.owner}/${reference.repo}`}</span>
   )
 
-  const linkProps = sessionLinkProps(reference.url, sessionId)
+  const linkProps = sessionLinkProps(reference.url)
 
   const markTone = classified.markTone ?? classified.tone
 

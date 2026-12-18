@@ -1367,19 +1367,6 @@ export function keepEdits(projectPath: string, path: string): void {
   if (file) update(projectPath, path, { changedOnDisk: false, kept: file.diskVersion })
 }
 
-/** The files with unsaved edits, for asking before the app quits. */
-export function unsavedFiles(): { projectPath: string; path: string }[] {
-  return Object.entries(useFilesStore.getState().open).flatMap(([projectPath, files]) =>
-    files.filter((file) => file.dirty).map((file) => ({ projectPath, path: file.path })),
-  )
-}
-
-/** Saves every file with unsaved edits; false when any is still unsaved. */
-export async function saveAll(): Promise<boolean> {
-  const results = await Promise.all(unsavedFiles().map((f) => saveFile(f.projectPath, f.path)))
-  return results.every(Boolean)
-}
-
 /** Lists the files and reads what the shown tab has again, after a change on disk or on focus. */
 export function refreshFiles(projectPath: string): void {
   const view = useViewStore.getState()
@@ -1541,14 +1528,4 @@ useGitStore.subscribe((state, previous) => {
   for (const [projectPath, status] of Object.entries(state.status)) {
     if (status !== previous.status[projectPath]) notifyGitPathChanged(projectPath)
   }
-})
-
-// Main asks before quitting with unsaved files, so it hears of every change to them.
-let reported = ''
-useFilesStore.subscribe(() => {
-  const files = unsavedFiles()
-  const key = JSON.stringify(files)
-  if (key === reported) return
-  reported = key
-  window.kettu.app?.setUnsaved(files)
 })

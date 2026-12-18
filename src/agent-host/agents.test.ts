@@ -37,7 +37,7 @@ import {
   type Detection,
 } from './catalog'
 import { preferredProtocol } from './drivers'
-import { hostSettings, mergeSettings, withAgentBinary } from '../main/settings-schema'
+import { hostSettings, mergeSettings, withAgentBinary } from '../host-services/settings-schema'
 import { BUNDLED } from './harness-versions'
 import { Diagnostics } from './diagnostics'
 import type { CliVersion } from './installed-cli'

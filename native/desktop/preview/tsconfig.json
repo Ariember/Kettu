@@ -2,7 +2,6 @@
   "extends": "../../../tsconfig.node.json",
   "compilerOptions": {
     "composite": false,
-    "types": ["node", "electron-vite/node", "electron"],
     "paths": {
       "@shared/*": ["../../../src/shared/*"]
     }
@@ -11,7 +10,7 @@
     "./**/*.ts",
     "./**/*.mts",
     "../../../src/agent-host/**/*.d.ts",
-    "../../../src/main/**/*.d.ts",
+    "../../../src/host-services/**/*.d.ts",
     "../../../src/remote-host/**/*.d.ts",
     "../../../src/shared/**/*.d.ts"
   ],

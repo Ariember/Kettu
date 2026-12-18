@@ -237,7 +237,6 @@ export default function MarkdownReader({
   text,
   preview,
   path,
-  sessionId,
   agent,
   canComment,
   queued,
@@ -260,7 +259,6 @@ export default function MarkdownReader({
   /** The file as a quote names it. */
   path: string
   /** The session links open beside. */
-  sessionId: string | null
   /** The agent Ask names; null hides Ask. */
   agent: PassageAgent | null
   canComment: boolean
@@ -794,7 +792,7 @@ export default function MarkdownReader({
       target?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' })
       return
     }
-    handleSessionLinkClick(event, href, sessionId)
+    handleSessionLinkClick(event, href)
     if (event.defaultPrevented) return
     event.preventDefault()
     if (!preview || !onOpenFile) return
@@ -810,7 +808,7 @@ export default function MarkdownReader({
     if (!link || event.defaultPrevented || event.button !== 1) return
     const href = link.getAttribute('href') ?? ''
     if (href.startsWith('#')) return
-    handleSessionLinkAuxClick(event, href, sessionId)
+    handleSessionLinkAuxClick(event, href)
     if (event.defaultPrevented) return
     if (!preview || !onOpenFile) return
     const resolved = resolveMarkdownFileLink(href, {
@@ -853,7 +851,7 @@ export default function MarkdownReader({
           aria-valuemax={MAX_TOC_WIDTH}
           aria-valuenow={tocWidth}
           title={t('common:toc.resizeHint')}
-          className="k-toc-resizer app-region-no-drag"
+          className="k-toc-resizer"
           onPointerDown={onTocResizePointerDown}
           onDoubleClick={onTocResizeDoubleClick}
           onKeyDown={onTocResizeKeyDown}

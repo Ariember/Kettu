@@ -18,7 +18,6 @@ import {
   Clock01Icon,
   Delete02Icon,
   Folder01Icon,
-  Globe02Icon,
   Home01Icon,
   Note01Icon,
   PencilEdit01Icon,
@@ -48,7 +47,6 @@ import {
   type BotChat,
   type BotView,
 } from '@shared/bots'
-import { activeBrowserControl } from '@shared/browser'
 import { botModeAllowedByCeiling } from '@shared/permission-modes'
 import { pluginText } from '@shared/plugins'
 import { resolveBotChatSessionId } from '@shared/prompt-stash'
@@ -139,12 +137,12 @@ import { OverlayBoundaryContext } from '@renderer/features/shell/overlay-boundar
 import { ProjectMark } from '@renderer/features/shell/project-icon'
 import { SHEET } from '@renderer/features/shell/sheet'
 import { readTranslateX } from '@renderer/features/shell/side-panel-glide'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { TopBarGroup, TopBar } from '@renderer/features/shell/top-bar'
 import { fullTime, mediumAgo } from '@renderer/lib/format'
 import { botHost, errorMessage, hostOfBotKey } from '@renderer/lib/host'
 import { planBotChatStrip, resolveBotChatChipFlex } from '@renderer/lib/bot-chat-strip'
 import { onHost } from '@renderer/lib/host-paths'
-import { isMod, isWeb } from '@renderer/lib/platform'
+import { isMod } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
@@ -152,16 +150,12 @@ import { agentName } from '@renderer/stores/agents'
 import { useBackLayersStore } from '@renderer/stores/back-layers'
 import {
   botPanelWidth,
-  closeBotBrowser,
   closeBotMemoryDoc,
-  closeBotRightDrawer,
   closeBotSwarm,
   estimateBotSheetWidth,
   ICONS_ONLY_BOT_PANEL_WIDTH,
-  openBotBrowser,
   openBotColumn,
   openBotSwarm,
-  resolveBotBrowserButtonState,
   resolveBotSheetLayout,
   sameBotSheetLayout,
   setBotPanelOpen,
@@ -171,7 +165,6 @@ import {
   type BotSheetLayout,
   type BotSheetMeasurement,
 } from '@renderer/stores/bot-panel'
-import { useBrowserStore } from '@renderer/stores/browser'
 import { rawBotIdFromKey, synthesizeOfflineBackupBotView } from '@shared/bot-sidebar-dedupe'
 import { useConfigSyncStore } from '@renderer/stores/config-sync'
 import {
@@ -210,7 +203,6 @@ import {
 } from '@renderer/stores/view'
 import { AgentModelPicker } from './agent-model-picker'
 import { BotAvatar } from './bot-avatar'
-import { BotBrowserDrawer } from './bot-browser-drawer'
 import { BotDiffDialog } from './bot-diff-dialog'
 import { BotSwarmDrawer } from './bot-swarm-drawer'
 import { SwarmHeaderChip } from '@renderer/features/swarm/swarm-header-chip'
@@ -365,21 +357,16 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   const { floating, dockedWidth, floatWidth } = sheetLayout
   const columnOpen = floating ? overlayOpen : dockedOpen
   const showColumnArea = settingsPage === null && memoryDoc === null && !recordShown
-  const browserOpen = useViewStore(
-    (s) =>
-      !isWeb && showColumnArea && chatSessionId !== null && s.sidePane[chatSessionId] === 'browser',
-  )
   const swarmOpen = useViewStore(
     (s) => showColumnArea && chatSessionId !== null && s.sidePane[chatSessionId] === 'swarm',
   )
-  const rightDrawerOpen = browserOpen || swarmOpen
-  const showProfileArea = showColumnArea && !rightDrawerOpen
+  const showProfileArea = showColumnArea && !swarmOpen
   useToastArea(
     'content',
     chatColRef,
     shouldAnchorBotToastToChatColumn({
       hasChatCol: Boolean(chatColEl),
-      rightDrawerOpen,
+      rightDrawerOpen: swarmOpen,
       showProfileArea,
       floating,
       dockedOpen,
@@ -670,16 +657,11 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   const iconsOnly = liveIconsOnly ?? dockedWidth < ICONS_ONLY_BOT_PANEL_WIDTH
 
   const handleOpenColumn = () => {
-    if (chatSessionId && rightDrawerOpen) {
-      closeBotRightDrawer(chatSessionId, { markDismissed: true })
+    if (chatSessionId && swarmOpen) {
+      closeBotSwarm(chatSessionId, { markDismissed: true })
     }
     if (floating) setBotPanelOverlay(bot.id, true)
     else setBotPanelOpen(bot.id, true)
-  }
-  const handleToggleBrowser = () => {
-    if (!chatSessionId) return
-    if (browserOpen) closeBotBrowser(chatSessionId)
-    else openBotBrowser(chatSessionId, bot.id)
   }
   const handleToggleSwarm = () => {
     if (!chatSessionId) return
@@ -691,14 +673,12 @@ export default function BotWorkbench({ botId }: { botId: string }) {
     <BotTopBar
       bot={bot}
       chatSessionId={chatSessionId}
-      browserOpen={browserOpen}
-      onToggleBrowser={handleToggleBrowser}
       swarmOpen={swarmOpen}
       onToggleSwarm={handleToggleSwarm}
       settingsShown={settingsPage !== null}
       memoryDocShown={memoryDoc !== null}
       recordShown={recordShown}
-      columnOpen={!rightDrawerOpen && columnOpen}
+      columnOpen={!swarmOpen && columnOpen}
       floating={floating}
       onOpenColumn={handleOpenColumn}
       onCloseColumn={handleCloseColumn}
@@ -813,7 +793,7 @@ export default function BotWorkbench({ botId }: { botId: string }) {
     >
       <div ref={oneRef} className={cn('kbp-one', floating && 'kbp-one--float')}>
         <div ref={setChatColNode} className="kbp-chat">
-          <OverlayBoundaryContext value={rightDrawerOpen ? chatColEl : null}>
+          <OverlayBoundaryContext value={swarmOpen ? chatColEl : null}>
             <div className="kbp-chat__body">
               <ErrorBoundary
                 label="bot-workbench"
@@ -841,14 +821,6 @@ export default function BotWorkbench({ botId }: { botId: string }) {
             </Suspense>
           )}
         </div>
-
-        {browserOpen && chatSessionId && (
-          <BotBrowserDrawer
-            sessionId={chatSessionId}
-            containerRef={oneRef}
-            onClose={() => closeBotBrowser(chatSessionId)}
-          />
-        )}
 
         {swarmOpen && chatSessionId && (
           <BotSwarmDrawer
@@ -900,14 +872,10 @@ export default function BotWorkbench({ botId }: { botId: string }) {
         {showProfileArea && floating && floatMountedNow && (
           <>
             {columnOpen && (
-              <div
-                className="kbp-float-backdrop app-region-no-drag"
-                aria-hidden="true"
-                onClick={handleCloseColumn}
-              />
+              <div className="kbp-float-backdrop" aria-hidden="true" onClick={handleCloseColumn} />
             )}
             <div
-              className={cn('kbp-float-wrap', columnOpen && 'app-region-no-drag')}
+              className="kbp-float-wrap"
               data-closing={floatGlide === 'close' ? '' : undefined}
               style={{ '--kbp-w': `${floatWidth}px` } as CSSProperties}
               aria-hidden={!columnOpen}
@@ -938,8 +906,6 @@ export default function BotWorkbench({ botId }: { botId: string }) {
 export function BotTopBar({
   bot,
   chatSessionId = null,
-  browserOpen = false,
-  onToggleBrowser,
   swarmOpen = false,
   onToggleSwarm,
   settingsShown = false,
@@ -953,8 +919,6 @@ export function BotTopBar({
 }: {
   bot: BotView
   chatSessionId?: string | null
-  browserOpen?: boolean
-  onToggleBrowser?: () => void
   swarmOpen?: boolean
   onToggleSwarm?: () => void
   settingsShown?: boolean
@@ -977,13 +941,12 @@ export function BotTopBar({
   }
 
   const inChat = !settingsShown && !memoryDocShown && !recordShown
-  const drawerOpen = browserOpen || swarmOpen
-  const showCollapsedControls = inChat && (!columnOpen || floating || drawerOpen)
-  const showStatusButton = inChat && !columnOpen && !drawerOpen
+  const showCollapsedControls = inChat && (!columnOpen || floating || swarmOpen)
+  const showStatusButton = inChat && !columnOpen && !swarmOpen
 
   return (
     <TopBar>
-      <NoDrag className="kbw-ident-wrap min-w-0">
+      <TopBarGroup className="kbw-ident-wrap min-w-0">
         <button
           type="button"
           className="kbw-ident"
@@ -1006,9 +969,9 @@ export function BotTopBar({
           )}
           <span className="kbw-ident__handle">@{bot.handle}</span>
         </button>
-      </NoDrag>
+      </TopBarGroup>
       <span className="flex-1" />
-      <NoDrag className="kbw-bar-actions">
+      <TopBarGroup className="kbw-bar-actions">
         {inChat && (
           <>
             {chatSessionId && onToggleSwarm && (
@@ -1016,13 +979,6 @@ export function BotTopBar({
                 sessionId={chatSessionId}
                 open={swarmOpen}
                 onToggle={onToggleSwarm}
-              />
-            )}
-            {!isWeb && chatSessionId && onToggleBrowser && (
-              <BotTopBarBrowserButton
-                sessionId={chatSessionId}
-                open={browserOpen}
-                onToggle={onToggleBrowser}
               />
             )}
             {historyTrigger}
@@ -1083,73 +1039,8 @@ export function BotTopBar({
             </Tooltip>
           </>
         )}
-      </NoDrag>
+      </TopBarGroup>
     </TopBar>
-  )
-}
-
-/** Live top-bar button revealing or hiding the current Bot chat's built-in browser drawer. */
-function BotTopBarBrowserButton({
-  sessionId,
-  open,
-  onToggle,
-}: {
-  sessionId: string
-  open: boolean
-  onToggle: () => void
-}) {
-  const { t } = useTranslation('bots')
-  const browser = useBrowserStore((s) => s.bySession[sessionId])
-  const external = useBrowserStore((s) => s.externalBySession[sessionId])
-  const unseen = useBrowserStore((s) => s.unseen[sessionId] === true)
-  const control = activeBrowserControl(browser)
-  const state = resolveBotBrowserButtonState({
-    isWeb,
-    sessionId,
-    open,
-    tabCount: browser?.tabs.length ?? 0,
-    externalConnected: external !== undefined && external.engine !== 'builtin',
-    controlKind: control?.kind ?? null,
-    hasOriginRequest: browser?.originRequest != null,
-    unseen,
-  })
-  if (!state.visible) return null
-
-  const label = state.needsUser ? t('browser.needsYou') : t('browser.button')
-  const tooltip = state.open ? t('browser.close') : t('browser.open')
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            data-bot-browser-toggle=""
-            aria-label={tooltip}
-            aria-pressed={state.open}
-            data-tone={state.needsUser ? 'fox' : undefined}
-            className={cn(
-              'kbw-bar-btn kbp-bar-browser',
-              state.open && !state.needsUser && 'bg-selected text-foreground',
-            )}
-            onClick={onToggle}
-          />
-        }
-      >
-        {state.needsUser ? (
-          <span className="kbp-fdot" aria-hidden />
-        ) : state.agentActive ? (
-          <TurnDots phase="working" className="text-(--thread-fox)" />
-        ) : (
-          <Glyph icon={Globe02Icon} size={14} />
-        )}
-        <span className="@max-[520px]/top-bar:hidden">{label}</span>
-        {state.tabCount > 1 && <span className="kbw-bar-count">{state.tabCount}</span>}
-        {state.unseen && <span className="kbw-bar-dot" aria-hidden />}
-      </TooltipTrigger>
-      <TooltipContent>{tooltip}</TooltipContent>
-    </Tooltip>
   )
 }
 

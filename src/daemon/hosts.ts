@@ -114,25 +114,28 @@ import type {
 } from '@shared/ssh-vault'
 import { processControl, stopTrees, type ProcessId } from '../agent-host/process-tree'
 import { readOsSystemProxy } from '../agent-host/proxy-resolve'
-import { botRemoteSessionUpdateEvent, handleBotRemoteCall } from '../main/bot-remote-dispatch'
-import { handleHostBridgeCall } from '../main/host-bridge'
-import { t } from '../main/i18n'
-import { createLogger } from '../main/log'
-import { protocolBridgeFailure } from '../main/native-plugins/protocol-bridge'
-import { marketCallOf } from '../main/market-api'
-import type { MarketKeysPush } from '../main/market-keys'
+import {
+  botRemoteSessionUpdateEvent,
+  handleBotRemoteCall,
+} from '../host-services/bot-remote-dispatch'
+import { handleHostBridgeCall } from '../host-services/host-bridge'
+import { t } from '../host-services/i18n'
+import { createLogger } from '../host-services/log'
+import { protocolBridgeFailure } from '../host-services/native-plugins/protocol-bridge'
+import { marketCallOf } from '../host-services/market-api'
+import type { MarketKeysPush } from '../host-services/market-keys'
 import {
   hostSettings,
   reachesHost,
   terminalSettings,
   type SettingsSection,
-} from '../main/settings-schema'
+} from '../host-services/settings-schema'
 import {
   OWN_RELAY_ON_DEMAND_PROBE_WAIT_MS,
   OwnRelayCapabilities,
   resolveBotWebhookRoute,
   sameRelayFeatureList,
-} from '../main/webhook-route'
+} from '../host-services/webhook-route'
 import { ControlError, type DeviceSummary, type HostName, type HostStatus } from './control'
 import { DaemonHostPool } from './host-pool'
 import { PluginHost } from './plugin-host'
@@ -2346,9 +2349,6 @@ export class Hosts {
           this.remote.post({ type: 'remote-host:port', requestId: message.requestId })
         }
         break
-      case 'remote-host:open-host-port':
-        // Node.js 下 remote-host 直接连入 hostPortSocket，忽略 Electron transfer 协议请求。
-        break
       case 'remote-host:hosts': {
         const parsed = Array.isArray(message.hosts)
           ? message.hosts.flatMap((entry) => {
@@ -2774,7 +2774,7 @@ export class Hosts {
         break
       case 'host:decision-render':
         if (Number.isSafeInteger(message.callId)) {
-          // Headless daemon has no offscreen Electron renderer; reply null immediately.
+          // The daemon cannot render the preview. Complete the request without one.
           this.agent.post({
             type: 'decision-render-result',
             callId: message.callId,

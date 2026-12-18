@@ -11,103 +11,53 @@ import {
 import { create } from 'zustand'
 import { setBackLayer } from './back-layers'
 
-// App menus, popovers, dialogs and tooltips float above the page. Their content is a native layer
-// in the side panel's browser, so the pane shows a still of the page while one would cover it; these
-// are the roots that report when one opens and closes. Click-outside overlays also mark the document
-// root while open so Electron window drag regions suspend and outside clicks reach the DOM.
-
 export interface OverlayOptions {
-  /**
-   * Suspends window drag regions while open so clicking empty title or tab-bar space reaches the
-   * DOM and dismisses the overlay instead of starting a native window drag.
-   */
+  /** Whether an outside click dismisses this overlay. */
   dismissible?: boolean
-  /**
-   * Marks modal dialogs so mobile browser back navigation can dismiss them even though they do not
-   * suspend Electron window drag regions like `dismissible` menus and popovers.
-   */
+  /** Modal dialogs also take part in mobile back navigation. */
   modal?: boolean
-  /**
-   * Marks ambient notifications (such as toasts or the quit hint) that still need browser-pane
-   * overlap checks without holding a hover-peeking sidebar open.
-   */
-  passive?: boolean
 }
 
 interface OverlayStore {
-  open: Record<string, true>
-  /** Open overlays that dismiss on outside clicks and suspend window drag regions. */
   dismissible: Record<string, true>
-  /** Open non-passive overlays that hold a hover-peeking sidebar open until closed. */
+  /** Keep a hover-opened sidebar visible while any overlay is active. */
   holding: Record<string, true>
   set(id: string, open: boolean, options?: OverlayOptions): void
 }
 
-/** Set on `document.documentElement` while at least one dismissible overlay is open. */
-export const OVERLAY_OPEN_ATTR = 'data-overlay-open'
-
-function syncDocumentOverlayOpen(active: boolean): void {
-  if (typeof document === 'undefined') return
-  const root = document.documentElement
-  if (active) root.setAttribute(OVERLAY_OPEN_ATTR, '')
-  else root.removeAttribute(OVERLAY_OPEN_ATTR)
-}
-
 export const useOverlayStore = create<OverlayStore>()((set) => ({
-  open: {},
   dismissible: {},
   holding: {},
   set(id, open, options) {
     const wantDismissible = open && Boolean(options?.dismissible)
-    const wantHolding = open && !options?.passive
     set((s) => {
-      const hadOpen = Boolean(s.open[id])
       const hadDismissible = Boolean(s.dismissible[id])
       const hadHolding = Boolean(s.holding[id])
-      if (hadOpen === open && hadDismissible === wantDismissible && hadHolding === wantHolding) {
-        return s
-      }
-
-      const nextOpen = hadOpen === open ? s.open : { ...s.open }
-      if (open) nextOpen[id] = true
-      else delete nextOpen[id]
+      if (hadDismissible === wantDismissible && hadHolding === open) return s
 
       const nextDismissible =
         hadDismissible === wantDismissible ? s.dismissible : { ...s.dismissible }
       if (wantDismissible) nextDismissible[id] = true
       else delete nextDismissible[id]
 
-      const nextHolding = hadHolding === wantHolding ? s.holding : { ...s.holding }
-      if (wantHolding) nextHolding[id] = true
+      const nextHolding = hadHolding === open ? s.holding : { ...s.holding }
+      if (open) nextHolding[id] = true
       else delete nextHolding[id]
 
-      const wasActive = Object.keys(s.dismissible).length > 0
-      const isActive = Object.keys(nextDismissible).length > 0
-      if (wasActive !== isActive) syncDocumentOverlayOpen(isActive)
-
-      return { open: nextOpen, dismissible: nextDismissible, holding: nextHolding }
+      return { dismissible: nextDismissible, holding: nextHolding }
     })
   },
 }))
-
-/** The open menus, popovers, dialogs and tooltips by id; a new object whenever one opens or closes. */
-export function useOpenOverlays(): Readonly<Record<string, true>> {
-  return useOverlayStore((s) => s.open)
-}
-
-/** An overlay's content carries this, so the pane can tell whether one covers it. */
-export const OVERLAY_LAYER = 'data-overlay-layer'
 
 /** Reports an overlay's open state directly when it does not wrap a Base UI Root handler. */
 export function useOverlayPresence(shown: boolean, options?: OverlayOptions): void {
   const id = useId()
   const dismissible = Boolean(options?.dismissible)
-  const passive = Boolean(options?.passive)
   useEffect(() => {
     if (!shown) return
-    useOverlayStore.getState().set(id, true, { dismissible, passive })
+    useOverlayStore.getState().set(id, true, { dismissible })
     return () => useOverlayStore.getState().set(id, false)
-  }, [id, shown, dismissible, passive])
+  }, [id, shown, dismissible])
 }
 
 function createEscapeDetails(): {

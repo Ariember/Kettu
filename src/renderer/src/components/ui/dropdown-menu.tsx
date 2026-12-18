@@ -7,7 +7,6 @@ import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import { cn } from 'cn'
 import { ArrowRight01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { menuCollisionPadding } from '@renderer/lib/platform'
 import { useOverlayControl } from '@renderer/stores/back-layers'
 import { useOverlayRoot } from '@renderer/stores/overlays'
 import { GlideHighlight } from '@renderer/components/glide-highlight'
@@ -64,16 +63,13 @@ function DropdownMenuContent({
   return (
     <MenuPrimitive.Portal container={protectedContainer ?? undefined}>
       <HostPopoverTopLayer>
-        {/* The portal comes after the page, so its no-drag wins over a top bar's drag region under
-            it and a row lying over the bar still takes its clicks. */}
         <MenuPrimitive.Positioner
-          className="isolate z-(--layer-menu) outline-none app-region-no-drag"
+          className="isolate z-(--layer-menu) outline-none"
           anchor={anchor}
           align={align}
           alignOffset={alignOffset}
           side={side}
           sideOffset={sideOffset}
-          collisionPadding={menuCollisionPadding}
         >
           <MenuPrimitive.Popup
             data-slot="dropdown-menu-content"

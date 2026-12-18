@@ -139,7 +139,7 @@ export type LaunchKind =
     }
   // Run as `uvx <package>==<version> <args>`, which installs the package on first use.
   | { kind: 'uvx'; package: string; args: string[]; minimum?: string }
-  // A script run with Electron's own Node.js, so it needs no Node.js on the machine.
+  // A script run with the host's Node.js runtime.
   | { kind: 'node-script'; script: string }
 
 /** How Kettu talks to an agent; each protocol has its driver in `drivers.ts`. */
@@ -575,8 +575,7 @@ export type Detection =
     }
 
 /**
- * The actual executable for a binary harness, avoiding the Node/Electron runtime that hosts the
- * per-session router.
+ * The executable for a binary harness, excluding the Node.js runtime of the session router.
  */
 export function binaryProgramOf(def: AgentDefinition, detection: Detection | null): string | null {
   if (!detection) return null

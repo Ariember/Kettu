@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ProxySettings } from '@shared/settings'
-import { SettingsStore } from '../main/settings'
+import { SettingsStore } from '../host-services/settings'
 import { HELP, parseCommand, PROXY_HELP } from './args'
 import {
   callControl,

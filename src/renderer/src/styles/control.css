@@ -179,17 +179,11 @@
   }
 }
 
-/* The room the pill moves in: inset by 12px in panes, and by OVERLAY_PILL_ROOM (16px) in the
-   browser's overlay view so its floating shadow is never clipped. The pill rests centred at the
-   bottom, `--ctl-dock-rest` above the room's edge, until it is dragged by anything but its
-   buttons. */
+/* The pill starts at the bottom center and can be dragged within the pane. */
 .ctl-dock-field {
   position: absolute;
   inset: 12px;
   pointer-events: none;
-}
-.ctl-overlay-field {
-  inset: 16px;
 }
 .ctl-dock {
   position: absolute;
@@ -218,11 +212,6 @@
   left: 0;
   translate: none;
   cursor: default;
-}
-/* On a surface Kettu draws in an overlay: as wide as its content needs and never wider than the
-   surface, so the overlay sized to the pill never squeezes it. */
-.ctl-overlay-field .ctl-dock {
-  max-width: calc(var(--surface-width) - 32px);
 }
 
 /* ---------- The bubble at a held-back click ---------- */

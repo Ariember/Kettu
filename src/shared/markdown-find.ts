@@ -14,7 +14,6 @@ export interface MarkdownPreviewFindContext {
   shiftKey: boolean
   inCodeEditor: boolean
   inTerminal: boolean
-  inBrowser: boolean
   settingsOpen: boolean
   layerOpen: boolean
   /** True when focus or event target lies inside `[data-files-panel]`. */
@@ -27,18 +26,11 @@ export interface MarkdownPreviewFindContext {
 
 /**
  * Whether plain `Mod+F` should route to the right-side Files pane's Markdown preview find bar.
- * Never intercepts CodeMirror's own search, terminals, built-in browser, modals, or non-Markdown
+ * Never intercepts CodeMirror's own search, terminals, modals, or non-Markdown
  * file previews, and leaves main-thread `find-in-session` untouched when Files is not active.
  */
 export function canTriggerMarkdownPreviewFind(ctx: MarkdownPreviewFindContext): boolean {
-  if (
-    ctx.shiftKey ||
-    ctx.inCodeEditor ||
-    ctx.inTerminal ||
-    ctx.inBrowser ||
-    ctx.settingsOpen ||
-    ctx.layerOpen
-  ) {
+  if (ctx.shiftKey || ctx.inCodeEditor || ctx.inTerminal || ctx.settingsOpen || ctx.layerOpen) {
     return false
   }
   if (!ctx.inFilesPanel && !ctx.usedFilesPane) return false

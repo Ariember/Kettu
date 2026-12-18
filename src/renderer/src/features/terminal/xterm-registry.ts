@@ -205,17 +205,11 @@ function isTerminalReadOnly(id: string): boolean {
 }
 
 export function openTerminalLink(
-  terminalId: string,
   event: Pick<MouseEvent, 'metaKey' | 'ctrlKey'>,
   uri: string,
 ): boolean {
   if (!isMod(event) || !/^https?:\/\//i.test(uri)) return false
-  const terminal = useTerminalsStore.getState().byId[terminalId]
-  const sessionId = terminal?.sessionId ?? terminal?.owner?.sessionId ?? null
-  const readOnly = sessionId
-    ? isSummaryBotWorkReadOnly(useSessionsStore.getState().byId[sessionId])
-    : false
-  return openSessionLink(uri, readOnly ? null : sessionId, { other: readOnly })
+  return openSessionLink(uri)
 }
 
 export function getInstance(id: string): Promise<Instance> {
@@ -262,7 +256,7 @@ async function create(id: string, token: { current: Promise<Instance> | null }):
   term.loadAddon(fit)
   term.loadAddon(
     new m.WebLinksAddon((event, uri) => {
-      openTerminalLink(id, event, uri)
+      openTerminalLink(event, uri)
     }),
   )
   const element = document.createElement('div')

@@ -1,5 +1,4 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { AppShell } from '@renderer/components/affect/app-shell'
 import { Toaster, useToastArea } from '@renderer/components/ui/toast'
@@ -12,27 +11,18 @@ import { useFileDragStore } from '@renderer/features/files/file-drag'
 import { TransferTray } from '@renderer/features/files/transfer-tray'
 import { LinkConfirmHost } from '@renderer/features/session/link-confirm'
 import { useViewerStore } from '@renderer/stores/viewer'
-import { DebugRestartDialog } from '@renderer/features/shell/debug-mode'
 import { HostBanner } from '@renderer/features/shell/host-banner'
 import { LaunchCover } from '@renderer/features/shell/launch-cover'
 import { useLaunchCoverShown } from '@renderer/features/shell/use-launch-cover'
 import { SplitDragProvider } from '@renderer/features/split/session-drag'
 import { MainArea } from '@renderer/features/shell/main-area'
-import {
-  CornerControls,
-  CornerDragHole,
-  DrawerDragHole,
-  PeekDragHole,
-  TitleBand,
-  TitleBandActions,
-} from '@renderer/features/shell/top-bar'
+import { CornerControls } from '@renderer/features/shell/top-bar'
 import { NARROW_WINDOW_MAX_WIDTH } from '@renderer/features/shell/narrow'
 import { SIDEBAR_WIDTH_STORAGE_KEY, useToolbarStore } from '@renderer/features/shell/toolbar-model'
 import { useToolbarLayout } from '@renderer/features/shell/use-toolbar-layout'
 import { useSidebarPeek } from '@renderer/features/shell/sidebar-peek'
 import { useMobileHistory } from '@renderer/features/shell/use-mobile-history'
 import { useMobilePanelSwipe } from '@renderer/features/shell/use-mobile-swipe'
-import { QuitConfirm } from '@renderer/features/updates/quit-confirm'
 import { useCommandQuestion } from '@renderer/features/updates/command-confirm-model'
 import { useInstallWindow } from '@renderer/features/settings/harness-install'
 import { useAccountShell } from '@renderer/features/account/account-row'
@@ -46,7 +36,6 @@ import { useWorktreeRemoval } from '@renderer/features/worktrees/remove-worktree
 import { useWorktreeSettings } from '@renderer/features/worktrees/worktree-settings-model'
 import { DiscoveryRequestDialog } from '@renderer/features/settings/discovery-request'
 import { useReportNotices } from '@renderer/features/report/report-notices'
-import { hasBand, isWeb } from '@renderer/lib/platform'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import {
   SIDEBAR_WIDTH_DEFAULT,
@@ -59,21 +48,16 @@ import { readJson, writeJson } from '@renderer/lib/storage'
 import { cn } from '@renderer/lib/utils'
 import { useArtifactsStore } from '@renderer/stores/artifacts'
 import { useGitStore } from '@renderer/stores/git'
-import { useOverlayPresence } from '@renderer/stores/overlays'
 import { useReportStore } from '@renderer/stores/report'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useSharingStore } from '@renderer/stores/sharing'
-import { useSignInsStore } from '@renderer/stores/sign-ins'
-import { loadSiteIcons } from '@renderer/stores/site-icons'
 import { useThemesStore } from '@renderer/stores/themes'
-import { useBrowserExtensionUpdatesStore } from '@renderer/stores/browser-extension-updates'
 import { useUpdatesStore } from '@renderer/stores/updates'
 import { showSearch, useViewStore } from '@renderer/stores/view'
 import { usePathRequest } from '@renderer/web/host-path-request'
 import { useKeyboardShortcuts } from './shortcuts'
 import { useAttentionNotices } from './attention-notices'
 import { useActionLog, useAppCommands } from './commands'
-import { QuitHint } from './quit-hint'
 
 let settingsPageModule: Promise<typeof import('@renderer/features/settings/settings-page')> | null =
   null
@@ -90,8 +74,6 @@ const SettingsPage = lazy(loadSettingsPage)
 // The picker for a folder or a program on a host reached over the channel, in place of a system
 // dialog; loaded once first asked for.
 const HostPathDialog = lazy(() => import('@renderer/web/host-path-dialog'))
-// The first run on a fresh install, over the whole window until it is done.
-const Onboarding = lazy(() => import('@renderer/features/onboarding/onboarding'))
 // What an install of a harness brings, shown before it runs; loaded once an Install first opens it.
 const InstallWindow = lazy(() => import('@renderer/features/settings/install-window'))
 // Global modals and drag overlays stay out of the startup bundle until first triggered.
@@ -101,11 +83,6 @@ const UpdateDialog = lazy(() =>
 const ReleaseNotesDialog = lazy(() =>
   import('@renderer/features/updates/release-notes-dialog').then((m) => ({
     default: m.ReleaseNotesDialog,
-  })),
-)
-const BrowserExtensionUpdateDialog = lazy(() =>
-  import('@renderer/features/updates/browser-extension-update-dialog').then((m) => ({
-    default: m.BrowserExtensionUpdateDialog,
   })),
 )
 const CommandConfirmDialog = lazy(() =>
@@ -157,9 +134,6 @@ const WorktreeSettingsDialog = lazy(() =>
 const ReportDialog = lazy(() =>
   import('@renderer/features/report/report-dialog').then((m) => ({ default: m.ReportDialog })),
 )
-const SignInsDialog = lazy(() =>
-  import('@renderer/features/browser/sign-ins-dialog').then((m) => ({ default: m.SignInsDialog })),
-)
 const GitDialogsHost = lazy(() =>
   import('@renderer/features/git/git-dialogs').then((m) => ({ default: m.GitDialogsHost })),
 )
@@ -187,39 +161,22 @@ function useMountedOnce(active: boolean): boolean {
 export function App() {
   const settingsOpen = useViewStore((s) => s.settings.open)
   const launchCoverShown = useLaunchCoverShown()
-  // A browser shows another computer's host, whose own app ran its onboarding.
-  const onboarding = useSettingsStore((s) => !isWeb && s.loaded && !s.settings.onboarding.done)
   const cloud = useSettingsStore((s) => s.settings.cloud.enabled)
-  // Keep elevated protected surfaces suppressed through each full-window cover's fade-out.
+  // Keep protected surfaces suppressed until the launch cover finishes fading out.
   const [launchCoverExiting, setLaunchCoverExiting] = useState(false)
   const [wasLaunchCoverShown, setWasLaunchCoverShown] = useState(launchCoverShown)
   if (wasLaunchCoverShown !== launchCoverShown) {
     setWasLaunchCoverShown(launchCoverShown)
     setLaunchCoverExiting(wasLaunchCoverShown && !launchCoverShown)
   }
-  // The window grows in under the onboarding as it leaves; a launch past it shows it at rest.
-  const [arriving, setArriving] = useState(false)
-  const [onboardingExiting, setOnboardingExiting] = useState(false)
-  const [wasOnboarding, setWasOnboarding] = useState(onboarding)
-  if (wasOnboarding !== onboarding) {
-    setWasOnboarding(onboarding)
-    setOnboardingExiting(wasOnboarding && !onboarding)
-    if (!onboarding && !prefersReducedMotion()) setArriving(true)
-  }
   const handleLaunchCoverExitComplete = useCallback(() => setLaunchCoverExiting(false), [])
-  const handleOnboardingExitComplete = useCallback(() => setOnboardingExiting(false), [])
-  const shellInert = launchCoverShown || onboarding
-  const shellProtectedSuppressed =
-    launchCoverShown || launchCoverExiting || onboarding || onboardingExiting
+  const shellProtectedSuppressed = launchCoverShown || launchCoverExiting
   // Settings and global modals stay mounted once loaded, so they close with their own exits.
   const settingsLoaded = useMountedOnce(settingsOpen)
   const pathPicker = useMountedOnce(usePathRequest((s) => s.asked !== null))
   const installMounted = useInstallWindow((s) => s.mounted)
   const updateDialogMounted = useMountedOnce(useUpdatesStore((s) => s.dialogOpen))
   const releaseNotesMounted = useMountedOnce(useUpdatesStore((s) => s.releaseNotesTarget !== null))
-  const browserExtUpdateMounted = useMountedOnce(
-    useBrowserExtensionUpdatesStore((s) => !isWeb && s.dialogOpen),
-  )
   const commandConfirmMounted = useMountedOnce(useCommandQuestion((s) => s.question !== null))
   const artifactDialogsMounted = useMountedOnce(useArtifactsStore((s) => s.dialog !== null))
   const autoPublishMounted = useMountedOnce(
@@ -235,7 +192,6 @@ export function App() {
   const removeWorktreeMounted = useMountedOnce(useWorktreeRemoval((s) => s.question !== null))
   const worktreeSettingsMounted = useMountedOnce(useWorktreeSettings((s) => s.shown !== null))
   const reportDialogMounted = useMountedOnce(useReportStore((s) => s.dialog !== null))
-  const signInsMounted = useMountedOnce(useSignInsStore((s) => !isWeb && s.dialog !== null))
   const gitDialogsMounted = useMountedOnce(useGitStore((s) => Object.keys(s.dialogs).length > 0))
   const boardDragMounted = useMountedOnce(
     useBoardStore((s) => s.desktopDrag !== null || s.mobileDrag !== null),
@@ -244,7 +200,6 @@ export function App() {
     useFileDragStore((s) => s.dragging !== null || s.settling !== null),
   )
   const themeFailureMounted = useMountedOnce(useThemesStore((s) => s.state.failed !== null))
-  useEffect(loadSiteIcons, [])
   // Prefetch the Settings JS chunk once startup settles so the first open does not wait on parse,
   // without mounting the modal or injecting Settings stylesheets ahead of time.
   useEffect(() => {
@@ -280,7 +235,7 @@ export function App() {
       <div data-kettu-region="app" className="h-svh min-h-0 overflow-hidden">
         <ThemeRegionBackground region="window" />
         <div
-          inert={shellInert}
+          inert={launchCoverShown}
           data-protected-suppressed={shellProtectedSuppressed ? '' : undefined}
           className="relative flex h-full w-full flex-col"
         >
@@ -289,11 +244,6 @@ export function App() {
             {/* The workbench stays in view under Settings, which opens over it. */}
             <div
               inert={settingsOpen}
-              data-arriving={arriving ? '' : undefined}
-              // The main area is the last to settle.
-              onAnimationEnd={(event) => {
-                if (event.animationName === 'kettu-arrive-main') setArriving(false)
-              }}
               // Isolate the workbench's own stacking layers (such as corner controls raised over a
               // narrow or peeking sidebar) beneath full-window overlays like Settings and dialogs.
               className="absolute inset-0 isolate"
@@ -311,15 +261,7 @@ export function App() {
             )}
           </div>
         </div>
-        <AnimatePresence onExitComplete={handleOnboardingExitComplete}>
-          {onboarding && (
-            <Suspense key="onboarding" fallback={null}>
-              <Onboarding />
-            </Suspense>
-          )}
-        </AnimatePresence>
         <LaunchCover onExitComplete={handleLaunchCoverExitComplete} />
-        <QuitConfirm />
         {updateDialogMounted && (
           <Suspense fallback={null}>
             <UpdateDialog />
@@ -328,11 +270,6 @@ export function App() {
         {releaseNotesMounted && (
           <Suspense fallback={null}>
             <ReleaseNotesDialog />
-          </Suspense>
-        )}
-        {!isWeb && browserExtUpdateMounted && (
-          <Suspense fallback={null}>
-            <BrowserExtensionUpdateDialog />
           </Suspense>
         )}
         {commandConfirmMounted && (
@@ -345,7 +282,6 @@ export function App() {
             <InstallWindow />
           </Suspense>
         )}
-        {!isWeb && <DebugRestartDialog />}
         {artifactDialogsMounted && (
           <Suspense fallback={null}>
             <ArtifactDialogs />
@@ -397,12 +333,6 @@ export function App() {
             <ReportDialog />
           </Suspense>
         )}
-        {/* Kettu's browser, which sign-ins are brought into, runs in the desktop app alone. */}
-        {!isWeb && signInsMounted && (
-          <Suspense fallback={null}>
-            <SignInsDialog />
-          </Suspense>
-        )}
         {/* Mount unconditionally so local-mode own-relay account-free discovery prompts work too. */}
         <DiscoveryRequestDialog />
         {pathPicker && (
@@ -429,7 +359,7 @@ export function App() {
         <TransferTray />
         {themeFailureMounted && (
           <div
-            inert={shellInert}
+            inert={launchCoverShown}
             data-protected-suppressed={shellProtectedSuppressed ? '' : undefined}
           >
             <Suspense fallback={null}>
@@ -438,9 +368,6 @@ export function App() {
           </div>
         )}
         <Toaster />
-        <QuitHint />
-        {/* Mounted after Workbench and LaunchCover so Electron's document-order drag regions
-            (TitleBand, TopBar, LaunchCover) never override the banner's no-drag hit area. */}
         <HostBanner />
       </div>
     </TooltipProvider>
@@ -473,8 +400,6 @@ function Workbench() {
   useSidebarPeek(frame)
   useToolbarLayout(frame)
   useMobilePanelSwipe(frame)
-  // Desktop narrow drawer suspends window drag regions and freezes native browser views under it.
-  useOverlayPresence(!isWeb && drawer, { dismissible: true })
   const [initial] = useState(() => clampSidebarWidth(readJson(SIDEBAR_WIDTH, 0)))
   const save = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => () => clearTimeout(save.current), [])
@@ -495,13 +420,8 @@ function Workbench() {
   )
   return (
     <div ref={frame} data-kettu-region="workbench" className="relative h-full">
-      <TitleBand />
       <AppShell
-        className={cn(
-          'kettu-frame',
-          hasBand && 'kettu-band',
-          peek === 'closing' && 'kettu-peek-out',
-        )}
+        className={cn('kettu-frame', peek === 'closing' && 'kettu-peek-out')}
         chrome="mac"
         lights={false}
         workspacePlacement="none"
@@ -543,10 +463,6 @@ function Workbench() {
       >
         {MAIN_FRAME}
       </AppShell>
-      <CornerDragHole />
-      <TitleBandActions />
-      {!isWeb && drawer && <DrawerDragHole />}
-      {peek && <PeekDragHole />}
     </div>
   )
 }

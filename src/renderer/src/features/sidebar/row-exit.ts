@@ -9,26 +9,11 @@ const EASE_STANDARD = [0.2, 0.8, 0.2, 1] as const
 /** How long an action's mark waits for its row to leave or come back. */
 const MARK_MS = 3_000
 
-/** Rows turned to dust, by session, with how long the sweep takes to pass them. */
-const dust = new Map<string, { at: number; sweepMs: number }>()
 /** Sessions that Undo brings back, by when. */
 const returning = new Map<string, number>()
 
 const fresh = (at: number | undefined): boolean =>
   at !== undefined && performance.now() - at < MARK_MS
-
-/** These rows already turned to dust; their space closes once the sweep has passed them. */
-export function markDust(ids: readonly string[], sweepMs: number): void {
-  const at = performance.now()
-  for (const id of ids) dust.set(id, { at, sweepMs })
-  setTimeout(() => {
-    for (const id of ids) if (dust.get(id)?.at === at) dust.delete(id)
-  }, MARK_MS)
-}
-
-export function unmarkDust(ids: readonly string[]): void {
-  for (const id of ids) dust.delete(id)
-}
 
 /** Undo brings these sessions back, so their rows come back with a fade. */
 export function markReturning(ids: readonly string[]): void {
@@ -63,27 +48,8 @@ const FADE: TargetAndTransition = {
 
 const AT_ONCE: TargetAndTransition = { transition: { duration: 0 } }
 
-/**
- * How a session's row leaves, decided as it leaves: after its dust, quietly when its session was
- * archived or deleted, and at once when it only moved or was filtered out.
- */
+/** Only animate removal on archive or deletion, never on a move or filter change. */
 function exitOf(sessionId: string): TargetAndTransition {
-  const turned = dust.get(sessionId)
-  if (turned && fresh(turned.at)) {
-    const passed = (performance.now() - turned.at) / 1000
-    return {
-      height: 0,
-      overflow: 'hidden',
-      pointerEvents: 'none',
-      transition: {
-        height: {
-          duration: 0.2,
-          delay: Math.max(0, turned.sweepMs / 1000 - passed),
-          ease: EASE_STANDARD,
-        },
-      },
-    }
-  }
   const summary = useSessionsStore.getState().byId[sessionId]
   if (summary && !summary.archivedAt) return AT_ONCE
   return prefersReducedMotion() ? FADE : QUIET

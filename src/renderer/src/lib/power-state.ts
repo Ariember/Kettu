@@ -1,8 +1,5 @@
-// Tracks battery / low-power status across desktop (Electron powerMonitor) and web browsers.
-
 import { useSyncExternalStore } from 'react'
 import type { PowerState } from '@shared/ipc'
-import { isWeb } from './platform'
 
 interface BatteryManagerLike {
   charging: boolean
@@ -32,14 +29,6 @@ function publish(next: PowerState): void {
 function initOnce(): void {
   if (initialized || typeof window === 'undefined') return
   initialized = true
-  if (!isWeb && window.kettu?.power) {
-    window.kettu.power.onChanged(publish)
-    void window.kettu.power
-      .get()
-      .then(publish)
-      .catch(() => {})
-    return
-  }
   const nav = navigator as NavigatorWithPower
   const readSaveData = (): boolean => nav.connection?.saveData === true
   let battery: BatteryManagerLike | null = null

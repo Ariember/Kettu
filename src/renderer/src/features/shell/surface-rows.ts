@@ -1,6 +1,5 @@
 import type { IconSvgElement } from '@hugeicons/react'
 import {
-  BrowserIcon,
   BubbleChatQuestionIcon,
   ComputerIcon,
   ComputerPhoneSyncIcon,
@@ -23,7 +22,6 @@ import { artifactKind } from '@renderer/features/artifacts/model'
 import { threadArtifacts, type BoardArtifact } from '@renderer/features/board/board-model'
 import { REQUESTS_ICON } from '@renderer/features/requests/icon'
 import { readsModelRequests } from '@renderer/features/requests/support'
-import { effectiveBrowserPanelEngine } from '@shared/browser'
 import { countSwarmActivity } from '@shared/swarm'
 import { SWARM_ICON } from '@renderer/features/swarm/swarm-icon'
 import { useSwarmContext } from '@renderer/features/swarm/use-swarm'
@@ -33,7 +31,6 @@ import { hostOfPath } from '@renderer/lib/host-paths'
 import { isWeb } from '@renderer/lib/platform'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { artifactStanding, useArtifactsStore } from '@renderer/stores/artifacts'
-import { useBrowserStore } from '@renderer/stores/browser'
 import { useDevicesStore } from '@renderer/stores/devices'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { usePluginSurfaces, type PluginSurface } from '@renderer/stores/plugin-surfaces'
@@ -46,7 +43,6 @@ import {
   isBoardFloatingNow,
   isNewSessionPanel,
   newSessionPanelHost,
-  panelBrowserSession,
   panelSession,
   openArtifactTab,
   openPluginPane,
@@ -61,7 +57,6 @@ import { usePhoneWindow } from './narrow'
 
 export type SurfaceRowId =
   | 'terminal'
-  | 'browser'
   | 'devices'
   | 'files'
   | 'git'
@@ -75,7 +70,6 @@ export type SurfaceRowId =
 /** The icon of each kind, on its tab, in the list and on the bar. */
 export const SURFACE_ICON: Record<SurfaceRowId | SingleTab, IconSvgElement> = {
   terminal: ComputerTerminal01Icon,
-  browser: BrowserIcon,
   devices: ComputerPhoneSyncIcon,
   files: Folder01Icon,
   git: GitBranchIcon,
@@ -94,7 +88,6 @@ export const SURFACE_ICON: Record<SurfaceRowId | SingleTab, IconSvgElement> = {
  */
 const ROWS: { id: SurfaceRowId; key: string | null; group: 0 | 1 }[] = [
   { id: 'terminal', key: 'T', group: 0 },
-  { id: 'browser', key: 'P', group: 0 },
   { id: 'devices', key: 'D', group: 0 },
   { id: 'files', key: 'F', group: 1 },
   { id: 'git', key: 'G', group: 1 },
@@ -114,7 +107,6 @@ const OFF_TEXT = {
   terminal: 'surfaces.list.off.terminal',
   noProject: 'surfaces.list.off.noProject',
   firstMessage: 'surfaces.list.off.firstMessage',
-  webBrowser: 'surfaces.list.off.webBrowser',
   webComputer: 'surfaces.list.off.webComputer',
   noDevices: 'surfaces.list.off.noDevices',
   otherHost: 'surfaces.list.off.otherHost',
@@ -144,7 +136,6 @@ export interface SurfaceRow {
 export function useSurfaceRows(panel: string, projectPath: string | null): SurfaceRow[] {
   const { t } = useTranslation('shell')
   const sessionId = panelSession(panel)
-  const browserSessionId = panelBrowserSession(panel)
   const hasProject = projectPath !== null
   const terminal = useTerminalAllowed(projectPath)
   const hostId =
@@ -206,7 +197,6 @@ export function useSurfaceRows(panel: string, projectPath: string | null): Surfa
 
   const reasons: Record<SurfaceRowId, OffReason | null> = {
     terminal: !hasProject ? 'noProject' : terminal ? null : 'terminal',
-    browser: isWeb ? 'webBrowser' : browserSessionId ? null : 'firstMessage',
     devices: !sessionId
       ? 'firstMessage'
       : remote
@@ -229,11 +219,7 @@ export function useSurfaceRows(panel: string, projectPath: string | null): Surfa
     (row) =>
       (row.id !== 'swarm' || swarm.hasSwarm) &&
       (!subagent || (row.id !== 'board' && row.id !== 'sideChat')) &&
-      (!botWork ||
-        (row.id !== 'terminal' &&
-          row.id !== 'browser' &&
-          row.id !== 'devices' &&
-          row.id !== 'sideChat')) &&
+      (!botWork || (row.id !== 'terminal' && row.id !== 'devices' && row.id !== 'sideChat')) &&
       !(boardFloating && row.id === 'board'),
   ).map((row) => ({
     ...row,
@@ -348,7 +334,7 @@ export function startArtifact(panel: string, id: string): void {
   openArtifactTab(panel, id, { preview: true })
 }
 
-/** Opens the row: a new terminal or page, the devices tab's list, or the kind's one tab. */
+/** Starts a terminal, shows the device list or opens the requested pane. */
 export function startSurface(panel: string, projectPath: string | null, id: SurfaceRowId): void {
   const sessionId = panelSession(panel)
   const summary = sessionId ? useSessionsStore.getState().byId[sessionId] : undefined
@@ -361,20 +347,6 @@ export function startSurface(panel: string, projectPath: string | null, id: Surf
   } else if (id === 'files' || id === 'git') {
     if (!projectPath) return
     toggleSidePane(panel, id, true)
-  } else if (id === 'browser') {
-    const browserSessionId = panelBrowserSession(panel)
-    if (!browserSessionId || botWork) return
-    const browserStore = useBrowserStore.getState()
-    const external = browserStore.externalBySession[browserSessionId]
-    if (effectiveBrowserPanelEngine(external, botWork) !== 'builtin') {
-      browserStore.setExternalTabOpen(browserSessionId, true)
-      toggleSidePane(panel, 'browser', true)
-      return
-    }
-    toggleSidePane(panel, 'browser', true)
-    void window.kettu.browser
-      .newTab(browserSessionId)
-      .catch((error: unknown) => console.error('Could not open a tab', error))
   } else if (id === 'sideChat') {
     if (sessionId && !botWork) openSideChat(sessionId)
   } else if (id === 'devices' || id === 'requests' || id === 'computer' || id === 'swarm') {

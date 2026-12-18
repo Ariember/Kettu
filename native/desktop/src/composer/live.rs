@@ -147,7 +147,7 @@ impl Workbench {
         let t = self.theme;
         let row = &self.sessions[index];
         let slot = &row.live;
-        let agent = live.agents.iter().find(|a| a.id == slot.agent_id);
+        let agent = live.agents().iter().find(|a| a.id == slot.agent_id);
         let name = agent.map_or(slot.agent_id.as_str(), |a| a.name.as_str());
         let model = if slot.checking.is_some() {
             t.tr("Checking…", "检查中…")
@@ -155,6 +155,8 @@ impl Workbench {
             checked
                 .label(false)
                 .unwrap_or(t.tr("Host default", "主机默认模型"))
+        } else if row.is_draft() && live.agents.is_none() && live.error.is_none() {
+            t.tr("Detecting agents…", "正在检测智能体…")
         } else if row.is_draft() {
             t.tr("Choose agent", "选择智能体")
         } else {
@@ -348,7 +350,7 @@ impl Workbench {
             .overflow_y_scroll();
         if draft && !permission {
             list = list.child(heading(t, t.tr("Local agents", "本机智能体")));
-            for (n, agent) in live.agents.iter().enumerate() {
+            for (n, agent) in live.agents().iter().enumerate() {
                 let selected = slot.agent_id == agent.id;
                 let key = agent.id.clone();
                 let icon_name = mark(&agent.id);
@@ -389,7 +391,9 @@ impl Workbench {
                         })),
                 );
             }
-            if live.agents.is_empty() {
+            if live.agents.is_none() {
+                list = list.child(heading(t, t.tr("Detecting agents…", "正在检测智能体…")));
+            } else if live.agents().is_empty() {
                 list = list.child(heading(
                     t,
                     t.tr("No local agents found", "未找到本机智能体"),

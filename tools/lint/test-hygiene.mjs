@@ -19,7 +19,7 @@ const FORBIDDEN_TEST_PREFIXES = [
   'src/renderer/src/viewers/',
   'src/renderer/src/lib/',
   'src/renderer/src/stores/',
-  'src/main/island/',
+  'src/host-services/island/',
   'src/agent-host/vendor-usage/',
   'src/agent-host/harnesses/',
   'src/agent-host/model-requests/',
@@ -29,7 +29,6 @@ const FORBIDDEN_TEST_PREFIXES = [
 // Audited security, isolation, privacy, or sign-in boundary tests explicitly permitted inside
 // otherwise UI/non-core directories. Keep this list tight; new entries require a real boundary.
 const ALLOWED_CORE_EXCEPTIONS = new Set([
-  'src/renderer/src/app/host-sessions.test.ts',
   'src/renderer/src/features/remote-desktop/remote-desktop-client.test.ts',
   'src/renderer/src/lib/host.test.ts',
   'src/renderer/src/lib/markdown-reader-safe-html.test.ts',

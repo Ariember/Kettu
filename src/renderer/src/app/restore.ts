@@ -26,7 +26,6 @@ export function launchTarget({
   lastSessionId,
   main,
   byId,
-  waiting = () => false,
 }: {
   enabled: boolean
   /** The split the last run saved, or null. */
@@ -35,34 +34,22 @@ export function launchTarget({
   lastSessionId: string | null
   main: MainView
   byId: Record<string, SessionSummary>
-  /** Whether a pane's session, not listed yet, is on a host whose lists have not been read. */
-  waiting?: Waiting
 }): LaunchTarget {
   if (main.kind !== 'launch') return null
   if (!enabled) return { kind: 'new' }
-  const restored = savedLayout(layout, byId, waiting)
+  const restored = savedLayout(layout, byId)
   if (restored) return { kind: 'layout', layout: restored }
   const summary = lastSessionId ? byId[lastSessionId] : undefined
   return summary ? { kind: 'session', summary } : { kind: 'new' }
 }
 
-export type Waiting = (view: { sessionId: string; projectPath: string }) => boolean
-
-/**
- * The saved split with the sessions that are still listed, or that wait for their host: a pane
- * whose session is gone closes, and the one in focus leaves for New session when no session is
- * left among the others.
- */
-export function savedLayout(
-  saved: unknown,
-  byId: Record<string, SessionSummary>,
-  waiting: Waiting = () => false,
-): Layout | null {
+/** Keeps listed sessions in the saved split and falls back to a single new pane. */
+export function savedLayout(saved: unknown, byId: Record<string, SessionSummary>): Layout | null {
   const layout = readLayout(saved)
   if (!layout) return null
   const pruned = pruneLayout(
     layout,
-    (pane) => pane.view.kind === 'new' || !!byId[pane.view.sessionId] || waiting(pane.view),
+    (pane) => pane.view.kind === 'new' || !!byId[pane.view.sessionId],
   )
   if (!pruned) return null
   const withPaths = mapPanes(pruned, (pane) => {

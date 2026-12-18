@@ -30,7 +30,7 @@ function stubBrowserGlobals() {
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
     focus: vi.fn(),
-    location: { href: 'https://app.kettu.sh/', protocol: 'https:' },
+    location: { href: 'https://app.kettu.sh/', protocol: 'https:', reload: vi.fn() },
   })
 }
 
@@ -75,11 +75,37 @@ const fakeSettings = {
   takeHost: vi.fn(),
 } as unknown as WebSettings
 
-describe('webApi avatars and resync recovery', () => {
+describe('webApi', () => {
   afterEach(() => {
     vi.clearAllMocks()
     vi.unstubAllGlobals()
     vi.resetModules()
+  })
+
+  it('reloads only the browser tab and exposes no native window controls', async () => {
+    stubBrowserGlobals()
+    const { webApi } = await import('./api')
+    const { link, request } = createFakeLink(async (method) => {
+      throw new Error(`unexpected ${method}`)
+    })
+    const api = webApi(link, fakeSettings, {
+      id: 'host-1',
+      address: null,
+      known: { name: 'Mac', deviceName: 'Chrome' },
+      forget: async () => {},
+      storage: null,
+    })
+
+    expect(api.client).toBe('web')
+    expect(api.app).not.toHaveProperty('closeWindow')
+    expect(api.app).not.toHaveProperty('captureRect')
+    expect(api).not.toHaveProperty('shortcuts')
+    expect(api).not.toHaveProperty('browser')
+    expect(api).not.toHaveProperty('signIns')
+    expect(api.app).not.toHaveProperty('defaultBrowser')
+    api.app.reloadWindow()
+    expect(window.location.reload).toHaveBeenCalledOnce()
+    expect(request).not.toHaveBeenCalled()
   })
 
   it('loads GitHub/Gravatar avatars through host admin when supported and degrades cleanly on older hosts', async () => {

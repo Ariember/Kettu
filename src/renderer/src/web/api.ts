@@ -1,7 +1,4 @@
-// `window.kettu` for the web client: the agent and terminal hosts over the encrypted channel, the
-// host's settings and host-level actions as its owner's calls to the host, and in place of main
-// what a browser can do itself. What needs the desktop app's own window is never offered: the
-// page hides it, and a call that comes anyway is refused.
+// The web client reaches the hosts over the encrypted channel and handles page actions locally.
 
 import {
   ATTENTION_SETTING,
@@ -10,7 +7,6 @@ import {
   pushedAttention,
   type AttentionNotice,
 } from '@shared/attention'
-import { emptyBrowserExtensionUpdateStatus } from '@shared/browser-extension-updates'
 import {
   isPlayableNotificationSoundPreset,
   resolveNotificationSound,
@@ -227,7 +223,9 @@ function askPath(
   })
 }
 
-export function webApi(link: HostLink, settings: WebSettings, context: WebHostContext): KettuApi {
+export type WebApi = KettuApi
+
+export function webApi(link: HostLink, settings: WebSettings, context: WebHostContext): WebApi {
   // The last welcome's, kept while the link reconnects.
   let hostSystem: Platform | null = null
   const webTransferListeners = new Set<(item: RemoteTransferItem) => void>()
@@ -332,7 +330,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
     useWebHostStore.setState({ host: { ...host, device: { ...host.device, name: message.name } } })
   })
 
-  // What a notification's click opens, as main sends a window its menu's commands.
+  // Notification clicks and completed recordings open their target in this tab.
   const commands = new Set<(command: AppCommand) => void>()
   const notices = new Set<(notice: AttentionNotice) => void>()
   const inFront = (): boolean => document.visibilityState === 'visible' && document.hasFocus()
@@ -440,18 +438,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
     app: {
       // Info of the connected host computer; the browser's own bundle version is `clientVersion`.
       getInfo: () => hostInfo(),
-      // Links open in this browser itself, which the page cannot name.
-      defaultBrowser: async () => ({ name: null, icon: null }),
-      // A page cannot read its own pixels.
-      captureRect: async () => null,
-      respondQuit: async () => {},
-      onConfirmQuit: never,
-      onConfirmQuitResolved: never,
-      setUnsaved: () => {},
-      setPageVisibility: () => {},
-      closeWindow: () => {},
       reloadWindow: () => window.location.reload(),
-      quitByShortcut: () => {},
       onCommand: (listener) => {
         commands.add(listener)
         return () => commands.delete(listener)
@@ -460,8 +447,6 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         notices.add(listener)
         return () => notices.delete(listener)
       },
-      reportInteractive: () => {},
-      onShortcut: never,
     },
     artifacts: {
       open: (id) => openFrame(link, id),
@@ -766,11 +751,6 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         done(admin('settings.setAgentSharedConfig', { agentId, sharedConfig })),
       removeAgent: (agentId, trash) => done(admin('settings.removeAgent', { agentId, trash })),
     },
-    shortcuts: {
-      globalStatus: async () => ({ shortcut: '', state: 'disabled', wayland: false }),
-      retryGlobal: async () => ({ shortcut: '', state: 'disabled', wayland: false }),
-      onGlobalStatusChanged: () => () => {},
-    },
     themes: themesApi,
     avatars: {
       load: async (url) => {
@@ -779,7 +759,6 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         return admin('avatars.load', { url }).catch(() => null)
       },
     },
-    loginItem: { getStatus: async () => ({ available: false, requiresApproval: false }) },
     // A browser has no system dialog for the host's files, so the path is typed in the page.
     dialogs: {
       // Beside the project opened last, as projects tend to share a folder.
@@ -911,12 +890,6 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         return playWebNotificationSound(sound)
       },
     },
-    // A browser has no notch island: its switch shows only in the macOS app.
-    island: {
-      status: () => Promise.resolve({ state: 'off' }),
-      retry: () => Promise.resolve(),
-      onChanged: () => () => {},
-    },
     // Web 浏览器客户端不承载本机桌面原生插件（Tier 3）。
     nativePlugins: {
       list: async () => [],
@@ -1027,116 +1000,6 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       status: async () => (await admin('computer.status')).fullDiskAccess ?? 'unknown',
       openSettings: () => unsupported('open System Settings'),
       startAppDrag: async () => false,
-    },
-    browser: {
-      show: () => unsupported('show the browser'),
-      hide: async () => {},
-      close: async () => {},
-      newTab: () => unsupported('show the browser'),
-      selectTab: () => unsupported('show the browser'),
-      closeTab: () => unsupported('show the browser'),
-      revokeTab: () => unsupported('show the browser'),
-      setBounds: async () => {},
-      navigate: () => unsupported('show the browser'),
-      openLink: () => unsupported('show the browser'),
-      back: () => unsupported('show the browser'),
-      forward: () => unsupported('show the browser'),
-      reload: () => unsupported('show the browser'),
-      stop: () => unsupported('show the browser'),
-      openExternal: () => unsupported('show the browser'),
-      setPageSize: () => unsupported('show the browser'),
-      setAnnotate: async () => false,
-      find: async () => 0,
-      stopFind: async () => {},
-      focusPage: async () => {},
-      setDevTools: async () => 'closed',
-      setDevToolsBounds: async () => {},
-      consoleErrors: async () => [],
-      clearConsoleErrors: async () => {},
-      freeze: async () => null,
-      capture: async () => null,
-      thaw: async () => {},
-      takeOver: () => unsupported('show the browser'),
-      handBack: () => unsupported('show the browser'),
-      releaseTakeover: async () => {},
-      transfer: async () => false,
-      answerAsk: () => unsupported('show the browser'),
-      answerOrigin: () => unsupported('show the browser'),
-      allowedSites: async () => [],
-      removeAllowedSite: () => unsupported('show the browser'),
-      clearData: () => unsupported('show the browser'),
-      siteIcons: async () => ({}),
-      loadSiteIcon: async () => {},
-      onSiteIcon: never,
-      siteOpened: async () => {},
-      setSessions: () => {},
-      onState: never,
-      onOpened: never,
-      onAnnotated: never,
-      onFindResult: never,
-      onConsoleErrors: never,
-      externalStatus: async () => ({
-        connected: false,
-        browserName: null,
-        browserVersion: null,
-        port: null,
-        portPath: null,
-        error: null,
-        detectedBrowsers: [],
-        extensionConnected: false,
-        extensionInstances: [],
-        nativeHostRegistered: false,
-        nativeHostBrowsers: [],
-        nativeHostPath: null,
-        ipcPath: null,
-      }),
-      externalTest: () => unsupported('connect to a desktop browser'),
-      externalDisconnect: async () => {},
-      externalSessionState: async (sessionId) => ({
-        sessionId,
-        engine: 'builtin',
-        connected: false,
-        browserName: null,
-        browserVersion: null,
-        profileName: null,
-        instanceId: null,
-        control: { kind: 'idle' },
-        agentTab: null,
-        tabs: [],
-        privateTabCount: 0,
-        error: null,
-      }),
-      setSessionEngine: () => unsupported('switch the browser engine'),
-      setSessionExtensionInstance: () => unsupported('select a browser extension profile'),
-      externalChromeTabs: async () => [],
-      externalShareTab: () => unsupported('share a Chrome tab'),
-      externalRevokeTab: () => unsupported('revoke a Chrome tab'),
-      externalFocusTab: () => unsupported('focus a Chrome tab'),
-      externalCloseTab: () => unsupported('close a Chrome tab'),
-      externalRegisterHost: () => unsupported('register the browser extension host'),
-      externalSetDefaultInstance: () => unsupported('select the default browser profile'),
-      externalPingInstance: async () => ({ ok: false, error: 'Unavailable in web client' }),
-      setActiveSession: () => {},
-      onExternalState: never,
-      onExternalNotice: never,
-      extensionUpdateStatus: async () => emptyBrowserExtensionUpdateStatus(),
-      checkExtensionUpdates: async () => emptyBrowserExtensionUpdateStatus(),
-      downloadExtensionUpdate: () => unsupported('download browser extension updates'),
-      revealExtensionDownload: async () => false,
-      dismissExtensionUpdate: async () => emptyBrowserExtensionUpdateStatus(),
-      onExtensionUpdateChanged: never,
-      onOpenExtensionUpdateDialog: never,
-    },
-    // Kettu's browser runs in the desktop app, so there is nothing to bring sign-ins into.
-    signIns: {
-      sources: async () => [],
-      sites: () => unsupported('bring sign-ins'),
-      bring: () => unsupported('bring sign-ins'),
-      cancel: async () => {},
-      brought: async () => [],
-      remove: () => unsupported('bring sign-ins'),
-      offer: async () => null,
-      onChanged: never,
     },
     attachments: {
       // The page picks and reads files itself and sends their bytes.

@@ -12,13 +12,6 @@
   /* Integrations reflows its two columns by this name's width. */
   container: ui-as-main / inline-size;
 }
-/* The top of the sheet drags the window, under the page's own controls. */
-.k-mkt-drag {
-  position: absolute;
-  z-index: 0;
-  inset: 0 0 auto;
-  height: 40px;
-}
 .k-mkt-scroll > .ui-as-integrations {
   position: relative;
 }
@@ -2569,12 +2562,6 @@
 
 .k-mcp-terminal-on {
   color: var(--success);
-}
-
-.k-mcp-terminal-app-icon {
-  inline-size: 1.25rem;
-  block-size: 1.25rem;
-  border-radius: var(--radius-sm);
 }
 
 .k-mcp-terminal-meta {

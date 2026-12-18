@@ -37,7 +37,7 @@ import { SWARM_ICON } from '@renderer/features/swarm/swarm-icon'
 import { isMultiAgentSlashCommand } from '@renderer/features/swarm/swarm-model'
 import '@renderer/features/swarm/swarm.css'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
-import { isWeb, menuCollisionPadding } from '@renderer/lib/platform'
+import { isWeb } from '@renderer/lib/platform'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { cn } from '@renderer/lib/utils'
 import { PLUGIN_REF_LIMITS } from '@shared/plugin-refs'
@@ -742,7 +742,7 @@ export const PromptBox = memo(function PromptBox({
       kind: popoverKind,
       box: boxRect,
       trigger: triggerRect,
-      viewport: viewportBounds(window.innerHeight, menuCollisionPadding),
+      viewport: viewportBounds(window.innerHeight),
       sideOffset: POPOVER_SIDE_OFFSET,
       compact: popoverCompact,
     })
@@ -1225,9 +1225,8 @@ export const PromptBox = memo(function PromptBox({
               align="start"
               sideOffset={POPOVER_SIDE_OFFSET}
               collisionBoundary={VIEWPORT_BOUNDARY}
-              collisionPadding={menuCollisionPadding}
               collisionAvoidance={POPOVER_COLLISION_AVOIDANCE}
-              className="isolate z-(--layer-menu) outline-none app-region-no-drag"
+              className="isolate z-(--layer-menu) outline-none"
             >
               <Popover.Popup
                 ref={popup}

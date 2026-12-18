@@ -1,6 +1,4 @@
-// The agent host's process, whatever runs it: main's messages in over the control channel, the
-// host's out, and each client's port as it connects. index.ts runs it in Electron's utility
-// process, node-main.ts under Node.js.
+// The agent host receives control messages from its parent and a port for each client.
 
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'

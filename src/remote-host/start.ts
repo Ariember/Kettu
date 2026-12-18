@@ -1,7 +1,5 @@
-// The remote host's process, whatever runs it: main's messages in over the control channel, the
-// host's out. While remote access is on it serves devices, each connection a transport handed
-// over or taken by the direct listener; in the desktop app it also connects to other hosts as a
-// device. index.ts runs it in Electron's utility process, node-main.ts under Node.js.
+// The remote host serves paired devices while remote access is on. It can also connect to
+// other hosts as a device. Its parent manages both over the control channel.
 
 import os from 'node:os'
 import path from 'node:path'

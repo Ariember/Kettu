@@ -22,7 +22,7 @@ if (process.argv.includes('--help')) {
 let initParams = null
 const where = () => ({
   cwd: process.cwd(),
-  electron: process.env.ELECTRON_RUN_AS_NODE ?? null,
+  instance: process.env.AGENT_INSTANCE ?? null,
   pid: process.pid,
   initParams,
 })
@@ -47,7 +47,7 @@ interface Seen {
   params: Record<string, unknown>
   args: string[]
   cwd: string
-  electron: string | null
+  instance: string | null
   pid: number
   initParams: Record<string, unknown> | null
 }
@@ -94,7 +94,7 @@ async function startRouter(
     cwd: dir,
     env: {
       ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
+      AGENT_INSTANCE: 'work',
       AGENT_HELP: options.help ?? '',
     },
     stdio: ['pipe', 'pipe', 'inherit'],
@@ -138,8 +138,7 @@ describe('the session router', () => {
 
       const opened = await request('session/new', { cwd: first, mcpServers: [] })
       expect(opened._meta.cwd).toBe(first)
-      // The runtime's switch to Node.js is not passed on to a program of another kind.
-      expect(opened._meta.electron).toBeNull()
+      expect(opened._meta.instance).toBe('work')
       const later = await request('session/prompt', { sessionId: opened.sessionId, prompt: [] })
       expect(later._meta.cwd).toBe(first)
 
@@ -277,11 +276,11 @@ describe('the session router', () => {
     expect((unknown._meta as unknown as { error?: unknown }).error).toBeDefined()
   })
 
-  it('keeps the runtime switch for a child that is the runtime itself', async () => {
+  it('passes the agent environment through to a Node.js child', async () => {
     const { request } = await startRouter()
     await request('initialize', { protocolVersion: 1 })
     const opened = await request('session/new', { cwd: '/repo', mcpServers: [] })
-    expect(opened._meta.electron).toBe('1')
+    expect(opened._meta.instance).toBe('work')
   })
 
   it('routes per-session --app-data-dir isolated per worker and composes with --gemini-dir and sessionFlag', async () => {

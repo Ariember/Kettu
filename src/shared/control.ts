@@ -1,6 +1,4 @@
-import type { Locale } from './locale'
-import type { AgentColor, SettingsFile } from './settings'
-import type { ThemesState } from './themes'
+import type { AgentColor } from './settings'
 import type { AgentId } from './thread'
 
 // Who uses a surface an agent can drive: a browser tab, a device, a terminal or an app. One set of
@@ -371,14 +369,6 @@ export class SurfaceControls {
   }
 }
 
-// The overlay over a surface Kettu draws natively, such as a browser page: a transparent page of
-// the app's own that holds back the user's clicks and keys while the agent has the surface, and
-// draws the pill, the bubble, the agent's pointer and the light. Main and the overlay's page speak
-// over the overlay's own channel; the page gets nothing else.
-
-/** What the user holds on a surface, as the pill and the bubble name it. */
-export type ControlScope = 'tab' | 'device' | 'terminal' | 'app'
-
 /** The agent that uses a surface, as the pill names and marks it. */
 export interface ControlAgent {
   id: AgentId
@@ -387,36 +377,11 @@ export interface ControlAgent {
   dot: AgentColor | null
 }
 
-/**
- * What the overlay draws. `full`: it covers the whole surface, holds back input and draws the
- * light; `pill`: it covers only the pill, so the user uses the surface around it.
- */
-export interface ControlOverlayState {
-  control: SurfaceControl
-  agent: ControlAgent | null
-  scope: ControlScope
-  layout: 'full' | 'pill'
-  /** The surface's corner radius, in the overlay's CSS pixels. */
-  radius: number
-  /** The surface's width in the overlay's CSS pixels, which the pill keeps inside in either layout. */
-  width: number
-  /** Whether the host desktop window currently holds OS focus (drives overlay light animation). */
-  hostFocused?: boolean
-  /** True when the surface belongs to a Bot-owned work session (watch-only; no Take over). */
-  readOnly?: boolean
-}
-
-/** A point on the surface in the overlay's CSS pixels. */
+/** A point in the surface's CSS pixels. */
 export interface ControlPoint {
   x: number
   y: number
 }
-
-/** Room the overlay's page leaves around the pill for its shadow, in its CSS pixels. */
-export const OVERLAY_PILL_ROOM = 16
-
-/** The pill's gap from the surface's bottom edge, in the overlay's CSS pixels. */
-export const OVERLAY_PILL_BOTTOM = 18
 
 /**
  * Where the user put a surface's pill: its share of the room the surface leaves it, across and
@@ -425,108 +390,4 @@ export const OVERLAY_PILL_BOTTOM = 18
 export interface PillPlace {
   x: number
   y: number
-}
-
-/** What main tells the overlay's page. */
-export type ControlOverlayEvent =
-  | { type: 'state'; state: ControlOverlayState }
-  /** The agent acts: at a point, which its pointer glides to, or on the surface as a whole. */
-  | { type: 'act'; at: ControlPoint | null; click: boolean }
-  /** The user's input reached the surface itself and was held back there. */
-  | { type: 'held'; at: ControlPoint | null }
-  /** Dismisses the held-input bubble early (e.g. click outside the browser or Escape). */
-  | { type: 'dismiss' }
-  /** Host desktop window focus changed, pausing or resuming decorative overlay animations. */
-  | { type: 'focus'; focused: boolean }
-  /**
-   * A still of the surface to draw over all of it while a capture changes how it draws, as a data
-   * URL; null takes the still off.
-   */
-  | { type: 'still'; id: number; image: string | null }
-
-/** What the overlay's page asks of main. */
-export type ControlOverlayRequest =
-  | { type: 'ready' }
-  | { type: 'take-over' }
-  | { type: 'hand-back' }
-  | { type: 'answer'; outcome: ControlOutcome }
-  /**
-   * The pill's box with its shadow's room, in CSS pixels, for the `pill` layout's bounds, and where
-   * the user put it; without a place it is centred at the bottom.
-   */
-  | { type: 'pill'; width: number; height: number; at?: PillPlace }
-  /** The still of that id is on screen. */
-  | { type: 'still-shown'; id: number }
-
-const MAX_EDGE = 100_000
-
-function pillPlace(value: unknown): PillPlace | null {
-  if (typeof value !== 'object' || value === null) return null
-  const { x, y } = value as Record<string, unknown>
-  const share = (n: unknown): n is number =>
-    typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1
-  return share(x) && share(y) ? { x, y } : null
-}
-
-/** A request from the overlay's page, or null when it is not one: the page is untrusted input. */
-export function parseOverlayRequest(value: unknown): ControlOverlayRequest | null {
-  if (typeof value !== 'object' || value === null) return null
-  const request = value as Record<string, unknown>
-  const finite = (key: string, limit: number): boolean =>
-    typeof request[key] === 'number' &&
-    Number.isFinite(request[key]) &&
-    Math.abs(request[key]) <= limit
-  switch (request.type) {
-    case 'ready':
-    case 'take-over':
-    case 'hand-back':
-      return { type: request.type }
-    case 'answer':
-      return isControlOutcome(request.outcome) ? { type: 'answer', outcome: request.outcome } : null
-    case 'pill': {
-      if (!finite('width', MAX_EDGE) || !finite('height', MAX_EDGE)) return null
-      const { width, height } = request as { width: number; height: number }
-      if (width <= 0 || height <= 0) return null
-      if (request.at === undefined || request.at === null) return { type: 'pill', width, height }
-      const at = pillPlace(request.at)
-      return at ? { type: 'pill', width, height, at } : null
-    }
-    case 'still-shown': {
-      const { id } = request
-      return typeof id === 'number' && Number.isSafeInteger(id) && id > 0
-        ? { type: 'still-shown', id }
-        : null
-    }
-    default:
-      return null
-  }
-}
-
-/** The overlay's channels, between its preload and main. */
-export const OVERLAY_CHANNELS = {
-  event: 'control-overlay:event',
-  request: 'control-overlay:request',
-  settings: 'control-overlay:settings',
-  settingsChanged: 'control-overlay:settings-changed',
-  themes: 'control-overlay:themes',
-  themesChanged: 'control-overlay:themes-changed',
-} as const
-
-/** What the overlay's preload exposes as `window.kettu`: the reads it shares and its channel. */
-export interface ControlOverlayApi {
-  platform: string
-  client: 'desktop'
-  systemLocale: Locale
-  settings: {
-    get(): Promise<SettingsFile>
-    onChanged(listener: (settings: SettingsFile) => void): () => void
-  }
-  themes: {
-    get(): Promise<ThemesState>
-    onChanged(listener: (state: ThemesState) => void): () => void
-  }
-  overlay: {
-    onEvent(listener: (event: ControlOverlayEvent) => void): () => void
-    request(request: ControlOverlayRequest): void
-  }
 }

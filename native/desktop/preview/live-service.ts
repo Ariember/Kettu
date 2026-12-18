@@ -4,6 +4,8 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
 import type { HostEvent } from '@shared/agent-host'
+import { BROWSER_UNAVAILABLE } from '@shared/browser'
+import type { HostToMain } from '@shared/host-control'
 import { matchLocale, type Locale } from '@shared/locale'
 import { captureConsole, openProcessLogFromEnv } from '@shared/log/process-log'
 import { version } from '../../../package.json'
@@ -46,8 +48,8 @@ async function lockProfile(): Promise<{ dir: string; lock: DatabaseSync }> {
   if (!isAbsolutePath(parent, process.platform)) throw new ServiceError('host_start_failed')
   const dir = join(await canonical(resolve(parent)), 'Kettu GPUI Dev')
   const reserved = [join(appData(), 'Kettu'), join(appData(), 'Kettu Dev')]
-  const electron = process.env.KETTU_USER_DATA?.trim()
-  if (electron) reserved.push(resolve(electron))
+  const reservedProfile = process.env.KETTU_USER_DATA?.trim()
+  if (reservedProfile) reserved.push(resolve(reservedProfile))
   for (const path of reserved) {
     const root = await canonical(path)
     if (samePath(dir, root, process.platform) || isInside(dir, root, process.platform)) {
@@ -78,6 +80,31 @@ async function lockProfile(): Promise<{ dir: string; lock: DatabaseSync }> {
   return { dir, lock }
 }
 
+// These calls wait for an explicit reply from the desktop. The local host
+// must settle them even when the corresponding window service is absent.
+export function answerDesktopCall(
+  host: Pick<AgentHost, 'browserResult' | 'openBrowserResult' | 'settingsResult' | 'themeResult'>,
+  message: HostToMain,
+): void {
+  switch (message.type) {
+    case 'host:browser-call':
+      host.browserResult(message.callId, undefined, {
+        code: 'unavailable',
+        message: BROWSER_UNAVAILABLE,
+      })
+      break
+    case 'host:open-browser':
+      host.openBrowserResult(message.callId, false)
+      break
+    case 'host:settings-call':
+      host.settingsResult(message.callId, { error: 'settings_unavailable' })
+      break
+    case 'host:theme-call':
+      host.themeResult(message.callId, { error: 'themes_unavailable' })
+      break
+  }
+}
+
 export async function startLiveService(
   onEvent: (event: HostEvent) => void,
   locale: Locale = matchLocale([Intl.DateTimeFormat().resolvedOptions().locale]),
@@ -90,9 +117,12 @@ export async function startLiveService(
   let lock: DatabaseSync | undefined
   let host: AgentHost | undefined
   let closing: Promise<void> | undefined
+  let binding: Promise<void> | undefined
   async function shutdown(): Promise<void> {
     try {
       port.disconnect()
+      // A settings update already handed to the host must finish before the profile unlocks.
+      if (binding) await Promise.allSettled([binding])
       await host?.shutdown()
       lock?.close()
     } catch {
@@ -142,24 +172,31 @@ export async function startLiveService(
         host = created
       },
       send(message) {
-        if (message.type === 'host:settings-call') {
-          host?.settingsResult(message.callId, { error: 'settings_unavailable' })
-        }
-        if (message.type === 'host:theme-call') {
-          host?.themeResult(message.callId, { error: 'themes_unavailable' })
-        }
+        if (host) answerDesktopCall(host, message)
       },
     })
-    // Wait for the host's own PATH detection, including the Windows registry on first start.
-    await local.agents.detectAll()
-    await settings.bind(
-      (next) => local.updateSettings(next),
-      local.env.info().source === 'fallback' ? undefined : local.agents.userPrograms(),
-    )
     local.connect(port, null)
+    // The host already started PATH and registry detection. Projects, saved sessions and
+    // read-only preferences do not depend on the installed command line programs.
+    let registration: Promise<void> | undefined
+    async function registerAgents(): Promise<void> {
+      await local.agents.detectAll()
+      if (closing) throw new ServiceError('host_start_failed')
+      binding = settings.bind(
+        (next) => local.updateSettings(next),
+        local.env.info().source === 'fallback' ? undefined : local.agents.userPrograms(),
+      )
+      await binding
+    }
+    const agentsReady = () => (registration ??= registerAgents())
     return {
-      port,
-      runtime: { profile: profile.dir, settings },
+      port: {
+        async request(method, params) {
+          if (method.startsWith('agents.')) await agentsReady()
+          return port.request(method, params)
+        },
+      },
+      runtime: { profile: profile.dir, settings, agentsReady },
       close: () => (closing ??= shutdown()),
     }
   } catch (error) {

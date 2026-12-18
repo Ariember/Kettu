@@ -146,6 +146,8 @@ enum Update {
     Catalog {
         projects: Vec<live::Project>,
         sessions: Vec<live::Summary>,
+    },
+    Agents {
         agents: Vec<live::Agent>,
     },
     Project {
@@ -544,6 +546,7 @@ impl Workbench {
     pub(crate) fn connect_host(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(live) = &mut self.live {
             live.error = None;
+            live.agents = None;
             if self.sessions[self.active].is_draft() {
                 self.sessions[self.active].agent = live::mark("");
             }
@@ -701,6 +704,7 @@ impl Workbench {
             Update::Ready => return Err("unsupported_version"),
             Update::Service(frame) => self.receive_service(frame, window, cx)?,
             Update::Catalog { .. }
+            | Update::Agents { .. }
             | Update::Project { .. }
             | Update::Created { .. }
             | Update::Agent { .. }

@@ -271,7 +271,7 @@ function PrListItem({
       side="right"
       trigger={
         <a
-          {...sessionLinkProps(pr.url, sessionId)}
+          {...sessionLinkProps(pr.url)}
           className="flex h-8 min-w-0 items-center gap-2 rounded-lg px-2 text-small text-primary no-underline outline-none hover:bg-hover focus-ring data-popup-open:bg-hover"
         >
           <PrIcon state={state} size={14} />

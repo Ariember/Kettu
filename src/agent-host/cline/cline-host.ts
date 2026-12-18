@@ -1,8 +1,7 @@
 // The process that runs Cline's SDK for one Agent: started by the agent host as
 // `<node> <this file> <the SDK's entry module> [<variable>...]`, it speaks JSON-RPC with it over
-// stdio, one message per line. The variables named are the ones that only started this process,
-// such as the one that makes Electron run as Node.js: they are dropped before the SDK loads, so no
-// command the agent runs inherits them. It is never imported.
+// stdio, one message per line. Drop the named startup variables before loading the SDK so the
+// agent's commands do not inherit them. This file is never imported.
 
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'

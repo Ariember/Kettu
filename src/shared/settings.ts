@@ -917,10 +917,10 @@ export type EffectiveBrowserProxy =
       noProxy: string
     }
 
-/** 支持的自定义代理 URL 协议列表（Electron/Chromium 会话可解析的协议）。 */
+/** 支持的自定义代理 URL 协议列表。 */
 export const CUSTOM_PROXY_PROTOCOLS = ['http:', 'https:', 'socks:', 'socks4:', 'socks5:'] as const
 
-/** 包含 SOCKS 语义的代理协议（均不支持在 Chromium/Electron 中使用内联账密认证）。 */
+/** 包含 SOCKS 语义的代理协议（不支持内联账密认证）。 */
 export const SOCKS_PROXY_PROTOCOLS = [
   'socks:',
   'socks4:',
@@ -934,7 +934,7 @@ export type CustomProxyUrlIssue = 'invalid' | 'socks-credentials'
 
 /**
  * 校验自定义代理 URL：
- * - 拦截带用户名或密码的 `socks://` / `socks4://` / `socks4a://` / `socks5://` / `socks5h://` 地址（Electron/Chromium 不支持 SOCKS 账密认证）；
+ * - 拦截带用户名或密码的 `socks://` / `socks4://` / `socks4a://` / `socks5://` / `socks5h://` 地址；
  * - 其余地址须满足合法的 HTTP/HTTPS/SOCKS URL 格式。
  */
 export function checkCustomProxyUrl(raw: string): CustomProxyUrlIssue | null {

@@ -25,7 +25,7 @@ import { ProjectPathContext, useAgentFileRef, useFileRef } from '@renderer/featu
 import { ReferenceHoverCard } from '@renderer/features/git/gh-reference'
 import { host } from '@renderer/lib/host'
 import { onHost } from '@renderer/lib/host-paths'
-import { hostPlatform, isWeb } from '@renderer/lib/platform'
+import { hostPlatform } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { ensureFiles, openFile, useFilesStore } from '@renderer/stores/files'
 import { useGitStore } from '@renderer/stores/git'
@@ -39,7 +39,6 @@ import {
 import { useProjectsStore } from '@renderer/stores/projects'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useBotsStore } from '@renderer/stores/bots'
-import { useBrowserStore } from '@renderer/stores/browser'
 import { useDevicesStore } from '@renderer/stores/devices'
 import {
   ensureSessionBrowserTabs,
@@ -71,7 +70,7 @@ import {
   type MentionSurfaces,
   type MentionTarget,
 } from '../composer/chips'
-import { useLinkOpener } from '../composer/link-opener'
+import { openSessionLink } from '../open-link'
 import { projectOf } from '../composer/prompt-chips'
 import { ArtifactLink } from '../markdown/artifact-link'
 import { CarriedImage } from '../media/carried-image'
@@ -357,16 +356,6 @@ function useSentResolver(
           .join('\n')
       : '',
   )
-  const localPages = useBrowserStore((s) =>
-    mentions && surfaces.page.length > 0
-      ? surfaces.page
-          .filter((p) =>
-            Object.values(s.bySession).some((b) => b.tabs.some((tab) => tab.id === p.id)),
-          )
-          .map((p) => p.id)
-          .join('\n')
-      : '',
-  )
   const reportedPages = useSessionBrowserTabsStore((s) =>
     mentions && surfaces.page.length > 0
       ? surfaces.page
@@ -417,27 +406,14 @@ function useSentResolver(
       plugins,
       bots,
     )
-    const live = new Set(
-      [terminals, localPages, reportedPages, devices].flatMap((ids) => ids.split('\n')),
-    )
+    const live = new Set([terminals, reportedPages, devices].flatMap((ids) => ids.split('\n')))
     return (token: string) => {
       const target = resolve(token)
       return target && isSurfaceMention(target.kind) && !live.has(target.surfaceId ?? '')
         ? { ...target, missing: true }
         : target
     }
-  }, [
-    mentions,
-    attachments,
-    surfaces,
-    plugins,
-    bots,
-    files,
-    terminals,
-    localPages,
-    reportedPages,
-    devices,
-  ])
+  }, [mentions, attachments, surfaces, plugins, bots, files, terminals, reportedPages, devices])
 }
 
 /** Opens a sent attachment as its tile does: an image in the viewer, a file or folder itself. */
@@ -466,10 +442,7 @@ function openSent(
   )
 }
 
-/**
- * A prompt's text with its command, mentions and links as the composer showed them: chips that
- * open what they name. A local address opens in the session's browser.
- */
+/** Render a prompt's commands, links and remote page references as composer chips. */
 function ChipText({
   text,
   command,
@@ -606,7 +579,6 @@ function ChipText({
     }),
     [commands, command, resolve, githubRepo, githubRepos],
   )
-  const links = useLinkOpener(sessionId)
   const opener = (chip: Chip): ((from: HTMLElement) => void) | null => {
     if (chip.kind === 'command' || chip.kind === 'quote' || chip.kind === 'session') return null
     if (chip.kind === 'skill') {
@@ -615,7 +587,7 @@ function ChipText({
             emitAppEvent({ kind: 'command-into-composer', sessionId, name: chip.name, skill: true })
         : null
     }
-    if (chip.kind === 'link') return () => links.open(chip.url)
+    if (chip.kind === 'link') return () => openSessionLink(chip.url)
     if (chip.kind === 'bot') {
       const id = chip.bot?.id
       return id ? () => openBot(id) : null
@@ -624,12 +596,7 @@ function ChipText({
       const id = chip.surfaceId
       const kind = chip.kind
       if (!id || !sessionId || chip.missing) return null
-      if (kind === 'page') {
-        const hasLocal =
-          !isWeb &&
-          !!useBrowserStore.getState().bySession[sessionId]?.tabs.some((tab) => tab.id === id)
-        return hasLocal ? () => revealSurface(sessionId, kind, id) : null
-      }
+      if (kind === 'page') return null
       if (kind === 'device' && !hasSessionSidePanel(sessionId)) return null
       return () => revealSurface(sessionId, kind, id)
     }
@@ -755,7 +722,6 @@ function ChipText({
           <SentText text={text} context={context} renderChip={renderChip} />
         )}
       </SessionIdContext>
-      {links.dialog}
     </div>
   )
 }

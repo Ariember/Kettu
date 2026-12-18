@@ -49,7 +49,7 @@ import { SUBAGENT_ICON } from './subagent/icon'
 import { TurnDots } from './turn-dots'
 import { useSessionViewers } from './use-session-viewers'
 import { ViewersChip } from './viewers-chip'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { TopBarGroup, TopBar } from '@renderer/features/shell/top-bar'
 import { SessionTitleField } from '@renderer/features/sidebar/session-menu'
 import { useRenaming } from '@renderer/features/sidebar/use-renaming'
 import { agentName } from '@renderer/stores/agents'
@@ -389,7 +389,7 @@ export const SessionHeader = memo(function SessionHeader({
       className={cn(compactBar && 'gap-1.5 pr-2.5', compactBar && !pane?.cornered && 'pl-3.5')}
     >
       {/* The session first: its crumbs, mark, title and the chevron of its More menu. */}
-      <NoDrag
+      <TopBarGroup
         ref={groupRef}
         data-header-tier={layout.tier}
         className={cn(
@@ -479,12 +479,12 @@ export const SessionHeader = memo(function SessionHeader({
           onNewSubSession={rename.menu.onLeave}
           menu={rename.menu}
         />
-      </NoDrag>
+      </TopBarGroup>
       <span className="flex-1" />
       {/* What is happening in it, quiet icons and counts; what does not fit folds into +N. */}
       {hasChips && (
         <>
-          <NoDrag
+          <TopBarGroup
             ref={chipsRef}
             data-header-tier={layout.tier}
             className="ks-header-group ks-glide-zone ks-header-chips"
@@ -537,7 +537,7 @@ export const SessionHeader = memo(function SessionHeader({
                 swarmState={swarmOverflowState}
               />
             )}
-          </NoDrag>
+          </TopBarGroup>
           <span aria-hidden className="ks-header-sep" />
         </>
       )}

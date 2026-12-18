@@ -1,41 +1,5 @@
 import type { ActiveControl, SurfaceControl } from './control'
 
-/** The partition every page in the side panel's browser uses, shared by all sessions. */
-export const BROWSER_PARTITION = 'persist:kettu-browser'
-
-/** Prefix identifying a New session draft browser context before the first message creates a session. */
-export const DRAFT_BROWSER_PREFIX = 'new-session:'
-
-/** Maximum character length for a draft browser context key (`new-session:<projectPath>`). */
-export const DRAFT_BROWSER_SESSION_MAX_CHARS = 4_096
-
-/** Whether `id` names a draft New session browser context rather than a persisted session. */
-export function isDraftBrowserSession(id: string): boolean {
-  return id.startsWith(DRAFT_BROWSER_PREFIX) && id.length > DRAFT_BROWSER_PREFIX.length
-}
-
-/**
- * Reconciles active draft browser context keys against previously tracked ones, returning the
- * sorted active list and any stale draft keys that left draft mode and must be closed/reclaimed.
- */
-export function reconcileDraftBrowserSessions(
-  trackedDrafts: Iterable<string>,
-  nextActiveDrafts: Iterable<string>,
-): { active: string[]; stale: string[] } {
-  const activeSet = new Set<string>()
-  for (const id of nextActiveDrafts) {
-    if (isDraftBrowserSession(id)) activeSet.add(id)
-  }
-  const staleSet = new Set<string>()
-  for (const id of trackedDrafts) {
-    if (isDraftBrowserSession(id) && !activeSet.has(id)) staleSet.add(id)
-  }
-  return {
-    active: [...activeSet].sort(),
-    stale: [...staleSet].sort(),
-  }
-}
-
 /** Where the page sits in the window, in device-independent pixels. */
 export interface BrowserBounds {
   x: number
@@ -55,10 +19,6 @@ export interface BrowserViewport {
 /** The sizes a page can be given by name, by an agent's `browser_resize`. */
 export const PAGE_SIZE_NAMES = ['desktop', 'tablet', 'phone'] as const
 export type PageSizeName = (typeof PAGE_SIZE_NAMES)[number]
-
-/** The size modes the pane's menu offers: native pane fill, or a named device size. */
-export const PANE_PAGE_SIZE_MODES = ['fit', ...PAGE_SIZE_NAMES] as const
-export type PanePageSizeMode = (typeof PANE_PAGE_SIZE_MODES)[number]
 
 /** A size a page keeps, and whether it lays out there as a phone or a tablet does. */
 export interface PageSize extends BrowserViewport {
@@ -522,7 +482,7 @@ export interface BrowserState {
   /** The tab the agent works in; null until it uses one. */
   agentTab: string | null
   url: string | null
-  /** Whether the selected tab has a page, which main shows even before it has an address. */
+  /** Whether the selected tab has a page, even before it has an address. */
   page: boolean
   /** The size the selected tab's page keeps; null when it fills the pane's frame. */
   viewport: PageSize | null
@@ -537,74 +497,6 @@ export interface BrowserState {
   control: SurfaceControl
   /** A new site that waits for the user, or the answer just given, for the pane's bar. */
   originRequest: BrowserOriginRequest | null
-  /** Whether element annotation mode is active on the selected tab. */
-  annotating: boolean
-  /** Display mode of the selected tab's DevTools panel. */
-  devtoolsMode: BrowserDevToolsMode
-  /** Number of captured console errors on the selected tab. */
-  consoleErrorCount: number
-}
-
-/** Display mode of the built-in browser's DevTools for a tab. */
-export const BROWSER_DEVTOOLS_MODES = ['closed', 'docked', 'detached'] as const
-export type BrowserDevToolsMode = (typeof BROWSER_DEVTOOLS_MODES)[number]
-
-export function isBrowserDevToolsMode(value: unknown): value is BrowserDevToolsMode {
-  return value === 'closed' || value === 'docked' || value === 'detached'
-}
-
-/** Options passed to Electron's in-page find on a browser tab. */
-export interface BrowserFindOptions {
-  forward?: boolean
-  findNext?: boolean
-  matchCase?: boolean
-}
-
-/** Longest query string accepted by in-page find IPC. */
-export const BROWSER_FIND_TEXT_MAX_CHARS = 1_000
-
-/** In-page find result reported by main for a session's selected tab. */
-export interface BrowserFindResult {
-  sessionId: string
-  tabId: string
-  requestId: number
-  activeMatchOrdinal: number
-  matches: number
-  finalUpdate: boolean
-  /** True when main cleared find (e.g. Escape in page or navigation) so the bar should close. */
-  closed?: boolean
-}
-
-/** Maximum console error entries kept per browser tab. */
-export const MAX_BROWSER_CONSOLE_ERRORS = 50
-
-/** Character limits for console error entries captured from external web pages. */
-export const BROWSER_CONSOLE_ERROR_LIMITS = {
-  text: 1_000,
-  url: 512,
-  stack: 1_500,
-  maxFrames: 8,
-} as const
-
-/** Structured console error or uncaught exception captured from a browser tab via CDP. */
-export interface BrowserConsoleError {
-  id: string
-  tabId: string
-  level: 'error' | 'warn'
-  text: string
-  url: string
-  line: number
-  column: number
-  stack: string | null
-  timestamp: number
-  count: number
-}
-
-/** Console error snapshot sent from main for a session's selected tab. */
-export interface BrowserConsoleErrorsEvent {
-  sessionId: string
-  tabId: string | null
-  errors: BrowserConsoleError[]
 }
 
 /** Bounding box of an annotated page element in page viewport CSS pixels. */
@@ -633,7 +525,7 @@ export interface BrowserElementAttributes {
 
 /**
  * Structured reference to an element picked from the built-in browser in annotation mode.
- * Carried over IPC, stored with a composer draft, previewed on hover, and serialized into prompts.
+ * Stored in drafts and included in prompts that refer to a selected element.
  */
 export interface BrowserElementAnnotation {
   id: string
@@ -651,29 +543,8 @@ export interface BrowserElementAnnotation {
   tabId?: string
 }
 
-/** Event sent from main when the user picks an element in a session's browser annotation mode. */
-export interface BrowserElementAnnotatedEvent {
-  sessionId: string
-  tabId: string
-  annotation: BrowserElementAnnotation
-}
-
 /** Maximum browser element references attached to a single composer message. */
 export const MAX_BROWSER_ANNOTATIONS = 10
-
-/** Character limits for fields extracted from external web pages. */
-export const BROWSER_ANNOTATION_LIMITS = {
-  url: 2_048,
-  pageTitle: 200,
-  selector: 320,
-  tag: 64,
-  domId: 120,
-  role: 64,
-  accessibleName: 160,
-  text: 240,
-  attribute: 200,
-  value: 120,
-} as const
 
 /** Whether a URL points to an annotatable http(s) web page (excludes about:blank and internal URLs). */
 export function isAnnotatableBrowserUrl(url: string | null | undefined): boolean {
@@ -776,7 +647,7 @@ export function activeBrowserControl(state: BrowserState | undefined): ActiveCon
   return control
 }
 
-/** The browser tools the `kettu` MCP server offers, which main runs on the page. */
+/** The browser tools the `kettu` MCP server can route to a connected device. */
 export const BROWSER_TOOL_NAMES = [
   'browser_targets',
   'browser_select_target',
@@ -821,17 +692,9 @@ export type BrowserToolErrorCode =
   // Nobody on a desktop app sent the turn, so no browser can open for it.
   | 'unavailable'
 
-/** What an agent is told when the turn did not come from a desktop app, which has the browser. */
+/** A client without a browser surface still answers the agent's request. */
 export const BROWSER_UNAVAILABLE =
-  'The browser is unavailable: it opens in the Kettu desktop app of whoever sent this turn, and ' +
-  'this turn did not come from one. Ask the user to check the page themselves, or to send their ' +
-  'next message from the desktop app.'
-
-/** What an agent is told when Kettu has no open desktop window to host the built-in browser. */
-export const BROWSER_NO_WINDOW =
-  'The built-in browser is unavailable because Kettu has no open desktop window right now ' +
-  '(for example, during a background Routine run or while all desktop windows are closed). ' +
-  'Continue without the browser, or ask the user to open a Kettu desktop window and check the page.'
+  'The browser is unavailable in this client. Continue without it or ask the user to check the page.'
 
 /** 单次 `browser_upload_file` 允许上传的最大本地文件数。 */
 export const MAX_UPLOAD_FILES = 20

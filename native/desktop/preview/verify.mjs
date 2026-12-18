@@ -40,6 +40,18 @@ const runScript = path.join('native', 'desktop', 'preview', 'run.mjs')
 const ENV_CANARY = 'preview_env_secret_canary_8472'
 const PROMPT_CANARY = 'preview_untrusted_prompt_canary_3194'
 
+async function verifyDesktopDependencies() {
+  const pkg = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8'))
+  for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    for (const name of Object.keys(pkg[section] ?? {})) {
+      assert.doesNotMatch(name, /^(?:electron(?:-|$)|@electron(?:-toolkit)?\/)/)
+    }
+  }
+  for (const script of Object.values(pkg.scripts)) {
+    assert.doesNotMatch(script, /\belectron(?:-vite|-builder)?\b|\binstall-electron\b/i)
+  }
+}
+
 function applyThreadFrame(previous, frame) {
   assert.ok(
     Number.isInteger(frame.from) && frame.from >= 0 && frame.from <= previous.length,
@@ -2667,6 +2679,7 @@ async function verifyRecordReads() {
 }
 
 try {
+  await verifyDesktopDependencies()
   await verifyProcessEndToEnd()
   const live = await import(pathToFileURL(path.join(outBundleDir, 'live-client.cjs')).href)
   await verifyLiveAgents(live.LiveAgents ?? live.default?.LiveAgents)

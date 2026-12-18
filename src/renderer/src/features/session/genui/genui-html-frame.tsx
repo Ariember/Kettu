@@ -37,21 +37,6 @@ const THEME_TOKEN_NAMES = [
   '--agent-teal',
 ] as const
 
-interface DesktopGenUiBridge {
-  openFrame(html: string): Promise<string>
-  closeFrame(url: string): Promise<void>
-}
-
-function getDesktopGenUiBridge(): DesktopGenUiBridge | null {
-  if (typeof window === 'undefined') return null
-  return window.kettu?.genui ?? null
-}
-
-function isDesktopClient(): boolean {
-  if (typeof window === 'undefined') return false
-  return window.kettu?.client === 'desktop'
-}
-
 function readHostTheme(): GenUiHostTheme {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return { mode: 'light', vars: {} }
@@ -92,11 +77,6 @@ export interface GenUiHtmlFrameProps {
 /**
  * Tier-2 sandboxed HTML/SVG/Canvas micro-app iframe (`sandbox="allow-scripts"`, no same-origin,
  * offline CSP, dynamic Kettu theme variable sync, and bidirectional `window.kettuGenUi` bridge).
- *
- * On desktop Electron, the assembled HTML is registered with main under a per-frame isolated
- * `kettu-genui://` origin URL (never `srcDoc`) so the subframe guard stays intact and the document
- * receives its own offline CSP header instead of inheriting the packaged window's `script-src 'self'`.
- * On web / SSR clients without Electron IPC, it falls back to `srcDoc`.
  */
 export const GenUiHtmlFrame = memo(function GenUiHtmlFrame({
   title,
@@ -117,18 +97,11 @@ export const GenUiHtmlFrame = memo(function GenUiHtmlFrame({
     ),
   )
 
-  const desktopGenUi = getDesktopGenUiBridge()
-  // Never fall back to `srcDoc` on desktop Electron, which would trigger the main subframe guard.
-  const useIsolatedSrc = desktopGenUi !== null || isDesktopClient()
-
   const [initialSnapshot] = useState(() => ({
     state,
     readOnly,
     theme: readHostTheme(),
   }))
-  const [opened, setOpened] = useState<{ html: string; url: string } | null>(null)
-  const frameUrl = useIsolatedSrc && opened?.html === html ? opened.url : null
-
   const latestStateRef = useRef(state)
   const latestReadOnlyRef = useRef(readOnly)
   const injectedRef = useRef<{ stateJson: string; readOnly: boolean; themeJson: string }>({
@@ -144,55 +117,15 @@ export const GenUiHtmlFrame = memo(function GenUiHtmlFrame({
 
   const srcDoc = useMemo(
     () =>
-      useIsolatedSrc
-        ? undefined
-        : buildGenUiSandboxedSrcDoc(
-            html,
-            token,
-            initialSnapshot.state,
-            initialSnapshot.readOnly,
-            initialSnapshot.theme,
-          ),
-    [html, initialSnapshot, token, useIsolatedSrc],
+      buildGenUiSandboxedSrcDoc(
+        html,
+        token,
+        initialSnapshot.state,
+        initialSnapshot.readOnly,
+        initialSnapshot.theme,
+      ),
+    [html, initialSnapshot, token],
   )
-
-  // Desktop Electron: register a one-off isolated `kettu-genui://` document in main and free it on
-  // HTML update or unmount.
-  useEffect(() => {
-    if (!desktopGenUi) return
-    let cancelled = false
-    let openedUrl: string | null = null
-    const initialState = latestStateRef.current
-    const initialReadOnly = latestReadOnlyRef.current
-    const initialTheme = readHostTheme()
-    injectedRef.current = {
-      stateJson: JSON.stringify(initialState),
-      readOnly: initialReadOnly,
-      themeJson: JSON.stringify(initialTheme),
-    }
-    const doc = buildGenUiSandboxedSrcDoc(html, token, initialState, initialReadOnly, initialTheme)
-    void desktopGenUi
-      .openFrame(doc)
-      .then((url) => {
-        if (cancelled) {
-          void desktopGenUi.closeFrame(url).catch(() => {})
-          return
-        }
-        openedUrl = url
-        setOpened({ html, url })
-      })
-      .catch(() => {
-        if (!cancelled) setOpened(null)
-      })
-    return () => {
-      cancelled = true
-      if (openedUrl) {
-        const urlToClose = openedUrl
-        openedUrl = null
-        void desktopGenUi.closeFrame(urlToClose).catch(() => {})
-      }
-    }
-  }, [desktopGenUi, html, token])
 
   // Sync updated state / readOnly into the iframe without reloading it.
   useEffect(() => {
@@ -296,27 +229,6 @@ export const GenUiHtmlFrame = memo(function GenUiHtmlFrame({
         '*',
       )
     }
-  }
-
-  if (useIsolatedSrc) {
-    return (
-      <div className="ks-genui-html-wrap" style={{ minHeight: `${frameHeight}px` }}>
-        {frameUrl && (
-          <iframe
-            key={frameUrl}
-            ref={iframeRef}
-            title={title}
-            className="ks-genui-html-frame"
-            sandbox="allow-scripts"
-            allow=""
-            referrerPolicy="no-referrer"
-            src={frameUrl}
-            onLoad={handleLoad}
-            style={{ height: `${frameHeight}px` }}
-          />
-        )}
-      </div>
-    )
   }
 
   return (

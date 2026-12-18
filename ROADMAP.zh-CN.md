@@ -38,12 +38,12 @@ Kettu 现在有什么、接下来做什么。版本没有固定的发布日期�
 
 ### `rust` 分支的原生桌面界面
 
-[GPUI 预览版](./native/desktop/README.md)可以与 Electron 并行运行。执行 `pnpm dev:gpui --live --zh` 可连接[本机智能体](./docs/gpui-desktop.md#next-milestone-for-local-services)，会话保存在独立的开发配置目录。示例会话和隔离的测试智能体仍可使用。正式桌面版继续使用 Electron，Web 客户端继续使用 React。
+本分支的桌面端统一使用 [Rust 和 GPUI](./native/desktop/README.md)。执行 `pnpm dev --zh` 即可在独立配置目录里使用[本机智能体](./docs/gpui-desktop.md#local-services)，执行 `pnpm package:gpui` 可打包自带运行时的桌面程序。示例会话和测试主机保持隔离。
 
 - [x] 用 GPUI 实现侧边栏、会话、输入框、分屏、设置和可调宽度的工具面板。通过测试主机验证流式回复、审批、侧聊和历史消息。
 - [x] 接入现有 TypeScript 服务。选择本机项目、智能体和模型，发送消息，实时查看工具结果，允许或拒绝操作，取消正在生成的回复。重启后能重新打开已保存的会话并继续工作。
 - [x] 在 `--live` 模式下接入[桌面服务](./native/desktop/README.md#desktop-services)。查看用量、保存偏好设置、管理 Kettu 账号、运行终端命令、编辑项目文件，以及查看或提交 Git 变更。
-- [ ] 对照 Electron 微调字体、间距和动效。在 Windows、macOS 和 Linux 上比较输入、滚动、输入法和辅助功能的表现。
+- [ ] 对照工作台参考图 微调字体、间距和动效。在 Windows、macOS 和 Linux 上比较输入、滚动、输入法和辅助功能的表现。
 - [ ] 单独接入侧边浏览器。调整面板大小和切换标签页时，验证实时预览、停靠的开发者工具、智能体操作和用户接管。
 
 ## 以后

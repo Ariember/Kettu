@@ -272,7 +272,6 @@ export default function RoutinesPage() {
       }}
     >
       <SettingsStyles />
-      <div aria-hidden className="k-drag app-region-drag" />
       <div className="ui-as-page k-rpage">
         <RunAnnouncements />
         <header className="k-rpage__head">

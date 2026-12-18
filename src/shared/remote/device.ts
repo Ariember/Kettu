@@ -174,8 +174,8 @@ export function parsePortDevice(value: unknown): PortDevice | null {
 
 /**
  * Reads who a port on a host's socket serves from its first message: a paired device's port starts
- * with a message of type `connect` that names it, as main sends it in the desktop app; any other
- * first message is a window's first request, which the port still carries.
+ * with a message of type `connect` that names it. Any other first message is a local client's
+ * request, which the port still carries.
  */
 export function identifyPort(
   port: PortChannel,

@@ -8,7 +8,6 @@ import {
   type DragStartEvent,
 } from '@dnd-kit/react'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
-import { notifyOverlayGeometryChange } from '@renderer/features/browser/overlay-cover'
 import { SUBAGENT_ICON } from '@renderer/features/session/subagent/icon'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { hostOfSession, sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
@@ -71,12 +70,6 @@ export function SplitDragProvider({ children }: { children: React.ReactNode }) {
 function SessionChip() {
   const sessionId = useSessionDragStore((s) => (s.overSidebar ? undefined : s.dragging?.sessionId))
   const summary = useSessionsStore((s) => (sessionId ? s.byId[sessionId] : undefined))
-  const visible = Boolean(summary)
-  useLayoutEffect(() => {
-    if (!visible) return
-    notifyOverlayGeometryChange()
-    return () => notifyOverlayGeometryChange()
-  }, [visible])
   if (!summary) return null
   return (
     <div
@@ -98,7 +91,6 @@ export function DropHint() {
   const drop = useSessionDragStore((s) => s.drop)
   const ref = useRef<HTMLDivElement>(null)
   const box: Box | null = drop?.box ?? null
-  const visible = box !== null
   useLayoutEffect(() => {
     if (!box) return
     const element = ref.current
@@ -108,12 +100,7 @@ export function DropHint() {
       element.style.width = `${box.right - box.left}px`
       element.style.height = `${box.bottom - box.top}px`
     }
-    notifyOverlayGeometryChange()
   }, [box])
-  useLayoutEffect(() => {
-    if (!visible) return
-    return () => notifyOverlayGeometryChange()
-  }, [visible])
   if (!box) return null
   return (
     <div

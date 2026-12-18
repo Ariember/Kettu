@@ -2,7 +2,6 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown01Icon,
   Book02Icon,
-  BrowserIcon,
   File01Icon,
   Folder01Icon,
   FolderOpenIcon,
@@ -36,9 +35,7 @@ import {
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
 import { Spinner } from '@renderer/components/ui/spinner'
-import { relativeToRoot } from '@renderer/features/files/file-location'
 import { FileTypeIcon } from '@renderer/features/files/file-type-icon'
-import { isHtmlFile, previewHtml, useHtmlPreview } from '@renderer/features/files/html-preview'
 import { OpenInEditorMenu } from '@renderer/features/files/open-in-editor-menu'
 import {
   copyFilePathText,
@@ -293,7 +290,6 @@ export const ChangesCard = memo(function ChangesCard({
   const root = statusHints[projectPath]?.root ?? null
   const gitDeleted = useDeletedGitPaths(projectPath)
   const local = isLocalProject(projectPath)
-  const previewable = useHtmlPreview(sessionId, projectPath)
   const undoneFromEntries = useMemo(() => {
     const diffTools = entries.filter(
       (entry): entry is ToolEntry =>
@@ -337,14 +333,6 @@ export const ChangesCard = memo(function ChangesCard({
       repoRoot,
       gitDeleted,
     })
-
-  const page = (change: TurnChange): (() => void) | null => {
-    if (deletedOf(change)) return null
-    const file = previewable ? relativeToRoot(change.path, projectPath) : null
-    return file === null || !isHtmlFile(file) ? null : () => void previewHtml(sessionId, file)
-  }
-  // Every row keeps the room of a Preview button when one has it, so the counts stay in a column.
-  const pages = ordered.some((change) => page(change) !== null)
 
   const cardToggleLabel = cardOpen ? t('changes.collapseCard') : t('changes.expandCard')
 
@@ -450,7 +438,6 @@ export const ChangesCard = memo(function ChangesCard({
                     sessionId={sessionId}
                     projectPath={projectPath}
                     settled={settled}
-                    pages={pages}
                     groupOpen={groupOpen}
                     groupCollapsed={groupCollapsed}
                     onToggleAllShown={() =>
@@ -464,7 +451,6 @@ export const ChangesCard = memo(function ChangesCard({
                     onPrimaryAction={runPrimaryAction}
                     onCommitAction={runCommitAction}
                     deletedOf={deletedOf}
-                    page={page}
                   />
                 )
               })}
@@ -585,8 +571,6 @@ export const ChangesCard = memo(function ChangesCard({
                 local={local}
                 deleted={deletedOf(change, singleGroup.gitRoot)}
                 counting={!settled}
-                onPage={page(change)}
-                pages={pages}
               />
             ))}
             {hidden > 0 && (
@@ -622,7 +606,6 @@ function ChangeGroupSection({
   sessionId,
   projectPath,
   settled,
-  pages,
   groupOpen,
   groupCollapsed,
   onToggleAllShown,
@@ -632,13 +615,11 @@ function ChangeGroupSection({
   onPrimaryAction,
   onCommitAction,
   deletedOf,
-  page,
 }: {
   group: TurnChangeRepoGroup
   sessionId: string
   projectPath: string
   settled: boolean
-  pages: boolean
   groupOpen: boolean
   groupCollapsed: boolean
   onToggleAllShown: () => void
@@ -648,7 +629,6 @@ function ChangeGroupSection({
   onPrimaryAction: (action: TurnChangePrimaryAction) => void
   onCommitAction: (action: TurnChangeCommitAction) => void
   deletedOf: (change: TurnChange, repoRoot: string | null) => boolean
-  page: (change: TurnChange) => (() => void) | null
 }) {
   const { t } = useTranslation('session')
   const groupDiffs = useMemo(() => group.items.flatMap((item) => item.change.diffs), [group.items])
@@ -763,8 +743,6 @@ function ChangeGroupSection({
                 local={isLocalProject(rowProjectPath)}
                 deleted={deletedOf(item.change, group.gitRoot)}
                 counting={!settled}
-                onPage={page(item.change)}
-                pages={pages}
               />
             ))}
 
@@ -795,11 +773,7 @@ function Counts({ insertions, deletions }: { insertions: number; deletions: numb
   )
 }
 
-/**
- * A changed file; a left click unfolds its diffs under it and a right click offers file actions
- * (open in Files, open in an external editor, reveal in the file manager, and copy path). An HTML
- * file's page has a Preview at its end, whose room the other rows keep while `pages`.
- */
+/** A click expands the diffs. A right click offers the file actions. */
 function ChangeRow({
   sessionId,
   change,
@@ -811,8 +785,6 @@ function ChangeRow({
   local,
   deleted,
   counting,
-  onPage,
-  pages,
 }: {
   sessionId: string
   change: TurnChange
@@ -824,8 +796,6 @@ function ChangeRow({
   local: boolean
   deleted: boolean
   counting: boolean
-  onPage: (() => void) | null
-  pages: boolean
 }) {
   const { t } = useTranslation(['files', 'common'])
   const [open, setOpen] = useState(false)
@@ -857,10 +827,7 @@ function ChangeRow({
     [deleted, change.path, panelProjectPath, groupRoot],
   )
   const trigger = (
-    <CollapsibleTrigger
-      className={cn('ks-file focus-ring', counting && !pages && 'invisible')}
-      title={shown}
-    >
+    <CollapsibleTrigger className={cn('ks-file focus-ring', counting && 'invisible')} title={shown}>
       <FileTypeIcon
         path={change.path}
         projectPath={projectPath}
@@ -874,33 +841,10 @@ function ChangeRow({
       {stats && <Counts insertions={stats.insertions} deletions={stats.deletions} />}
     </CollapsibleTrigger>
   )
-  const row = pages ? (
-    <div className={cn('ks-file-row', counting && 'invisible')}>
-      {trigger}
-      {onPage ? (
-        <button
-          type="button"
-          className="ks-page-btn focus-ring"
-          title={t('files:htmlPreview.inKettu')}
-          onClick={onPage}
-        >
-          <Icon icon={BrowserIcon} size={13} />
-          {t('files:htmlPreview.preview')}
-        </button>
-      ) : (
-        <span aria-hidden className="ks-page-btn invisible">
-          <Icon icon={BrowserIcon} size={13} />
-          {t('files:htmlPreview.preview')}
-        </span>
-      )}
-    </div>
-  ) : (
-    trigger
-  )
   return (
     <Collapsible open={open} onOpenChange={setOpen}>
       <ContextMenu>
-        <ContextMenuTrigger render={row} />
+        <ContextMenuTrigger render={trigger} />
         <ChangeRowMenu
           panelProjectPath={panelProjectPath}
           menu={menu}

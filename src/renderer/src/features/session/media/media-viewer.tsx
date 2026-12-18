@@ -19,14 +19,7 @@ import { PaneIcon, PanelButton } from '@renderer/features/shell/panel-button'
 import { bytes as formatBytes, fileUrlPath, relativePath } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
-import {
-  fileManagerName,
-  formatShortcut,
-  hasBand,
-  hostPlatform,
-  isMod,
-  isWeb,
-} from '@renderer/lib/platform'
+import { fileManagerName, formatShortcut, hostPlatform, isMod, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { selectDraft, useAttachmentsStore } from '@renderer/stores/attachments'
 import { useThreadsStore } from '@renderer/stores/threads'
@@ -712,20 +705,13 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
         data-viewer-surface={canvas ? 'canvas' : 'media'}
         initialFocus={stage}
         onKeyDown={onKeyDown}
-        className="fixed inset-0 z-50 flex flex-col text-foreground outline-none app-region-no-drag"
+        className="fixed inset-0 z-50 flex flex-col text-foreground outline-none"
       >
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: closing ? 0 : 1 }}
           transition={fade}
-          // Level with the window controls: on macOS its controls sit below the gap above the
-          // sheets, as the sidebar header's do; elsewhere it is as tall as the band.
-          className={cn(
-            'flex shrink-0 items-center gap-3 pr-2.5 pl-5 app-region-drag',
-            hasBand
-              ? 'h-(--title-bar) pr-[calc(100vw-env(titlebar-area-x,0px)-env(titlebar-area-width,100vw)+10px)]'
-              : 'h-top-bar pl-[calc(36px+var(--traffic-lights))]',
-          )}
+          className="flex h-top-bar shrink-0 items-center gap-3 pr-2.5 pl-[36px]"
         >
           {/* The name gives way first and keeps its extension; the facts leave a narrow bar and
               stay in the name's tooltip. */}
@@ -733,7 +719,7 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <DialogTitle className="flex min-w-0 font-sans text-ui leading-normal font-medium app-region-no-drag" />
+                  <DialogTitle className="flex min-w-0 font-sans text-ui leading-normal font-medium" />
                 }
               >
                 <span className="truncate">{stem}</span>

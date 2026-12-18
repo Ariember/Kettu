@@ -102,7 +102,7 @@ function SelectContent({
           align={align}
           alignOffset={alignOffset}
           alignItemWithTrigger={alignItemWithTrigger}
-          className="isolate z-(--layer-menu) app-region-no-drag"
+          className="isolate z-(--layer-menu)"
         >
           <SelectPrimitive.Popup
             data-slot="select-content"

@@ -164,13 +164,7 @@ function Made({
       {rows.length > 0 && (
         <div className="flex flex-col">
           {rows.map((ref) => (
-            <ReferenceRow
-              key={ref.url}
-              reference={ref}
-              sessionId={summary.id}
-              hostId={hostId}
-              onOpen={onOpen}
-            />
+            <ReferenceRow key={ref.url} reference={ref} hostId={hostId} onOpen={onOpen} />
           ))}
           {refs.length > rows.length && (
             <button
@@ -280,12 +274,10 @@ function ArtifactTile({
  */
 function ReferenceRow({
   reference,
-  sessionId,
   hostId,
   onOpen,
 }: {
   reference: GitHubReference
-  sessionId: string
   hostId: string | null
   onOpen?: () => void
 }) {
@@ -299,7 +291,7 @@ function ReferenceRow({
       : `${reference.repo}#${reference.number}`
   return (
     <a
-      {...sessionLinkProps(reference.url, sessionId, { onOpen })}
+      {...sessionLinkProps(reference.url, { onOpen })}
       tabIndex={-1}
       className="-mx-1.5 flex h-6 min-w-0 items-center gap-2 rounded-md px-1.5 text-small no-underline outline-none transition-colors duration-(--duration-fast) hover:bg-hover"
     >

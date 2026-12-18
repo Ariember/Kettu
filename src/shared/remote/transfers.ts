@@ -1,5 +1,5 @@
 // Shared types for built-in bidirectional file transfers and client-side port tunnels.
-// Used across Desktop (main/preload/renderer), Web client, and Remote Host with zero Node.js deps.
+// Shared by the web client and remote host without Node.js dependencies.
 
 export type RemoteTransferDirection = 'download' | 'upload'
 export type RemoteTransferKind = 'file' | 'archive'

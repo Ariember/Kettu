@@ -19,8 +19,6 @@ export type ShortcutAction =
   | 'openProject'
   | 'settings'
   | 'toggleSidebar'
-  | 'toggleAlwaysOnTop'
-  | 'toggleWindow'
   | 'back'
   | 'forward'
   | 'history'
@@ -29,7 +27,6 @@ export type ShortcutAction =
   | 'resetZoom'
   | 'showShortcuts'
   | 'close'
-  | 'quit'
   | 'previousSession'
   | 'nextSession'
   | 'focusPane'
@@ -62,9 +59,7 @@ export interface Shortcut {
 export function shortcutList(
   sendKey: 'enter' | 'mod-enter',
   runningSend: RunningSend = 'queue',
-  desktop = true,
   overrides?: CustomShortcutOverrides | null,
-  toggleWindow?: string,
 ): Shortcut[] {
   const keyOf = (id: CustomizableShortcutId): string => resolveShortcut(id, overrides)
   return [
@@ -74,24 +69,6 @@ export function shortcutList(
     { group: 'general', action: 'openProject', keys: keyOf('openProject') },
     { group: 'general', action: 'settings', keys: keyOf('settings') },
     { group: 'general', action: 'toggleSidebar', keys: keyOf('toggleSidebar') },
-    ...(desktop
-      ? [
-          {
-            group: 'general' as const,
-            action: 'toggleAlwaysOnTop' as const,
-            keys: keyOf('toggleAlwaysOnTop'),
-          },
-          ...(toggleWindow
-            ? [
-                {
-                  group: 'general' as const,
-                  action: 'toggleWindow' as const,
-                  keys: toggleWindow,
-                },
-              ]
-            : []),
-        ]
-      : []),
     { group: 'general', action: 'back', keys: HISTORY_SHORTCUTS.back },
     { group: 'general', action: 'forward', keys: HISTORY_SHORTCUTS.forward },
     { group: 'general', action: 'history', keys: HISTORY_SHORTCUTS.all },
@@ -100,7 +77,6 @@ export function shortcutList(
     { group: 'general', action: 'resetZoom', keys: 'Mod+0' },
     { group: 'general', action: 'showShortcuts', keys: keyOf('showShortcuts') },
     { group: 'general', action: 'close', keys: 'Mod+W' },
-    ...(desktop ? [{ group: 'general' as const, action: 'quit' as const, keys: 'Mod+Q' }] : []),
     { group: 'sessions', action: 'previousSession', keys: keyOf('previousSession') },
     { group: 'sessions', action: 'nextSession', keys: keyOf('nextSession') },
     { group: 'sessions', action: 'focusPane', keys: 'Mod+1-9' },

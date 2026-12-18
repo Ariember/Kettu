@@ -879,7 +879,7 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             "Official GitLab MCP Server",
             "com.gitlab/mcp",
         ),
-        // src/main/native-plugins/host.ts — createRemoteDesktopManifestEntry.
+        // src/host-services/native-plugins/host.ts — createRemoteDesktopManifestEntry.
         MarketItem {
             id: REMOTE_DESKTOP_PLUGIN_ID,
             kind: MarketKind::Plugin,

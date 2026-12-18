@@ -17,7 +17,7 @@ import { asciiKey, DriverError, hidUsage, type DeviceDriver, type DriverEvents }
 import { run } from './discovery'
 import { framePlan, type FramePlan } from './frame'
 import { FRAME_TAG, FrameReader, frameJson, taggedJson } from './framing'
-import { freePort, nodeCommand, packageRoot } from './runtime'
+import { freePort, packageRoot } from './runtime'
 import { stopOrphanedServeSims } from './serve-sim-orphans'
 
 const START_TIMEOUT_MS = 60_000
@@ -81,9 +81,8 @@ export class IosSimulatorDriver implements DeviceDriver {
     const port = await freePort()
     // Stopped while it looked for orphans: a serve-sim started now would have nobody to stop it.
     if (this.stopped) return
-    const node = nodeCommand(this.env as NodeJS.ProcessEnv)
     const child = spawn(
-      node.file,
+      process.execPath,
       [
         script,
         this.udid,
@@ -96,7 +95,7 @@ export class IosSimulatorDriver implements DeviceDriver {
       ],
       {
         // Kettu's patch of serve-sim: it would otherwise open a Device Hub window for the device.
-        env: { ...node.env, SERVE_SIM_DEVICE_HUB: '0' },
+        env: { ...this.env, SERVE_SIM_DEVICE_HUB: '0' },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       },

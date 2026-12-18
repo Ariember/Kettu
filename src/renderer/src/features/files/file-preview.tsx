@@ -14,7 +14,6 @@ import {
 } from 'react'
 import {
   Alert02Icon,
-  BrowserIcon,
   Cancel01Icon,
   CodeIcon,
   Comment01Icon,
@@ -131,7 +130,6 @@ import { OfficeOpenBar } from './office-open'
 import { PathCopy, PreviewEditToggle } from './file-header'
 import { FileCommentPop, type AnchorBox } from './file-comment-pop'
 import { clampRectToBounds, type AnchorRect } from './file-note-model'
-import { isHtmlFile, previewHtml, useHtmlPreview } from './html-preview'
 import { fileQuote, linesPassage, selectedPassage, type FilePassage } from './file-quote'
 import { mentionPaths, quoteInComposer, useComposerTarget } from './mention-lines'
 import { sendFileSelectionNote, useNoteSendAvailability } from './file-note-send'
@@ -205,11 +203,8 @@ export function FilePreview({
     }
     void downloadProjectFile(fileRoot, relPath)
   }
-  const sessionId = panelSession(panel)
   const composerTarget = useComposerTarget(panel)
   const floatingChat = usePreviewFloatingChat()
-  const page =
-    useHtmlPreview(sessionId, projectPath) && !file.agent && !file.root && isHtmlFile(relPath)
   const root = useRef<HTMLDivElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
   const selected = useSelectedLines(root, projectPath, file, source)
@@ -550,14 +545,6 @@ export function FilePreview({
                 onChange={(next) => showSvgSource(next === 'edit')}
               />
             )}
-            {page && sessionId && (
-              <PanelButton
-                label={t('htmlPreview.inKettu')}
-                onClick={() => void previewHtml(sessionId, relPath)}
-              >
-                <PaneIcon icon={BrowserIcon} />
-              </PanelButton>
-            )}
             {onShowDiff && (
               <PanelButton label={t('preview.showChanges')} onClick={onShowDiff}>
                 <PaneIcon icon={GitCompareIcon} />
@@ -598,11 +585,7 @@ export function FilePreview({
                   render={
                     <DropdownMenuTrigger
                       render={
-                        <button
-                          type="button"
-                          aria-label={t('panel.more')}
-                          className="kp-tool app-region-no-drag"
-                        />
+                        <button type="button" aria-label={t('panel.more')} className="kp-tool" />
                       }
                     />
                   }
@@ -1297,7 +1280,6 @@ function FileReader({
         viewKey={`${projectPath}\0${panel}\0${file.path}`}
         text={text}
         preview={preview}
-        sessionId={send.sessionId}
         onOpenFile={handleOpenFileLink}
         initialAnchor={initialAnchor}
         onConsumeInitialAnchor={onConsumeInitialAnchor}
@@ -1336,7 +1318,6 @@ function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
   const key = readerKey(projectPath, file.path)
   useEffect(() => () => void readerPassages.delete(key), [key])
   return {
-    sessionId,
     actions: {
       path,
       agent,

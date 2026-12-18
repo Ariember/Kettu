@@ -12,7 +12,7 @@ const CREATE_TIMEOUT_MS = 4_000
 const REDEEM_TIMEOUT_MS = 8_000
 const REVOKE_TIMEOUT_MS = 3_000
 
-/** Fetch signature shared by Node, Electron `accountFetch`, proxied daemon fetch, and browsers. */
+/** Fetch signature shared by Node, the daemon's proxy and browsers. */
 export type ShortPairingFetch = (url: string, init: RequestInit) => Promise<Response>
 
 /** A short-lived 8-character pairing code returned by the account service. */

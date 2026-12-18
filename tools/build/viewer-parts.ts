@@ -30,7 +30,7 @@ export interface ForbiddenViewerModule {
   moduleId: string
 }
 
-// Renderer app-host modules that assume Electron/web-client preload globals (e.g. `window.kettu`)
+// Renderer app-host modules that assume web client globals (e.g. `window.kettu`)
 // or bundle the full desktop store/i18n graph. Standalone published viewers must never pull them in.
 const FORBIDDEN_VIEWER_MODULE_RE =
   /(?:^|\/)src\/renderer\/src\/(?:stores\/|lib\/(?:platform|i18n|host)\.ts$)/

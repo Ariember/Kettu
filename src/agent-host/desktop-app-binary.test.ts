@@ -7,7 +7,7 @@ import { chmod, mkdir, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
-import { runnableProgram } from '../main/host-admin'
+import { runnableProgram } from '../host-services/host-admin'
 import {
   isDesktopAppBinary,
   isHeadlessCliMacBundlePlist,

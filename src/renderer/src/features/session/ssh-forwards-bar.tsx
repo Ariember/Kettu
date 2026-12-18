@@ -7,7 +7,6 @@ import {
   ArrowUp01Icon,
   Cancel01Icon,
   Copy01Icon,
-  Globe02Icon,
   Link01Icon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -15,12 +14,9 @@ import { useTranslation } from 'react-i18next'
 import type { SshPortForward } from '@shared/ssh-vault'
 import { toast } from '@renderer/components/ui/toast'
 import { errorMessage, hostAt } from '@renderer/lib/host'
-import { isWeb } from '@renderer/lib/platform'
 import { useOtherHost } from '@renderer/stores/hosts'
 import { useHostSshState } from '@renderer/stores/ssh-vault'
-import { openLinkIn } from './open-link'
 import {
-  canOpenForwardInBuiltInBrowser,
   formatForwardMapping,
   formatForwardRemoteTarget,
   forwardsForSession,
@@ -50,7 +46,6 @@ export const SshForwardsBar = memo(function SshForwardsBar({
   const [stoppingAll, setStoppingAll] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const canPreview = canOpenForwardInBuiltInBrowser(hostId, isWeb)
   const canExpand = forwards.length > 1
   const shownOpen = open && canExpand
 
@@ -59,13 +54,9 @@ export const SshForwardsBar = memo(function SshForwardsBar({
     if (open && !canExpand) onOpenChange(false)
   }, [open, canExpand, onOpenChange])
 
-  const openForward = useCallback(
+  const copyForward = useCallback(
     (forward: SshPortForward) => {
       setError(null)
-      if (canPreview) {
-        openLinkIn(forward.previewUrl, 'session', sessionId)
-        return
-      }
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         void navigator.clipboard.writeText(forward.previewUrl).then(
           () => toast(t('ssh.forwards.copiedToast', { url: forward.previewUrl })),
@@ -75,7 +66,7 @@ export const SshForwardsBar = memo(function SshForwardsBar({
         toast(forward.previewUrl)
       }
     },
-    [canPreview, sessionId, t],
+    [t],
   )
 
   const stopOne = useCallback(
@@ -116,17 +107,13 @@ export const SshForwardsBar = memo(function SshForwardsBar({
 
   const primary = forwards[0]!
   const remoteHostName = otherHost?.name ?? null
-  const remoteLoopbackHint = !canPreview
-    ? remoteHostName
-      ? t('ssh.forwards.remoteHostHint', { host: remoteHostName })
-      : t('ssh.forwards.localLoopbackOnly')
-    : null
+  const remoteLoopbackHint = remoteHostName
+    ? t('ssh.forwards.remoteHostHint', { host: remoteHostName })
+    : t('ssh.forwards.localLoopbackOnly')
 
   if (!shownOpen) {
     const busy = stoppingIds.has(primary.id)
-    const mappingTitle = remoteLoopbackHint
-      ? `${formatForwardMapping(primary)} · ${remoteLoopbackHint}`
-      : formatForwardMapping(primary)
+    const mappingTitle = `${formatForwardMapping(primary)} · ${remoteLoopbackHint}`
 
     return (
       <div
@@ -170,16 +157,11 @@ export const SshForwardsBar = memo(function SshForwardsBar({
             <button
               type="button"
               className="ks-tray-btn ks-tray-btn--ssh-open"
-              title={remoteLoopbackHint ?? primary.previewUrl}
-              onClick={() => openForward(primary)}
+              title={remoteLoopbackHint}
+              onClick={() => copyForward(primary)}
             >
-              <HugeiconsIcon
-                icon={canPreview ? Globe02Icon : Copy01Icon}
-                strokeWidth={1.9}
-                className="size-3"
-                aria-hidden
-              />
-              {canPreview ? t('ssh.forwards.open') : t('ssh.forwards.copyUrl')}
+              <HugeiconsIcon icon={Copy01Icon} strokeWidth={1.9} className="size-3" aria-hidden />
+              {t('ssh.forwards.copyUrl')}
             </button>
             {forwards.length === 1 ? (
               <button
@@ -233,12 +215,12 @@ export const SshForwardsBar = memo(function SshForwardsBar({
                 {error}
               </span>
             </>
-          ) : remoteLoopbackHint ? (
+          ) : (
             <>
               <i aria-hidden>·</i>
               <span className="ks-row__sub">{remoteLoopbackHint}</span>
             </>
-          ) : null}
+          )}
         </span>
         <div className="ks-row__end">
           <button
@@ -287,16 +269,16 @@ export const SshForwardsBar = memo(function SshForwardsBar({
                 <button
                   type="button"
                   className="ks-tray-btn ks-tray-btn--ssh-open"
-                  title={remoteLoopbackHint ?? forward.previewUrl}
-                  onClick={() => openForward(forward)}
+                  title={remoteLoopbackHint}
+                  onClick={() => copyForward(forward)}
                 >
                   <HugeiconsIcon
-                    icon={canPreview ? Globe02Icon : Copy01Icon}
+                    icon={Copy01Icon}
                     strokeWidth={1.9}
                     className="size-3"
                     aria-hidden
                   />
-                  {canPreview ? t('ssh.forwards.open') : t('ssh.forwards.copyUrl')}
+                  {t('ssh.forwards.copyUrl')}
                 </button>
                 <button
                   type="button"

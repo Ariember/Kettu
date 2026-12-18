@@ -1,5 +1,5 @@
-// The cryptography the Noise channel runs on: WebCrypto by default, so Node.js, Electron and
-// browsers run the same code, or the noble libraries on a page without `crypto.subtle`, which
+// The cryptography the Noise channel runs on: WebCrypto by default, so Node.js and browsers
+// run the same code, or the noble libraries on a page without `crypto.subtle`, which
 // browsers give only to secure contexts and so not to a page served over plain http.
 
 // Node.js's types declare WebCrypto's CryptoKey only as a value, the DOM's as a type too.

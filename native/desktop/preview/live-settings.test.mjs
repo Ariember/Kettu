@@ -15,6 +15,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
   const frames = []
   const canary = 'private-host-field-041'
   let gate
+  const registration = Promise.withResolvers()
   let rejectHost = false
   const port = {
     async request(method, params) {
@@ -50,7 +51,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       assert(!JSON.stringify(frame).includes(canary))
       frames.push(frame)
     },
-    { profile, settings },
+    { profile, settings, agentsReady: () => registration.promise },
   )
   let token = 0
   const send = (data, extra) => {
@@ -89,6 +90,17 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(initial.general.sessionTitles, false)
     assert.equal(initial.cloud.enabled, true)
     assert.equal(initial.lastSession, null)
+    // Restoring the workspace can read preferences during discovery, but writes
+    // must wait until the host accepts updates for the registered agents.
+    send({ action: 'patch', patch: { general: { language: 'en' } } })
+    await setImmediate()
+    assert.deepEqual(frames, [])
+    assert.deepEqual(applied, [])
+    registration.resolve()
+    await client.drain()
+    assert.equal(frames.shift().data.general.language, 'en')
+    await invoke({ action: 'patch', patch: { general: { language: 'system' } } })
+    applied.length = 0
     assert.equal(
       (await invoke({ action: 'remember', session: 'unknown' })).error,
       'invalid_request',

@@ -1315,7 +1315,7 @@ export const CONNECT_FILE = 'mcp-bridge.txt'
 
 /**
  * The data folder an entry names with `--data`, or null for the desktop app's default, which the
- * bridge finds by itself as Electron names it.
+ * bridge resolves using the platform's application data directory.
  */
 export function bridgeDataArg(
   platform: NodeJS.Platform,

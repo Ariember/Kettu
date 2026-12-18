@@ -1,12 +1,10 @@
 import { useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
-import { deriveBrowserExtensionUpdateOffer } from '@shared/browser-extension-updates'
 import { deriveFleetCombinedView } from '@shared/fleet-harness-updates'
 import { isBetaVotingOpen } from '@shared/updates'
 import { harnessUpdates } from '@renderer/features/updates/agent-updates'
 import { clockTime, subscribeClock } from '@renderer/lib/use-now'
 import { usableAgents, useAgentsStore } from '@renderer/stores/agents'
-import { useBrowserExtensionUpdatesStore } from '@renderer/stores/browser-extension-updates'
 import {
   computeFleetHarnessSummary,
   computeFleetSummary,
@@ -79,12 +77,6 @@ function readSettingsAttention(): boolean {
   ) {
     return true
   }
-  const extOffer = deriveBrowserExtensionUpdateOffer(
-    useBrowserExtensionUpdatesStore.getState().status,
-  )
-  if (extOffer && extOffer.skipped) {
-    return true
-  }
   const fleet = useFleetUpdatesStore.getState()
   const hasRestarts = Object.keys(fleet.restartSessions).length > 0
   const summary = computeFleetSummary(hasRestarts ? clockTime() : 0)
@@ -94,7 +86,6 @@ function readSettingsAttention(): boolean {
     dismissedTaskIds: fleet.dismissedTaskIds,
     batchActive: fleet.batchActive,
     pendingConfirmKeys: Object.keys(fleet.pendingConfirmHarnesses),
-    browserExtension: extOffer ? { version: extOffer.version, dismissed: extOffer.skipped } : null,
   })
   return (
     combined.totalAttention > 0 ||
@@ -134,7 +125,6 @@ function subscribeSettingsAttention(onStoreChange: () => void): () => void {
     const dot = useUpdatesStore.getState().settingsDot
     if (dot && !stopDotListeners) {
       const unsubFleet = useFleetUpdatesStore.subscribe(check)
-      const unsubExtUpdates = useBrowserExtensionUpdatesStore.subscribe(check)
       const unsubHosts = useHostsStore.subscribe((state, prev) => {
         if (
           state.status?.self !== prev.status?.self ||
@@ -154,7 +144,6 @@ function subscribeSettingsAttention(onStoreChange: () => void): () => void {
       })
       stopDotListeners = () => {
         unsubFleet()
-        unsubExtUpdates()
         unsubHosts()
         unsubSessions()
       }

@@ -34,19 +34,12 @@
 .k-u__head[data-cornered] .k-u__bar {
   padding-left: max(var(--corner-inset), calc((100% - 1200px) / 2 - var(--corner-controls) - 10px));
 }
-.k-u__bar > * {
-  -webkit-app-region: no-drag;
-}
 .k-u__lead {
   display: flex;
   flex: 1 0 auto;
   align-items: center;
   gap: calc(10px * var(--spacing-scale));
   height: 52px;
-  -webkit-app-region: drag;
-}
-:root[data-overlay-open] .k-u__lead {
-  -webkit-app-region: no-drag;
 }
 .k-u__title {
   margin: 0;
@@ -80,7 +73,6 @@
   min-width: 0;
   padding: 0 var(--k-u-side) 10px;
   transition: opacity var(--duration-sm) ease;
-  -webkit-app-region: no-drag;
 }
 .k-u__toolbar[data-away] {
   opacity: 0.5;
@@ -154,7 +146,6 @@
   min-width: 0;
   padding: 0 var(--k-u-side) 10px;
   transition: opacity var(--duration-sm) ease;
-  -webkit-app-region: no-drag;
 }
 .k-u__drill[data-away] {
   opacity: 0.5;

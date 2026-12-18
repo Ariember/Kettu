@@ -40,8 +40,8 @@ export interface SessionDragData {
   paneId?: string
 }
 
-// While a drag runs it counts as an overlay, so the browser pane shows the still of its page.
-export const DRAG_LAYER = 'split-drag'
+// Keep the sidebar visible until the drag finishes.
+const DRAG_LAYER = 'split-drag'
 
 const paneElements = new Map<string, HTMLElement>()
 let splitElement: HTMLElement | null = null

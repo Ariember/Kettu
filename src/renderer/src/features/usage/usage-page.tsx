@@ -43,7 +43,6 @@ import { useRefresh } from '@renderer/components/refresh'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { chosenHost } from '@renderer/features/account/model'
-import { notifyOverlayGeometryChange } from '@renderer/features/browser/overlay-cover'
 import { Notice } from '@renderer/features/routines/kit'
 import { useCornered } from '@renderer/features/shell/corner'
 import { useToolbarStore } from '@renderer/features/shell/toolbar-model'
@@ -130,15 +129,6 @@ function loadDateRangePicker() {
 }
 
 const LazyDateRangePicker = lazy(loadDateRangePicker)
-
-function OverlayGeometryNotifier({ active }: { active: boolean }) {
-  useLayoutEffect(() => {
-    if (!active) return
-    notifyOverlayGeometryChange()
-    return () => notifyOverlayGeometryChange()
-  }, [active])
-  return null
-}
 
 /** 日期选择器尚未加载前的轻量占位触发按钮，外观与默认收起态日历方按钮保持一致。 */
 function CalendarStubButton({
@@ -387,7 +377,7 @@ function Head({
           : undefined
       }
     >
-      <div className="k-u__bar app-region-drag">
+      <div className="k-u__bar">
         <span className="k-u__lead">
           {cornered && <CornerControlsSpace />}
           <span aria-hidden className="k-u__title">
@@ -715,7 +705,6 @@ function RangeChoice({ page, used }: { page: PageData | null; used: ReadonlySet<
               })
             }
           />
-          <OverlayGeometryNotifier active={calendarOpen} />
         </Suspense>
       ) : (
         calendarFallback

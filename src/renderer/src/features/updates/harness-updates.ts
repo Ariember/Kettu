@@ -11,7 +11,6 @@ import {
 } from '@shared/fleet-harness-updates'
 import { hostDisplayName } from '@shared/remote/hosts'
 import { harnessOf, type AgentId } from '@shared/thread'
-import { hostListed } from '@renderer/app/host-sessions'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import {
   agentsOn,
@@ -148,9 +147,8 @@ async function run(target: FleetHarnessTarget): Promise<void> {
     return
   }
 
-  // Before touching a remote host whose session list has not loaded yet, read its live sessions so
-  // we never interrupt active sessions blindly.
-  if (hostId !== null && !forced && !hostListed(hostId)) {
+  // Check the live session list before updating a remote host unless the user forced it.
+  if (hostId !== null && !forced) {
     try {
       await refreshHostSessions(hostId)
     } catch (error) {

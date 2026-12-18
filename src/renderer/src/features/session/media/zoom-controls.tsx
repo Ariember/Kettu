@@ -58,7 +58,7 @@ export function ZoomControls({
               aria-disabled={!controls || !switches || undefined}
               onClick={() => controls?.toggle()}
               className={cn(
-                'tabular app-region-no-drag active:bg-accent aria-disabled:pointer-events-none',
+                'tabular active:bg-accent aria-disabled:pointer-events-none',
                 viewer ? 'min-w-13 px-1.5 text-meta text-foreground' : 'min-w-10 px-1.5 text-xs',
               )}
             />
