@@ -42,7 +42,7 @@ pub(crate) struct Entry {
     pub saw_fork: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) struct Queued {
     pub id: String,
     pub question: String,
@@ -102,12 +102,19 @@ impl Command {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interrupted {
+    Detached,
+    Disconnected,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub chat: Chat,
     pub can_undo: bool,
     seq: u32,
     pending: Option<Pending>,
+    interrupted_unqueue: Option<(String, Interrupted)>,
 }
 
 // The snapshot may have removed the entries before the acknowledgement.
@@ -164,6 +171,25 @@ impl State {
         self.pending.is_some()
     }
 
+    pub(crate) fn pending_unqueue_id(&self) -> Option<&str> {
+        match self.pending.as_ref().map(|pending| &pending.command) {
+            Some(Command::Unqueue { entry }) => Some(entry.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_interrupted_unqueue(&mut self) -> Option<(String, Interrupted)> {
+        self.interrupted_unqueue.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_for_test_unqueue(&mut self, entry: &str) {
+        self.begin(Command::Unqueue {
+            entry: entry.to_owned(),
+        })
+        .unwrap();
+    }
+
     pub(crate) fn has_pending_draft(&self) -> bool {
         matches!(
             self.pending.as_ref().map(|pending| &pending.command),
@@ -176,13 +202,25 @@ impl State {
     pub(crate) fn detached(&mut self) {
         // The next replica owns a new queue and undo history. Acknowledge no
         // old command, and leave the user's editor and sequence number intact.
-        self.pending = None;
+        if let Some(Pending {
+            command: Command::Unqueue { entry },
+            ..
+        }) = self.pending.take()
+        {
+            self.interrupted_unqueue = Some((entry, Interrupted::Detached));
+        }
         self.can_undo = false;
         self.chat = Chat::default();
     }
 
     pub(crate) fn disconnected(&mut self) {
-        self.pending = None;
+        if let Some(Pending {
+            command: Command::Unqueue { entry },
+            ..
+        }) = self.pending.take()
+        {
+            self.interrupted_unqueue = Some((entry, Interrupted::Disconnected));
+        }
         self.can_undo = false;
         self.chat.route = Route::None;
         self.chat.answer_agent = None;
@@ -536,5 +574,56 @@ mod tests {
         state.disconnected();
         assert_eq!(state.chat.answer_agent, None);
         assert!(!state.chat.can_steer);
+    }
+
+    #[test]
+    fn detached_and_disconnected_record_interrupted_unqueue_without_accepting_stale_ack() {
+        let mut state = available();
+        state.chat.queue.push(Queued {
+            id: "q-detach".into(),
+            question: "Edit before switch".into(),
+            quote: None,
+            agent_id: None,
+        });
+        state
+            .begin(Command::Unqueue {
+                entry: "q-detach".into(),
+            })
+            .unwrap();
+        assert_eq!(state.pending_unqueue_id(), Some("q-detach"));
+        state.detached();
+        assert!(!state.pending());
+        assert_eq!(state.pending_unqueue_id(), None);
+        assert_eq!(state.finish(1, true), None);
+        assert_eq!(
+            state.take_interrupted_unqueue(),
+            Some(("q-detach".into(), Interrupted::Detached))
+        );
+        assert_eq!(state.take_interrupted_unqueue(), None);
+
+        state.chat.route = Route::Fork;
+        state.chat.queue.push(Queued {
+            id: "q-disc".into(),
+            question: "Edit before disconnect".into(),
+            quote: Some("quoted".into()),
+            agent_id: None,
+        });
+        state
+            .begin(Command::Unqueue {
+                entry: "q-disc".into(),
+            })
+            .unwrap();
+        state.disconnected();
+        assert!(!state.pending());
+        assert_eq!(
+            state.take_interrupted_unqueue(),
+            Some(("q-disc".into(), Interrupted::Disconnected))
+        );
+
+        // Non-unqueue commands do not fabricate an interrupted unqueue.
+        state.chat.route = Route::Fork;
+        state.begin(ask("Plain ask")).unwrap();
+        state.detached();
+        assert_eq!(state.take_interrupted_unqueue(), None);
     }
 }

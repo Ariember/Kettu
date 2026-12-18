@@ -7,7 +7,7 @@ use crate::{
     host::live,
     session::{FAKE_AGENT, Message},
     sideagents_live::{self, LoadStatus, RowState as SideAgentsRow},
-    sidechat::{Command, Entry, Queued, Route, Status},
+    sidechat::{self, Command, Entry, Interrupted, Queued, Route, Status},
     ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
@@ -20,11 +20,33 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Restored {
+    item: Queued,
+    interrupted: Option<Interrupted>,
+}
+
+impl Restored {
+    fn confirmed(item: Queued) -> Self {
+        Self {
+            item,
+            interrupted: None,
+        }
+    }
+
+    fn interrupted(item: Queued, reason: Interrupted) -> Self {
+        Self {
+            item,
+            interrupted: Some(reason),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Live {
     submitted: bool,
     editing: Option<Queued>,
-    restored: Option<Queued>,
+    restored: Option<Restored>,
     scroll: ScrollHandle,
     tail: Option<(String, usize, Status)>,
 }
@@ -34,9 +56,52 @@ impl Live {
         self.submitted = false;
     }
 
+    fn can_edit_queue(&self) -> bool {
+        self.editing.is_none() && self.restored.is_none()
+    }
+
     fn has_pending_draft(&self) -> bool {
         self.editing.as_ref().is_some_and(queued_has_content)
-            || self.restored.as_ref().is_some_and(queued_has_content)
+            || self
+                .restored
+                .as_ref()
+                .is_some_and(|restored| queued_has_content(&restored.item))
+    }
+
+    fn reconcile(&mut self, state: &mut sidechat::State, synced: bool) -> bool {
+        let mut changed = false;
+        let interrupted = state.take_interrupted_unqueue();
+        if !state.pending() && self.submitted {
+            self.submitted = false;
+            changed = true;
+        }
+        if let Some(editing) = self.editing.as_ref()
+            && state.pending_unqueue_id() != Some(editing.id.as_str())
+        {
+            let item = self.editing.take().expect("checked editing");
+            let still_queued = synced && state.chat.queue.iter().any(|queued| queued.id == item.id);
+            if !still_queued && self.restored.is_none() && queued_has_content(&item) {
+                let reason = interrupted
+                    .as_ref()
+                    .filter(|(entry, _)| *entry == item.id)
+                    .map_or(Interrupted::Detached, |(_, reason)| *reason);
+                self.restored = Some(Restored::interrupted(item, reason));
+            }
+            changed = true;
+        }
+        if synced
+            && let Some(restored) = self.restored.as_ref()
+            && restored.interrupted.is_some()
+            && state
+                .chat
+                .queue
+                .iter()
+                .any(|queued| queued.id == restored.item.id)
+        {
+            self.restored = None;
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -1192,6 +1257,121 @@ fn queue(
     card
 }
 
+fn restore_card(id: usize, restored: &Restored, t: Theme, cx: &mut Context<Workbench>) -> Div {
+    let preview = if !restored.item.question.trim().is_empty() {
+        restored.item.question.clone()
+    } else {
+        restored.item.quote.clone().unwrap_or_default()
+    };
+    let tip = match &restored.item.quote {
+        Some(quote) if !restored.item.question.trim().is_empty() => {
+            format!("> {quote}\n\n{}", restored.item.question)
+        }
+        Some(quote) => format!("> {quote}"),
+        None => preview.clone(),
+    };
+    let (glyph, glyph_color, note) = match restored.interrupted {
+        Some(Interrupted::Disconnected) => (
+            "AlertCircleIcon",
+            t.c("tone-amber"),
+            t.tr(
+                "Host disconnected before confirming queue edit. Restore draft to input (not resent).",
+                "主机已断连，放回编辑未获确认。可恢复到输入框，不会自动重发。",
+            ),
+        ),
+        Some(Interrupted::Detached) => (
+            "AlertCircleIcon",
+            t.c("tone-amber"),
+            t.tr(
+                "Queue edit was interrupted before confirmation. Restore draft to input (not resent).",
+                "切换或重载中断了放回编辑，未收到确认。可恢复到输入框，不会自动重发。",
+            ),
+        ),
+        None => (
+            "PencilEdit02Icon",
+            t.c("control-on"),
+            t.tr(
+                "Queued question ready to restore into the input.",
+                "已移出队列，可放回输入框继续编辑。",
+            ),
+        ),
+    };
+    col()
+        .w_full()
+        .flex_none()
+        .gap(px(6.))
+        .p(px(8.))
+        .rounded(px(10.))
+        .bg(t.c("thread-card"))
+        .shadow(card_ring_shadow(t))
+        .child(
+            row()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .flex_none()
+                        .child(icon(glyph, 13., glyph_color)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(t.c("text-secondary"))
+                        .child(note),
+                ),
+        )
+        .child(
+            div()
+                .id(("side-restore-preview", id))
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .px(px(4.))
+                .text_size(px(12.))
+                .text_color(t.c("text-primary"))
+                .child(preview)
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(px(4.))
+                .child(
+                    action(
+                        "side-restore",
+                        "PencilEdit02Icon",
+                        t.tr("Restore queued question", "放回输入框编辑"),
+                        true,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.restore_side_question(id, window, cx)
+                    })),
+                )
+                .child(
+                    action(
+                        "side-restore-dismiss",
+                        "Cancel01Icon",
+                        t.tr("Dismiss", "丢弃"),
+                        true,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dismiss_restored_side_question(id, cx)
+                    })),
+                ),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn entry_row(
     id: usize,
@@ -1474,7 +1654,41 @@ impl Workbench {
 
 impl Workbench {
     pub(super) fn uses_host_side(&self, id: usize) -> bool {
-        self.host.is_some() || self.sessions.get(id).is_some_and(|s| s.agent == FAKE_AGENT)
+        self.host.is_some()
+            || self.live.is_some()
+            || self.sessions.get(id).is_some_and(|s| s.agent == FAKE_AGENT)
+    }
+
+    fn side_snapshot_synced(&self, id: usize) -> bool {
+        let host_ready = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.ready && !host.disconnected());
+        if !host_ready {
+            return false;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        if self.live.is_some() {
+            session.live.current() && !session.live.changing()
+        } else {
+            session.side_chat.chat.route != Route::None
+        }
+    }
+
+    /// Reconciles an interrupted in-flight queue-edit draft against `side_chat`.
+    /// Safe to invoke after `side_chat.detached()` / `side_chat.disconnected()` and during render.
+    pub(crate) fn reconcile_side_editing(&mut self, id: usize) -> bool {
+        let synced = self.side_snapshot_synced(id);
+        let Some(session) = self.sessions.get_mut(id) else {
+            return false;
+        };
+        let Some(side) = self.channels.side_sessions.get_mut(&id) else {
+            let _ = session.side_chat.take_interrupted_unqueue();
+            return false;
+        };
+        side.live.reconcile(&mut session.side_chat, synced)
     }
 
     fn can_use_side(&self, id: usize) -> bool {
@@ -1559,6 +1773,9 @@ impl Workbench {
     }
 
     fn remove_side_queue(&mut self, id: usize, entry: &str, edit: bool, cx: &mut Context<Self>) {
+        if self.reconcile_side_editing(id) {
+            cx.notify();
+        }
         if !self.can_use_side(id) {
             return;
         }
@@ -1574,7 +1791,7 @@ impl Workbench {
         let Some(side) = self.channels.side_sessions.get_mut(&id) else {
             return;
         };
-        if edit && side.live.restored.is_some() {
+        if edit && !side.live.can_edit_queue() {
             return;
         }
         side.live.editing = edit.then(|| item.clone());
@@ -1604,25 +1821,37 @@ impl Workbench {
         let Some(item) = side.live.editing.take_if(|q| q.id == entry) else {
             return;
         };
-        if ok {
-            side.live.restored = Some(item);
+        if ok && side.live.restored.is_none() {
+            side.live.restored = Some(Restored::confirmed(item));
             self.restore_side_question(id, window, cx);
         }
         cx.notify();
     }
 
     fn restore_side_question(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let composing = self
+            .channels
+            .side_sessions
+            .get(&id)
+            .is_some_and(|side| side.input.read(cx).is_composing());
+        if composing {
+            self.notice(
+                self.theme.tr(
+                    "Finish composing the current text first.",
+                    "请先完成当前输入。",
+                ),
+                cx,
+            );
+            return;
+        }
         let Some(side) = self.channels.side_sessions.get_mut(&id) else {
             return;
         };
         let input = side.input.read(cx);
-        if input.is_composing() {
-            return;
-        }
-        let Some(queued) = side.live.restored.take() else {
+        let Some(restored) = side.live.restored.take() else {
             return;
         };
-        let (text, quote) = restore_question(&queued, &input.value(), side.quote.as_deref());
+        let (text, quote) = restore_question(&restored.item, &input.value(), side.quote.as_deref());
         side.quote = quote;
         side.live.edited();
         let focus = id == self.active
@@ -1638,6 +1867,15 @@ impl Workbench {
         cx.notify();
     }
 
+    fn dismiss_restored_side_question(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(side) = self.channels.side_sessions.get_mut(&id) else {
+            return;
+        };
+        if side.live.restored.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_host_side(
         &mut self,
         width: f32,
@@ -1647,6 +1885,7 @@ impl Workbench {
     ) -> AnyElement {
         let id = self.active;
         let t = self.theme;
+        let _ = self.reconcile_side_editing(id);
         self.ensure_sideagents_loaded(id, cx);
         let live_mode = self.live_side_session_key(id).is_some();
         let services_ready = self.services_ready();
@@ -1900,7 +2139,7 @@ impl Workbench {
                 id,
                 &chat.queue,
                 enabled,
-                side.live.restored.is_none(),
+                side.live.can_edit_queue(),
                 live_mode,
                 chat.can_steer,
                 answering,
@@ -1912,20 +2151,8 @@ impl Workbench {
                 cx,
             ));
         }
-        if side.live.restored.is_some() {
-            foot = foot.child(
-                action(
-                    "side-restore",
-                    "PencilEdit02Icon",
-                    t.tr("Restore queued question", "放回输入框编辑"),
-                    true,
-                    true,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.restore_side_question(id, window, cx)
-                })),
-            );
+        if let Some(restored) = side.live.restored.as_ref() {
+            foot = foot.child(restore_card(id, restored, t, cx));
         }
         let model = session
             .host_info
@@ -2132,7 +2359,7 @@ mod tests {
             agent_id: None,
         };
         live.editing = Some(blank.clone());
-        live.restored = Some(blank);
+        live.restored = Some(Restored::confirmed(blank));
         assert!(!side_draft_has_content("", None, &live));
 
         live.editing = Some(Queued {
@@ -2145,12 +2372,109 @@ mod tests {
         assert!(side_draft_has_content("", None, &live));
 
         live.editing = None;
-        live.restored = Some(Queued {
+        live.restored = Some(Restored::confirmed(Queued {
             id: "q2".into(),
             question: " ".into(),
             quote: Some("kept quote".into()),
             agent_id: None,
-        });
+        }));
         assert!(side_draft_has_content("", None, &live));
+    }
+
+    #[test]
+    fn detached_unqueue_promotes_editing_to_restored_and_reconciles_on_resync() {
+        let mut state = sidechat::State::default();
+        state.chat.route = Route::Fork;
+        let item = Queued {
+            id: "q-1".into(),
+            question: "Keep my edit".into(),
+            quote: Some("context".into()),
+            agent_id: None,
+        };
+        state.chat.queue.push(item.clone());
+        state.begin_for_test_unqueue("q-1");
+
+        let mut live = Live {
+            editing: Some(item.clone()),
+            ..Live::default()
+        };
+        assert!(!live.can_edit_queue());
+        // Still pending: reconcile leaves editing intact.
+        assert!(!live.reconcile(&mut state, true));
+        assert_eq!(live.editing.as_ref().map(|q| q.id.as_str()), Some("q-1"));
+        assert!(live.restored.is_none());
+
+        // Switching away detaches side_chat and drops old-epoch acks.
+        state.detached();
+        assert!(live.reconcile(&mut state, false));
+        assert!(live.editing.is_none());
+        assert_eq!(
+            live.restored,
+            Some(Restored::interrupted(item.clone(), Interrupted::Detached))
+        );
+        assert!(live.has_pending_draft());
+        assert!(!live.can_edit_queue());
+
+        // Re-synced snapshot without q-1 keeps the recovery entry available.
+        state.chat.route = Route::Fork;
+        assert!(!live.reconcile(&mut state, true));
+        assert!(live.restored.is_some());
+
+        // Re-synced snapshot proving q-1 is still queued clears the uncertain duplicate.
+        state.chat.queue.push(item.clone());
+        assert!(live.reconcile(&mut state, true));
+        assert!(live.restored.is_none());
+        assert!(live.can_edit_queue());
+
+        // Confirmed restore (waiting on IME) is never auto-cleared on resync.
+        live.restored = Some(Restored::confirmed(item));
+        assert!(!live.reconcile(&mut state, true));
+        assert!(live.restored.is_some());
+    }
+
+    #[test]
+    fn disconnected_unqueue_promotes_editing_without_overwriting_existing_restored() {
+        let mut state = sidechat::State::default();
+        state.chat.route = Route::Codex;
+        let item = Queued {
+            id: "q-disc".into(),
+            question: "Disconnected edit".into(),
+            quote: None,
+            agent_id: None,
+        };
+        state.chat.queue.push(item.clone());
+        state.begin_for_test_unqueue("q-disc");
+
+        let mut live = Live {
+            submitted: true,
+            editing: Some(item.clone()),
+            ..Live::default()
+        };
+        state.disconnected();
+        assert!(live.reconcile(&mut state, false));
+        assert!(!live.submitted);
+        assert!(live.editing.is_none());
+        assert_eq!(
+            live.restored,
+            Some(Restored::interrupted(
+                item.clone(),
+                Interrupted::Disconnected
+            ))
+        );
+
+        // Existing restored draft is never overwritten by a stray editing entry.
+        let newer = Queued {
+            id: "q-other".into(),
+            question: "Other".into(),
+            quote: None,
+            agent_id: None,
+        };
+        live.editing = Some(newer);
+        assert!(live.reconcile(&mut state, false));
+        assert!(live.editing.is_none());
+        assert_eq!(
+            live.restored,
+            Some(Restored::interrupted(item, Interrupted::Disconnected))
+        );
     }
 }
