@@ -3,6 +3,7 @@
 mod browser;
 mod dialog;
 mod local;
+pub(crate) mod preview;
 
 pub(crate) use local::is_explicit_code_file_path;
 
@@ -18,13 +19,16 @@ const MAX_SITES: usize = 500;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Copy,
+    Preview,
     Remember,
     Cancel,
     Open,
 }
 
-struct Prompt {
-    session: usize,
+pub(crate) struct Prompt {
+    pub(crate) session: usize,
+    pub(crate) from_thread: bool,
+    pub(crate) preview_url: Option<String>,
     address: Url,
     host: String,
     prefix: String,
@@ -40,7 +44,12 @@ struct Prompt {
 }
 
 impl Prompt {
+    #[cfg(test)]
     fn parse(raw: &str, session: usize) -> Option<Self> {
+        Self::parse_for_source(raw, session, false)
+    }
+
+    fn parse_for_source(raw: &str, session: usize, from_thread: bool) -> Option<Self> {
         let address = Url::parse(raw).ok()?;
         if !matches!(address.scheme(), "http" | "https") {
             return None;
@@ -78,8 +87,15 @@ impl Prompt {
         if address.fragment().is_some() {
             rest.push_str("#…");
         }
+        let preview_url = if from_thread && !userinfo {
+            preview::previewable_url(&address, raw)
+        } else {
+            None
+        };
         Some(Self {
             session,
+            from_thread,
+            preview_url,
             prefix,
             domain: domain.to_owned(),
             port,
@@ -99,11 +115,18 @@ impl Prompt {
         })
     }
 
-    fn cycle(&mut self, reverse: bool) {
-        let order: &[Choice] = if self.can_remember {
-            &[Choice::Copy, Choice::Remember, Choice::Cancel, Choice::Open]
-        } else {
-            &[Choice::Copy, Choice::Cancel, Choice::Open]
+    fn cycle(&mut self, reverse: bool, can_preview: bool) {
+        let order: &[Choice] = match (can_preview, self.can_remember) {
+            (true, true) => &[
+                Choice::Copy,
+                Choice::Preview,
+                Choice::Remember,
+                Choice::Cancel,
+                Choice::Open,
+            ],
+            (true, false) => &[Choice::Copy, Choice::Preview, Choice::Cancel, Choice::Open],
+            (false, true) => &[Choice::Copy, Choice::Remember, Choice::Cancel, Choice::Open],
+            (false, false) => &[Choice::Copy, Choice::Cancel, Choice::Open],
         };
         let current = order
             .iter()
@@ -142,6 +165,16 @@ impl Links {
 
     pub(crate) fn showing(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(crate) fn pending_ref(&self) -> Option<&Prompt> {
+        self.pending.as_ref()
+    }
+
+    pub(crate) fn pending_preview_target(&self) -> Option<(usize, &str)> {
+        let prompt = self.pending.as_ref()?;
+        let url = prompt.preview_url.as_deref()?;
+        Some((prompt.session, url))
     }
 
     fn confirm(&self, prompt: &mut Prompt, confirm_first: bool) -> bool {
@@ -193,7 +226,7 @@ impl Workbench {
                 if !self.focus_link_session(session_ix, window, cx) {
                     return;
                 }
-                self.request_link(raw, window, cx);
+                self.request_link_with_source(raw, true, window, cx);
             }
             local::LinkIntent::Local(target) => {
                 self.open_session_local_target(session_ix, &target, window, cx);
@@ -335,10 +368,20 @@ impl Workbench {
     }
 
     pub(crate) fn request_link(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_link_with_source(raw, false, window, cx);
+    }
+
+    fn request_link_with_source(
+        &mut self,
+        raw: &str,
+        from_thread: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.links.showing() || self.overlay.is_some() {
             return;
         }
-        let Some(mut prompt) = Prompt::parse(raw, self.active) else {
+        let Some(mut prompt) = Prompt::parse_for_source(raw, self.active, from_thread) else {
             self.notice(
                 self.theme.tr(
                     "Only web addresses can open in the system browser.",
@@ -369,6 +412,7 @@ impl Workbench {
             })
             .detach();
         }
+        self.live_linkpreview.clear();
         self.links.previous = window.focused(cx);
         self.links.pending = Some(prompt);
         window.focus(&self.focus, cx);
@@ -376,18 +420,40 @@ impl Workbench {
     }
 
     fn link_choice(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.links.pending.as_mut() else {
-            return;
-        };
+        let can_preview = self
+            .links
+            .pending
+            .as_ref()
+            .is_some_and(|p| self.has_preview_action(p));
         match choice {
             Choice::Copy => {
+                let Some(prompt) = self.links.pending.as_mut() else {
+                    return;
+                };
                 cx.write_to_clipboard(ClipboardItem::new_string(
                     prompt.address.as_str().to_owned(),
                 ));
                 prompt.copied = true;
                 prompt.selected = choice;
             }
+            Choice::Preview => {
+                if !can_preview {
+                    return;
+                }
+                if let Some(prompt) = self.links.pending.as_mut() {
+                    prompt.selected = if prompt.userinfo {
+                        Choice::Cancel
+                    } else {
+                        Choice::Open
+                    };
+                }
+                self.request_link_preview(cx);
+                return;
+            }
             Choice::Remember => {
+                let Some(prompt) = self.links.pending.as_mut() else {
+                    return;
+                };
                 if prompt.can_remember {
                     prompt.remember = !prompt.remember;
                     prompt.selected = choice;
@@ -397,6 +463,7 @@ impl Workbench {
                 let Some(prompt) = self.links.pending.take() else {
                     return;
                 };
+                self.live_linkpreview.clear();
                 if let Some(previous) = self.links.previous.take() {
                     window.focus(&previous, cx);
                 }
@@ -414,6 +481,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let can_preview = self
+            .links
+            .pending
+            .as_ref()
+            .is_some_and(|p| self.has_preview_action(p));
         let Some(prompt) = self.links.pending.as_mut() else {
             return false;
         };
@@ -421,7 +493,7 @@ impl Workbench {
         window.prevent_default();
         cx.stop_propagation();
         if key.key == "tab" {
-            prompt.cycle(key.modifiers.shift);
+            prompt.cycle(key.modifiers.shift, can_preview);
             cx.notify();
         } else if !event.is_held {
             let action = if key.key == "escape" {
@@ -501,12 +573,43 @@ mod tests {
         assert_eq!(p.selected, Choice::Cancel);
         assert!(p.userinfo && !p.can_remember);
         assert!(links.confirm(&mut p, false));
-        p.cycle(true);
+        p.cycle(true, false);
         assert_eq!(p.selected, Choice::Copy);
-        p.cycle(false);
+        p.cycle(false, false);
         assert_eq!(p.selected, Choice::Cancel);
         p.remember = true;
         links.opened(&p);
         assert!(links.visited.is_empty() && links.remembered.is_empty());
+    }
+
+    #[test]
+    fn thread_source_gates_preview_url_and_keyboard_cycle() {
+        let non_thread = Prompt::parse("https://docs.rust-lang.org/book/", 0).unwrap();
+        assert!(!non_thread.from_thread);
+        assert!(non_thread.preview_url.is_none());
+
+        let mut thread_ok =
+            Prompt::parse_for_source("https://docs.rust-lang.org/book/", 0, true).unwrap();
+        assert!(thread_ok.from_thread);
+        assert_eq!(
+            thread_ok.preview_url.as_deref(),
+            Some("https://docs.rust-lang.org/book/")
+        );
+        assert_eq!(thread_ok.selected, Choice::Open);
+        thread_ok.cycle(false, true);
+        assert_eq!(thread_ok.selected, Choice::Copy);
+        thread_ok.cycle(false, true);
+        assert_eq!(thread_ok.selected, Choice::Preview);
+        thread_ok.cycle(false, true);
+        assert_eq!(thread_ok.selected, Choice::Remember);
+
+        let thread_query =
+            Prompt::parse_for_source("https://docs.rust-lang.org/book/?a=1", 0, true).unwrap();
+        assert!(thread_query.preview_url.is_none());
+
+        let thread_userinfo =
+            Prompt::parse_for_source("https://user@docs.rust-lang.org/book/", 0, true).unwrap();
+        assert!(thread_userinfo.preview_url.is_none());
+        assert_eq!(thread_userinfo.selected, Choice::Cancel);
     }
 }

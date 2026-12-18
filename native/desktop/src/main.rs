@@ -25,6 +25,7 @@ mod host;
 mod inbox_live;
 mod keys;
 mod layout;
+mod linkpreview_live;
 mod links;
 mod market_live;
 mod memory_live;
@@ -274,6 +275,7 @@ struct Workbench {
     live_git: git_live::State,
     live_handoff: handoff_live::State,
     live_inbox: inbox_live::State,
+    live_linkpreview: linkpreview_live::State,
     live_market: market_live::State,
     live_memory: memory_live::State,
     live_providers: providers_live::State,
@@ -419,6 +421,7 @@ impl Workbench {
             live_git: Default::default(),
             live_handoff: Default::default(),
             live_inbox: Default::default(),
+            live_linkpreview: Default::default(),
             live_market: Default::default(),
             live_memory: Default::default(),
             live_providers: Default::default(),

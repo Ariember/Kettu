@@ -9,6 +9,7 @@ use gpui_component::tooltip::Tooltip;
 use super::{Choice, Prompt};
 use crate::{
     Workbench,
+    linkpreview_live::Status as PreviewStatus,
     ui::{Theme, col, dialog_shadow, icon, row, test_target},
 };
 
@@ -23,6 +24,7 @@ fn action(
 ) -> Stateful<Div> {
     let id = match choice {
         Choice::Copy => "link-copy",
+        Choice::Preview => "link-preview",
         Choice::Remember => "link-remember",
         Choice::Cancel => "link-cancel",
         Choice::Open => "link-open",
@@ -158,6 +160,200 @@ fn address(app: &Workbench, prompt: &Prompt, cx: &mut Context<Workbench>) -> Div
             ),
         )
         .child(copy)
+}
+
+fn preview_section(app: &Workbench, prompt: &Prompt, cx: &mut Context<Workbench>) -> Option<Div> {
+    if !app.can_request_link_preview(prompt) {
+        return None;
+    }
+    let url = prompt.preview_url.as_deref()?;
+    let t = app.theme;
+    let status = app.live_linkpreview.status_for(prompt.session, url);
+
+    let box_base = col()
+        .w_full()
+        .min_w_0()
+        .mt(px(10.))
+        .px(px(12.))
+        .py(px(10.))
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(t.c("bg-subtle"))
+        .border(px(0.5))
+        .border_color(t.c("border-subtle"));
+
+    let content = match status {
+        None => {
+            let label = t.tr("Fetch page summary", "获取页面摘要");
+            let notice = t.tr(
+                "Contacts this website to fetch page title and summary.",
+                "点击后将联系该网站以获取页面标题和摘要。",
+            );
+            let btn = action(label, Choice::Preview, prompt, t, cx)
+                .h(px(26.))
+                .px(px(9.))
+                .gap(px(6.))
+                .rounded(px(7.))
+                .bg(t.c("button-outline-bg"))
+                .text_color(t.c("button-outline-fg"))
+                .text_size(px(t.ui - 1.))
+                .font_weight(FontWeight::MEDIUM)
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .child(icon("ViewIcon", 13., t.c("text-secondary")))
+                .child(label.to_owned());
+            box_base
+                .child(row().min_w_0().flex_wrap().gap(px(8.)).child(btn))
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(t.ui - 1.))
+                        .line_height(relative(1.4))
+                        .text_color(t.c("text-tertiary"))
+                        .child(notice),
+                )
+        }
+        Some(PreviewStatus::Loading) => box_base.child(
+            row()
+                .min_w_0()
+                .gap(px(7.))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("text-secondary"))
+                .child(icon("Globe02Icon", 13., t.c("text-tertiary")))
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(t.tr("Fetching page summary…", "正在获取页面摘要…")),
+                ),
+        ),
+        Some(PreviewStatus::Ready(preview)) => {
+            let site = preview.site_name.as_deref().unwrap_or(&preview.host);
+            box_base
+                .child(
+                    row()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_x(px(6.))
+                        .gap_y(px(2.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(t.ui - 1.))
+                                .text_color(t.c("text-tertiary"))
+                                .child(site.to_owned()),
+                        )
+                        .when_some(preview.kind.clone(), |d, kind| {
+                            d.child(
+                                row()
+                                    .flex_shrink_0()
+                                    .h(px(16.))
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .bg(t.c("bg-surface"))
+                                    .text_size(px(t.ui - 2.))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(kind),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .font_weight(FontWeight::MEDIUM)
+                        .line_height(relative(1.35))
+                        .text_color(t.c("text-primary"))
+                        .child(preview.title.clone()),
+                )
+                .when_some(preview.description.clone(), |d, desc| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(t.ui - 1.))
+                            .line_height(relative(1.4))
+                            .text_color(t.c("text-secondary"))
+                            .child(desc),
+                    )
+                })
+        }
+        Some(PreviewStatus::Unavailable) => {
+            let retry_label = t.tr("Retry", "重试");
+            let retry = action(retry_label, Choice::Preview, prompt, t, cx)
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(5.))
+                .rounded(px(6.))
+                .bg(t.c("button-outline-bg"))
+                .text_color(t.c("button-outline-fg"))
+                .text_size(px(t.ui - 1.))
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .child(icon("RefreshIcon", 12., t.c("text-secondary")))
+                .child(retry_label.to_owned());
+            box_base.child(
+                row()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr(
+                                "No page summary available for this link.",
+                                "该链接暂无可用的页面摘要。",
+                            )),
+                    )
+                    .child(retry),
+            )
+        }
+        Some(PreviewStatus::Failed(msg)) => {
+            let retry_label = t.tr("Retry", "重试");
+            let retry = action(retry_label, Choice::Preview, prompt, t, cx)
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(5.))
+                .rounded(px(6.))
+                .bg(t.c("button-outline-bg"))
+                .text_color(t.c("button-outline-fg"))
+                .text_size(px(t.ui - 1.))
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .child(icon("RefreshIcon", 12., t.c("text-secondary")))
+                .child(retry_label.to_owned());
+            box_base.child(
+                row()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(6.))
+                            .child(icon("AlertCircleIcon", 13., t.c("danger")))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .whitespace_normal()
+                                    .text_size(px(t.ui - 1.))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(msg.clone()),
+                            ),
+                    )
+                    .child(retry),
+            )
+        }
+    };
+
+    Some(content)
 }
 
 fn destination(app: &Workbench, browser: bool) -> Stateful<Div> {
@@ -419,6 +615,7 @@ pub(super) fn render(app: &Workbench, prompt: &Prompt, cx: &mut Context<Workbenc
                 .child(title),
         )
         .child(address(app, prompt, cx))
+        .children(preview_section(app, prompt, cx))
         .when(prompt.userinfo || prompt.first_visit, |d| {
             let note = if prompt.userinfo {
                 t.tr(

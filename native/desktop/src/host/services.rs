@@ -20,6 +20,7 @@ enum Service {
     Git,
     Handoff,
     Inbox,
+    Linkpreview,
     Market,
     Memory,
     Options,
@@ -113,6 +114,7 @@ impl Workbench {
             Service::Git => self.receive_git(id, token, result, window, cx),
             Service::Handoff => self.receive_handoff(id, token, result, window, cx),
             Service::Inbox => self.receive_inbox(id, token, result, window, cx),
+            Service::Linkpreview => self.receive_linkpreview(id, token, result, window, cx),
             Service::Market => self.receive_market(id, token, result, window, cx),
             Service::Memory => self.receive_memory(id, token, result, window, cx),
             Service::Options => self.receive_options(id, token, result, window, cx),
@@ -172,6 +174,7 @@ impl Workbench {
         self.live_rewind = Default::default();
         self.live_queueundo = Default::default();
         self.live_board = Default::default();
+        self.live_linkpreview = Default::default();
     }
 }
 
@@ -242,6 +245,7 @@ mod tests {
             ("rewind", Service::Rewind),
             ("queueundo", Service::Queueundo),
             ("board", Service::Board),
+            ("linkpreview", Service::Linkpreview),
         ] {
             let frame: Response = serde_json::from_value(json!({
                 "v": 1,
@@ -277,6 +281,7 @@ mod tests {
             "sessions.taskLog",
             "sessions.taskOutput",
             "sessions.stopTask",
+            "links.preview",
         ] {
             assert!(
                 serde_json::from_value::<Response>(json!({

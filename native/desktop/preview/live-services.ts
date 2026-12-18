@@ -14,6 +14,7 @@ import { FilesService } from './live-files'
 import { GitService } from './live-git'
 import { HandoffService } from './live-handoff'
 import { InboxService } from './live-inbox'
+import { LinkpreviewService } from './live-linkpreview'
 import { MarketService } from './live-market'
 import { MemoryService } from './live-memory'
 import { OptionsService } from './live-options'
@@ -163,6 +164,9 @@ export class LiveServices {
         return new QueueundoService(context)
       case 'board':
         return new BoardService(context)
+      case 'linkpreview':
+        if (!runtime) throw new PreviewError('operation_restricted')
+        return new LinkpreviewService(context, runtime.settings)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings, runtime.agentsReady)
