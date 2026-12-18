@@ -90,6 +90,10 @@ pub(super) async fn exercise(
                 let action = data["action"].as_str().unwrap_or("");
                 match (service,action) {
                     ("search","search") => app.receive_search(id,token,Ok(session::search()),window,cx),
+                    // Fixed synthetic response for Ctrl+K live resource projection (`search/resources`).
+                    ("search","resources") => {
+                        app.receive_search(id,token,Ok(pages::search_resources(&data)),window,cx)
+                    }
                     ("options","list") => app.receive_options(id,token,Ok(session::options()),window,cx),
                     ("options","draft") => app.receive_options(id,token,Ok(session::draft_options()),window,cx),
                     ("settings","get"|"patch") => {
@@ -155,8 +159,19 @@ pub(super) async fn exercise(
                         app.receive_tasks(id,token,Ok(pages::tasks_list()),window,cx);
                         response_tracker.mark_tasks_list();
                     }
+                    ("workflows","list") => {
+                        app.receive_workflows(id,token,Ok(pages::workflows_list()),window,cx)
+                    }
+                    ("workflows","read") => {
+                        app.receive_workflows(id,token,Ok(pages::workflow_read(&data)),window,cx);
+                        response_tracker.mark_workflows_read();
+                    }
                     ("artifacts","list") => {
                         app.receive_artifacts(id,token,Ok(pages::artifacts_list()),window,cx)
+                    }
+                    // Fixed mock for side-chat target agent list loaded by Pane::SideChat.
+                    ("sideagents","list") => {
+                        app.receive_sideagents(id,token,Ok(pages::sideagents_list()),window,cx)
                     }
                     ("routines","list") => app.receive_routines(id,token,Ok(json!({
                         "routines":[],

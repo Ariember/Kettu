@@ -17,10 +17,30 @@ const INBOX_REPORT_ID: &str = "inbox-checks-report";
 const PROJECT_GROUP_ID: &str = "grp-core";
 const ARTIFACT_DOC_ID: &str = "art_orbit_release_notes";
 const ARTIFACT_DECK_ID: &str = "art_orbit_launch_deck";
+const WORKFLOW_ID: &str = "wf-release-delivery";
+const WORKFLOW_YAML: &str = "\
+format: 2
+name: Release Delivery
+short_name: Release
+description: Verify and publish desktop releases
+steps:
+  - id: verify
+    name: Verify bundle
+    mode: auto
+    prompt: Verify desktop release bundle.
+    next: review
+  - id: review
+    name: Release review
+    mode: review
+    output: document
+    prompt: Review the release checklist.
+    next: done
+";
 
 #[derive(Clone, Default)]
 pub(super) struct Tracker {
     tasks_list_replies: Arc<AtomicUsize>,
+    workflows_read_replies: Arc<AtomicUsize>,
 }
 
 impl Tracker {
@@ -30,6 +50,14 @@ impl Tracker {
 
     pub(super) fn tasks_list_replied(&self) -> usize {
         self.tasks_list_replies.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn mark_workflows_read(&self) {
+        self.workflows_read_replies.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn workflows_read_replied(&self) -> usize {
+        self.workflows_read_replies.load(Ordering::SeqCst)
     }
 }
 
@@ -241,6 +269,157 @@ pub(super) fn artifacts_list() -> Value {
     })
 }
 
+// Fixed synthetic response for `search/resources` matching strict `deny_unknown_fields` schemas.
+pub(super) fn search_resources(data: &Value) -> Value {
+    let kinds = data["kinds"]
+        .as_array()
+        .expect("search/resources requires a kinds array");
+    assert!(
+        !kinds.is_empty(),
+        "search/resources kinds array must not be empty"
+    );
+    let mut reply = serde_json::Map::new();
+    reply.insert("action".into(), json!("resources"));
+    let mut want_tasks = false;
+    let mut want_workflows = false;
+    for kind in kinds {
+        match kind.as_str() {
+            Some("tasks") => want_tasks = true,
+            Some("workflows") => want_workflows = true,
+            other => panic!("unexpected search/resources kind: {other:?}"),
+        }
+    }
+    if want_tasks {
+        reply.insert(
+            "tasks".into(),
+            json!({
+                "items": [
+                    {
+                        "id": "task-release",
+                        "title": "Prepare the release",
+                        "workflowName": "Release Delivery",
+                        "projectName": "Orbit",
+                        "branch": "main",
+                        "status": "running",
+                        "running": true,
+                        "needsYou": true,
+                        "error": false,
+                        "pinned": true,
+                        "updatedAt": 1766010300000_i64
+                    }
+                ],
+                "truncated": false,
+                "error": null
+            }),
+        );
+    }
+    if want_workflows {
+        reply.insert(
+            "workflows".into(),
+            json!({
+                "items": [
+                    {
+                        "id": WORKFLOW_ID,
+                        "name": "Release Delivery",
+                        "description": "Verify and publish desktop releases",
+                        "stepCount": 2,
+                        "approval": "approved",
+                        "enabled": true,
+                        "usable": true,
+                        "addedAt": 1766005000000_i64
+                    }
+                ],
+                "truncated": false,
+                "error": null
+            }),
+        );
+    }
+    Value::Object(reply)
+}
+
+fn workflow_item() -> Value {
+    json!({
+        "id": WORKFLOW_ID,
+        "name": "Release Delivery",
+        "shortName": "Release",
+        "description": "Verify and publish desktop releases",
+        "when": "Before tagging a desktop release",
+        "format": 2,
+        "source": "user",
+        "readOnly": false,
+        "removable": true,
+        "pluginName": null,
+        "approval": "approved",
+        "enabled": true,
+        "usable": true,
+        "stepCount": 2,
+        "sendBackLimit": 3,
+        "maxRounds": 12,
+        "maxDurationMinutes": 45,
+        "problems": [],
+        "steps": [
+            {
+                "id": "verify",
+                "name": "Verify bundle",
+                "mode": "auto",
+                "by": "agent",
+                "handIn": "none",
+                "youReview": false,
+                "role": null,
+                "hint": null,
+                "outcomes": [{ "name": "Next", "to": ["review"], "end": null }],
+                "pin": null
+            },
+            {
+                "id": "review",
+                "name": "Release review",
+                "mode": "review",
+                "by": "agent",
+                "handIn": "document",
+                "youReview": true,
+                "role": null,
+                "hint": null,
+                "outcomes": [{ "name": "Done", "to": [], "end": "done" }],
+                "pin": null
+            }
+        ]
+    })
+}
+
+// Fixed mock response for `workflows/list` triggered when opening a workflow from global search.
+pub(super) fn workflows_list() -> Value {
+    json!({
+        "action": "list",
+        "workflows": [workflow_item()],
+        "defaultYaml": WORKFLOW_YAML
+    })
+}
+
+// Fixed mock response for `workflows/read` triggered when selecting the searched workflow target.
+pub(super) fn workflow_read(data: &Value) -> Value {
+    assert_eq!(data["workflowId"], WORKFLOW_ID);
+    json!({
+        "action": "read",
+        "workflow": workflow_item(),
+        "text": WORKFLOW_YAML,
+        "reviewHash": null,
+        "reviewable": false,
+        "reviewBlockedReason": null,
+        "reviewSummary": {}
+    })
+}
+
+// Fixed mock response for `sideagents/list` triggered by Pane::SideChat.
+pub(super) fn sideagents_list() -> Value {
+    json!({
+        "action": "list",
+        "ownAgentId": "codex",
+        "agents": [
+            { "agentId": "claude-code", "name": "Claude Code" }
+        ]
+    })
+}
+
 pub(super) async fn exercise(
     path: &Path,
     view: &Entity<Workbench>,
@@ -329,6 +508,37 @@ pub(super) async fn exercise(
     })?;
     frame(path, "live-artifacts", cx).await?;
 
+    // Focused check: Ctrl+K loads `search/resources` and navigates to the real workflow target.
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.navigate(Page::Chat, window, cx);
+        })
+    })?;
+    super::super::input::key("mod-k", cx).await?;
+    wait_for("live workflow resource in global search", view, cx, |app| {
+        app.overlay == Some(crate::actions::Overlay::Find(crate::search::Mode::Global))
+            && app.workflow_search_count() == 1
+    })
+    .await?;
+    cx.update(|_, cx| view.update(cx, Workbench::show_workflow_results))?;
+    wait_for("live workflow resource row visible", view, cx, |app| {
+        app.workflow_result_ids() == [WORKFLOW_ID]
+    })
+    .await?;
+    super::super::input::key("enter", cx).await?;
+    wait_for(
+        "global search opens live workflow target",
+        view,
+        cx,
+        |app| {
+            app.overlay.is_none()
+                && app.page == Page::Marketplace
+                && app.live_workflows.visible
+                && tracker.workflows_read_replied() >= 1
+        },
+    )
+    .await?;
+
     // Restore the original draft chat scene before continuing the remaining checks.
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
@@ -351,7 +561,7 @@ mod tests {
     use super::*;
     use crate::{
         artifacts_live::ArtifactSummary, inbox_live::InboxItem, settings_live::LiveAgentsOverview,
-        sidebar::projects::ProjectGroup,
+        sideagents_live::SideAgentOption, sidebar::projects::ProjectGroup,
     };
 
     #[test]
@@ -390,5 +600,28 @@ mod tests {
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].kind, LiveKind::Document);
         assert_eq!(summaries[1].kind, LiveKind::Slides);
+
+        let both = search_resources(&json!({ "kinds": ["tasks", "workflows"] }));
+        assert_eq!(both["action"], "resources");
+        assert_eq!(both["tasks"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(both["workflows"]["items"].as_array().unwrap().len(), 1);
+        let only_wf = search_resources(&json!({ "kinds": ["workflows"] }));
+        assert!(only_wf.get("tasks").is_none());
+        assert_eq!(only_wf["workflows"]["items"][0]["id"], WORKFLOW_ID);
+
+        let wf_list = workflows_list();
+        assert_eq!(wf_list["action"], "list");
+        assert_eq!(wf_list["workflows"][0]["id"], WORKFLOW_ID);
+        let wf_read = workflow_read(&json!({ "workflowId": WORKFLOW_ID }));
+        assert_eq!(wf_read["action"], "read");
+        assert_eq!(wf_read["workflow"]["id"], WORKFLOW_ID);
+
+        let side = sideagents_list();
+        assert_eq!(side["action"], "list");
+        assert_eq!(side["ownAgentId"], "codex");
+        let options: Vec<SideAgentOption> =
+            serde_json::from_value(side["agents"].clone()).expect("valid sideagent options");
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].agent_id, "claude-code");
     }
 }

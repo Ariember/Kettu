@@ -306,6 +306,13 @@ pub(super) async fn exercise(
             app.show_pane(Some(Pane::SideChat), cx);
         })
     })?;
+    wait_for("side-chat agents loaded", view, cx, |app| {
+        app.sideagents_row(app.active).is_some_and(|row| {
+            row.status == crate::sideagents_live::LoadStatus::Loaded
+                && row.allows_agent("claude-code")
+        })
+    })
+    .await?;
     frame(path, "side", cx).await?;
     cx.update(|window, cx| view.update(cx, |app, cx| app.open_request_panel(window, cx)))?;
     wait_for("request summary", view, cx, |app| {
