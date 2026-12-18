@@ -4,8 +4,9 @@ use gpui::{AnyElement, Div, SharedString, div, px};
 use gpui_component::scroll::ScrollableElement as _;
 
 use super::{
-    WireWorkflowItem, WireWorkflowStep, WorkflowFilter, WorkflowMode, approval_label,
-    availability_label, source_label, step_mode_label, workflows_error_label,
+    ReviewSnapshot, WireWorkflowItem, WireWorkflowStep, WorkflowFilter, WorkflowMode,
+    approval_label, availability_label, review_blocked_label, risk_flag_label, source_label,
+    step_mode_label, workflows_error_label,
 };
 use crate::Workbench;
 use crate::catalog::widgets::{
@@ -13,6 +14,12 @@ use crate::catalog::widgets::{
     status_pill, text_medium, toggle_switch, ui_medium,
 };
 use crate::ui::{Theme, col, icon, row};
+
+struct GateLayout {
+    width: f32,
+    height: f32,
+    pad_x: f32,
+}
 
 impl Workbench {
     pub(crate) fn render_live_workflows(
@@ -25,12 +32,15 @@ impl Workbench {
         let t = self.theme;
         let narrow = width < 820.0;
         let pad_x = if width < 640.0 { 16.0 } else { 24.0 };
+        let gate_layout = GateLayout {
+            width,
+            height,
+            pad_x,
+        };
 
         if self.live.is_none() {
             return self.render_workflows_gate(
-                width,
-                height,
-                pad_x,
+                gate_layout,
                 "Shield01Icon",
                 t.tr(
                     "Connect to the local host to manage workflows",
@@ -46,9 +56,7 @@ impl Workbench {
 
         if !self.services_ready() {
             return self.render_workflows_gate(
-                width,
-                height,
-                pad_x,
+                gate_layout,
                 "Clock01Icon",
                 t.tr("Connecting to local services…", "正在连接本机服务…"),
                 t.tr(
@@ -65,20 +73,26 @@ impl Workbench {
         let header = self.render_workflows_header(pad_x, cx);
         let banners = self.render_workflows_banners(cx);
 
-        let body: Div = if !self.live_workflows.loaded && self.live_workflows.is_list_loading() {
-            render_loading_skeleton(narrow, t)
-        } else if !self.live_workflows.loaded
-            && let Some(err) = self.live_workflows.load_error.clone()
-        {
-            self.render_load_error_card(&err, cx)
-        } else {
-            match self.live_workflows.mode.clone() {
-                WorkflowMode::Create => self.render_yaml_editor(None, narrow, cx),
-                WorkflowMode::Edit(wf_id) => self.render_yaml_editor(Some(wf_id), narrow, cx),
-                WorkflowMode::Start(wf_id) => self.render_start_task_panel(&wf_id, narrow, cx),
-                WorkflowMode::Browse => self.render_library_workspace(narrow, cx),
-            }
-        };
+        let in_editor = matches!(
+            self.live_workflows.mode,
+            WorkflowMode::Create | WorkflowMode::Edit(_)
+        );
+        let body: Div =
+            if !in_editor && !self.live_workflows.loaded && self.live_workflows.is_list_loading() {
+                render_loading_skeleton(narrow, t)
+            } else if !in_editor
+                && !self.live_workflows.loaded
+                && let Some(err) = self.live_workflows.load_error.clone()
+            {
+                self.render_load_error_card(&err, cx)
+            } else {
+                match self.live_workflows.mode.clone() {
+                    WorkflowMode::Create => self.render_yaml_editor(None, narrow, cx),
+                    WorkflowMode::Edit(wf_id) => self.render_yaml_editor(Some(wf_id), narrow, cx),
+                    WorkflowMode::Start(wf_id) => self.render_start_task_panel(&wf_id, narrow, cx),
+                    WorkflowMode::Browse => self.render_library_workspace(narrow, cx),
+                }
+            };
 
         let mut content = col()
             .w_full()
@@ -111,9 +125,7 @@ impl Workbench {
 
     fn render_workflows_gate(
         &self,
-        width: f32,
-        height: f32,
-        pad_x: f32,
+        layout: GateLayout,
         icon_name: &'static str,
         title: &'static str,
         body: &'static str,
@@ -162,10 +174,10 @@ impl Workbench {
             );
 
         col()
-            .w(px(width.max(0.0)))
-            .h(px(height.max(0.0)))
+            .w(px(layout.width.max(0.0)))
+            .h(px(layout.height.max(0.0)))
             .bg(t.c("bg-app"))
-            .px(px(pad_x))
+            .px(px(layout.pad_x))
             .pt(px(44.0))
             .child(card)
             .into_any_element()
@@ -244,10 +256,7 @@ impl Workbench {
                                 t,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.live_workflows.mode = WorkflowMode::Browse;
-                                this.live_workflows.action_error = None;
-                                this.live_workflows.start_draft.confirm_open = false;
-                                cx.notify();
+                                this.leave_live_workflow_submode(cx);
                             })),
                         )
                     })
@@ -297,12 +306,80 @@ impl Workbench {
         };
         let action_err = self.live_workflows.action_error.clone();
         let notice = self.live_workflows.action_notice.clone();
+        let has_stashed = self.live_workflows.mode == WorkflowMode::Browse
+            && self.live_workflows.stashed_draft.is_some();
 
-        if refresh_err.is_none() && action_err.is_none() && notice.is_none() {
+        if refresh_err.is_none() && action_err.is_none() && notice.is_none() && !has_stashed {
             return None;
         }
 
         let mut stack = col().w_full().gap(px(8.0));
+        if has_stashed {
+            stack = stack.child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .gap(px(10.0))
+                    .justify_between()
+                    .rounded(px(10.0))
+                    .bg(t.c("tone-amber-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-amber-edge"))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .child(icon("Edit02Icon", 15.0, t.c("tone-amber")))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(t.tr(
+                                        "You have an unsaved workflow YAML draft.",
+                                        "你有一份未保存的工作流 YAML 草稿。",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.0))
+                            .child(
+                                button_base(
+                                    "wf-resume-stashed",
+                                    t.tr("Resume draft", "恢复草稿"),
+                                    Some("Edit02Icon"),
+                                    BtnVariant::Secondary,
+                                    BtnSize::Xs,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_live_workflow_create(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                button_base(
+                                    "wf-discard-stashed",
+                                    t.tr("Discard", "放弃"),
+                                    None,
+                                    BtnVariant::Ghost,
+                                    BtnSize::Xs,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.discard_live_workflow_draft(false, window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
         if let Some(code) = refresh_err {
             stack = stack.child(
                 row()
@@ -752,8 +829,13 @@ impl Workbench {
         let (badge_tone, badge_label) = workflow_status_badge(&wf, t);
         let wf_id_toggle = wf.id.clone();
         let wf_id_edit = wf.id.clone();
+        let wf_id_dup = wf.id.clone();
+        let wf_id_remove_req = wf.id.clone();
+        let wf_id_remove_confirm = wf.id.clone();
         let wf_id_start = wf.id.clone();
         let next_enabled = !wf.enabled;
+        let remove_confirm_open =
+            self.live_workflows.confirm_remove_id.as_deref() == Some(wf.id.as_str());
 
         let mut detail = col().w_full().gap(px(12.0));
 
@@ -875,6 +957,43 @@ impl Workbench {
                                 )),
                             )
                         })
+                        .child(
+                            button_base(
+                                "wf-dup-btn",
+                                t.tr("Duplicate", "复制"),
+                                Some("Copy01Icon"),
+                                BtnVariant::Secondary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if !this.live_workflows.is_mutating() {
+                                        this.duplicate_live_workflow(wf_id_dup.clone(), cx);
+                                    }
+                                },
+                            )),
+                        )
+                        .when(wf.removable, |el| {
+                            el.child(
+                                button_base(
+                                    "wf-remove-btn",
+                                    t.tr("Remove", "移除"),
+                                    Some("Delete02Icon"),
+                                    BtnVariant::Ghost,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_workflow_remove_confirm(
+                                            wf_id_remove_req.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        })
                         .child(if wf.usable && !busy {
                             button_base(
                                 "wf-start-btn",
@@ -938,22 +1057,98 @@ impl Workbench {
             );
         }
 
-        // Approval / usability guardrail card.
-        if !wf.usable {
+        if remove_confirm_open && wf.removable {
+            summary = summary.child(
+                col()
+                    .w_full()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(t.c("tone-red-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-red-edge"))
+                    .child(
+                        row()
+                            .gap(px(7.0))
+                            .child(icon("AlertCircleIcon", 14.0, t.c("tone-red")))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(ui_medium(t))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(if t.zh {
+                                        format!("确认移除自建工作流“{}”？", wf.name)
+                                    } else {
+                                        format!("Remove user workflow \"{}\"?", wf.name)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(t.tr(
+                                "This removes the local YAML file and its saved step pins. Existing tasks keep their own snapshot.",
+                                "将移除本地工作流 YAML 文件及步骤指派，已启动的任务快照不受影响。",
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .child(
+                                button_base(
+                                    "wf-remove-cancel",
+                                    t.tr("Cancel", "取消"),
+                                    None,
+                                    BtnVariant::Secondary,
+                                    BtnSize::Xs,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.live_workflows.confirm_remove_id = None;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                button_base(
+                                    "wf-remove-confirm",
+                                    if busy {
+                                        t.tr("Removing…", "移除中…")
+                                    } else {
+                                        t.tr("Confirm remove", "确认移除")
+                                    },
+                                    Some("Delete02Icon"),
+                                    BtnVariant::Danger,
+                                    BtnSize::Xs,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm_live_workflow_remove(
+                                            wf_id_remove_confirm.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        // Approval review / usability guardrail card.
+        let needs_approval = wf.approval == "pending" || wf.approval == "changed";
+        if needs_approval {
+            summary = summary.child(self.render_review_and_approve_box(&wf, cx));
+        } else if !wf.usable {
             let reason = if !wf.enabled {
                 t.tr(
                     "This workflow is disabled. Enable it before starting a task.",
                     "此工作流已停用，重新启用后才可启动任务。",
                 )
-            } else if !wf.problems.is_empty() {
+            } else {
                 t.tr(
                     "This workflow has validation problems and cannot start until they are fixed.",
                     "此工作流存在校验错误，修复前无法启动。",
-                )
-            } else {
-                t.tr(
-                    "Host approval is required before running this workflow. Kettu never self-approves or runs unapproved workflows.",
-                    "此工作流尚未获得主机审批，不能执行。Kettu 不会擅自授权或运行未获批准的工作流。",
                 )
             };
             let mut notice_box = col()
@@ -1157,6 +1352,399 @@ impl Workbench {
         }
 
         detail.child(yaml_card)
+    }
+
+    fn render_review_and_approve_box(
+        &self,
+        wf: &WireWorkflowItem,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let busy = self.live_workflows.is_mutating();
+        let reading = self.live_workflows.is_read_loading();
+        let review: Option<&ReviewSnapshot> = self.live_workflows.review_for(&wf.id);
+        let full_yaml = if self.live_workflows.loaded_yaml_for.as_deref() == Some(wf.id.as_str()) {
+            self.live_workflows.loaded_yaml.clone()
+        } else {
+            None
+        };
+        let wf_id_reload = wf.id.clone();
+        let wf_id_review = wf.id.clone();
+        let wf_id_confirm = wf.id.clone();
+
+        let mut box_col = col()
+            .w_full()
+            .p(px(14.0))
+            .gap(px(10.0))
+            .rounded(px(10.0))
+            .bg(t.c("tone-amber-fill"))
+            .border_1()
+            .border_color(t.c("tone-amber-edge"))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        row()
+                            .gap(px(7.0))
+                            .child(icon("UserCheck01Icon", 15.0, t.c("tone-amber")))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(ui_medium(t))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(if wf.approval == "changed" {
+                                        t.tr(
+                                            "Workflow changed — review full YAML before re-approving",
+                                            "工作流已修改 — 请先完整审阅 YAML 并重新批准",
+                                        )
+                                    } else {
+                                        t.tr(
+                                            "Approval required — review full YAML before enabling runs",
+                                            "待审批 — 请完整审阅 YAML 与权限后再确认批准",
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        button_base(
+                            "wf-review-reload",
+                            t.tr("Reload YAML", "重新读取"),
+                            Some("RefreshIcon"),
+                            BtnVariant::Secondary,
+                            BtnSize::Xs,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_live_workflow_read(wf_id_reload.clone(), cx);
+                        })),
+                    ),
+            );
+
+        for prob in wf.problems.iter().take(6) {
+            box_col = box_col.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("tone-red"))
+                    .child(format!("• [{}] {}", prob.at, prob.message)),
+            );
+        }
+
+        if let Some(rev) = review {
+            let s = &rev.summary;
+            let mut perms_lines: Vec<String> = Vec::new();
+            perms_lines.push(if t.zh {
+                format!(
+                    "步骤构成：{} 个智能体步骤 · {} 个人工审核/输入关卡",
+                    s.agent_step_count, s.human_gate_count
+                )
+            } else {
+                format!(
+                    "Steps: {} agent steps · {} human review/input gates",
+                    s.agent_step_count, s.human_gate_count
+                )
+            });
+            if !s.mcp_tools.is_empty() {
+                perms_lines.push(format!("MCP: {}", s.mcp_tools.join(", ")));
+            }
+            if !s.skills.is_empty() {
+                perms_lines.push(format!(
+                    "{}: {}",
+                    t.tr("Skills", "技能"),
+                    s.skills.join(", ")
+                ));
+            }
+            if !s.remote_hosts.is_empty() {
+                perms_lines.push(format!(
+                    "{}: {}",
+                    t.tr("Remote hosts", "远端主机"),
+                    s.remote_hosts.join(", ")
+                ));
+            }
+            let mut meta_box = col()
+                .w_full()
+                .p(px(10.0))
+                .gap(px(4.0))
+                .rounded(px(8.0))
+                .bg(t.c("shell-card"))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(ui_medium(t))
+                        .text_color(t.c("shell-strong"))
+                        .child(t.tr("Permissions & execution scope", "权限与执行范围")),
+                );
+            for line in perms_lines {
+                meta_box = meta_box.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-secondary"))
+                        .child(line),
+                );
+            }
+            if s.changed {
+                if !s.has_baseline {
+                    meta_box = meta_box.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("tone-amber"))
+                            .child(t.tr(
+                                "Previous approved snapshot is unavailable; inspect the full YAML below carefully.",
+                                "缺少上次已批准快照对照，请逐行审阅下方完整 YAML。",
+                            )),
+                    );
+                } else {
+                    for flag in &s.risk_flags {
+                        meta_box = meta_box.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("tone-red"))
+                                .child(format!("• {}", risk_flag_label(flag, t))),
+                        );
+                    }
+                    if !s.tools_added_mcp.is_empty() {
+                        meta_box = meta_box.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("tone-red"))
+                                .child(format!("+ MCP: {}", s.tools_added_mcp.join(", "))),
+                        );
+                    }
+                    if !s.tools_added_skills.is_empty() {
+                        meta_box = meta_box.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("tone-red"))
+                                .child(format!(
+                                    "+ {}: {}",
+                                    t.tr("Skills", "技能"),
+                                    s.tools_added_skills.join(", ")
+                                )),
+                        );
+                    }
+                    if !s.steps_added.is_empty() {
+                        meta_box = meta_box.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-secondary"))
+                                .child(format!(
+                                    "{}: {}",
+                                    t.tr("Added steps", "新增步骤"),
+                                    s.steps_added.join(", ")
+                                )),
+                        );
+                    }
+                    if !s.steps_removed.is_empty() {
+                        meta_box = meta_box.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-secondary"))
+                                .child(format!(
+                                    "{}: {}",
+                                    t.tr("Removed steps", "移除步骤"),
+                                    s.steps_removed.join(", ")
+                                )),
+                        );
+                    }
+                    if !s.steps_modified.is_empty() {
+                        meta_box = meta_box.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-secondary"))
+                                .child(format!(
+                                    "{}: {}",
+                                    t.tr("Modified steps", "变更步骤"),
+                                    s.steps_modified.join(", ")
+                                )),
+                        );
+                    }
+                    if !s.meta_changed.is_empty() {
+                        meta_box = meta_box.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-tertiary"))
+                                .child(format!(
+                                    "{}: {}",
+                                    t.tr("Metadata changed", "元信息变更"),
+                                    s.meta_changed.join(", ")
+                                )),
+                        );
+                    }
+                }
+            }
+            box_col = box_col.child(meta_box);
+        }
+
+        if reading {
+            box_col = box_col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(t.tr(
+                        "Loading complete YAML and verifying hash…",
+                        "正在读取完整 YAML 并校验签名…",
+                    )),
+            );
+            return box_col;
+        }
+
+        let Some(rev) = review else {
+            box_col = box_col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(t.tr(
+                        "Click Reload YAML to read the full workflow file before approving.",
+                        "请点击“重新读取”加载完整工作流 YAML 后再审批。",
+                    )),
+            );
+            return box_col;
+        };
+
+        if !rev.reviewable || rev.review_hash.is_none() || full_yaml.is_none() {
+            box_col = box_col.child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(t.c("tone-red"))
+                    .child(review_blocked_label(rev.blocked_reason.as_deref(), t)),
+            );
+            return box_col;
+        }
+
+        let yaml_full = full_yaml.unwrap_or_default();
+        let hash_full = rev.review_hash.clone().unwrap_or_default();
+        let short_hash: String = hash_full.chars().take(12).collect();
+
+        // Full, un-truncated YAML inside a dedicated vertical scroll region so every line is reviewable.
+        box_col = box_col.child(
+            div()
+                .id("wf-approve-yaml-scroll")
+                .w_full()
+                .max_h(px(300.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(t.c("bg-code-block"))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .overflow_y_scrollbar()
+                .font_family("JetBrains Mono")
+                .text_size(px(11.5))
+                .line_height(px(17.5))
+                .text_color(t.c("shell-ink"))
+                .child(yaml_full),
+        );
+
+        if rev.confirm_open {
+            box_col = box_col.child(
+                col()
+                    .w_full()
+                    .p(px(10.0))
+                    .gap(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(t.c("shell-card"))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(t.c("shell-strong"))
+                            .child(if t.zh {
+                                format!(
+                                    "确认批准 {}（SHA-256: {}…）？批准后不会自动启动任务，但允许后续按此精确版本发起运行。",
+                                    wf.id, short_hash
+                                )
+                            } else {
+                                format!(
+                                    "Confirm approval for {} (SHA-256: {}…)? Approving does not start any task automatically, and only authorizes this exact revision.",
+                                    wf.id, short_hash
+                                )
+                            }),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                button_base(
+                                    "wf-approve-cancel",
+                                    t.tr("Cancel", "取消"),
+                                    None,
+                                    BtnVariant::Secondary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(r) = &mut this.live_workflows.review {
+                                        r.confirm_open = false;
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                button_base(
+                                    "wf-approve-confirm",
+                                    if busy {
+                                        t.tr("Approving…", "批准中…")
+                                    } else {
+                                        t.tr("Confirm approval", "确认批准")
+                                    },
+                                    Some("CheckmarkCircle02Icon"),
+                                    BtnVariant::Primary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm_live_workflow_approve(
+                                            wf_id_confirm.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        } else {
+            box_col = box_col.child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(format!("SHA-256: {short_hash}…")),
+                    )
+                    .child(
+                        button_base(
+                            "wf-approve-open-confirm",
+                            t.tr("Review & approve…", "审阅并批准…"),
+                            Some("UserCheck01Icon"),
+                            BtnVariant::Primary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.live_workflows.is_mutating() {
+                                this.request_live_workflow_approve_confirm(
+                                    wf_id_review.clone(),
+                                    cx,
+                                );
+                            }
+                        })),
+                    ),
+            );
+        }
+
+        box_col
     }
 
     fn render_step_row(
@@ -1384,6 +1972,27 @@ impl Workbench {
                     row()
                         .flex_wrap()
                         .gap(px(8.0))
+                        .when(
+                            self.live_workflows.editor_dirty
+                                || self.live_workflows.stashed_draft.is_some(),
+                            |el| {
+                                el.child(
+                                    button_base(
+                                        "wf-editor-discard",
+                                        t.tr("Discard draft", "放弃草稿"),
+                                        Some("Cancel01Icon"),
+                                        BtnVariant::Ghost,
+                                        BtnSize::Sm,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.discard_live_workflow_draft(is_create, window, cx);
+                                        },
+                                    )),
+                                )
+                            },
+                        )
                         .child(
                             button_base(
                                 "wf-editor-validate",

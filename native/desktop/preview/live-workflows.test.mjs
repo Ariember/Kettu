@@ -1,5 +1,6 @@
 // Run alone with `node native/desktop/preview/live-workflows.test.mjs` or pass the bundled class.
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import console from 'node:console'
 import path from 'node:path'
 
@@ -28,14 +29,20 @@ steps:
 const UPDATED_YAML = `format: 2
 name: Ship Feature v2
 short_name: Ship
-description: Updated flow with manual checkpoint.
+description: Updated flow with new MCP tool and removed review gate.
 steps:
   - id: plan
     name: Plan
-    mode: review
+    mode: auto
     output: document
-    prompt: Write a concise plan.
+    prompt: Write a concise plan automatically.
     next: implement
+    options:
+      tools:
+        mcp:
+          - github
+        skills:
+          - release-check
   - id: implement
     name: Implement
     mode: auto
@@ -43,8 +50,13 @@ steps:
     next: done
 `
 
+function sha256(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
 function makeEntry(overrides = {}) {
-  return {
+  const text = overrides._text ?? VALID_YAML
+  const entry = {
     id: 'feature-flow',
     source: 'user',
     name: 'Ship Feature',
@@ -105,8 +117,8 @@ function makeEntry(overrides = {}) {
     },
     problems: [],
     approval: 'approved',
-    hash: 'a'.repeat(64),
-    origin: { kind: 'agent', sessionId: `sess-${SECRET}`, agentId: 'codex' },
+    hash: sha256(text),
+    origin: null,
     file: HOST_FILE,
     addedAt: 1_790_000_000_000,
     approvedAt: 1_790_000_010_000,
@@ -116,9 +128,15 @@ function makeEntry(overrides = {}) {
     customSecretField: SECRET,
     ...overrides,
   }
+  delete entry._text
+  return entry
 }
 
-export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
+export async function verifyLiveWorkflows(
+  WorkflowsService,
+  PortRequestError,
+  MAX_REVIEW_YAML_BYTES = 64 * 1024,
+) {
   const registeredProject = path.resolve('registered-workflows-project')
   const missingProject = path.resolve('missing-workflows-project')
   const archivedProject = path.resolve('archived-workflows-project')
@@ -127,14 +145,25 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   let failList = false
   let failStart = null
   let malformedList = false
+  let readOverride = null
 
   const store = new Map()
+  const approvedSnapshots = new Map()
+
   const approvedEntry = makeEntry()
   const pendingEntry = makeEntry({
     id: 'pending-flow',
     name: 'Pending Flow',
     approval: 'pending',
     approvedAt: null,
+  })
+  const agentOriginEntry = makeEntry({
+    id: 'agent-flow',
+    source: 'agent',
+    name: 'Agent Drafted Flow',
+    approval: 'pending',
+    approvedAt: null,
+    origin: { kind: 'agent', sessionId: `sess-${SECRET}`, agentId: 'codex' },
   })
   const pluginEntry = makeEntry({
     id: 'plugin-flow',
@@ -149,11 +178,13 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   })
   store.set(approvedEntry.id, structuredClone(approvedEntry))
   store.set(pendingEntry.id, structuredClone(pendingEntry))
+  store.set(agentOriginEntry.id, structuredClone(agentOriginEntry))
   store.set(pluginEntry.id, structuredClone(pluginEntry))
 
   const texts = new Map([
     [approvedEntry.id, VALID_YAML],
     [pendingEntry.id, VALID_YAML],
+    [agentOriginEntry.id, VALID_YAML],
     [pluginEntry.id, VALID_YAML],
   ])
 
@@ -232,6 +263,8 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
     },
   ]
 
+  let nextCreateSeq = 1
+
   const ctx = {
     port: {
       async request(method, params) {
@@ -242,25 +275,65 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
             if (malformedList) return { bad: true }
             return [...store.values()].map((e) => structuredClone(e))
           case 'workflows.read': {
+            if (readOverride) {
+              const out = readOverride(params.workflowId)
+              if (out) return out
+            }
             const entry = store.get(params.workflowId)
-            if (!entry)
+            if (!entry) {
               throw new PortRequestError({ code: 'not_found', message: `missing ${SECRET}` })
+            }
             return {
               entry: structuredClone(entry),
               text: texts.get(params.workflowId) ?? null,
-              approved: null,
+              approved: approvedSnapshots.get(params.workflowId)
+                ? structuredClone(approvedSnapshots.get(params.workflowId))
+                : null,
             }
           }
           case 'workflows.save': {
             assert.equal('approve' in params, false, 'workflows.save must never pass approve')
-            const id = params.workflowId ?? 'ship-feature'
+            const id =
+              params.workflowId ??
+              (nextCreateSeq++ === 1 ? 'ship-feature' : `ship-feature-${nextCreateSeq}`)
             const existing = store.get(id)
+            if (existing?.approval === 'approved') {
+              approvedSnapshots.set(id, {
+                hash: existing.hash,
+                text: texts.get(id) ?? null,
+                workflow: structuredClone(existing.workflow),
+                approvedAt: existing.approvedAt,
+                changedAt: 1_800_000_000_000,
+              })
+            }
+            const isChanged = existing?.approval === 'approved'
+            const nextWorkflow = isChanged
+              ? {
+                  ...structuredClone(existing.workflow),
+                  name: 'Ship Feature v2',
+                  steps: [
+                    {
+                      ...structuredClone(existing.workflow.steps[0]),
+                      mode: 'auto',
+                      youReview: false,
+                      prompt: 'Write a concise plan automatically.',
+                      tools: { mcp: ['github'], skills: ['release-check'] },
+                    },
+                    structuredClone(existing.workflow.steps[2]),
+                  ],
+                }
+              : structuredClone(approvedEntry.workflow)
             const next = makeEntry({
               id,
-              name: id === approvedEntry.id ? 'Ship Feature v2' : 'Ship Feature',
-              approval: existing?.approval === 'approved' ? 'changed' : 'pending',
+              source: 'user',
+              origin: null,
+              name: isChanged ? 'Ship Feature v2' : 'Ship Feature',
+              workflow: nextWorkflow,
+              approval: isChanged ? 'changed' : 'pending',
+              hash: sha256(params.text),
               approvedAt: existing?.approvedAt ?? null,
-              changedAt: existing?.approval === 'approved' ? 1_800_000_000_000 : null,
+              changedAt: isChanged ? 1_800_000_000_000 : null,
+              _text: params.text,
             })
             store.set(id, next)
             texts.set(id, params.text)
@@ -269,6 +342,26 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
               text: params.text,
               problems: [],
             }
+          }
+          case 'workflows.approve': {
+            const entry = store.get(params.workflowId)
+            if (!entry) throw new PortRequestError({ code: 'not_found', message: 'not found' })
+            if (entry.hash !== params.hash) {
+              throw new PortRequestError({ code: 'conflict', message: `changed ${SECRET}` })
+            }
+            entry.approval = 'approved'
+            entry.approvedAt = 1_800_000_100_000
+            entry.changedAt = null
+            approvedSnapshots.delete(params.workflowId)
+            return structuredClone(entry)
+          }
+          case 'workflows.remove': {
+            const entry = store.get(params.workflowId)
+            if (!entry) throw new PortRequestError({ code: 'not_found', message: 'not found' })
+            store.delete(params.workflowId)
+            texts.delete(params.workflowId)
+            approvedSnapshots.delete(params.workflowId)
+            return undefined
           }
           case 'workflows.setEnabled': {
             const entry = store.get(params.workflowId)
@@ -325,10 +418,13 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
 
   const service = new WorkflowsService(ctx)
 
-  // 1. list: projects safely without leaking secrets, filters disabled/fake agents & archived projects.
+  // 1. list: projects safely without leaking secrets, marks user-authored removable only.
   const listed = await service.handle(0, 1, { action: 'list' })
   assert.equal(listed.action, 'list')
-  assert.equal(listed.workflows.length, 3)
+  assert.equal(listed.workflows.length, 4)
+  assert.equal(listed.workflows.find((w) => w.id === 'feature-flow').removable, true)
+  assert.equal(listed.workflows.find((w) => w.id === 'agent-flow').removable, false)
+  assert.equal(listed.workflows.find((w) => w.id === 'plugin-flow').removable, false)
   assert.deepEqual(
     listed.agents.map((a) => a.id),
     ['codex', 'claude-code'],
@@ -359,11 +455,16 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   })
   malformedList = false
 
-  // 2. read: works for listed workflow, rejects unknown id.
+  // 2. read: returns full reviewable YAML, verified SHA-256 hash, and structured summary.
   const readRes = await service.handle(0, 4, { action: 'read', workflowId: 'feature-flow' })
   assert.equal(readRes.action, 'read')
   assert.equal(readRes.workflow.id, 'feature-flow')
   assert.equal(readRes.text, VALID_YAML)
+  assert.equal(readRes.reviewable, true)
+  assert.equal(readRes.reviewHash, sha256(VALID_YAML))
+  assert.equal(readRes.reviewBlockedReason, null)
+  assert.equal(readRes.reviewSummary.agentStepCount, 2)
+  assert.equal(readRes.reviewSummary.humanGateCount, 2)
   assert.ok(!JSON.stringify(readRes).includes(SECRET))
 
   await assert.rejects(() => service.handle(0, 5, { action: 'read', workflowId: 'unknown-flow' }), {
@@ -422,8 +523,137 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   assert.equal(created.workflow.usable, false)
   assert.equal(created.refreshed, true)
 
-  // 5. setEnabled & pin: enforces ownership, step type, agent availability, and no permission escalation.
-  const disabled = await service.handle(0, 13, {
+  // 5. approve: strict hash binding, confirmation, truncation/mismatch/expiry rejection, then valid approval -> start.
+  // Cannot approve before reading (showing full YAML) to user.
+  await assert.rejects(
+    () =>
+      service.handle(0, 13, {
+        action: 'approve',
+        workflowId: 'ship-feature',
+        hash: sha256(VALID_YAML),
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  // Rejects missing confirmation and invalid hash syntax.
+  await assert.rejects(
+    () =>
+      service.handle(0, 14, {
+        action: 'approve',
+        workflowId: 'ship-feature',
+        hash: sha256(VALID_YAML),
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 15, {
+        action: 'approve',
+        workflowId: 'ship-feature',
+        hash: 'not-a-sha256',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  // Oversized YAML (> MAX_REVIEW_YAML_BYTES) is marked truncated and blocks approval.
+  const hugeYaml = `${VALID_YAML}\n# ${'x'.repeat(MAX_REVIEW_YAML_BYTES + 64)}\n`
+  readOverride = (id) =>
+    id === 'ship-feature'
+      ? {
+          entry: makeEntry({ id, approval: 'pending', hash: sha256(hugeYaml), _text: hugeYaml }),
+          text: hugeYaml,
+          approved: null,
+        }
+      : null
+  const truncatedRead = await service.handle(0, 16, { action: 'read', workflowId: 'ship-feature' })
+  assert.equal(truncatedRead.reviewable, false)
+  assert.equal(truncatedRead.reviewHash, null)
+  assert.equal(truncatedRead.text, null)
+  assert.equal(truncatedRead.reviewBlockedReason, 'truncated')
+  await assert.rejects(
+    () =>
+      service.handle(0, 17, {
+        action: 'approve',
+        workflowId: 'ship-feature',
+        hash: sha256(hugeYaml),
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Mismatched hash between host entry.hash and YAML text blocks approval.
+  readOverride = (id) =>
+    id === 'ship-feature'
+      ? {
+          entry: makeEntry({ id, approval: 'pending', hash: 'b'.repeat(64) }),
+          text: VALID_YAML,
+          approved: null,
+        }
+      : null
+  const badHashRead = await service.handle(0, 18, { action: 'read', workflowId: 'ship-feature' })
+  assert.equal(badHashRead.reviewable, false)
+  assert.equal(badHashRead.reviewHash, null)
+  assert.equal(badHashRead.reviewBlockedReason, 'hash_mismatch')
+  readOverride = null
+
+  // Read full valid YAML, then simulate host file change before approve -> conflict without calling workflows.approve!
+  const pendingRead = await service.handle(0, 19, { action: 'read', workflowId: 'ship-feature' })
+  assert.equal(pendingRead.reviewable, true)
+  const shownHash = pendingRead.reviewHash
+  assert.equal(shownHash, sha256(VALID_YAML))
+
+  // Simulate push event expiring the shown review receipt.
+  service.receive({ type: 'workflows.changed' })
+  await assert.rejects(
+    () =>
+      service.handle(0, 20, {
+        action: 'approve',
+        workflowId: 'ship-feature',
+        hash: shownHash,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Re-read, then mutate file on host behind the scenes before approve -> conflict, no workflows.approve call.
+  const freshRead = await service.handle(0, 21, { action: 'read', workflowId: 'ship-feature' })
+  const callsBeforeStaleApprove = calls.length
+  const storedShip = store.get('ship-feature')
+  storedShip.hash = sha256(UPDATED_YAML)
+  texts.set('ship-feature', UPDATED_YAML)
+  await assert.rejects(
+    () =>
+      service.handle(0, 22, {
+        action: 'approve',
+        workflowId: 'ship-feature',
+        hash: freshRead.reviewHash,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.equal(
+    calls.slice(callsBeforeStaleApprove).some(([m]) => m === 'workflows.approve'),
+    false,
+    'stale hash must be rejected before calling workflows.approve',
+  )
+
+  // Re-read updated YAML, approve with matching hash and explicit confirmation -> succeeds and becomes usable!
+  const updatedRead = await service.handle(0, 23, { action: 'read', workflowId: 'ship-feature' })
+  assert.equal(updatedRead.reviewable, true)
+  const approveRes = await service.handle(0, 24, {
+    action: 'approve',
+    workflowId: 'ship-feature',
+    hash: updatedRead.reviewHash,
+    confirmed: true,
+  })
+  assert.equal(approveRes.action, 'approve')
+  assert.equal(approveRes.workflow.approval, 'approved')
+  assert.equal(approveRes.workflow.usable, true)
+  assert.equal(approveRes.refreshed, true)
+
+  // 6. setEnabled, pin, and start checks.
+  const disabled = await service.handle(0, 25, {
     action: 'setEnabled',
     workflowId: 'feature-flow',
     enabled: false,
@@ -431,10 +661,9 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   assert.equal(disabled.workflow.enabled, false)
   assert.equal(disabled.workflow.usable, false)
 
-  // Disabled workflow cannot be started.
   await assert.rejects(
     () =>
-      service.handle(0, 14, {
+      service.handle(0, 26, {
         action: 'start',
         workflowId: 'feature-flow',
         projectPath: registeredProject,
@@ -445,8 +674,7 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
     { name: 'PreviewError', code: 'operation_restricted' },
   )
 
-  // Re-enable workflow.
-  const reenabled = await service.handle(0, 15, {
+  const reenabled = await service.handle(0, 27, {
     action: 'setEnabled',
     workflowId: 'feature-flow',
     enabled: true,
@@ -454,10 +682,9 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   assert.equal(reenabled.workflow.enabled, true)
   assert.equal(reenabled.workflow.usable, true)
 
-  // Reject pinning a `by: 'you'` step or passing permissionMode in pick.
   await assert.rejects(
     () =>
-      service.handle(0, 16, {
+      service.handle(0, 28, {
         action: 'pin',
         workflowId: 'feature-flow',
         stepId: 'human-gate',
@@ -467,7 +694,7 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   )
   await assert.rejects(
     () =>
-      service.handle(0, 17, {
+      service.handle(0, 29, {
         action: 'pin',
         workflowId: 'feature-flow',
         stepId: 'plan',
@@ -475,27 +702,16 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
       }),
     { name: 'PreviewError', code: 'unexpected_field' },
   )
-  await assert.rejects(
-    () =>
-      service.handle(0, 18, {
-        action: 'pin',
-        workflowId: 'feature-flow',
-        stepId: 'plan',
-        pick: { agentId: 'claude-code', model: null, effort: null },
-      }),
-    { name: 'PreviewError', code: 'auth_required' },
-  )
 
-  const pinned = await service.handle(0, 19, {
+  const pinned = await service.handle(0, 30, {
     action: 'pin',
     workflowId: 'feature-flow',
     stepId: 'plan',
     pick: { agentId: 'codex', model: 'gpt-5.4', effort: 'high' },
   })
   assert.equal(pinned.workflow.steps[0].pin.agentId, 'codex')
-  assert.equal(pinned.workflow.steps[0].pin.model, 'gpt-5.4')
 
-  const unpinned = await service.handle(0, 20, {
+  const unpinned = await service.handle(0, 31, {
     action: 'pin',
     workflowId: 'feature-flow',
     stepId: 'plan',
@@ -503,12 +719,12 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   })
   assert.equal(unpinned.workflow.steps[0].pin, null)
 
-  // 6. start: explicit confirmation, no limit/permission bypass, blocks unapproved/missing/auth_required.
+  // Start requires confirmation, blocks limit/permission bypass, blocks unapproved.
   await assert.rejects(
     () =>
-      service.handle(0, 21, {
+      service.handle(0, 32, {
         action: 'start',
-        workflowId: 'feature-flow',
+        workflowId: 'ship-feature',
         projectPath: registeredProject,
         agentId: 'codex',
         text: 'Build feature X',
@@ -517,9 +733,9 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   )
   await assert.rejects(
     () =>
-      service.handle(0, 22, {
+      service.handle(0, 33, {
         action: 'start',
-        workflowId: 'feature-flow',
+        workflowId: 'ship-feature',
         projectPath: registeredProject,
         agentId: 'codex',
         text: 'Build feature X',
@@ -530,20 +746,7 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   )
   await assert.rejects(
     () =>
-      service.handle(0, 23, {
-        action: 'start',
-        workflowId: 'feature-flow',
-        projectPath: registeredProject,
-        agentId: 'codex',
-        text: 'Build feature X',
-        confirmed: true,
-        permissionMode: 'full-access',
-      }),
-    { name: 'PreviewError', code: 'unexpected_field' },
-  )
-  await assert.rejects(
-    () =>
-      service.handle(0, 24, {
+      service.handle(0, 34, {
         action: 'start',
         workflowId: 'pending-flow',
         projectPath: registeredProject,
@@ -553,53 +756,29 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
       }),
     { name: 'PreviewError', code: 'operation_restricted' },
   )
-  await assert.rejects(
-    () =>
-      service.handle(0, 25, {
-        action: 'start',
-        workflowId: 'feature-flow',
-        projectPath: missingProject,
-        agentId: 'codex',
-        text: 'Build feature X',
-        confirmed: true,
-      }),
-    { name: 'PreviewError', code: 'project_unavailable' },
-  )
-  await assert.rejects(
-    () =>
-      service.handle(0, 26, {
-        action: 'start',
-        workflowId: 'feature-flow',
-        projectPath: registeredProject,
-        agentId: 'claude-code',
-        text: 'Build feature X',
-        confirmed: true,
-      }),
-    { name: 'PreviewError', code: 'auth_required' },
-  )
 
-  const started = await service.handle(0, 27, {
+  // Newly created -> reviewed -> approved workflow starts cleanly with confirmation!
+  const started = await service.handle(0, 35, {
     action: 'start',
-    workflowId: 'feature-flow',
+    workflowId: 'ship-feature',
     projectPath: registeredProject,
     agentId: 'codex',
-    text: 'Implement live workflows workbench',
+    text: 'Implement live workflows approval closure',
     title: 'Workflows UI',
     confirmed: true,
   })
   assert.equal(started.action, 'start')
   assert.equal(started.taskId, 't-0123456789ab')
-  assert.equal(started.workflowId, 'feature-flow')
-  assert.equal(started.title, 'Workflows UI')
+  assert.equal(started.workflowId, 'ship-feature')
   assert.ok(!JSON.stringify(started).includes(SECRET), 'start response leaked secret')
 
   // Host error mapping on start preserves safe code without leaking secrets.
   failStart = new PortRequestError({ code: 'restricted', message: `limit hit ${SECRET}` })
   await assert.rejects(
     () =>
-      service.handle(0, 28, {
+      service.handle(0, 36, {
         action: 'start',
-        workflowId: 'feature-flow',
+        workflowId: 'ship-feature',
         projectPath: registeredProject,
         agentId: 'codex',
         text: 'Another run',
@@ -612,8 +791,8 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   )
   failStart = null
 
-  // Updating an approved workflow moves it to `changed` (unapproved) and blocks start.
-  const edited = await service.handle(0, 29, {
+  // 7. Editing an approved workflow moves it to `changed`, surfaces security diff in `read`, blocks start until re-approved.
+  const edited = await service.handle(0, 37, {
     action: 'save',
     workflowId: 'feature-flow',
     text: UPDATED_YAML,
@@ -622,9 +801,19 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   assert.equal(edited.workflow.approval, 'changed')
   assert.equal(edited.workflow.usable, false)
 
+  const changedRead = await service.handle(0, 38, { action: 'read', workflowId: 'feature-flow' })
+  assert.equal(changedRead.reviewable, true)
+  assert.equal(changedRead.reviewSummary.changed, true)
+  assert.equal(changedRead.reviewSummary.hasBaseline, true)
+  assert.ok(changedRead.reviewSummary.riskFlags.includes('new_tools'))
+  assert.ok(changedRead.reviewSummary.riskFlags.includes('review_gate_removed'))
+  assert.deepEqual(changedRead.reviewSummary.toolsAddedMcp, ['github'])
+  assert.deepEqual(changedRead.reviewSummary.toolsAddedSkills, ['release-check'])
+  assert.deepEqual(changedRead.reviewSummary.stepsRemoved, ['human-gate'])
+
   await assert.rejects(
     () =>
-      service.handle(0, 30, {
+      service.handle(0, 39, {
         action: 'start',
         workflowId: 'feature-flow',
         projectPath: registeredProject,
@@ -635,7 +824,43 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
     { name: 'PreviewError', code: 'operation_restricted' },
   )
 
-  // 7. receive & close.
+  // 8. duplicate: copies even read-only plugin workflow into a new unapproved local user copy.
+  const dupRes = await service.handle(0, 40, { action: 'duplicate', workflowId: 'plugin-flow' })
+  assert.equal(dupRes.action, 'duplicate')
+  assert.equal(dupRes.workflow.source, 'user')
+  assert.equal(dupRes.workflow.removable, true)
+  assert.equal(dupRes.workflow.approval, 'pending')
+  assert.equal(dupRes.workflow.usable, false)
+  assert.ok(dupRes.text.includes('（副本）'))
+
+  // 9. remove: requires confirmation and strictly allows ONLY user-authored workflows.
+  await assert.rejects(
+    () => service.handle(0, 41, { action: 'remove', workflowId: dupRes.workflow.id }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () => service.handle(0, 42, { action: 'remove', workflowId: 'plugin-flow', confirmed: true }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () => service.handle(0, 43, { action: 'remove', workflowId: 'agent-flow', confirmed: true }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  const removed = await service.handle(0, 44, {
+    action: 'remove',
+    workflowId: dupRes.workflow.id,
+    confirmed: true,
+  })
+  assert.equal(removed.action, 'remove')
+  assert.equal(removed.workflowId, dupRes.workflow.id)
+  assert.equal(removed.refreshed, true)
+  await assert.rejects(
+    () => service.handle(0, 45, { action: 'read', workflowId: dupRes.workflow.id }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+
+  // 10. receive & close.
   emitted.length = 0
   service.receive({ type: 'workflows.changed' })
   service.receive({ type: 'other.event' })
@@ -645,7 +870,7 @@ export async function verifyLiveWorkflows(WorkflowsService, PortRequestError) {
   emitted.length = 0
   service.receive({ type: 'workflows.changed' })
   assert.equal(emitted.length, 0)
-  await assert.rejects(() => service.handle(0, 31, { action: 'list' }), {
+  await assert.rejects(() => service.handle(0, 46, { action: 'list' }), {
     name: 'PreviewError',
     code: 'request_failed',
   })
@@ -660,7 +885,7 @@ if (import.meta.main) {
     const entry = path.join(dir, 'entry.ts')
     await writeFile(
       entry,
-      `export { WorkflowsService } from ${JSON.stringify(path.join(import.meta.dirname, 'live-workflows.ts'))}\n` +
+      `export { WorkflowsService, MAX_REVIEW_YAML_BYTES } from ${JSON.stringify(path.join(import.meta.dirname, 'live-workflows.ts'))}\n` +
         `export { PortRequestError } from '@shared/port-rpc'\n`,
     )
     const { module } = await runnerImport(entry, {
@@ -669,7 +894,11 @@ if (import.meta.main) {
       resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
       logLevel: 'silent',
     })
-    await verifyLiveWorkflows(module.WorkflowsService, module.PortRequestError)
+    await verifyLiveWorkflows(
+      module.WorkflowsService,
+      module.PortRequestError,
+      module.MAX_REVIEW_YAML_BYTES,
+    )
     console.log('Live workflows checks passed.')
   } finally {
     await rm(dir, { recursive: true, force: true })

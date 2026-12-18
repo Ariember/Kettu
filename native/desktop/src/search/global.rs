@@ -285,6 +285,7 @@ impl GlobalAction {
             self,
             Self::NewSession
                 | Self::NewBot
+                | Self::NewWorkflow
                 | Self::ManageRoles
                 | Self::NewRole
                 | Self::OpenProject
@@ -1336,7 +1337,11 @@ impl Workbench {
                 }
             }
             GlobalAction::NewWorkflow => {
-                self.new_workflow_draft("", window, cx);
+                if self.live.is_some() {
+                    self.open_live_workflow_new(window, cx);
+                } else {
+                    self.new_workflow_draft("", window, cx);
+                }
             }
             GlobalAction::ManageRoles => {
                 self.settings.open_section(SectionId::Roles);
@@ -2170,6 +2175,7 @@ mod tests {
     fn live_actions_open_enabled_pages_and_distinguish_open_bots_from_new_bot() {
         for act in [
             GlobalAction::NewBot,
+            GlobalAction::NewWorkflow,
             GlobalAction::ManageRoles,
             GlobalAction::NewRole,
             GlobalAction::OpenOverview,
@@ -2184,11 +2190,7 @@ mod tests {
         ] {
             assert!(act.available_live(), "{act:?} should be available in live");
         }
-        for act in [
-            GlobalAction::NewWorkflow,
-            GlobalAction::OpenRemoteDesktop,
-            GlobalAction::StarKettu,
-        ] {
+        for act in [GlobalAction::OpenRemoteDesktop, GlobalAction::StarKettu] {
             assert!(
                 !act.available_live(),
                 "{act:?} should stay disabled in live"
@@ -2210,6 +2212,10 @@ mod tests {
                 GlobalAction::OpenBots.label(t),
                 GlobalAction::NewBot.label(t)
             );
+            assert_ne!(
+                GlobalAction::OpenWorkflows.label(t),
+                GlobalAction::NewWorkflow.label(t)
+            );
             for (act, query) in [
                 (GlobalAction::OpenOverview, "overview"),
                 (GlobalAction::OpenOverview, "总览"),
@@ -2223,6 +2229,9 @@ mod tests {
                 (GlobalAction::OpenMarketplace, "市场"),
                 (GlobalAction::OpenWorkflows, "workflows"),
                 (GlobalAction::OpenWorkflows, "工作流"),
+                (GlobalAction::NewWorkflow, "new workflow"),
+                (GlobalAction::NewWorkflow, "新建工作流"),
+                (GlobalAction::NewWorkflow, "创建工作流"),
                 (GlobalAction::ManageRoles, "roles"),
                 (GlobalAction::ManageRoles, "角色"),
                 (GlobalAction::NewRole, "new role"),

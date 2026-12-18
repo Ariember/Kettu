@@ -1,8 +1,10 @@
 // Live workflows service for GPUI --live mode. Translates strictly validated UI actions into
-// real host `workflows.list/read/save/pin/setEnabled` and `tasks.start` calls, preserves host
-// approval/permission/limit boundaries (never auto-approving, never skipping plan limits, and
-// never starting unapproved/disabled/invalid workflows), validates ownership on targeted actions,
-// and projects credential-free payloads without masking failures.
+// real host `workflows.list/read/save/approve/remove/pin/setEnabled` and `tasks.start` calls,
+// preserves host approval/permission/limit boundaries (never auto-approving on save, binding
+// explicit approval strictly to the full YAML and SHA-256 hash shown to the user, never skipping
+// plan limits, and never starting unapproved/disabled/invalid workflows), validates ownership on
+// targeted actions, and projects credential-free payloads without masking failures.
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import type { AgentStatus, HostEvent, Project } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
@@ -11,6 +13,7 @@ import type { AgentId } from '@shared/thread'
 import {
   AUTO_MODEL_ID_CHARS,
   canRunWorkflowSteps,
+  isLocalHostAlias,
   LEGACY_OFFICIAL,
   MAX_WORKFLOW_STEPS,
   STEP_MODES,
@@ -19,20 +22,25 @@ import {
   usableWorkflow,
   WORKFLOW_FILE_BYTES,
   WORKFLOW_ID_CHARS,
+  WORKFLOW_NAME_CHARS,
   WORKFLOW_SOURCES,
+  type ApprovedWorkflow,
   type StepMode,
   type StepPick,
   type TaskStart,
   type TaskView,
   type WireWorkflowEntry,
+  type Workflow,
   type WorkflowProblem,
   type WorkflowSaveResult,
 } from '@shared/workflow'
-import { defaultWorkflowYaml, inspectWorkflowYaml } from '@shared/workflow-ast'
+import { defaultWorkflowYaml, inspectWorkflowYaml, patchWorkflowMeta } from '@shared/workflow-ast'
+import { diffWorkflows } from '@shared/workflow-diff'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
 const WORKFLOW_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
+const WORKFLOW_HASH_RE = /^[0-9a-f]{64}$/
 const TASK_ID_RE = /^t-[a-z0-9][a-z0-9-]{1,30}$/
 const STEP_ID_MAX = 64
 const EFFORT_MAX = 64
@@ -41,12 +49,18 @@ const MAX_DESC_CHARS = 480
 const MAX_PROBLEM_AT_CHARS = 120
 const MAX_PROBLEM_MSG_CHARS = 320
 const MAX_PROBLEMS = 40
+// Upper bound for full un-truncated YAML display during approval review. Files larger than this
+// cannot be guaranteed to render in full without truncation and are refused for approval.
+export const MAX_REVIEW_YAML_BYTES = 64 * 1024
 
 const LIST_KEYS = new Set(['action'])
 const READ_KEYS = new Set(['action', 'workflowId'])
 const VALIDATE_KEYS = new Set(['action', 'text'])
 // Deliberately omit `approve`: saving from the desktop editor never self-approves a workflow.
 const SAVE_KEYS = new Set(['action', 'workflowId', 'text'])
+const APPROVE_KEYS = new Set(['action', 'workflowId', 'hash', 'confirmed'])
+const DUPLICATE_KEYS = new Set(['action', 'workflowId'])
+const REMOVE_KEYS = new Set(['action', 'workflowId', 'confirmed'])
 const SET_ENABLED_KEYS = new Set(['action', 'workflowId', 'enabled'])
 const PIN_KEYS = new Set(['action', 'workflowId', 'stepId', 'pick'])
 // Deliberately omit `permissionMode`, `host`, `project` from step pin edits to avoid escalation.
@@ -74,6 +88,8 @@ const VALID_STEP_MODES: ReadonlySet<string> = new Set<string>(STEP_MODES)
 
 export type WireAgentAvailability =
   'available' | 'unchecked' | 'missing' | 'auth_required' | 'unavailable'
+
+export type ReviewBlockedReason = 'truncated' | 'unreadable' | 'hash_mismatch' | 'invalid'
 
 export interface WireWorkflowAgent {
   id: string
@@ -127,6 +143,7 @@ export interface WireWorkflowItem {
   format: number | null
   source: string
   readOnly: boolean
+  removable: boolean
   pluginName: string | null
   approval: 'approved' | 'pending' | 'changed' | 'official'
   enabled: boolean
@@ -142,6 +159,23 @@ export interface WireWorkflowItem {
   changedAt: number | null
 }
 
+export interface WireReviewSummary {
+  mcpTools: string[]
+  skills: string[]
+  remoteHosts: string[]
+  agentStepCount: number
+  humanGateCount: number
+  changed: boolean
+  hasBaseline: boolean
+  riskFlags: string[]
+  metaChanged: string[]
+  stepsAdded: string[]
+  stepsRemoved: string[]
+  stepsModified: string[]
+  toolsAddedMcp: string[]
+  toolsAddedSkills: string[]
+}
+
 export interface WireWorkflowSnapshot {
   workflows: WireWorkflowItem[]
   agents: WireWorkflowAgent[]
@@ -155,8 +189,14 @@ type RefreshOutcome =
 interface TrackedWorkflow {
   id: string
   readOnly: boolean
+  removable: boolean
   usable: boolean
   agentStepIds: Set<string>
+}
+
+interface ReviewedSnapshot {
+  hash: string
+  shownAt: number
 }
 
 type ParsedRequest =
@@ -164,6 +204,9 @@ type ParsedRequest =
   | { action: 'read'; workflowId: string }
   | { action: 'validate'; text: string }
   | { action: 'save'; workflowId?: string; text: string }
+  | { action: 'approve'; workflowId: string; hash: string }
+  | { action: 'duplicate'; workflowId: string }
+  | { action: 'remove'; workflowId: string }
   | { action: 'setEnabled'; workflowId: string; enabled: boolean }
   | {
       action: 'pin'
@@ -222,6 +265,10 @@ function safeDisplay(value: unknown, max = MAX_DISPLAY_CHARS): string {
   return stripControls(value).replace(/\s+/g, ' ').trim().slice(0, max)
 }
 
+function sha256Hex(source: string): string {
+  return createHash('sha256').update(source, 'utf8').digest('hex')
+}
+
 function optTimestamp(value: unknown): number | null {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
   return null
@@ -244,6 +291,13 @@ function parseWorkflowId(value: unknown): string {
     value.length > WORKFLOW_ID_CHARS ||
     !WORKFLOW_ID_RE.test(value)
   ) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
+function parseWorkflowHash(value: unknown): string {
+  if (typeof value !== 'string' || !WORKFLOW_HASH_RE.test(value)) {
     throw new PreviewError('invalid_request')
   }
   return value
@@ -393,6 +447,11 @@ function projectStepMode(
   return 'auto'
 }
 
+function isUserRemovable(entry: Partial<WireWorkflowEntry>): boolean {
+  const origin = entry.origin && isRecord(entry.origin) ? entry.origin : null
+  return entry.source === 'user' && origin === null
+}
+
 function projectWorkflowEntry(raw: unknown): WireWorkflowItem | null {
   if (!isRecord(raw)) return null
   const entry = raw as Partial<WireWorkflowEntry>
@@ -455,6 +514,7 @@ function projectWorkflowEntry(raw: unknown): WireWorkflowItem | null {
   const origin = entry.origin && isRecord(entry.origin) ? entry.origin : null
   const isPlugin = entry.source === 'plugin' || origin?.kind === 'plugin'
   const readOnly = isPlugin || entry.source === LEGACY_OFFICIAL
+  const removable = !readOnly && isUserRemovable(entry)
   const pluginName =
     origin?.kind === 'plugin' && typeof origin.plugin === 'string'
       ? safeDisplay(origin.plugin, 80) || null
@@ -496,6 +556,7 @@ function projectWorkflowEntry(raw: unknown): WireWorkflowItem | null {
     format,
     source: entry.source,
     readOnly,
+    removable,
     pluginName,
     approval,
     enabled,
@@ -512,9 +573,145 @@ function projectWorkflowEntry(raw: unknown): WireWorkflowItem | null {
   }
 }
 
+function isWorkflowObject(value: unknown): value is Workflow {
+  return isRecord(value) && Array.isArray(value.steps) && typeof value.name === 'string'
+}
+
+function buildReviewSummary(
+  entry: Partial<WireWorkflowEntry>,
+  approved: Partial<ApprovedWorkflow> | null,
+): WireReviewSummary {
+  const mcpSet = new Set<string>()
+  const skillSet = new Set<string>()
+  const hostSet = new Set<string>()
+  let agentStepCount = 0
+  let humanGateCount = 0
+
+  const currentWorkflow = isWorkflowObject(entry.workflow) ? entry.workflow : null
+  if (currentWorkflow) {
+    for (const step of currentWorkflow.steps) {
+      if (!isRecord(step)) continue
+      const by = step.by === 'you' ? 'you' : 'agent'
+      if (by === 'agent') agentStepCount++
+      if (by === 'you' || step.youReview === true) humanGateCount++
+      const tools = isRecord(step.tools) ? step.tools : null
+      if (tools && Array.isArray(tools.mcp)) {
+        for (const item of tools.mcp) {
+          const clean = safeDisplay(item, 80)
+          if (clean) mcpSet.add(clean)
+        }
+      }
+      if (tools && Array.isArray(tools.skills)) {
+        for (const item of tools.skills) {
+          const clean = safeDisplay(item, 80)
+          if (clean) skillSet.add(clean)
+        }
+      }
+      if (typeof step.host === 'string' && !isLocalHostAlias(step.host)) {
+        const cleanHost = safeDisplay(step.host, 80)
+        if (cleanHost) hostSet.add(cleanHost)
+      }
+    }
+  }
+
+  const changed = entry.approval === 'changed'
+  const prevWorkflow = approved && isWorkflowObject(approved.workflow) ? approved.workflow : null
+  let hasBaseline = false
+  let riskFlags: string[] = []
+  let metaChanged: string[] = []
+  let stepsAdded: string[] = []
+  let stepsRemoved: string[] = []
+  let stepsModified: string[] = []
+  let toolsAddedMcp: string[] = []
+  let toolsAddedSkills: string[] = []
+
+  if (changed && currentWorkflow && prevWorkflow) {
+    const diff = diffWorkflows(
+      prevWorkflow,
+      currentWorkflow,
+      isRecord(entry.pins) ? entry.pins : {},
+    )
+    hasBaseline = diff.hasBaseline
+    riskFlags = [...diff.riskFlags]
+    metaChanged = [...diff.metaChanged]
+    stepsAdded = diff.stepsAdded.map((s) => safeDisplay(s.id, STEP_ID_MAX)).filter(Boolean)
+    stepsRemoved = diff.stepsRemoved.map((s) => safeDisplay(s.id, STEP_ID_MAX)).filter(Boolean)
+    stepsModified = diff.stepsModified.map((s) => safeDisplay(s.id, STEP_ID_MAX)).filter(Boolean)
+    toolsAddedMcp = diff.toolsAdded.mcp.map((s) => safeDisplay(s, 80)).filter(Boolean)
+    toolsAddedSkills = diff.toolsAdded.skills.map((s) => safeDisplay(s, 80)).filter(Boolean)
+  }
+
+  return {
+    mcpTools: [...mcpSet].sort(),
+    skills: [...skillSet].sort(),
+    remoteHosts: [...hostSet].sort(),
+    agentStepCount,
+    humanGateCount,
+    changed,
+    hasBaseline,
+    riskFlags,
+    metaChanged,
+    stepsAdded,
+    stepsRemoved,
+    stepsModified,
+    toolsAddedMcp,
+    toolsAddedSkills,
+  }
+}
+
+function evaluateReviewRead(
+  rawEntry: Partial<WireWorkflowEntry>,
+  rawText: unknown,
+  workflow: WireWorkflowItem,
+): {
+  text: string | null
+  reviewHash: string | null
+  reviewable: boolean
+  reviewBlockedReason: ReviewBlockedReason | null
+} {
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
+    return { text: null, reviewHash: null, reviewable: false, reviewBlockedReason: 'unreadable' }
+  }
+  if (hasForbiddenMultiline(rawText)) {
+    return { text: null, reviewHash: null, reviewable: false, reviewBlockedReason: 'unreadable' }
+  }
+  const byteLen = Buffer.byteLength(rawText, 'utf8')
+  if (byteLen > MAX_REVIEW_YAML_BYTES || byteLen > WORKFLOW_FILE_BYTES) {
+    return { text: null, reviewHash: null, reviewable: false, reviewBlockedReason: 'truncated' }
+  }
+  const entryHash =
+    typeof rawEntry.hash === 'string' && WORKFLOW_HASH_RE.test(rawEntry.hash) ? rawEntry.hash : null
+  if (!entryHash || sha256Hex(rawText) !== entryHash) {
+    return {
+      text: rawText,
+      reviewHash: null,
+      reviewable: false,
+      reviewBlockedReason: 'hash_mismatch',
+    }
+  }
+  if (workflow.problems.length > 0 || !isWorkflowObject(rawEntry.workflow)) {
+    return { text: rawText, reviewHash: null, reviewable: false, reviewBlockedReason: 'invalid' }
+  }
+  return {
+    text: rawText,
+    reviewHash: entryHash,
+    reviewable: true,
+    reviewBlockedReason: null,
+  }
+}
+
+function buildCopyName(baseName: string, isZh: boolean): string {
+  const suffix = isZh ? '（副本）' : ' (Copy)'
+  const clean = safeDisplay(baseName, WORKFLOW_NAME_CHARS) || (isZh ? '工作流' : 'Workflow')
+  const maxBase = Math.max(1, WORKFLOW_NAME_CHARS - suffix.length)
+  return `${clean.slice(0, maxBase).trim()}${suffix}`
+}
+
 export class WorkflowsService {
   private closed = false
   private knownWorkflows = new Map<string, TrackedWorkflow>()
+  /** Exact workflowId -> hash receipts verified from a full, untruncated read shown to the user. */
+  private reviewedSnapshots = new Map<string, ReviewedSnapshot>()
 
   constructor(private readonly context: ServiceContext) {}
 
@@ -530,6 +727,12 @@ export class WorkflowsService {
         return this.validateDraft(req.text)
       case 'save':
         return this.saveWorkflow(req.workflowId, req.text)
+      case 'approve':
+        return this.approveWorkflow(req.workflowId, req.hash)
+      case 'duplicate':
+        return this.duplicateWorkflow(req.workflowId)
+      case 'remove':
+        return this.removeWorkflow(req.workflowId)
       case 'setEnabled':
         return this.setWorkflowEnabled(req.workflowId, req.enabled)
       case 'pin':
@@ -542,6 +745,8 @@ export class WorkflowsService {
   receive(event: HostEvent): void {
     if (this.closed) return
     if (event.type === 'workflows.changed') {
+      // Any library change invalidates previously shown approval snapshots until re-read.
+      this.reviewedSnapshots.clear()
       this.context.emit(0, { event: 'changed' })
     }
   }
@@ -549,6 +754,7 @@ export class WorkflowsService {
   async close(): Promise<void> {
     this.closed = true
     this.knownWorkflows.clear()
+    this.reviewedSnapshots.clear()
   }
 
   private trackWorkflow(item: WireWorkflowItem): void {
@@ -559,6 +765,7 @@ export class WorkflowsService {
     this.knownWorkflows.set(item.id, {
       id: item.id,
       readOnly: item.readOnly,
+      removable: item.removable,
       usable: item.usable,
       agentStepIds,
     })
@@ -594,6 +801,24 @@ export class WorkflowsService {
           data.workflowId === undefined ? undefined : parseWorkflowId(data.workflowId)
         const text = parseYamlText(data.text)
         return { action: 'save', workflowId, text }
+      }
+      case 'approve': {
+        assertAllowedKeys(data, APPROVE_KEYS)
+        if (data.confirmed !== true) throw new PreviewError('invalid_request')
+        return {
+          action: 'approve',
+          workflowId: parseWorkflowId(data.workflowId),
+          hash: parseWorkflowHash(data.hash),
+        }
+      }
+      case 'duplicate': {
+        assertAllowedKeys(data, DUPLICATE_KEYS)
+        return { action: 'duplicate', workflowId: parseWorkflowId(data.workflowId) }
+      }
+      case 'remove': {
+        assertAllowedKeys(data, REMOVE_KEYS)
+        if (data.confirmed !== true) throw new PreviewError('invalid_request')
+        return { action: 'remove', workflowId: parseWorkflowId(data.workflowId) }
       }
       case 'setEnabled': {
         assertAllowedKeys(data, SET_ENABLED_KEYS)
@@ -728,19 +953,32 @@ export class WorkflowsService {
     const res = await this.request(() =>
       this.context.port.request('workflows.read', { workflowId }),
     )
-    if (!isRecord(res)) throw new PreviewError('request_failed')
-    const workflow = projectWorkflowEntry(res.entry)
+    if (!isRecord(res) || !isRecord(res.entry)) throw new PreviewError('request_failed')
+    const rawEntry = res.entry as Partial<WireWorkflowEntry>
+    const workflow = projectWorkflowEntry(rawEntry)
     if (!workflow || workflow.id !== workflowId) throw new PreviewError('request_failed')
     this.trackWorkflow(workflow)
-    const text =
-      typeof res.text === 'string' && Buffer.byteLength(res.text, 'utf8') <= WORKFLOW_FILE_BYTES
-        ? res.text
-        : null
-    const approved = isRecord(res.approved) ? res.approved : null
+
+    const evaluated = evaluateReviewRead(rawEntry, res.text, workflow)
+    if (evaluated.reviewable && evaluated.reviewHash) {
+      this.reviewedSnapshots.set(workflowId, {
+        hash: evaluated.reviewHash,
+        shownAt: Date.now(),
+      })
+    } else {
+      this.reviewedSnapshots.delete(workflowId)
+    }
+
+    const approved = isRecord(res.approved) ? (res.approved as Partial<ApprovedWorkflow>) : null
+    const reviewSummary = buildReviewSummary(rawEntry, approved)
     return {
       action: 'read',
       workflow,
-      text,
+      text: evaluated.text,
+      reviewHash: evaluated.reviewHash,
+      reviewable: evaluated.reviewable,
+      reviewBlockedReason: evaluated.reviewBlockedReason,
+      reviewSummary,
       approvedChanged: workflow.approval === 'changed' || approved !== null,
       approvedAt: workflow.approvedAt ?? optTimestamp(approved?.approvedAt),
       changedAt: workflow.changedAt ?? optTimestamp(approved?.changedAt),
@@ -775,6 +1013,7 @@ export class WorkflowsService {
     if (!workflow || (workflowId !== undefined && workflow.id !== workflowId)) {
       throw new PreviewError('request_failed')
     }
+    this.reviewedSnapshots.delete(workflow.id)
     this.trackWorkflow(workflow)
     const savedText = typeof res.text === 'string' ? res.text : text
     const problems = projectProblems(res.problems)
@@ -786,6 +1025,124 @@ export class WorkflowsService {
       text: savedText,
       syntaxError: null,
       problems,
+      ...refresh,
+    }
+  }
+
+  private async approveWorkflow(workflowId: string, hash: string) {
+    this.requireListedWorkflow(workflowId)
+    // Strictly bind approval to a full, un-truncated read that was actually shown to the user.
+    const shown = this.reviewedSnapshots.get(workflowId)
+    if (!shown || shown.hash !== hash) {
+      throw new PreviewError('conflict')
+    }
+
+    // Re-read from host right before approving to reject stale, truncated, unreadable, or mutated
+    // files without relying on cached state.
+    const latest = await this.request(() =>
+      this.context.port.request('workflows.read', { workflowId }),
+    )
+    if (!isRecord(latest) || !isRecord(latest.entry)) {
+      this.reviewedSnapshots.delete(workflowId)
+      throw new PreviewError('request_failed')
+    }
+    const rawEntry = latest.entry as Partial<WireWorkflowEntry>
+    const latestWorkflow = projectWorkflowEntry(rawEntry)
+    if (!latestWorkflow || latestWorkflow.id !== workflowId) {
+      this.reviewedSnapshots.delete(workflowId)
+      throw new PreviewError('request_failed')
+    }
+    const evaluated = evaluateReviewRead(rawEntry, latest.text, latestWorkflow)
+    if (!evaluated.reviewable || evaluated.reviewHash !== hash) {
+      this.reviewedSnapshots.delete(workflowId)
+      if (evaluated.reviewBlockedReason === 'invalid') {
+        throw new PreviewError('invalid_request')
+      }
+      throw new PreviewError('conflict')
+    }
+
+    const approvedEntry = await this.request<WireWorkflowEntry>(() =>
+      this.context.port.request('workflows.approve', { workflowId, hash }),
+    )
+    const workflow = projectWorkflowEntry(approvedEntry)
+    if (!workflow || workflow.id !== workflowId || workflow.approval !== 'approved') {
+      throw new PreviewError('request_failed')
+    }
+    this.reviewedSnapshots.delete(workflowId)
+    this.trackWorkflow(workflow)
+    const refresh = await this.refreshAfterMutation()
+    return {
+      action: 'approve',
+      workflow,
+      ...refresh,
+    }
+  }
+
+  private async duplicateWorkflow(workflowId: string) {
+    this.requireListedWorkflow(workflowId)
+    const sourceRead = await this.request(() =>
+      this.context.port.request('workflows.read', { workflowId }),
+    )
+    if (!isRecord(sourceRead) || !isRecord(sourceRead.entry)) {
+      throw new PreviewError('request_failed')
+    }
+    const sourceWorkflow = projectWorkflowEntry(sourceRead.entry)
+    if (!sourceWorkflow || sourceWorkflow.id !== workflowId) {
+      throw new PreviewError('request_failed')
+    }
+    if (
+      typeof sourceRead.text !== 'string' ||
+      sourceRead.text.trim().length === 0 ||
+      hasForbiddenMultiline(sourceRead.text) ||
+      Buffer.byteLength(sourceRead.text, 'utf8') > WORKFLOW_FILE_BYTES
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    const copyName = buildCopyName(sourceWorkflow.name, this.context.locale().startsWith('zh'))
+    const copiedText = patchWorkflowMeta(sourceRead.text, { name: copyName })
+    const check = this.validateDraft(copiedText)
+    if (!check.valid) throw new PreviewError('invalid_request')
+
+    // Never pass `approve: true`: duplicated workflows always start unapproved.
+    const res = await this.request<WorkflowSaveResult>(() =>
+      this.context.port.request('workflows.save', { text: copiedText }),
+    )
+    if (!isRecord(res)) throw new PreviewError('request_failed')
+    const workflow = projectWorkflowEntry(res.entry)
+    if (!workflow) throw new PreviewError('request_failed')
+    this.reviewedSnapshots.delete(workflow.id)
+    this.trackWorkflow(workflow)
+    const savedText = typeof res.text === 'string' ? res.text : copiedText
+    const refresh = await this.refreshAfterMutation()
+    return {
+      action: 'duplicate',
+      workflow,
+      text: savedText,
+      ...refresh,
+    }
+  }
+
+  private async removeWorkflow(workflowId: string) {
+    const known = this.requireListedWorkflow(workflowId)
+    if (!known.removable) throw new PreviewError('operation_restricted')
+    // Authoritatively re-verify ownership on host: only user-authored workflows may be removed.
+    const latest = await this.request(() =>
+      this.context.port.request('workflows.read', { workflowId }),
+    )
+    if (!isRecord(latest) || !isRecord(latest.entry)) throw new PreviewError('request_failed')
+    const latestWorkflow = projectWorkflowEntry(latest.entry)
+    if (!latestWorkflow || latestWorkflow.id !== workflowId) {
+      throw new PreviewError('request_failed')
+    }
+    if (!latestWorkflow.removable) throw new PreviewError('operation_restricted')
+
+    await this.request<void>(() => this.context.port.request('workflows.remove', { workflowId }))
+    this.knownWorkflows.delete(workflowId)
+    this.reviewedSnapshots.delete(workflowId)
+    const refresh = await this.refreshAfterMutation()
+    return {
+      action: 'remove',
+      workflowId,
       ...refresh,
     }
   }
