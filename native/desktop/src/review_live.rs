@@ -9,12 +9,16 @@ use serde_json::{Value, json};
 
 use crate::Workbench;
 
+mod genui;
 mod view;
+pub(crate) use genui::GenUiCard;
+use genui::{GenUiDraft, GenUiValue, collect_answer_summary, collect_state_map};
 pub(crate) use view::{RenderOpts, render_card};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReviewKind {
+    Genui,
     Decision,
     SettingsChange,
     Memory,
@@ -100,6 +104,9 @@ pub(crate) enum ReviewDecision {
     All,
     Undo,
     Open,
+    Save,
+    Submit,
+    Dismiss,
 }
 
 impl ReviewDecision {
@@ -119,6 +126,9 @@ impl ReviewDecision {
             Self::All => "all",
             Self::Undo => "undo",
             Self::Open => "open",
+            Self::Save => "save",
+            Self::Submit => "submit",
+            Self::Dismiss => "dismiss",
         }
     }
 }
@@ -203,6 +213,8 @@ pub(crate) struct Review {
     pub actions: Vec<ReviewAction>,
     #[serde(default)]
     pub unsupported: Option<ReviewUnsupported>,
+    #[serde(default)]
+    pub genui: Option<GenUiCard>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +237,7 @@ pub(super) struct ArmedConfirm {
     pub digest: String,
     pub decision: ReviewDecision,
     pub option_id: Option<String>,
+    pub genui_answers: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +275,17 @@ pub(crate) struct ReviewDecisionRequest {
     pub confirmed: bool,
     pub option_id: Option<String>,
     pub note: Option<String>,
+    pub action_id: Option<String>,
+    pub state: Option<serde_json::Map<String, Value>>,
+}
+
+pub(crate) struct GenUiTextEdit {
+    pub session_ix: usize,
+    pub anchor: String,
+    pub digest: String,
+    pub key: String,
+    pub initial: String,
+    pub placeholder: String,
 }
 
 #[derive(Default)]
@@ -272,6 +296,7 @@ pub(crate) struct State {
     awaiting_sync: HashMap<(usize, String), AwaitingSync>,
     selected_options: HashMap<(usize, String), SelectedOption>,
     note_inputs: HashMap<(usize, String), NoteDraft>,
+    genui_drafts: HashMap<(usize, String), GenUiDraft>,
     expanded_previews: HashSet<(usize, String)>,
     collapsed_options: HashSet<(usize, String)>,
 }
@@ -353,6 +378,17 @@ impl State {
             .filter(|item| item.digest == digest)
     }
 
+    pub(super) fn genui_draft_for(
+        &self,
+        row_id: usize,
+        anchor: &str,
+        digest: &str,
+    ) -> Option<&GenUiDraft> {
+        self.genui_drafts
+            .get(&(row_id, anchor.to_owned()))
+            .filter(|item| item.digest == digest)
+    }
+
     pub(super) fn preview_expanded(&self, row_id: usize, anchor: &str) -> bool {
         self.expanded_previews
             .contains(&(row_id, anchor.to_owned()))
@@ -412,6 +448,7 @@ impl State {
                 self.errors.remove(&key);
                 self.selected_options.remove(&key);
                 self.note_inputs.remove(&key);
+                self.genui_drafts.remove(&key);
                 if resp.decision == ReviewDecision::Open {
                     return resp.open_artifact_id.filter(|s| !s.trim().is_empty());
                 }
@@ -591,6 +628,341 @@ impl Workbench {
                 confirmed: false,
                 option_id: None,
                 note: Some(trimmed),
+                action_id: None,
+                state: None,
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn set_genui_value(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        key: String,
+        value: GenUiValue,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+            || key.trim().is_empty()
+        {
+            return;
+        }
+        if self.live_review.is_in_flight(session_ix, &anchor, &digest) {
+            return;
+        }
+        let map_key = (session_ix, anchor);
+        self.live_review.armed.remove(&map_key);
+        self.live_review.errors.remove(&map_key);
+        let entry = self
+            .live_review
+            .genui_drafts
+            .entry(map_key)
+            .or_insert_with(|| GenUiDraft {
+                digest: digest.clone(),
+                values: HashMap::new(),
+                inputs: HashMap::new(),
+                dirty: false,
+            });
+        if entry.digest != digest {
+            entry.digest = digest;
+            entry.values.clear();
+            entry.inputs.clear();
+        }
+        entry.values.insert(key, value);
+        entry.dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn open_genui_text_input(
+        &mut self,
+        edit: GenUiTextEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || edit.session_ix != self.active
+            || !is_valid_hex64(&edit.anchor)
+            || !is_valid_hex64(&edit.digest)
+            || edit.key.trim().is_empty()
+        {
+            return;
+        }
+        if self
+            .live_review
+            .is_in_flight(edit.session_ix, &edit.anchor, &edit.digest)
+        {
+            return;
+        }
+        let map_key = (edit.session_ix, edit.anchor);
+        self.live_review.armed.remove(&map_key);
+        self.live_review.errors.remove(&map_key);
+        let draft = self
+            .live_review
+            .genui_drafts
+            .entry(map_key)
+            .or_insert_with(|| GenUiDraft {
+                digest: edit.digest.clone(),
+                values: HashMap::new(),
+                inputs: HashMap::new(),
+                dirty: false,
+            });
+        if draft.digest != edit.digest {
+            draft.digest = edit.digest;
+            draft.values.clear();
+            draft.inputs.clear();
+        }
+        if let Some(existing) = draft.inputs.get(&edit.key) {
+            let input = existing.clone();
+            input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            let placeholder = edit.placeholder;
+            let initial = edit.initial;
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(initial)
+            });
+            input.update(cx, |s, cx| s.focus(window, cx));
+            draft.inputs.insert(edit.key, input);
+        }
+        draft.dirty = true;
+        cx.notify();
+    }
+
+    fn report_genui_input_error(&mut self, err: &str, cx: &mut Context<Self>) {
+        let msg = match err {
+            "composing" => self
+                .theme
+                .tr("Finish composing first.", "请先完成输入法组字。"),
+            _ => self.theme.tr(
+                "Input exceeds maximum length.",
+                "输入内容超过最大长度限制。",
+            ),
+        };
+        self.notice(msg, cx);
+    }
+
+    pub(crate) fn save_genui_draft(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        anchor: String,
+        digest: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+            || self.live_review.is_in_flight(session_ix, &anchor, &digest)
+        {
+            return;
+        }
+        let state_res = {
+            let Some(genui) = self
+                .sessions
+                .get(session_ix)
+                .and_then(|s| s.messages.get(msg_ix))
+                .and_then(|msg| match msg {
+                    crate::Message::Tool {
+                        info: Some(info), ..
+                    } => info
+                        .review
+                        .as_ref()
+                        .filter(|r| r.digest == digest)
+                        .and_then(|r| r.genui.as_ref()),
+                    _ => None,
+                })
+            else {
+                return;
+            };
+            if !genui.can_save || !genui.blocked_reasons.is_empty() {
+                return;
+            }
+            let draft = self
+                .live_review
+                .genui_draft_for(session_ix, &anchor, &digest);
+            collect_state_map(&genui.fields, draft, cx)
+        };
+        let state_map = match state_res {
+            Ok(map) => map,
+            Err(code) => {
+                self.report_genui_input_error(code, cx);
+                return;
+            }
+        };
+        self.send_review_decision(
+            ReviewDecisionRequest {
+                session_ix,
+                msg_ix,
+                anchor,
+                digest,
+                decision: ReviewDecision::Save,
+                confirmed: false,
+                option_id: None,
+                note: None,
+                action_id: None,
+                state: Some(state_map),
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn arm_genui_submit(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        anchor: String,
+        digest: String,
+        action_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+            || action_id.trim().is_empty()
+            || self.live_review.is_in_flight(session_ix, &anchor, &digest)
+        {
+            return;
+        }
+        let current_anchor = self
+            .host
+            .as_ref()
+            .and_then(|host| host.message_anchor(session_ix, msg_ix));
+        if current_anchor != Some(anchor.as_str()) {
+            return;
+        }
+        let answers_res = {
+            let Some(genui) = self
+                .sessions
+                .get(session_ix)
+                .and_then(|s| s.messages.get(msg_ix))
+                .and_then(|msg| match msg {
+                    crate::Message::Tool {
+                        info: Some(info), ..
+                    } => info
+                        .review
+                        .as_ref()
+                        .filter(|r| r.digest == digest)
+                        .and_then(|r| r.genui.as_ref()),
+                    _ => None,
+                })
+            else {
+                return;
+            };
+            if !genui.blocked_reasons.is_empty()
+                || !genui
+                    .submit_actions
+                    .iter()
+                    .any(|a| a.action_id == action_id && !a.disabled)
+            {
+                return;
+            }
+            let draft = self
+                .live_review
+                .genui_draft_for(session_ix, &anchor, &digest);
+            collect_answer_summary(&genui.fields, draft, self.theme.zh, cx)
+        };
+        let answers = match answers_res {
+            Ok(list) => list,
+            Err(code) => {
+                self.report_genui_input_error(code, cx);
+                return;
+            }
+        };
+        let key = (session_ix, anchor);
+        self.live_review.errors.remove(&key);
+        self.live_review.armed.insert(
+            key,
+            ArmedConfirm {
+                digest,
+                decision: ReviewDecision::Submit,
+                option_id: Some(action_id),
+                genui_answers: answers,
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_genui_submit(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        anchor: String,
+        digest: String,
+        action_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+            || action_id.trim().is_empty()
+            || self.live_review.is_in_flight(session_ix, &anchor, &digest)
+        {
+            return;
+        }
+        let state_res = {
+            let Some(genui) = self
+                .sessions
+                .get(session_ix)
+                .and_then(|s| s.messages.get(msg_ix))
+                .and_then(|msg| match msg {
+                    crate::Message::Tool {
+                        info: Some(info), ..
+                    } => info
+                        .review
+                        .as_ref()
+                        .filter(|r| r.digest == digest)
+                        .and_then(|r| r.genui.as_ref()),
+                    _ => None,
+                })
+            else {
+                return;
+            };
+            if !genui.blocked_reasons.is_empty()
+                || !genui
+                    .submit_actions
+                    .iter()
+                    .any(|a| a.action_id == action_id && !a.disabled)
+            {
+                return;
+            }
+            let draft = self
+                .live_review
+                .genui_draft_for(session_ix, &anchor, &digest);
+            collect_state_map(&genui.fields, draft, cx)
+        };
+        let state_map = match state_res {
+            Ok(map) => map,
+            Err(code) => {
+                self.report_genui_input_error(code, cx);
+                return;
+            }
+        };
+        self.send_review_decision(
+            ReviewDecisionRequest {
+                session_ix,
+                msg_ix,
+                anchor,
+                digest,
+                decision: ReviewDecision::Submit,
+                confirmed: true,
+                option_id: None,
+                note: None,
+                action_id: Some(action_id),
+                state: Some(state_map),
             },
             cx,
         );
@@ -627,6 +999,7 @@ impl Workbench {
                 digest,
                 decision,
                 option_id,
+                genui_answers: Vec::new(),
             },
         );
         cx.notify();
@@ -707,6 +1080,8 @@ impl Workbench {
             confirmed,
             option_id,
             note,
+            action_id,
+            state,
         } = req;
         if self.live.is_none()
             || !self.services_ready()
@@ -739,9 +1114,32 @@ impl Workbench {
                             .is_some_and(|id| review.options.iter().any(|o| o.id == id));
                     let note_ok = decision != ReviewDecision::Revise
                         || note.as_deref().is_some_and(|n| !n.trim().is_empty());
+                    let genui_ok = match decision {
+                        ReviewDecision::Save => {
+                            review
+                                .genui
+                                .as_ref()
+                                .is_some_and(|g| g.can_save && g.blocked_reasons.is_empty())
+                                && state.is_some()
+                        }
+                        ReviewDecision::Submit => {
+                            confirmed
+                                && state.is_some()
+                                && review.genui.as_ref().is_some_and(|g| {
+                                    g.blocked_reasons.is_empty()
+                                        && action_id.as_deref().is_some_and(|id| {
+                                            g.submit_actions
+                                                .iter()
+                                                .any(|a| a.action_id == id && !a.disabled)
+                                        })
+                                })
+                        }
+                        _ => true,
+                    };
                     review.digest == digest
                         && option_ok
                         && note_ok
+                        && genui_ok
                         && review
                             .actions
                             .iter()
@@ -773,6 +1171,16 @@ impl Workbench {
         ) && let Some(text) = note.filter(|s| !s.trim().is_empty())
         {
             payload.insert("note".into(), json!(text));
+        }
+        if decision == ReviewDecision::Submit
+            && let Some(id) = action_id
+        {
+            payload.insert("actionId".into(), json!(id));
+        }
+        if matches!(decision, ReviewDecision::Save | ReviewDecision::Submit)
+            && let Some(map) = state
+        {
+            payload.insert("state".into(), Value::Object(map));
         }
 
         if let Some(token) = self.send_service("review", session_ix, Value::Object(payload), cx) {
@@ -1014,5 +1422,152 @@ mod tests {
             })),
         );
         assert_eq!(opened.as_deref(), Some("art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3"));
+    }
+
+    #[test]
+    fn genui_deserializes_and_helpers_enforce_bounds_and_draft_cleanup() {
+        let raw = json!({
+            "kind": "genui",
+            "status": "pending",
+            "digest": hex('e'),
+            "risk": "caution",
+            "op": "spec",
+            "summary": "Waiting for response",
+            "rows": [{ "label": "Budget", "value": "$120" }],
+            "actions": [
+                { "id": "save", "style": "secondary" },
+                { "id": "submit", "style": "primary", "confirm": true },
+                { "id": "dismiss", "style": "secondary" }
+            ],
+            "genui": {
+                "mode": "spec",
+                "interaction": "blocking",
+                "canSave": true,
+                "fields": [
+                    {
+                        "key": "env",
+                        "kind": "select",
+                        "label": "Environment",
+                        "options": [
+                            { "value": "staging", "label": "Staging", "description": "Safe test" },
+                            { "value": "prod", "label": "Production" }
+                        ],
+                        "value": "staging"
+                    },
+                    {
+                        "key": "replicas",
+                        "kind": "slider",
+                        "label": "Replicas",
+                        "min": 1,
+                        "max": 4,
+                        "step": 1,
+                        "unit": "pods",
+                        "value": 2
+                    },
+                    {
+                        "key": "flags",
+                        "kind": "checkbox_group",
+                        "label": "Checks",
+                        "options": [
+                            { "value": "lint", "label": "Lint" },
+                            { "value": "test", "label": "Tests" }
+                        ],
+                        "value": ["lint"]
+                    }
+                ],
+                "submitActions": [
+                    { "actionId": "apply", "label": "Apply plan", "variant": "primary" }
+                ]
+            }
+        });
+
+        let parsed: Review = serde_json::from_value(raw).expect("valid genui review");
+        assert_eq!(parsed.kind, ReviewKind::Genui);
+        let card = parsed.genui.as_ref().expect("genui payload");
+        assert_eq!(card.mode, genui::GenUiMode::Spec);
+        assert_eq!(card.interaction, genui::GenUiInteraction::Blocking);
+        assert!(card.can_save);
+        assert_eq!(card.fields.len(), 3);
+        assert_eq!(card.submit_actions.len(), 1);
+
+        let replicas = &card.fields[1];
+        let bumped = genui::step_number(replicas, &replicas.value, 1).expect("bumped");
+        assert_eq!(bumped.as_i64(), Some(3));
+        let capped = genui::step_number(
+            replicas,
+            &GenUiValue::Number(serde_json::Number::from(4)),
+            1,
+        )
+        .expect("capped");
+        assert_eq!(capped.as_i64(), Some(4));
+        assert_eq!(
+            genui::format_field_answer(replicas, &GenUiValue::Number(bumped), false),
+            "3 pods"
+        );
+
+        let toggled = genui::toggle_list_value(&card.fields[2].value, "test");
+        assert_eq!(toggled, vec!["lint".to_owned(), "test".to_owned()]);
+        let removed = genui::toggle_list_value(&GenUiValue::List(toggled), "lint");
+        assert_eq!(removed, vec!["test".to_owned()]);
+
+        let anchor = hex('a');
+        let digest = hex('e');
+        let mut state = State::default();
+        state.genui_drafts.insert(
+            (0, anchor.clone()),
+            GenUiDraft {
+                digest: digest.clone(),
+                values: HashMap::from([("env".into(), GenUiValue::String("prod".into()))]),
+                inputs: HashMap::new(),
+                dirty: true,
+            },
+        );
+        assert!(state.genui_draft_for(0, &anchor, &digest).is_some());
+        assert!(state.genui_draft_for(0, &anchor, &hex('f')).is_none());
+
+        // Host error keeps draft intact so editable state is never lost.
+        state.in_flight.insert(
+            11,
+            InFlight {
+                row_id: 0,
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+                decision: ReviewDecision::Save,
+            },
+        );
+        assert_eq!(
+            state.apply_response(0, 11, Err("session_busy".into())),
+            None
+        );
+        assert!(state.genui_draft_for(0, &anchor, &digest).is_some());
+
+        // Successful host reply clears local draft and awaits updated thread snapshot.
+        state.in_flight.insert(
+            12,
+            InFlight {
+                row_id: 0,
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+                decision: ReviewDecision::Submit,
+            },
+        );
+        assert_eq!(
+            state.apply_response(
+                0,
+                12,
+                Ok(json!({
+                    "ok": true,
+                    "anchor": anchor,
+                    "decision": "submit",
+                    "digest": digest,
+                }))
+            ),
+            None
+        );
+        assert!(state.genui_draft_for(0, &anchor, &digest).is_none());
+        assert_eq!(
+            state.awaiting_for(0, &anchor, &digest),
+            Some(ReviewDecision::Submit)
+        );
     }
 }

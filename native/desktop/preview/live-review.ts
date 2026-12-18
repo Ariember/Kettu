@@ -2,12 +2,19 @@
 // via anchor lookup, digest verification, and explicit decision whitelisting before
 // calling strictly typed host RPCs.
 import { ARTIFACT_ID } from '@shared/artifacts'
+import { GENUI_KEY_PATTERN } from '@shared/genui'
 import { PortRequestError } from '@shared/port-rpc'
 import type { ThreadEntry } from '@shared/thread'
 import type { ServiceContext } from './live-services'
 import { parseEntryId, PreviewError, toSafeErrorCode } from './protocol'
 import { parseDecisionNote, parseDecisionOptionId } from './review-decisions'
-import { projectReviewEntry, type WireReviewDecision } from './review-entries'
+import {
+  projectReviewEntry,
+  reviewProjectHelpers,
+  type WireReview,
+  type WireReviewDecision,
+} from './review-entries'
+import { validateAndMergeGenUiState } from './review-genui'
 
 type ReviewServiceContext = ServiceContext & {
   reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
@@ -21,6 +28,8 @@ const DECIDE_KEYS = new Set([
   'confirmed',
   'optionId',
   'note',
+  'actionId',
+  'state',
 ])
 const HEX_64_RE = /^[a-f0-9]{64}$/
 
@@ -28,6 +37,9 @@ const VALID_DECISIONS = new Set<WireReviewDecision>([
   'pick',
   'revise',
   'none',
+  'save',
+  'submit',
+  'dismiss',
   'change',
   'keep',
   'remember',
@@ -57,6 +69,8 @@ interface ParsedDecideRequest {
   confirmed: boolean
   optionId?: string
   note?: string
+  actionId?: string
+  state?: unknown
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -112,6 +126,26 @@ function parseRequest(data: unknown): ParsedDecideRequest {
     throw new PreviewError('empty_text')
   }
 
+  let actionId: string | undefined
+  if (data.actionId !== undefined) {
+    if (decision !== 'submit') throw new PreviewError('unexpected_field')
+    if (typeof data.actionId !== 'string' || !GENUI_KEY_PATTERN.test(data.actionId)) {
+      throw new PreviewError('invalid_request')
+    }
+    actionId = data.actionId
+  } else if (decision === 'submit') {
+    throw new PreviewError('invalid_request')
+  }
+
+  let state: unknown
+  if (data.state !== undefined) {
+    if (decision !== 'save' && decision !== 'submit') throw new PreviewError('unexpected_field')
+    if (!isRecord(data.state)) throw new PreviewError('invalid_request')
+    state = data.state
+  } else if (decision === 'save' || decision === 'submit') {
+    throw new PreviewError('invalid_request')
+  }
+
   return {
     action: 'decide',
     anchor,
@@ -120,6 +154,8 @@ function parseRequest(data: unknown): ParsedDecideRequest {
     confirmed: data.confirmed === true,
     ...(optionId !== undefined ? { optionId } : {}),
     ...(note !== undefined ? { note } : {}),
+    ...(actionId !== undefined ? { actionId } : {}),
+    ...(state !== undefined ? { state } : {}),
   }
 }
 
@@ -201,7 +237,7 @@ export class ReviewService {
     }
 
     try {
-      const openArtifactId = await this.dispatch(sessionId, entryId, entry, req)
+      const openArtifactId = await this.dispatch(sessionId, entryId, entry, projected.review, req)
       return {
         ok: true,
         anchor: req.anchor,
@@ -218,10 +254,61 @@ export class ReviewService {
     sessionId: string,
     entryId: string,
     entry: ThreadEntry,
+    projected: WireReview,
     req: ParsedDecideRequest,
   ): Promise<string | undefined> {
     const { decision } = req
     switch (entry.kind) {
+      case 'genui': {
+        const activeOrWaiting = entry.status === 'waiting' || entry.status === 'active'
+        if (!activeOrWaiting) throw new PreviewError('operation_restricted')
+        if (decision === 'dismiss') {
+          await this.context.port.request('genui.dismiss', { sessionId, entryId })
+          return undefined
+        }
+        if (entry.mode !== 'spec' || !projected.genui) {
+          throw new PreviewError('operation_restricted')
+        }
+        if (decision === 'save') {
+          if (!projected.genui.canSave) throw new PreviewError('operation_restricted')
+          const checked = validateAndMergeGenUiState(
+            entry,
+            projected.genui,
+            req.state,
+            undefined,
+            reviewProjectHelpers,
+          )
+          if (!checked.ok) throw new PreviewError(checked.code)
+          await this.context.port.request('genui.saveState', {
+            sessionId,
+            entryId,
+            state: checked.mergedState,
+          })
+          return undefined
+        }
+        if (decision === 'submit') {
+          if (!req.actionId) throw new PreviewError('invalid_request')
+          const checked = validateAndMergeGenUiState(
+            entry,
+            projected.genui,
+            req.state,
+            req.actionId,
+            reviewProjectHelpers,
+          )
+          if (!checked.ok) throw new PreviewError(checked.code)
+          await this.context.port.request('genui.submit', {
+            sessionId,
+            entryId,
+            action: req.actionId,
+            ...(checked.label ? { label: checked.label } : {}),
+            ...(checked.summary ? { summary: checked.summary } : {}),
+            state: checked.mergedState,
+          })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+      }
+
       case 'decision':
         if (entry.status === 'waiting') {
           if (decision === 'pick') {

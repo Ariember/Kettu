@@ -44,10 +44,19 @@ import type {
   ThreadEntry,
 } from '@shared/thread'
 import { projectDecisionEntry, type WireReviewOption } from './review-decisions'
+import { projectGenUiEntry, type GenUiProjectHelpers, type WireGenUi } from './review-genui'
 
 export type { WireReviewOption } from './review-decisions'
+export type {
+  WireGenUi,
+  WireGenUiField,
+  WireGenUiFieldKind,
+  WireGenUiOption,
+  WireGenUiSubmitAction,
+} from './review-genui'
 
 export type WireReviewKind =
+  | 'genui'
   | 'decision'
   | 'settings_change'
   | 'memory'
@@ -93,6 +102,9 @@ export type WireReviewDecision =
   | 'pick'
   | 'revise'
   | 'none'
+  | 'save'
+  | 'submit'
+  | 'dismiss'
   | 'change'
   | 'keep'
   | 'remember'
@@ -131,6 +143,7 @@ export interface WireReview {
   summary?: string
   rows: WireReviewRow[]
   options?: WireReviewOption[]
+  genui?: WireGenUi
   preview?: string
   warning?: string
   actions: WireReviewAction[]
@@ -2277,20 +2290,24 @@ function projectPluginDenial(entry: PluginDenialEntry): ProjectedReviewEntry {
   }
 }
 
+export const reviewProjectHelpers: GenUiProjectHelpers = {
+  sanitizeLine,
+  sanitizeMultiline,
+  computeDigest,
+  buildBody,
+  pushRow,
+}
+
 /**
  * Projects non-tool ThreadEntry approvals, artifacts, and milestones into safe GPUI cards.
  * Returns null for ordinary messages, tools, permissions, thoughts, plans, notices, and compactions.
  */
 export function projectReviewEntry(entry: ThreadEntry): ProjectedReviewEntry | null {
   switch (entry.kind) {
+    case 'genui':
+      return projectGenUiEntry(entry, reviewProjectHelpers)
     case 'decision':
-      return projectDecisionEntry(entry, {
-        sanitizeLine,
-        sanitizeMultiline,
-        computeDigest,
-        buildBody,
-        pushRow,
-      })
+      return projectDecisionEntry(entry, reviewProjectHelpers)
     case 'settings_change':
       return projectSettingsChange(entry)
     case 'memory':

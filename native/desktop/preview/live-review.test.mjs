@@ -1090,6 +1090,297 @@ export async function verifyLiveReview(ReviewService, projectReviewEntry, PortRe
   assert.ok(!hooksJson.includes('echo check'), 'raw hook shell target must not leak')
   assert.deepEqual(hooksLegacy.projected.review.actions, [])
 
+  // 8. GenUI cards: Tier-1 declarative spec (save/submit/dismiss/replay), Tier-2 HTML safety,
+  // unsupported interactive controls, and sensitive/password field blocking.
+  const genuiSpec = register({
+    kind: 'genui',
+    id: 'entry-genui-1',
+    format: 1,
+    mode: 'spec',
+    title: 'Configure deploy rollout',
+    interaction: 'blocking',
+    status: 'waiting',
+    state: {
+      hidden_meta: 'keep-me',
+      canary: true,
+      region: 'us',
+      checks: ['lint'],
+      replicas: 2,
+      note: 'initial',
+    },
+    spec: {
+      format: 1,
+      subtitle: 'Pick rollout targets for {{region}}',
+      body: [
+        { type: 'metric', label: 'Replicas', expr: 'replicas', suffix: ' pods' },
+        { type: 'switch', bind: 'canary', label: 'Canary rollout' },
+        {
+          type: 'segmented',
+          bind: 'region',
+          label: 'Region',
+          options: [
+            { value: 'us', label: 'US' },
+            { value: 'eu', label: 'EU' },
+          ],
+        },
+        {
+          type: 'checkbox_group',
+          bind: 'checks',
+          label: 'Pre-flight checks',
+          options: [
+            { value: 'lint', label: 'Lint' },
+            { value: 'e2e', label: 'E2E' },
+          ],
+        },
+        { type: 'slider', bind: 'replicas', label: 'Replica count', min: 1, max: 5, step: 1 },
+        { type: 'text_input', bind: 'note', label: 'Release note', maxLength: 120 },
+      ],
+      footer: {
+        summaryTemplate: 'Deploy {{region}} ({{replicas}})',
+        actions: [
+          { type: 'button', actionId: 'apply', label: 'Apply rollout', variant: 'primary' },
+        ],
+      },
+    },
+    after: null,
+  })
+  assert.ok(genuiSpec.projected)
+  assert.equal(genuiSpec.projected.review.kind, 'genui')
+  assert.equal(genuiSpec.projected.review.status, 'pending')
+  assert.equal(genuiSpec.projected.review.genui.mode, 'spec')
+  assert.equal(genuiSpec.projected.review.genui.canSave, true)
+  assert.equal(genuiSpec.projected.review.genui.fields.length, 5)
+  assert.deepEqual(
+    genuiSpec.projected.review.actions.map((a) => [a.id, Boolean(a.confirm)]),
+    [
+      ['save', false],
+      ['submit', true],
+      ['dismiss', false],
+    ],
+  )
+
+  // Reject injected non-editable state key or out-of-range value.
+  await assert.rejects(
+    () =>
+      service.handle(0, 40, {
+        action: 'decide',
+        anchor: genuiSpec.anchor,
+        decision: 'save',
+        state: { hidden_meta: 'tampered' },
+        digest: genuiSpec.projected.review.digest,
+      }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 41, {
+        action: 'decide',
+        anchor: genuiSpec.anchor,
+        decision: 'save',
+        state: { replicas: 99 },
+        digest: genuiSpec.projected.review.digest,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  // Save draft merges edited fields while preserving authoritative hidden_meta.
+  await service.handle(0, 42, {
+    action: 'decide',
+    anchor: genuiSpec.anchor,
+    decision: 'save',
+    state: { canary: false, region: 'eu', checks: ['lint', 'e2e'], replicas: 3, note: 'ready' },
+    digest: genuiSpec.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'genui.saveState',
+    {
+      sessionId,
+      entryId: 'entry-genui-1',
+      state: {
+        hidden_meta: 'keep-me',
+        canary: false,
+        region: 'eu',
+        checks: ['lint', 'e2e'],
+        replicas: 3,
+        note: 'ready',
+      },
+    },
+  ])
+
+  // Submit requires confirmed: true and valid actionId; computes server-side label & summary.
+  await assert.rejects(
+    () =>
+      service.handle(0, 43, {
+        action: 'decide',
+        anchor: genuiSpec.anchor,
+        decision: 'submit',
+        actionId: 'apply',
+        state: { region: 'eu', replicas: 3 },
+        digest: genuiSpec.projected.review.digest,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await service.handle(0, 44, {
+    action: 'decide',
+    anchor: genuiSpec.anchor,
+    decision: 'submit',
+    actionId: 'apply',
+    state: { canary: false, region: 'eu', checks: ['lint', 'e2e'], replicas: 3, note: 'go' },
+    digest: genuiSpec.projected.review.digest,
+    confirmed: true,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'genui.submit',
+    {
+      sessionId,
+      entryId: 'entry-genui-1',
+      action: 'apply',
+      label: 'Apply rollout',
+      summary: 'Deploy eu (3)',
+      state: {
+        hidden_meta: 'keep-me',
+        canary: false,
+        region: 'eu',
+        checks: ['lint', 'e2e'],
+        replicas: 3,
+        note: 'go',
+      },
+    },
+  ])
+
+  // Dismiss works on waiting card, and settled card rejects replay.
+  await service.handle(0, 45, {
+    action: 'decide',
+    anchor: genuiSpec.anchor,
+    decision: 'dismiss',
+    digest: genuiSpec.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), ['genui.dismiss', { sessionId, entryId: 'entry-genui-1' }])
+
+  entries.set(genuiSpec.anchor, {
+    ...entries.get(genuiSpec.anchor),
+    status: 'submitted',
+    submission: {
+      action: 'apply',
+      summary: 'Deploy eu (3)',
+      state: { region: 'eu', replicas: 3 },
+      submittedAt: 1_700_000_010_000,
+    },
+  })
+  await assert.rejects(
+    () =>
+      service.handle(0, 46, {
+        action: 'decide',
+        anchor: genuiSpec.anchor,
+        decision: 'submit',
+        actionId: 'apply',
+        state: { region: 'eu' },
+        digest: genuiSpec.projected.review.digest,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Tier-2 HTML card NEVER leaks raw HTML source and only permits dismiss.
+  const HTML_CANARY = '<script>window.__evil_payload_9988=1</script>'
+  const genuiHtml = register({
+    kind: 'genui',
+    id: 'entry-genui-html',
+    format: 1,
+    mode: 'html',
+    title: 'Interactive chart',
+    interaction: 'blocking',
+    status: 'waiting',
+    html: `<html><body>${HTML_CANARY}</body></html>`,
+    fallbackMarkdown: 'Summary fallback text for GPUI.',
+    state: {},
+    after: null,
+  })
+  const htmlJson = JSON.stringify(genuiHtml.projected)
+  assert.ok(!htmlJson.includes('__evil_payload_9988'), 'raw HTML must never leak')
+  assert.ok(!htmlJson.includes('<script>'), 'raw HTML tags must never leak')
+  assert.equal(genuiHtml.projected.review.preview, 'Summary fallback text for GPUI.')
+  assert.equal(genuiHtml.projected.review.unsupported, 'unsupported_kind')
+  assert.deepEqual(
+    genuiHtml.projected.review.actions.map((a) => a.id),
+    ['dismiss'],
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 47, {
+        action: 'decide',
+        anchor: genuiHtml.anchor,
+        decision: 'submit',
+        actionId: 'apply',
+        state: {},
+        digest: genuiHtml.projected.review.digest,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await service.handle(0, 48, {
+    action: 'decide',
+    anchor: genuiHtml.anchor,
+    decision: 'dismiss',
+    digest: genuiHtml.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), ['genui.dismiss', { sessionId, entryId: 'entry-genui-html' }])
+
+  // Spec with unsupported interactive table blocks submit/save while allowing dismiss.
+  const genuiUnsupported = register({
+    kind: 'genui',
+    id: 'entry-genui-tbl',
+    format: 1,
+    mode: 'spec',
+    title: 'Pick rows',
+    interaction: 'blocking',
+    status: 'waiting',
+    state: { picked: [] },
+    spec: {
+      format: 1,
+      body: [
+        {
+          type: 'table',
+          columns: [{ key: 'name', label: 'Name' }],
+          rows: [{ id: 'r1', name: 'Row 1' }],
+          selectable: 'multi',
+          bindSelection: 'picked',
+        },
+      ],
+      footer: { actions: [{ type: 'button', actionId: 'go', label: 'Go' }] },
+    },
+    after: null,
+  })
+  assert.equal(genuiUnsupported.projected.review.unsupported, 'incomplete_scope')
+  assert.deepEqual(
+    genuiUnsupported.projected.review.actions.map((a) => a.id),
+    ['dismiss'],
+  )
+
+  // Spec asking for password/token blocks collection & submission while allowing dismiss.
+  const genuiSecret = register({
+    kind: 'genui',
+    id: 'entry-genui-sec',
+    format: 1,
+    mode: 'spec',
+    title: 'Enter credentials',
+    interaction: 'blocking',
+    status: 'waiting',
+    state: { api_token: '' },
+    spec: {
+      format: 1,
+      body: [{ type: 'text_input', bind: 'api_token', label: 'API Token' }],
+      footer: { actions: [{ type: 'button', actionId: 'go', label: 'Save' }] },
+    },
+    after: null,
+  })
+  assert.equal(genuiSecret.projected.review.unsupported, 'incomplete_scope')
+  assert.ok(genuiSecret.projected.review.genui.blockedReasons.includes('sensitive_field'))
+  assert.deepEqual(
+    genuiSecret.projected.review.actions.map((a) => a.id),
+    ['dismiss'],
+  )
+
   // Closed service rejects further actions.
   await service.close()
   await assert.rejects(
