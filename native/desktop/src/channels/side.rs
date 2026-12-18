@@ -1691,6 +1691,135 @@ impl Workbench {
         side.live.reconcile(&mut session.side_chat, synced)
     }
 
+    pub(crate) fn side_btw_available(&self, id: usize) -> bool {
+        if self.live.is_none() {
+            return false;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        if session.archived || session.messages.is_empty() {
+            return false;
+        }
+        if session.side_chat.chat.route != Route::None {
+            return true;
+        }
+        self.live_side_session_key(id).is_some()
+            && (self.effective_side_ask_agent(id).is_some()
+                || !session.side_chat.chat.entries.is_empty()
+                || !session.side_chat.chat.queue.is_empty()
+                || session.side_chat.can_undo)
+    }
+
+    /// Routes composer `/btw` through the existing side-chat channel without
+    /// touching any unsent draft or quote in the side-chat input box.
+    /// Returns `true` only for bare `/btw` (immediate open); questions wait for
+    /// confirmed `side_ack` via `AskOrigin::ComposerBtw` before clearing the main draft.
+    pub(crate) fn dispatch_btw_to_side(
+        &mut self,
+        id: usize,
+        raw_draft: &str,
+        question: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let t = self.theme;
+        if self.active != id || self.page != Page::Chat || self.live.is_none() {
+            return false;
+        }
+        let host_connected = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.ready && !host.disconnected());
+        if !host_connected || self.live.as_ref().is_some_and(|l| l.error.is_some()) {
+            self.notice(
+                t.tr(
+                    "Side chat is unavailable while disconnected. Your draft was kept.",
+                    "主机未连接，暂无法使用侧聊。已保留草稿。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        if session.archived {
+            self.notice(
+                t.tr(
+                    "Side chat is unavailable in an archived session.",
+                    "已归档会话无法使用侧聊。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        let session_key = self.live_side_session_key(id);
+        if session.messages.is_empty() || session_key.is_none() {
+            self.notice(
+                t.tr(
+                    "Start the conversation first to use /btw side chat.",
+                    "请先开始对话后再使用 /btw 侧聊。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        if !self.side_btw_available(id) {
+            self.notice(
+                t.tr(
+                    "Side chat is unavailable for this session.",
+                    "当前会话暂不可用侧聊。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        if question.is_empty() {
+            self.show_pane(Some(Pane::SideChat), cx);
+            return true;
+        }
+        if self.sessions[id].side_chat.pending() {
+            self.show_pane(Some(Pane::SideChat), cx);
+            self.notice(
+                t.tr(
+                    "A side chat request is already in progress. Wait for it to finish.",
+                    "侧聊已有请求正在发送，请稍候再试。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        let agent = self.effective_side_ask_agent(id);
+        if self.sessions[id].side_chat.chat.route == Route::None && agent.is_none() {
+            self.show_pane(Some(Pane::SideChat), cx);
+            self.notice(
+                t.tr(
+                    "Choose a side chat agent before sending /btw.",
+                    "请先在侧聊中选择智能体后再发送 /btw。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        let command = Command::Ask {
+            question: question.to_owned(),
+            quote: None,
+            agent,
+        };
+        let origin = sidechat::AskOrigin::ComposerBtw {
+            raw_draft: raw_draft.to_owned(),
+            session_key,
+        };
+        self.close_side_agent_picker(id, cx);
+        if self.send_side_with_origin(id, command, origin, cx) {
+            self.show_pane(Some(Pane::SideChat), cx);
+            self.notice(t.tr("Sending to side chat…", "正在发送至侧聊…"), cx);
+        }
+        // Keep the main draft until `side_ack` confirms success so async failure,
+        // disconnect, or session switch never drops the user's question.
+        false
+    }
+
     fn can_use_side(&self, id: usize) -> bool {
         if self.active != id || self.page != Page::Chat || self.pane != Some(Pane::SideChat) {
             return false;

@@ -351,13 +351,15 @@ fn leading_exclusive_len(text: &str, exclusive_names: &[&str]) -> usize {
     let Some(after_slash) = text.strip_prefix('/') else {
         return 0;
     };
-    let end = after_slash.find([' ', '\n']).unwrap_or(after_slash.len());
-    let token = &after_slash[..end];
-    if exclusive_names.contains(&token) {
-        1 + end
-    } else {
-        0
+    let mut best = 0usize;
+    for name in exclusive_names {
+        if let Some(rest) = after_slash.strip_prefix(name)
+            && (rest.is_empty() || rest.starts_with([' ', '\n']))
+        {
+            best = best.max(1 + name.len());
+        }
     }
+    best
 }
 
 /// Applies a chosen live slash command to the draft text without sending or clearing attachments.

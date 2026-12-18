@@ -108,6 +108,15 @@ pub(crate) enum Interrupted {
     Disconnected,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AskOrigin {
+    SidePane,
+    ComposerBtw {
+        raw_draft: String,
+        session_key: Option<String>,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub chat: Chat,
@@ -120,7 +129,9 @@ pub(crate) struct State {
 // The snapshot may have removed the entries before the acknowledgement.
 // Capture whether there was anything to undo at the time of the clear.
 struct Pending {
+    token: u32,
     command: Command,
+    origin: AskOrigin,
     undo_on_success: bool,
 }
 
@@ -232,7 +243,16 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     fn begin(&mut self, command: Command) -> Result<Request, Blocked> {
+        self.begin_with_origin(command, AskOrigin::SidePane)
+    }
+
+    fn begin_with_origin(
+        &mut self,
+        command: Command,
+        origin: AskOrigin,
+    ) -> Result<Request, Blocked> {
         if self.pending() {
             return Err(Blocked::InFlight);
         }
@@ -290,28 +310,37 @@ impl State {
             _ => {}
         }
         self.seq = self.seq.wrapping_add(1).max(1);
-        let request = command.wire(self.seq);
+        let token = self.seq;
+        let request = command.wire(token);
         let undo_on_success = match &command {
             Command::Ask { .. } => false,
             Command::Clear { undo } => !undo && !self.chat.entries.is_empty(),
             _ => self.can_undo,
         };
         self.pending = Some(Pending {
+            token,
             command,
+            origin,
             undo_on_success,
         });
         Ok(request)
     }
 
+    #[cfg(test)]
     fn finish(&mut self, token: u32, ok: bool) -> Option<Command> {
-        if token != self.seq {
+        self.finish_with_origin(token, ok)
+            .map(|(command, _)| command)
+    }
+
+    fn finish_with_origin(&mut self, token: u32, ok: bool) -> Option<(Command, AskOrigin)> {
+        if token != self.seq || self.pending.as_ref().is_none_or(|p| p.token != token) {
             return None;
         }
         let pending = self.pending.take()?;
         if ok {
             self.can_undo = pending.undo_on_success;
         }
-        Some(pending.command)
+        Some((pending.command, pending.origin))
     }
 }
 
@@ -322,11 +351,24 @@ impl Workbench {
         command: Command,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.send_side_with_origin(id, command, AskOrigin::SidePane, cx)
+    }
+
+    pub(crate) fn send_side_with_origin(
+        &mut self,
+        id: usize,
+        command: Command,
+        origin: AskOrigin,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if id != self.active || self.host.is_none() || self.sessions[id].messages.is_empty() {
             self.notice(Blocked::Unavailable.label(self.theme), cx);
             return false;
         }
-        let request = match self.sessions[id].side_chat.begin(command) {
+        let request = match self.sessions[id]
+            .side_chat
+            .begin_with_origin(command, origin)
+        {
             Ok(request) => request,
             Err(reason) => {
                 self.notice(reason.label(self.theme), cx);
@@ -349,25 +391,41 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(command) = self.sessions[id].side_chat.finish(token, ok) else {
+        let Some((command, origin)) = self.sessions[id].side_chat.finish_with_origin(token, ok)
+        else {
             return;
         };
         if let Command::Unqueue { entry } = &command {
             self.side_unqueued(id, entry, ok, window, cx);
         }
         if !ok {
-            self.notice(
-                self.theme.tr(
+            let msg = match origin {
+                AskOrigin::ComposerBtw { .. } => self.theme.tr(
+                    "Couldn’t send /btw to side chat. Your draft was kept.",
+                    "未能将 /btw 发送至侧聊，已保留草稿。",
+                ),
+                AskOrigin::SidePane => self.theme.tr(
                     "Side chat action failed. Check the conversation before retrying.",
                     "侧聊操作失败，请检查会话后重试。",
                 ),
-                cx,
-            );
+            };
+            self.notice(msg, cx);
+            cx.notify();
         } else if let Command::Ask {
             question, quote, ..
         } = command
         {
-            self.side_accepted(id, &question, quote.as_deref(), window, cx);
+            match origin {
+                AskOrigin::SidePane => {
+                    self.side_accepted(id, &question, quote.as_deref(), window, cx);
+                }
+                AskOrigin::ComposerBtw {
+                    raw_draft,
+                    session_key,
+                } => {
+                    self.btw_accepted(id, &raw_draft, session_key.as_deref(), window, cx);
+                }
+            }
         }
     }
 }
@@ -625,5 +683,56 @@ mod tests {
         state.begin(ask("Plain ask")).unwrap();
         state.detached();
         assert_eq!(state.take_interrupted_unqueue(), None);
+    }
+
+    #[test]
+    fn composer_btw_origin_binds_token_blocks_duplicates_and_ignores_late_acks() {
+        let mut state = available();
+        let origin = AskOrigin::ComposerBtw {
+            raw_draft: "/btw why did it fail?".into(),
+            session_key: Some("sess-1".into()),
+        };
+        let req = state
+            .begin_with_origin(ask("why did it fail?"), origin.clone())
+            .unwrap();
+        assert!(matches!(req, Request::SideAsk { token: 1, .. }));
+        assert!(state.has_pending_draft());
+
+        // Duplicate /btw or normal side ask while in flight is blocked.
+        assert!(matches!(
+            state.begin_with_origin(ask("why did it fail?"), origin.clone()),
+            Err(Blocked::InFlight)
+        ));
+        assert!(matches!(
+            state.begin(ask("same text")),
+            Err(Blocked::InFlight)
+        ));
+
+        // Wrong token cannot settle the pending /btw.
+        assert_eq!(state.finish_with_origin(99, true), None);
+        assert!(state.pending());
+
+        // Async failure settles with ComposerBtw origin (distinct from SidePane).
+        assert_eq!(
+            state.finish_with_origin(1, false),
+            Some((ask("why did it fail?"), origin.clone()))
+        );
+        assert!(!state.pending());
+        // Late duplicate ack is ignored.
+        assert_eq!(state.finish_with_origin(1, true), None);
+
+        // Detach or disconnect clears pending so a late ack cannot clear drafts.
+        state
+            .begin_with_origin(ask("retry"), origin.clone())
+            .unwrap();
+        state.disconnected();
+        assert!(!state.pending());
+        assert_eq!(state.finish_with_origin(2, true), None);
+
+        state.chat.route = Route::Fork;
+        state.begin_with_origin(ask("retry 2"), origin).unwrap();
+        state.detached();
+        assert!(!state.pending());
+        assert_eq!(state.finish_with_origin(3, true), None);
     }
 }

@@ -378,7 +378,12 @@ impl Workbench {
             };
         }
 
-        let rows = filter_commands(&row.commands, query)
+        let merged = super::super::builtin_commands::merge_with_builtins(
+            &row.commands,
+            self.builtin_command_caps(self.active),
+            self.theme,
+        );
+        let rows = filter_commands(&merged, query)
             .into_iter()
             .map(Choice::LiveSlash)
             .collect();
@@ -386,7 +391,7 @@ impl Workbench {
             AgentState::Failed => Some(Feedback::CommandsAgentFailed),
             AgentState::Draft => Some(Feedback::CommandsDraft),
             AgentState::Archived => Some(Feedback::CommandsArchived),
-            AgentState::Loaded if row.commands.is_empty() && query.is_empty() => {
+            AgentState::Loaded if merged.is_empty() && query.is_empty() => {
                 Some(Feedback::CommandsEmpty)
             }
             AgentState::Loaded => None,
@@ -404,12 +409,17 @@ impl Workbench {
             return false;
         }
         let text = self.composer.value(cx);
-        let all_commands = self
+        let row_commands = self
             .live_commands_row_key(self.active)
             .and_then(|key| self.live_commands.row_for(self.active, &key))
             .map(|row| row.commands.as_slice())
             .unwrap_or(&[]);
-        let Some(updated) = apply_slash_draft(&text, chosen, all_commands) else {
+        let all_commands = super::super::builtin_commands::merge_with_builtins(
+            row_commands,
+            self.builtin_command_caps(self.active),
+            self.theme,
+        );
+        let Some(updated) = apply_slash_draft(&text, chosen, &all_commands) else {
             return false;
         };
         // Fill the real draft only; preserve attachments and never auto-send.

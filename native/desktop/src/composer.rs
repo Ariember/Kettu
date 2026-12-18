@@ -1,5 +1,7 @@
+mod artifact_picker;
 mod attachments;
 pub(crate) use attachments::Submission;
+mod builtin_commands;
 mod completions;
 mod input_history;
 mod lightbox;
@@ -314,6 +316,7 @@ enum AttachmentKind {
     Selected(attachments::Selection),
     Text { content: String },
     Artifact,
+    LiveArtifact(artifact_picker::ArtifactRef),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,6 +437,7 @@ fn filter_project_choices(choices: Vec<ProjectChoice>, query: &str) -> Vec<Proje
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComposerMenu {
     Add,
+    Artifact,
     Permission,
     Model,
     Host,
@@ -745,6 +749,8 @@ pub(crate) struct Composer {
     wf_search: Entity<InputState>,
     project_search: Entity<InputState>,
     project_search_reset: bool,
+    artifact_search: Entity<InputState>,
+    artifact_search_reset: bool,
     last_project: Option<String>,
     model_picker: models::Picker,
     drafts: panes::Drafts,
@@ -776,6 +782,7 @@ impl Composer {
         });
         let wf_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search workflows…"));
         let project_search = cx.new(|cx| InputState::new(window, cx));
+        let artifact_search = cx.new(|cx| InputState::new(window, cx));
         let model_picker = models::Picker::new(window, cx);
         let worktree = worktree::State::new(window, cx);
 
@@ -837,6 +844,18 @@ impl Composer {
             },
         );
 
+        let artifact_search_sub = cx.subscribe_in(
+            &artifact_search,
+            window,
+            |this: &mut Workbench, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change)
+                    && this.composer.open_menu == Some(ComposerMenu::Artifact)
+                {
+                    cx.notify();
+                }
+            },
+        );
+
         Self {
             input,
             committed: Rope::default(),
@@ -844,6 +863,8 @@ impl Composer {
             wf_search,
             project_search,
             project_search_reset: false,
+            artifact_search,
+            artifact_search_reset: false,
             last_project: None,
             model_picker,
             drafts: panes::Drafts::default(),
@@ -862,7 +883,12 @@ impl Composer {
             highlight: completions::Highlight::default(),
             mention_target: None,
             dismissed_at: None,
-            _subscriptions: vec![input_sub, wf_search_sub, project_search_sub],
+            _subscriptions: vec![
+                input_sub,
+                wf_search_sub,
+                project_search_sub,
+                artifact_search_sub,
+            ],
         }
     }
 
@@ -1975,14 +2001,21 @@ impl Workbench {
         if self.sessions.get(self.active).is_none() {
             return;
         }
-        if let Some(reason) = self.attachment_notice(&self.composer.drafts.current, self.active) {
-            self.notice(reason, cx);
-            return;
-        }
         let raw = self.composer.value(cx);
         let trimmed = raw.trim();
 
         if trimmed.is_empty() && self.composer.drafts.current.attachments.is_empty() {
+            return;
+        }
+        if self.try_intercept_builtin_command(&raw, window, cx) {
+            return;
+        }
+        if let Some(reason) = self.attachment_notice(&self.composer.drafts.current, self.active) {
+            self.notice(reason, cx);
+            return;
+        }
+        if let Err(reason) = self.validate_composer_artifacts(cx) {
+            self.notice(reason, cx);
             return;
         }
 
@@ -2044,7 +2077,10 @@ impl Workbench {
             .when(
                 !matches!(
                     kind,
-                    ComposerMenu::Context | ComposerMenu::Project | ComposerMenu::Worktree
+                    ComposerMenu::Context
+                        | ComposerMenu::Project
+                        | ComposerMenu::Worktree
+                        | ComposerMenu::Artifact
                 ),
                 |d| d.p(px(4.)),
             )
@@ -2097,11 +2133,15 @@ impl Workbench {
         } else {
             "Ctrl+U"
         };
-        let has_deck = self
-            .sessions
-            .get(self.active)
-            .is_some_and(|s| s.messages.contains(&Message::Deck));
-        let artifact_label = if has_deck {
+        let live_mode = self.live.is_some();
+        let has_deck = !live_mode
+            && self
+                .sessions
+                .get(self.active)
+                .is_some_and(|s| s.messages.contains(&Message::Deck));
+        let artifact_label = if live_mode {
+            t.tr("Attach artifact…", "添加产物…")
+        } else if has_deck {
             t.tr("Attach Q4 Retention Deck", "添加第四季度留存率演示文稿")
         } else {
             t.tr("Browse artifacts…", "浏览产物…")
@@ -2129,7 +2169,7 @@ impl Workbench {
                 menu_item(
                     "composer-add-folder",
                     "FolderAddIcon",
-                    if self.live.is_some() {
+                    if live_mode {
                         t.tr("Add a project folder…", "添加项目内文件夹…")
                     } else {
                         t.tr("Add a folder…", "添加文件夹…")
@@ -2150,33 +2190,41 @@ impl Workbench {
                     "StackStarIcon",
                     artifact_label,
                     None,
-                    true,
+                    !live_mode || !full,
                     t,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.attach_session_artifact(window, cx);
-                })),
+                .when(!live_mode || !full, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| {
+                        if live_mode {
+                            this.open_artifact_picker(cx);
+                        } else {
+                            this.attach_session_artifact(window, cx);
+                        }
+                    }))
+                }),
             )
-            .child(
-                menu_item(
-                    "composer-add-screenshot",
-                    "Camera01Icon",
-                    t.tr("Screenshot of the browser", "截取浏览器画面"),
-                    None,
-                    true,
-                    t,
+            .when(!live_mode, |d| {
+                d.child(
+                    menu_item(
+                        "composer-add-screenshot",
+                        "Camera01Icon",
+                        t.tr("Screenshot of the browser", "截取浏览器画面"),
+                        None,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.composer.open_menu = None;
+                        this.notice(
+                            this.theme.tr(
+                                "Isolated mode: live browser capture requires the browser host.",
+                                "隔离预览模式：截取实时浏览器画面需要接入浏览器主机。",
+                            ),
+                            cx,
+                        );
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.composer.open_menu = None;
-                    this.notice(
-                        this.theme.tr(
-                            "Isolated mode: live browser capture requires the browser host.",
-                            "隔离预览模式：截取实时浏览器画面需要接入浏览器主机。",
-                        ),
-                        cx,
-                    );
-                })),
-            )
+            })
             .child(div().my(px(3.)).h(px(1.)).bg(t.c("border-subtle")))
             .child(
                 menu_item(
@@ -3047,6 +3095,9 @@ impl Workbench {
                         }
                         AttachmentKind::Image => icon("Image01Icon", 15., t.c("text-secondary")),
                         AttachmentKind::Artifact => icon("StackStarIcon", 15., t.c("brand-claude")),
+                        AttachmentKind::LiveArtifact(art) => {
+                            icon(art.kind.icon_name(), 15., art.kind.colors(t).0)
+                        }
                         AttachmentKind::File
                         | AttachmentKind::Selected(_)
                         | AttachmentKind::Text { .. } => {
@@ -3055,6 +3106,10 @@ impl Workbench {
                     };
                     let is_text = matches!(att.kind, AttachmentKind::Text { .. });
                     let is_artifact = matches!(att.kind, AttachmentKind::Artifact);
+                    let live_artifact_id = match &att.kind {
+                        AttachmentKind::LiveArtifact(art) => Some(art.id.clone()),
+                        _ => None,
+                    };
                     let location = match &att.kind {
                         AttachmentKind::Selected(item) => Some(item.location().to_owned()),
                         _ => None,
@@ -3091,6 +3146,8 @@ impl Workbench {
                                             state.focus(window, cx);
                                         });
                                         cx.notify();
+                                    } else if let Some(ref artifact_id) = live_artifact_id {
+                                        this.open_attached_live_artifact(artifact_id.clone(), cx);
                                     } else if is_artifact {
                                         this.show_pane(Some(Pane::Deck), cx);
                                     } else {
@@ -3410,6 +3467,10 @@ impl Workbench {
         }
         if focused && self.composer.open_menu == Some(ComposerMenu::Project) {
             self.prepare_project_picker(window, cx);
+        }
+        if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Artifact)
+        {
+            self.prepare_artifact_picker(window, cx);
         }
         if focused {
             self.ensure_composer_workspace(cx);
@@ -3979,6 +4040,7 @@ impl Workbench {
         };
 
         let add_open = open_menu == Some(ComposerMenu::Add);
+        let artifact_open = open_menu == Some(ComposerMenu::Artifact);
         let perm_open = open_menu == Some(ComposerMenu::Permission);
         let model_open = open_menu == Some(ComposerMenu::Model);
 
@@ -4182,6 +4244,7 @@ impl Workbench {
                     if this.composer.is_composing(cx)
                         || this.model_composing(cx)
                         || this.project_search_composing(cx)
+                        || this.artifact_search_composing(cx)
                     {
                         return;
                     }
@@ -4333,6 +4396,11 @@ impl Workbench {
                                                         .left_0()
                                                         .child(self.render_add_popover(width, cx)),
                                                 )
+                                            })
+                                            .when(artifact_open && self.live.is_some(), |d| {
+                                                d.child(div().absolute().top_0().left_0().child(
+                                                    self.render_artifact_picker_popover(width, cx),
+                                                ))
                                             }),
                                     )
                                     .child(
