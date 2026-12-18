@@ -62,6 +62,7 @@ export async function verifyLiveTerminal(TerminalService) {
     async loadPty() {
       if (broken) throw new Error(hidden)
       return (_file, _args, { cols, rows, cwd }) => {
+        if (broken) throw new Error(hidden)
         const pty = {
           pid: 0,
           process: 'shell',
@@ -366,14 +367,72 @@ export async function verifyLiveTerminal(TerminalService) {
     await assert.rejects(send(0, create), { code: 'create_failed', message: 'create_failed' })
     broken = false
     const second = await send(1, create)
+    await send(1, { action: 'rename', terminal: second.tab.terminal, name: 'runner' })
+    // Active (non-exited) terminal must NEVER be restarted.
+    const ptysBeforeActiveRestart = ptys.length
+    await assert.rejects(send(1, { action: 'restart', terminal: second.tab.terminal }), {
+      code: 'operation_restricted',
+    })
+    assert.equal(ptys.length, ptysBeforeActiveRestart)
+    // Extra fields on restart are strictly rejected.
+    await assert.rejects(
+      send(1, { action: 'restart', terminal: second.tab.terminal, command: 'echo nope' }),
+      { code: 'invalid_request' },
+    )
+    ptys[1].data('stale-before-restart\r\n')
+    await waitFor(
+      (f) =>
+        f.terminal === second.tab.terminal &&
+        f.lines?.some((l) => l.includes('stale-before-restart')),
+    )
     ptys[1].exit({ exitCode: 17 })
     await waitFor((f) => f.terminal === second.tab.terminal && f.exitCode === 17)
     await assert.rejects(send(1, { action: 'input', terminal: second.tab.terminal, text: 'x' }), {
       code: 'session_closed',
     })
+    // Cross-row restart is rejected.
+    await assert.rejects(send(0, { action: 'restart', terminal: second.tab.terminal }), {
+      code: 'not_found',
+    })
+    // Restart failure preserves the exited tab and recovers cleanly for retry.
+    broken = true
+    await assert.rejects(send(1, { action: 'restart', terminal: second.tab.terminal }), {
+      code: 'create_failed',
+    })
+    broken = false
+    assert.equal((await send(1, { action: 'list' })).tabs[0].exitCode, 17)
+    // Concurrent duplicate restart on the same exited tab is rejected while first completes.
+    let releaseRestart
+    delaySummary = new Promise((resolve) => {
+      releaseRestart = resolve
+    })
+    const firstRestart = send(1, { action: 'restart', terminal: second.tab.terminal })
+    await assert.rejects(send(1, { action: 'restart', terminal: second.tab.terminal }), {
+      code: 'operation_restricted',
+    })
+    frames.length = 0
+    releaseRestart()
+    const restarted = await firstRestart
+    assert.equal(restarted.tab.terminal, second.tab.terminal)
+    assert.equal(restarted.tab.name, 'runner')
+    assert.equal(restarted.tab.exitCode, null)
+    const restartedPty = ptys.at(-1)
+    assert.equal(restartedPty.cwd, project)
+    assert.deepEqual(restartedPty.input, [])
+    const clearedScreen = await waitFor(
+      (f) => f.action === 'screen' && f.terminal === second.tab.terminal && f.exitCode === null,
+    )
+    assert.equal(
+      clearedScreen.lines.some((l) => l.includes('stale-before-restart')),
+      false,
+    )
+    await send(1, { action: 'input', terminal: second.tab.terminal, text: 'after-restart\r' })
+    assert.deepEqual(restartedPty.input, ['after-restart\r'])
+    await send(1, { action: 'kill', terminal: second.tab.terminal })
+    assert.equal(restartedPty.stopped, true)
     await send(0, create)
     service.receive({ type: 'session.removed', sessionId: 'first' })
-    assert(ptys[2].stopped)
+    assert(ptys[3].stopped)
     bindings.set(2, null)
     rowWorkspaces.set(2, project)
     const draft = await send(2, create)
@@ -383,18 +442,18 @@ export async function verifyLiveTerminal(TerminalService) {
     assert.equal(promoted.session, 'promoted')
     assert.equal(promoted.tabs[0].terminal, draft.tab.terminal)
     await send(2, { action: 'input', terminal: draft.tab.terminal, text: 'q' })
-    assert.deepEqual(ptys[3].input, ['q'])
+    assert.deepEqual(ptys[4].input, ['q'])
     service.receive({
       type: 'session.summary',
       summary: { id: 'promoted', projectPath: project, archivedAt: 2 },
     })
-    assert(ptys[3].stopped)
+    assert(ptys[4].stopped)
     bindings.set(3, 'removed-during-open')
     rowWorkspaces.set(3, project)
     const opening = send(3, create)
     service.receive({ type: 'session.removed', sessionId: 'removed-during-open' })
     await assert.rejects(opening, { code: 'session_closed' })
-    assert.equal(ptys.length, 4)
+    assert.equal(ptys.length, 5)
 
     // W16: worktree session uses active workspace (cwd ?? path) distinct from base projectPath.
     bindings.set(4, 'wt-ready')
@@ -774,6 +833,73 @@ export async function verifyLiveTerminal(TerminalService) {
       frames.some((f) => f.terminal === dropBusyDraft.tab.terminal && f.action === 'removed'),
       false,
     )
+
+    // W21-T restart security: archived session, unready worktree, deleted cwd, and closing race.
+    const ephemeralWt = path.join(scratchRoot, 'wt-ephemeral')
+    await mkdir(ephemeralWt, { recursive: true })
+    bindings.set(20, 'wt-restart-guard')
+    rowWorkspaces.set(20, ephemeralWt)
+    summaries.set('wt-restart-guard', {
+      id: 'wt-restart-guard',
+      projectPath: project,
+      archivedAt: null,
+      worktree: { path: ephemeralWt, branch: 'feat/restart', state: 'ready' },
+    })
+    const guardTab = await send(20, { ...create, project: ephemeralWt })
+    const guardPty = ptys.at(-1)
+    guardPty.exit({ exitCode: 2 })
+    await waitFor((f) => f.terminal === guardTab.tab.terminal && f.exitCode === 2)
+    // Archived session in host summary rejects restart without spawning a PTY.
+    const countBeforeGuard = ptys.length
+    summaries.set('wt-restart-guard', {
+      id: 'wt-restart-guard',
+      projectPath: project,
+      archivedAt: 99,
+      worktree: { path: ephemeralWt, branch: 'feat/restart', state: 'ready' },
+    })
+    await assert.rejects(
+      send(20, { action: 'restart', terminal: guardTab.tab.terminal, project: ephemeralWt }),
+      { code: 'operation_restricted' },
+    )
+    // Unready worktree in host summary rejects restart without falling back to main repo.
+    summaries.set('wt-restart-guard', {
+      id: 'wt-restart-guard',
+      projectPath: project,
+      archivedAt: null,
+      worktree: { path: ephemeralWt, branch: 'feat/restart', state: 'setup-failed' },
+    })
+    await assert.rejects(
+      send(20, { action: 'restart', terminal: guardTab.tab.terminal, project: ephemeralWt }),
+      { code: 'operation_restricted' },
+    )
+    // Deleted exact cwd on disk fails ProjectRegistry verification before spawning.
+    summaries.set('wt-restart-guard', {
+      id: 'wt-restart-guard',
+      projectPath: project,
+      archivedAt: null,
+      worktree: { path: ephemeralWt, branch: 'feat/restart', state: 'ready' },
+    })
+    await rm(ephemeralWt, { recursive: true, force: true })
+    await assert.rejects(
+      send(20, { action: 'restart', terminal: guardTab.tab.terminal, project: ephemeralWt }),
+      { code: 'create_failed' },
+    )
+    assert.equal(ptys.length, countBeforeGuard)
+    // Recreating dir and simulating session.removed mid-restart aborts cleanly with session_closed.
+    await mkdir(ephemeralWt, { recursive: true })
+    let releaseRaceRestart
+    delaySummary = new Promise((resolve) => {
+      releaseRaceRestart = resolve
+    })
+    const racingRestart = send(20, {
+      action: 'restart',
+      terminal: guardTab.tab.terminal,
+      project: ephemeralWt,
+    })
+    service.receive({ type: 'session.removed', sessionId: 'wt-restart-guard' })
+    releaseRaceRestart()
+    await assert.rejects(racingRestart, { code: 'session_closed' })
+    assert.equal(ptys.length, countBeforeGuard)
 
     await send(1, create)
     assert(!JSON.stringify(frames).includes(hidden))

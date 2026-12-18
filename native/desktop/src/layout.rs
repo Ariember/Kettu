@@ -332,6 +332,7 @@ impl Workbench {
             Some(Pane::SideChat) => self
                 .ensure_side_session(self.active, window, cx)
                 .update(cx, |state, cx| state.focus(window, cx)),
+            Some(Pane::Terminal) => self.focus_terminal_pane(window, cx),
             None => self.composer.focus(window, cx),
             _ => self.focus.focus(window, cx),
         }

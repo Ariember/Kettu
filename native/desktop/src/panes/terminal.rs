@@ -398,6 +398,29 @@ impl Workbench {
         false
     }
 
+    pub(crate) fn focus_terminal_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+        if self.live.is_some() {
+            self.focus_live_terminal_pane(window, cx);
+            return;
+        }
+        let Some(proj_idx) = self.terminal_project_index() else {
+            self.focus.focus(window, cx);
+            return;
+        };
+        let ui = &self.panes.terminal.per_project[proj_idx];
+        if ui.search_open || ui.renaming_id.is_some() {
+            return;
+        }
+        if let Some(prompt) = ui.prompt_input.clone() {
+            prompt.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
     pub(crate) fn close_active_terminal(
         &mut self,
         window: &mut Window,

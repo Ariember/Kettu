@@ -47,6 +47,7 @@ pub(crate) enum Action {
     Resize,
     Scroll,
     Search,
+    Restart,
     Kill { close_panel: bool },
     Rename,
 }
@@ -60,6 +61,7 @@ impl Action {
             Self::Resize => "resize",
             Self::Scroll => "scroll",
             Self::Search => "search",
+            Self::Restart => "restart",
             Self::Kill { .. } => "kill",
             Self::Rename => "rename",
         }
@@ -189,6 +191,15 @@ impl Panel {
         self.pending
             .values()
             .any(|p| matches!(p.action, Action::Create { .. }))
+    }
+
+    pub fn restarting(&self, id: usize) -> bool {
+        let Some(terminal) = self.tab(id).map(|tab| tab.info.terminal.as_str()) else {
+            return false;
+        };
+        self.pending
+            .values()
+            .any(|p| p.action == Action::Restart && p.terminal.as_deref() == Some(terminal))
     }
 
     pub fn focused(&self) -> Option<usize> {
@@ -374,6 +385,35 @@ impl Panel {
                         self.right = false;
                     }
                     self.focus_requested = true;
+                }
+                Action::Restart => {
+                    let Ok(info) = serde_json::from_value::<Info>(value["tab"].clone()) else {
+                        self.error = Some(Action::Restart);
+                        return Some(Action::Restart);
+                    };
+                    let tab = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| Some(t.info.terminal.as_str()) == terminal)?;
+                    let tab_id = tab.id;
+                    tab.info = info;
+                    tab.screen = Rc::default();
+                    if let Some(search) = self.search.as_mut()
+                        && search.tab == tab_id
+                    {
+                        search.total = 0;
+                        search.current = 0;
+                        search.invalid_regex = false;
+                        search.truncated = false;
+                        search.truncated_reason = None;
+                    }
+                    if self.focused() == Some(tab_id)
+                        && self.rename.is_none()
+                        && self.search.is_none()
+                        && self.confirm.is_none()
+                    {
+                        self.focus_requested = true;
+                    }
                 }
                 Action::Kill { .. } => {
                     self.remove(terminal?);
@@ -563,11 +603,15 @@ impl Workbench {
         };
         let terminal = if let Some(tab) = tab {
             let Some(tab) = panel.tab(tab) else { return };
+            if action == Action::Restart && tab.info.exit_code.is_none() {
+                return;
+            }
             let terminal = &tab.info.terminal;
             if panel.pending.values().any(|p| {
                 p.terminal.as_ref() == Some(terminal)
                     && (matches!(p.action, Action::Kill { .. })
-                        || (action == Action::Resize && p.action == action))
+                        || (matches!(action, Action::Resize | Action::Restart)
+                            && p.action == action))
             }) {
                 return;
             }
@@ -850,5 +894,78 @@ mod tests {
             state.receive_background_busy(0, &Ok(json!({"action":"background","busyCount":0})))
         );
         assert_eq!(state.background_busy, 0);
+    }
+
+    #[test]
+    fn restart_preserves_split_position_and_name_clears_screen_and_recovers_on_error() {
+        let mut panel = loaded();
+        let left_id = panel.focused().unwrap();
+        panel.pending.insert(
+            2,
+            Pending {
+                action: Action::Create { split: true },
+                terminal: None,
+            },
+        );
+        let created = json!({
+            "action":"create","project":"/repo","session":"s",
+            "tab":{"terminal":"right","name":"runner","exitCode":1,"busy":false,"cols":80,"rows":24}
+        });
+        assert_eq!(
+            panel.receive(2, Ok(created)),
+            Some(Action::Create { split: true })
+        );
+        let right_id = panel.focused().unwrap();
+        assert_eq!(panel.split, Some(right_id));
+        assert!(panel.right);
+        assert_eq!(panel.tab(right_id).unwrap().info.name, "runner");
+        let mut old_screen = screen();
+        old_screen["terminal"] = json!("right");
+        old_screen["exitCode"] = json!(1);
+        old_screen["name"] = json!("runner");
+        assert!(panel.receive(0, Ok(old_screen)).is_some());
+        assert_eq!(panel.tab(right_id).unwrap().screen.lines, ["你好"]);
+
+        // Error clears pending restarting state so user can retry without losing the exited tab.
+        panel.pending.insert(
+            3,
+            Pending {
+                action: Action::Restart,
+                terminal: Some("right".into()),
+            },
+        );
+        assert!(panel.restarting(right_id));
+        assert_eq!(
+            panel.receive(3, Err("create_failed".into())),
+            Some(Action::Restart)
+        );
+        assert!(!panel.restarting(right_id));
+        assert_eq!(panel.error, Some(Action::Restart));
+        assert_eq!(panel.tab(right_id).unwrap().info.exit_code, Some(1));
+
+        // Successful restart clears old screen, resets exitCode, keeps name and split side, and requests focus.
+        panel.error = None;
+        panel.focus_requested = false;
+        panel.pending.insert(
+            4,
+            Pending {
+                action: Action::Restart,
+                terminal: Some("right".into()),
+            },
+        );
+        let restarted = json!({
+            "action":"restart","project":"/repo","session":"s","terminal":"right",
+            "tab":{"terminal":"right","name":"runner","exitCode":null,"busy":false,"cols":80,"rows":24}
+        });
+        assert_eq!(panel.receive(4, Ok(restarted)), Some(Action::Restart));
+        assert!(!panel.restarting(right_id));
+        assert_eq!(panel.selected, Some(left_id));
+        assert_eq!(panel.split, Some(right_id));
+        assert!(panel.right);
+        let right = panel.tab(right_id).unwrap();
+        assert_eq!(right.info.name, "runner");
+        assert_eq!(right.info.exit_code, None);
+        assert!(right.screen.lines.is_empty());
+        assert!(panel.focus_requested);
     }
 }

@@ -49,6 +49,14 @@ pub(crate) fn matches_binding(stroke: &Keystroke, binding: &str) -> bool {
     actual.eq_ignore_ascii_case(key)
 }
 
+fn terminal_copy_key(stroke: &Keystroke, is_mac: bool, is_live: bool, ctrl_c_copy: bool) -> bool {
+    if is_mac {
+        return matches_binding(stroke, "Super+C");
+    }
+    matches_binding(stroke, "Ctrl+Shift+C")
+        || ((!is_live || ctrl_c_copy) && matches_binding(stroke, "Ctrl+C"))
+}
+
 impl Workbench {
     fn cycle_session(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.sessions.len();
@@ -197,8 +205,12 @@ impl Workbench {
         } else if self.page == Page::Chat
             && self.pane == Some(Pane::Terminal)
             && ((matches("Mod+L") && self.ask_terminal_selection(window, cx))
-                || ((matches("Mod+C") || (!cfg!(target_os = "macos") && matches("Ctrl+Shift+C")))
-                    && self.copy_terminal_selection(window, cx)))
+                || (terminal_copy_key(
+                    stroke,
+                    cfg!(target_os = "macos"),
+                    self.live.is_some(),
+                    self.settings.terminal_ctrl_c_copy,
+                ) && self.copy_terminal_selection(window, cx)))
         {
             cx.stop_propagation();
             window.prevent_default();
@@ -376,5 +388,26 @@ mod tests {
         );
         assert!(matches_binding(&stroke, "Ctrl+K"));
         assert!(!matches_binding(&stroke, "Alt+K"));
+    }
+
+    #[test]
+    fn terminal_copy_key_respects_platform_and_ctrl_c_copy_preference() {
+        let ctrl_c = Keystroke::parse("ctrl-c").unwrap();
+        let ctrl_shift_c = Keystroke::parse("ctrl-shift-c").unwrap();
+        let cmd_c = Keystroke::parse("cmd-c").unwrap();
+
+        // macOS: Cmd+C copies, Ctrl+C always stays SIGINT, Ctrl+Shift+C is not used.
+        assert!(terminal_copy_key(&cmd_c, true, true, false));
+        assert!(!terminal_copy_key(&ctrl_c, true, true, false));
+        assert!(!terminal_copy_key(&ctrl_c, true, true, true));
+        assert!(!terminal_copy_key(&ctrl_shift_c, true, true, false));
+
+        // Windows/Linux live: Ctrl+Shift+C always copies; Ctrl+C only copies when opted in.
+        assert!(terminal_copy_key(&ctrl_shift_c, false, true, false));
+        assert!(!terminal_copy_key(&ctrl_c, false, true, false));
+        assert!(terminal_copy_key(&ctrl_c, false, true, true));
+
+        // Demo mode has no live PTY to interrupt, so Ctrl+C keeps copying demo output.
+        assert!(terminal_copy_key(&ctrl_c, false, false, false));
     }
 }

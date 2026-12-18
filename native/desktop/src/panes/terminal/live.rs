@@ -160,6 +160,76 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(super) fn restart_live_terminal(&mut self, tab: usize, cx: &mut Context<Self>) {
+        if unavailable(self).is_some() {
+            return;
+        }
+        let id = self.active;
+        let Some(row) = self.sessions.get(id) else {
+            return;
+        };
+        let Some(workspace) = row.workspace_folder() else {
+            return;
+        };
+        let draft = row.live.is_draft();
+        let Some(panel) = self
+            .live_terminal
+            .panels
+            .get_mut(&id)
+            .filter(|panel| panel.matches(workspace, draft))
+        else {
+            return;
+        };
+        if panel.confirm.is_some()
+            || panel.restarting(tab)
+            || !panel
+                .tab(tab)
+                .is_some_and(|target| target.info.exit_code.is_some())
+        {
+            return;
+        }
+        panel.right = panel.split == Some(tab);
+        panel.error = None;
+        self.panes.terminal.selection = None;
+        self.terminal_request(Action::Restart, Some(tab), json!({}), cx);
+        cx.notify();
+    }
+
+    pub(super) fn focus_live_terminal_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let id = self.active;
+        let Some(row) = self.sessions.get(id) else {
+            self.focus.focus(window, cx);
+            return;
+        };
+        let workspace = row.workspace_folder();
+        let draft = row.live.is_draft();
+        let Some(panel) = self.live_terminal.panels.get_mut(&id) else {
+            self.focus.focus(window, cx);
+            return;
+        };
+        if panel.search.is_some() || panel.rename.is_some() || panel.confirm.is_some() {
+            return;
+        }
+        if workspace.is_some_and(|folder| panel.matches(folder, draft)) {
+            if let Some(focus) = panel
+                .focused()
+                .and_then(|tab| panel.tab(tab))
+                .and_then(|target| target.focus.clone())
+            {
+                panel.focus_requested = false;
+                focus.focus(window, cx);
+            } else {
+                panel.focus_requested = true;
+                self.focus.focus(window, cx);
+            }
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
     pub(super) fn close_live_terminal(
         &mut self,
         target: Option<usize>,
@@ -1076,15 +1146,17 @@ fn viewport(
 ) -> Div {
     let id = this.active;
     let t = this.theme;
-    let (search_active, search_bar_el, focus, input, screen, exit, selected) = {
+    let (search_active, search_bar_el, focus, input, screen, exit, restarting, selected) = {
         let panel = this.live_terminal.panels.get_mut(&id).unwrap();
         let selected = panel.focused() == Some(tab);
+        let restarting = panel.restarting(tab);
         let search_focused = panel.search_focused(window, cx);
         let can_autofocus = selected
             && panel.focus_requested
             && this.overlay.is_none()
             && panel.rename.is_none()
             && panel.confirm.is_none()
+            && panel.search.is_none()
             && !search_focused;
         let search_active = panel
             .search
@@ -1128,6 +1200,7 @@ fn viewport(
             input,
             screen,
             exit,
+            restarting,
             selected,
         )
     };
@@ -1358,20 +1431,48 @@ fn viewport(
         view = view.child(bar);
     }
     if let Some(code) = exit {
+        let restart_label = if restarting {
+            t.tr("Restarting…", "正在重启…")
+        } else {
+            t.tr("Restart", "重启")
+        };
         view = view.child(
             row()
                 .absolute()
                 .bottom_0()
                 .w_full()
-                .h(px(30.))
+                .h(px(34.))
                 .px(px(10.))
+                .gap(px(8.))
+                .occlude()
                 .bg(t.c("bg-surface"))
+                .border_t_1()
+                .border_color(t.c("border-subtle"))
                 .text_size(px(12.))
                 .text_color(t.c("text-secondary"))
-                .child(format!(
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(div().min_w_0().flex_1().truncate().child(format!(
                     "{} {code}",
                     t.tr("Exited with code", "已退出，退出码")
-                )),
+                )))
+                .child(
+                    pane_btn(
+                        ("term-live-restart", tab),
+                        Some("RefreshIcon"),
+                        restart_label,
+                        false,
+                        restarting,
+                        t,
+                    )
+                    .role(Role::Button)
+                    .aria_label(restart_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.restart_live_terminal(tab, cx);
+                    })),
+                ),
         );
     }
     view
@@ -1427,6 +1528,7 @@ fn error_strip(action: Action, t: Theme, cx: &mut Context<Workbench>) -> Div {
         Action::Resize => t.tr("Could not resize terminal.", "无法调整终端大小。"),
         Action::Scroll => t.tr("Could not scroll terminal.", "无法滚动终端。"),
         Action::Search => t.tr("Could not search terminal.", "无法搜索终端。"),
+        Action::Restart => t.tr("Could not restart terminal.", "无法重启终端。"),
         Action::Kill { .. } => t.tr("Could not stop terminal.", "无法停止终端。"),
         Action::Rename => t.tr("Could not rename terminal.", "无法重命名终端。"),
     };

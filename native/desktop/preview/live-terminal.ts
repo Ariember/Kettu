@@ -55,6 +55,8 @@ interface Tab extends Scope {
   timer?: NodeJS.Timeout
   search?: TabSearch
   detached: boolean
+  restarting: boolean
+  restartScope?: Scope
 }
 
 const PORT = 'gpui'
@@ -874,6 +876,7 @@ export class TerminalService {
     screen.unicode.activeVersion = unicode.MODERN_UNICODE_VERSION
     // Each manager has exactly one registered root. An in-flight create for
     // another project cannot change its project registry or inherit its port.
+    let createdTab: Tab | undefined
     const manager = new TerminalManager({
       platform: process.platform,
       appVersion: version,
@@ -881,7 +884,8 @@ export class TerminalService {
       projects,
       loadPty: async () => {
         const spawn = await this.loadPty()
-        if (!this.opening.has(scope)) throw new PreviewError('session_closed')
+        const activeScope = createdTab ? createdTab.restartScope : scope
+        if (!activeScope || !this.opening.has(activeScope)) throw new PreviewError('session_closed')
         return spawn
       },
       killWindowsTree: (pid) => {
@@ -919,7 +923,8 @@ export class TerminalService {
         !this.matchesWorkspace(scope.id, scope.workspace)
       )
         throw new PreviewError('session_closed')
-      const tab: Tab = { ...scope, screen, manager, info, detached: false }
+      const tab: Tab = { ...scope, screen, manager, info, detached: false, restarting: false }
+      createdTab = tab
       this.tabs.set(info.id, tab)
       // Reply to terminal status queries (notably PSReadLine's cursor probe).
       screen.onData((reply) => {
@@ -1066,7 +1071,7 @@ export class TerminalService {
       }
       if (
         typeof action !== 'string' ||
-        !['input', 'resize', 'scroll', 'search', 'rename', 'kill'].includes(action)
+        !['input', 'resize', 'scroll', 'search', 'rename', 'restart', 'kill'].includes(action)
       )
         invalid()
       if (typeof terminal !== 'string' || !terminal || terminal.length > 128) invalid()
@@ -1246,6 +1251,87 @@ export class TerminalService {
           if ('problem' in terminalName(raw.name)) invalid()
           tab.manager.rename(terminal, raw.name)
           break
+        }
+        case 'restart': {
+          fields('terminal')
+          if (tab.info.exitCode === null || tab.restarting) {
+            throw new PreviewError('operation_restricted')
+          }
+          const scope: Scope = {
+            id,
+            workspace,
+            baseProject: tab.baseProject,
+            session,
+          }
+          tab.restarting = true
+          tab.restartScope = scope
+          this.opening.add(scope)
+          try {
+            if (session !== null) {
+              const result = await this.ctx.port.request('sessions.summary', { sessionId: session })
+              const summaryRow = result?.summary ?? null
+              if (
+                !summaryRow ||
+                summaryRow.id !== session ||
+                activeWorkspaceOf(summaryRow) !== workspace
+              )
+                throw new PreviewError('operation_restricted')
+              tab.baseProject = summaryRow.projectPath || workspace
+              scope.baseProject = tab.baseProject
+            }
+            const dirCheck = new ProjectRegistry(process.platform)
+            dirCheck.set([workspace])
+            const matched = await dirCheck.match(workspace)
+            if (!matched) throw new PreviewError('create_failed')
+            if (
+              this.closed ||
+              !this.opening.has(scope) ||
+              this.tabs.get(terminal) !== tab ||
+              tab.detached ||
+              tab.id !== id ||
+              tab.workspace !== workspace ||
+              this.session(id) !== session ||
+              !this.matchesWorkspace(id, workspace)
+            )
+              throw new PreviewError('session_closed')
+            let restarted: TerminalInfo
+            try {
+              restarted = await tab.manager.restart(terminal)
+            } catch {
+              if (!this.opening.has(scope) || this.closed || this.tabs.get(terminal) !== tab) {
+                throw new PreviewError('session_closed')
+              }
+              throw new PreviewError('create_failed')
+            }
+            if (
+              this.closed ||
+              !this.opening.has(scope) ||
+              this.tabs.get(terminal) !== tab ||
+              tab.detached ||
+              tab.id !== id ||
+              tab.workspace !== workspace ||
+              this.session(id) !== session ||
+              !this.matchesWorkspace(id, workspace)
+            ) {
+              if (this.tabs.get(terminal) === tab) {
+                this.stop(tab)
+              } else {
+                tab.manager.kill(terminal)
+                tab.manager.dispose()
+              }
+              throw new PreviewError('session_closed')
+            }
+            tab.info = restarted
+            tab.screen.reset()
+            if (tab.search) tab.search.dirty = true
+            this.syncDetachedBusy()
+            this.schedule(tab)
+            return { ...header, terminal, tab: summary(tab) }
+          } finally {
+            this.opening.delete(scope)
+            tab.restartScope = undefined
+            tab.restarting = false
+          }
         }
         case 'kill':
           fields('terminal')
