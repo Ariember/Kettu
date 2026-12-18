@@ -9454,9 +9454,31 @@ export class AgentHost {
           (server) => this.mcpToolChanges.changes(server.id, toolGuard(server)) ?? [],
         ),
       'market.mcpToolDiff': ({ serverId }) => this.mcpToolChanges.diff(serverId),
-      'market.acceptMcpTools': ({ serverId, names }) => {
+      'market.acceptMcpTools': ({ serverId, names, expectedDiffDigest }) => {
         if (!this.routedServers().some((server) => server.id === serverId)) {
           throw new HostError('not_found', 'This MCP server is no longer installed.')
+        }
+        if (expectedDiffDigest !== undefined) {
+          const outcome = this.mcpToolChanges.acceptChecked(serverId, names, expectedDiffDigest)
+          if (outcome === 'not_found') {
+            throw new HostError('not_found', 'This MCP server has no recorded tool changes.')
+          }
+          if (outcome === 'conflict') {
+            throw new HostError(
+              'conflict',
+              'MCP tool definitions changed since review; refresh and confirm again.',
+            )
+          }
+          if (outcome === 'invalid_names') {
+            throw new HostError(
+              'invalid_params',
+              'One or more tool names are not pending approval.',
+            )
+          }
+          if (outcome === 'noop') {
+            throw new HostError('conflict', 'No MCP tool changes were applied.')
+          }
+          return
         }
         this.mcpToolChanges.accept(serverId, names)
       },

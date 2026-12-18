@@ -3287,7 +3287,21 @@ export function createValidators(platform: Platform): Validators {
           throw invalidParams('names must hold tool names of 1 to 128 characters')
         }
       }
-      return { serverId: libraryServerId(o), names: [...new Set(names as string[])] }
+      let expectedDiffDigest: string | undefined
+      if (o.expectedDiffDigest !== undefined) {
+        if (
+          typeof o.expectedDiffDigest !== 'string' ||
+          !/^[0-9a-f]{64}$/.test(o.expectedDiffDigest)
+        ) {
+          throw invalidParams('expectedDiffDigest must be a 64-character lowercase hex digest')
+        }
+        expectedDiffDigest = o.expectedDiffDigest
+      }
+      return {
+        serverId: libraryServerId(o),
+        names: [...new Set(names as string[])],
+        ...(expectedDiffDigest ? { expectedDiffDigest } : {}),
+      }
     },
     'market.mcpStop': (params) => {
       const o = fields(params)

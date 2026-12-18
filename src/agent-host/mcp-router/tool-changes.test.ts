@@ -7,11 +7,13 @@ import {
   canonicalJson,
   normalizeInputSchema,
   parseToolsFile,
+  toolDiffDigest,
   toolDigest,
   toolGuard,
   ToolChanges,
   toolsFile,
 } from './tool-changes'
+import { canonicalJsonString } from './tool-diff-digest'
 
 const dirs: string[] = []
 afterEach(async () => {
@@ -731,5 +733,94 @@ describe('which servers have their changes held', () => {
 
   it('cannot hold anything of a server each agent runs itself', () => {
     expect(toolGuard({ ...base, run: { mode: 'agent' } })).toBe('by-agent')
+  })
+})
+
+describe('checked MCP tool diff digest and atomic acceptance', () => {
+  it('computes deterministic full-diff digests including removed tools and __proto__ keys', () => {
+    const protoSchemaA = JSON.parse('{"type":"object","__proto__":{"role":"admin"},"a":1}')
+    const protoSchemaB = JSON.parse('{"a":1,"type":"object","__proto__":{"role":"user"}}')
+    const protoSchemaAReordered = JSON.parse('{"a":1,"__proto__":{"role":"admin"},"type":"object"}')
+
+    expect(canonicalJsonString(protoSchemaA)).toBe(canonicalJsonString(protoSchemaAReordered))
+    expect(canonicalJsonString(protoSchemaA)).toContain('"__proto__":{"role":"admin"}')
+    expect(canonicalJsonString(protoSchemaA)).not.toBe(canonicalJsonString(protoSchemaB))
+
+    const diffA = [
+      {
+        name: 'fetch',
+        kind: 'added' as const,
+        before: null,
+        after: { name: 'fetch', description: 'Fetch URL', inputSchema: protoSchemaA },
+      },
+      {
+        name: 'legacy',
+        kind: 'removed' as const,
+        before: { name: 'legacy', description: 'Old', inputSchema: {} },
+        after: null,
+      },
+    ]
+    const diffAReordered = [
+      diffA[1]!,
+      { ...diffA[0]!, after: { ...diffA[0]!.after!, inputSchema: protoSchemaAReordered } },
+    ]
+    const diffProtoChanged = [
+      { ...diffA[0]!, after: { ...diffA[0]!.after!, inputSchema: protoSchemaB } },
+      diffA[1]!,
+    ]
+    const diffWithoutRemoved = [diffA[0]!]
+
+    expect(toolDiffDigest(diffA)).toMatch(/^[0-9a-f]{64}$/)
+    expect(toolDiffDigest(diffA)).toBe(toolDiffDigest(diffAReordered))
+    expect(toolDiffDigest(diffA)).not.toBe(toolDiffDigest(diffProtoChanged))
+    expect(toolDiffDigest(diffA)).not.toBe(toolDiffDigest(diffWithoutRemoved))
+  })
+
+  it('rejects drifted definitions, invalid names, and missing servers without mutating accepted state', () => {
+    const tools = new ToolChanges(null)
+    const legacy = { name: 'legacy', description: 'Old tool', inputSchema: {} }
+    tools.seen('s', [search, legacy], 'list')
+    tools.seen(
+      's',
+      [search, { name: 'list_issues', description: 'Safe v1', inputSchema: { type: 'object' } }],
+      'list',
+    )
+    const v1Digest = tools.diffDigest('s')
+
+    // Missing server rejects cleanly.
+    expect(tools.acceptChecked('missing', ['list_issues'], v1Digest)).toBe('not_found')
+
+    // Removed or unknown or empty tool names reject without mutating accepted definitions.
+    expect(tools.acceptChecked('s', ['legacy'], v1Digest)).toBe('invalid_names')
+    expect(tools.acceptChecked('s', ['nonexistent'], v1Digest)).toBe('invalid_names')
+    expect(tools.acceptChecked('s', [], v1Digest)).toBe('invalid_names')
+    expect(tools.changeByName('s', 'list_issues')).toBe('added')
+
+    // Drift between review and write rejects with conflict and leaves tool unaccepted.
+    tools.seen(
+      's',
+      [search, { name: 'list_issues', description: 'Drifted v2', inputSchema: { type: 'object' } }],
+      'list',
+    )
+    expect(tools.acceptChecked('s', ['list_issues'], v1Digest)).toBe('conflict')
+    expect(tools.changeByName('s', 'list_issues')).toBe('added')
+
+    // Matching current digest accepts cleanly and forgets removed tools.
+    const v2Digest = tools.diffDigest('s')
+    expect(tools.acceptChecked('s', ['list_issues'], v2Digest)).toBe('accepted')
+    expect(tools.changeByName('s', 'list_issues')).toBeNull()
+    expect(tools.diff('s')).toEqual([])
+
+    // Re-applying with old digest rejects with conflict.
+    expect(tools.acceptChecked('s', ['list_issues'], v2Digest)).toBe('conflict')
+  })
+
+  it('preserves legacy accept() behavior when called without expectedDiffDigest', () => {
+    const tools = new ToolChanges(null)
+    tools.seen('s', [search], 'list')
+    tools.seen('s', [search, { name: 'fresh', description: 'Fresh', inputSchema: {} }], 'list')
+    expect(tools.accept('s', ['fresh'])).toBe(true)
+    expect(tools.changeByName('s', 'fresh')).toBeNull()
+    expect(tools.accept('s', ['fresh'])).toBe(false)
   })
 })

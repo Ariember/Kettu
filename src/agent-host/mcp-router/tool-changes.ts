@@ -16,6 +16,11 @@ import type {
 } from '@shared/mcp-insight'
 import { JsonFile, type LogFn } from '../storage'
 import { isRecord } from './jsonrpc'
+import { toolDiffDigest } from './tool-diff-digest'
+
+export { toolDiffDigest }
+
+export type AcceptCheckedOutcome = 'accepted' | 'not_found' | 'conflict' | 'invalid_names' | 'noop'
 
 export interface ServerTools {
   /** The definitions the user accepted, by name. */
@@ -420,6 +425,37 @@ export class ToolChanges {
       if (!entry.latest[name]) out.push({ name, kind: 'removed', before, after: null })
     }
     return out
+  }
+
+  /** SHA-256 digest of the server's complete current tool diff list. */
+  diffDigest(serverId: string): string {
+    return toolDiffDigest(this.diff(serverId))
+  }
+
+  /**
+   * Synchronously verifies that the server's complete live tool diff matches `expectedDiffDigest`,
+   * that every requested name is currently pending (`added` or `changed`), and that `accept`
+   * applies a real change—without any intervening await.
+   */
+  acceptChecked(
+    serverId: string,
+    names: readonly string[],
+    expectedDiffDigest: string,
+  ): AcceptCheckedOutcome {
+    const entry = this.data.servers[serverId]
+    if (!entry) return 'not_found'
+    const liveDiff = this.diff(serverId)
+    if (liveDiff.length === 0 || toolDiffDigest(liveDiff) !== expectedDiffDigest) {
+      return 'conflict'
+    }
+    if (names.length === 0) return 'invalid_names'
+    const pending = new Set(
+      liveDiff.filter((d) => d.kind === 'added' || d.kind === 'changed').map((d) => d.name),
+    )
+    for (const name of names) {
+      if (!pending.has(name)) return 'invalid_names'
+    }
+    return this.accept(serverId, names) ? 'accepted' : 'noop'
   }
 
   /**

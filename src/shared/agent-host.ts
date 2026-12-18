@@ -2155,7 +2155,10 @@ export interface HostContract {
   // One server's changed tools as accepted and as listed now.
   'market.mcpToolDiff': { params: { serverId: string }; result: McpToolDiff[] }
   // Accepts these tools as the server lists them now; agents then list its tools again.
-  'market.acceptMcpTools': { params: { serverId: string; names: string[] }; result: void }
+  'market.acceptMcpTools': {
+    params: { serverId: string; names: string[]; expectedDiffDigest?: string }
+    result: void
+  }
   // The plugins each Claude Code and Codex agent has of its own, which Kettu only lists.
   'market.ownPlugins': { params: { refresh?: boolean }; result: AgentOwnPlugins }
   // The skills catalog and each agent's own skills.
