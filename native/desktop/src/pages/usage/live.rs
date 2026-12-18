@@ -6,7 +6,7 @@ use gpui::{
     AnyElement, Div, FontWeight, Hsla, LineCap, PathBuilder, SharedString, div, point, prelude::*,
     px,
 };
-use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::{scroll::ScrollableElement as _, tooltip::Tooltip};
 use time::OffsetDateTime;
 
 use super::{BreakdownDim, LimitView, USAGE_SIDE};
@@ -14,18 +14,17 @@ use crate::{
     Workbench,
     host::live as host_live,
     pages::kit::{
-        action_btn, chip_btn, mix, pill_badge, px_val, seg_btn, seg_track, status_dot,
-        stroke_arc_path, surface_card,
+        action_btn, card_shadow, mix, pill_badge, px_val, seg_btn, seg_track, stroke_arc_path,
     },
     sidebar::agent_mark_color,
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row},
     usage_live::{
         DayAggregate, FiguresSummary, LiveBreakdownDim, LiveMetric, LiveRange, LiveScope, PlanCard,
-        ScanProgress, TrendBucket, TrendUnit, UsageSnapshot, aggregate_days, compute_breakdown,
-        compute_figures, compute_heatmap, compute_time_of_day, compute_trend, display_agent_name,
-        format_bytes_compact, format_cost, format_count_compact, format_delta_pct,
-        format_local_date, format_reset_relative, format_tokens_compact, live_agent_mark,
-        usage_error_label,
+        ScanProgress, TrendBucket, TrendUnit, UsagePicker, UsageSnapshot, aggregate_days,
+        compute_breakdown, compute_figures, compute_heatmap, compute_time_of_day, compute_trend,
+        display_agent_name, format_bytes_compact, format_cost, format_count_compact,
+        format_delta_pct, format_local_date, format_reset_relative, format_tokens_compact,
+        live_agent_mark, local_date_parts, usage_error_label,
     },
 };
 
@@ -67,8 +66,9 @@ impl Workbench {
         let t = self.theme;
         let container_width = width - SCROLLBAR_WIDTH;
         let narrow = container_width <= 940.0;
-        let small = container_width < 680.0;
-        let limits_narrow = container_width <= 600.0;
+        // The web page's 12-column grid: charts take 8 columns, their neighbours 4.
+        let inner = (container_width - 2.0 * USAGE_SIDE).min(1200.0);
+        let side_w = (inner - 11.0 * 12.0) / 12.0 * 4.0 + 3.0 * 12.0;
 
         let page = div()
             .w(px(width.max(0.0)))
@@ -127,7 +127,7 @@ impl Workbench {
                 .mx_auto()
                 .gap(px(12.0))
                 .child(self.render_live_bare_header(false, cx))
-                .child(self.render_live_plan_limits(&[], limits_narrow, cx))
+                .child(self.render_live_plan_limits(&[], inner, cx))
                 .child(self.render_live_notice_card(
                     t.tr("The usage could not be read", "无法读取用量"),
                     t.tr(
@@ -203,7 +203,7 @@ impl Workbench {
                         cx,
                     ))
                 })
-                .child(self.render_live_plan_limits(&snapshot.limits, limits_narrow, cx))
+                .child(self.render_live_plan_limits(&snapshot.limits, inner, cx))
                 .child(empty_body);
             return page
                 .id("live-usage-empty")
@@ -222,12 +222,12 @@ impl Workbench {
             compute_trend(snapshot, &days, agent_flt, metric, scope);
 
         let header = self.render_live_header(snapshot, status.from_computer, cx);
-        let plan_limits = self.render_live_plan_limits(&snapshot.limits, limits_narrow, cx);
+        let plan_limits = self.render_live_plan_limits(&snapshot.limits, inner, cx);
         let figures_grid = render_live_figures(
             snapshot,
             &figures,
             before_figures.as_ref(),
-            &trend_bars,
+            &days,
             scope,
             narrow,
             t,
@@ -249,10 +249,11 @@ impl Workbench {
                 .items_stretch()
                 .gap(px(12.0))
                 .child(div().flex_1().min_w_0().child(trend_card))
-                .child(div().w(px(384.0)).flex_none().child(breakdown_card))
+                .child(div().w(px(side_w)).flex_none().child(breakdown_card))
         };
 
-        let activity_card = self.render_live_activity_card(snapshot, &days, small, cx);
+        let activity_w = if narrow { inner } else { inner - side_w - 12.0 };
+        let activity_card = self.render_live_activity_card(snapshot, &days, activity_w, cx);
         let tod_card = render_live_time_of_day_card(snapshot, agent_flt, metric, scope, t);
         let activity_row = if narrow {
             col().gap(px(12.0)).child(activity_card).child(tod_card)
@@ -261,7 +262,7 @@ impl Workbench {
                 .items_stretch()
                 .gap(px(12.0))
                 .child(div().flex_1().min_w_0().child(activity_card))
-                .child(div().w(px(384.0)).flex_none().child(tod_card))
+                .child(div().w(px(side_w)).flex_none().child(tod_card))
         };
 
         let footnote = render_live_footnote(snapshot, &figures, t);
@@ -302,9 +303,11 @@ impl Workbench {
             .child(activity_row)
             .child(footnote);
 
+        let menu = self.render_usage_picker(snapshot, cx);
         page.id("live-usage-main-scroll")
             .overflow_y_scrollbar()
             .child(stack)
+            .when_some(menu, |el, m| el.child(m))
             .into_any_element()
     }
 
@@ -421,6 +424,130 @@ impl Workbench {
             })
     }
 
+    fn toggle_usage_picker(
+        &mut self,
+        kind: UsagePicker,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.live_usage.picker = match self.live_usage.picker {
+            Some((open, _)) if open == kind => None,
+            _ => Some((kind, window.mouse_position())),
+        };
+        cx.notify();
+    }
+
+    /// The agent or source menu under its header button.
+    fn render_usage_picker(
+        &self,
+        snapshot: &UsageSnapshot,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<AnyElement> {
+        let t = self.theme;
+        let (kind, at) = self.live_usage.picker?;
+        // (label, selected, value): `None` value means all agents.
+        let items: Vec<(SharedString, bool, Option<String>)> = match kind {
+            UsagePicker::Agent => {
+                let current = self.live_usage.agent_filter.as_deref();
+                std::iter::once((
+                    t.tr("All agents", "全部智能体").into(),
+                    current.is_none(),
+                    None,
+                ))
+                .chain(snapshot.summary.agents.iter().map(|a| {
+                    (
+                        display_agent_name(a, &snapshot.agent_names).into(),
+                        current == Some(a.as_str()),
+                        Some(a.clone()),
+                    )
+                }))
+                .collect()
+            }
+            UsagePicker::Source => {
+                let scope = self.live_usage.scope;
+                vec![
+                    (
+                        t.tr("Logs + Kettu", "日志 + Kettu").into(),
+                        scope == LiveScope::Computer,
+                        Some("computer".into()),
+                    ),
+                    (
+                        t.tr("Kettu only", "仅 Kettu").into(),
+                        scope == LiveScope::Kettu,
+                        Some("kettu".into()),
+                    ),
+                ]
+            }
+        };
+        let mut panel = col()
+            .id("live-usg-picker")
+            .occlude()
+            .min_w(px(180.0))
+            .p(px(4.0))
+            .gap(px(2.0))
+            .rounded(px(10.0))
+            .bg(t.c("bg-surface"))
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.live_usage.picker = None;
+                cx.notify();
+            }));
+        for (i, (label, selected, value)) in items.into_iter().enumerate() {
+            panel = panel.child(
+                row()
+                    .id(("live-usg-picker-item", i))
+                    .role(gpui::Role::MenuItem)
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .gap(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .text_size(px(12.5))
+                    .text_color(t.c("text-primary"))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(selected, |el| {
+                        el.child(icon("Tick02Icon", 14.0, t.c("control-on")))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.live_usage.picker = None;
+                        match kind {
+                            UsagePicker::Agent => {
+                                this.live_usage.agent_filter = value.clone();
+                                cx.notify();
+                            }
+                            UsagePicker::Source => {
+                                let next = if value.as_deref() == Some("kettu") {
+                                    LiveScope::Kettu
+                                } else {
+                                    LiveScope::Computer
+                                };
+                                if this.live_usage.scope != next {
+                                    this.live_usage.scope = next;
+                                    this.request_live_usage(false, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    })),
+            );
+        }
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(at + gpui::point(px(-12.0), px(14.0)))
+                    .anchor(gpui::Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(panel),
+            )
+            .with_priority(100)
+            .into_any_element(),
+        )
+    }
+
     fn render_live_header(
         &self,
         snapshot: &UsageSnapshot,
@@ -437,70 +564,78 @@ impl Workbench {
         let model_flt = self.live_usage.model_filter.as_deref();
         let proj_flt = self.live_usage.project_filter.as_deref();
 
-        let mut top_right = row().flex_wrap().gap(px(8.0));
+        let agent_label: SharedString = match agent_flt {
+            Some(a) => display_agent_name(a, &snapshot.agent_names).into(),
+            None => t.tr("All agents", "全部智能体").into(),
+        };
+        let mut top_right = row().flex_wrap().gap(px(8.0)).child(
+            picker_btn("live-usg-pick-agent", "CpuIcon", agent_label, t).on_click(cx.listener(
+                |this, _, window, cx| this.toggle_usage_picker(UsagePicker::Agent, window, cx),
+            )),
+        );
         if from_computer {
+            let source_label = match scope {
+                LiveScope::Computer => t.tr("Logs + Kettu", "日志 + Kettu"),
+                LiveScope::Kettu => t.tr("Kettu only", "仅 Kettu"),
+            };
             top_right = top_right.child(
-                seg_track(t)
-                    .child(
-                        seg_btn(
-                            "live-usg-scope-comp",
-                            t.tr("Logs + Kettu", "日志 + Kettu"),
-                            None,
-                            scope == LiveScope::Computer,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.live_usage.scope != LiveScope::Computer {
-                                this.live_usage.scope = LiveScope::Computer;
-                                this.request_live_usage(false, cx);
-                            }
-                        })),
-                    )
-                    .child(
-                        seg_btn(
-                            "live-usg-scope-kettu",
-                            t.tr("Kettu only", "仅 Kettu"),
-                            None,
-                            scope == LiveScope::Kettu,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.live_usage.scope != LiveScope::Kettu {
-                                this.live_usage.scope = LiveScope::Kettu;
-                                this.request_live_usage(false, cx);
-                            }
-                        })),
-                    ),
+                picker_btn(
+                    "live-usg-pick-source",
+                    "DatabaseIcon",
+                    source_label.into(),
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_usage_picker(UsagePicker::Source, window, cx)
+                })),
             );
         }
 
-        let sync_label = if syncing {
-            t.tr("Syncing…", "同步中…")
+        let sync_tip: SharedString = if syncing {
+            t.tr("Syncing…", "同步中…").into()
         } else if from_computer {
-            t.tr("Sync now", "立即同步")
+            t.tr("Sync now", "立即同步").into()
         } else {
-            t.tr("Refresh", "刷新")
+            t.tr("Refresh", "刷新").into()
         };
-        top_right = top_right.child(
-            action_btn(
-                "live-usg-refresh",
-                Some("RefreshIcon"),
-                sync_label,
-                false,
-                t,
+        top_right = top_right
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(4.0))
+                    .bg(t.c("border-strong")),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                if !this.live_usage.is_loading() {
-                    this.request_live_usage(true, cx);
-                }
-            })),
-        );
+            .child(
+                row()
+                    .id("live-usg-refresh")
+                    .size(px(28.0))
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .tooltip(move |w, cx| Tooltip::new(sync_tip.clone()).build(w, cx))
+                    .child(icon(
+                        "RefreshIcon",
+                        15.0,
+                        if syncing {
+                            t.c("text-primary")
+                        } else {
+                            t.c("text-secondary")
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.live_usage.is_loading() {
+                            this.request_live_usage(true, cx);
+                        }
+                    })),
+            );
 
         let top_bar = row()
             .flex_wrap()
             .justify_between()
             .min_h(px(52.0))
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(
                 row()
                     .gap(px(8.0))
@@ -513,45 +648,15 @@ impl Workbench {
                             .child(t.tr("Usage", "用量")),
                     )
                     .when(loading, |el| {
-                        el.child(pill_badge(
-                            t.tr("Updating…", "更新中…"),
-                            t.c("bg-subtle"),
-                            t.c("text-tertiary"),
-                        ))
+                        el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.c("text-tertiary"))
+                                .child(t.tr("Updating…", "更新中…")),
+                        )
                     }),
             )
             .child(top_right);
-
-        // Agent filter chips built strictly from actual agents in summary.agents.
-        let mut filters = row().flex_wrap().gap(px(6.0)).child(
-            chip_btn(
-                "live-usg-ag-all",
-                t.tr("All agents", "全部智能体"),
-                agent_flt.is_none(),
-                t,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.live_usage.agent_filter = None;
-                cx.notify();
-            })),
-        );
-
-        for (ag_i, agent_id) in snapshot.summary.agents.iter().enumerate() {
-            let id_owned = agent_id.clone();
-            let label = display_agent_name(agent_id, &snapshot.agent_names);
-            let active = agent_flt == Some(agent_id.as_str());
-            filters = filters.child(chip_btn(("live-usg-ag", ag_i), label, active, t).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.live_usage.agent_filter =
-                        if this.live_usage.agent_filter.as_deref() == Some(id_owned.as_str()) {
-                            None
-                        } else {
-                            Some(id_owned.clone())
-                        };
-                    cx.notify();
-                }),
-            ));
-        }
 
         let req_label = if scope == LiveScope::Kettu {
             t.tr("Turns", "轮数")
@@ -617,24 +722,16 @@ impl Workbench {
         let toolbar = row()
             .flex_wrap()
             .justify_between()
-            .gap(px(10.0))
-            .child(filters)
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(metric_seg)
-                    .child(range_seg),
-            );
+            .gap_x(px(12.0))
+            .gap_y(px(8.0))
+            .pb(px(10.0))
+            .child(metric_seg)
+            .child(range_seg);
 
-        let mut wrap = col().gap(px(6.0)).child(top_bar).child(toolbar);
+        let mut wrap = col().child(top_bar).child(toolbar);
 
         if agent_flt.is_some() || model_flt.is_some() || proj_flt.is_some() {
-            let mut tags =
-                row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(icon("FilterIcon", 12.0, t.c("info")));
+            let mut tags = row().flex_wrap().gap(px(6.0)).pb(px(10.0));
 
             if let Some(ag) = agent_flt {
                 let name = display_agent_name(ag, &snapshot.agent_names);
@@ -685,37 +782,32 @@ impl Workbench {
             }
 
             wrap = wrap.child(
-                row()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(t.c("bg-selected"))
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .child(tags)
-                    .child(
-                        div()
-                            .id("live-usg-clear-all")
-                            .cursor_pointer()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("info"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let reload = this.live_usage.model_filter.is_some()
-                                    || this.live_usage.project_filter.is_some();
-                                this.live_usage.agent_filter = None;
-                                this.live_usage.model_filter = None;
-                                this.live_usage.project_filter = None;
-                                if reload {
-                                    this.request_live_usage(false, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }))
-                            .child(t.tr("Clear filters", "清除筛选")),
-                    ),
+                tags.child(
+                    div()
+                        .id("live-usg-clear-all")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .text_size(px(12.0))
+                        .text_color(t.c("text-tertiary"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let reload = this.live_usage.model_filter.is_some()
+                                || this.live_usage.project_filter.is_some();
+                            this.live_usage.agent_filter = None;
+                            this.live_usage.model_filter = None;
+                            this.live_usage.project_filter = None;
+                            if reload {
+                                this.request_live_usage(false, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }))
+                        .child(t.tr("Clear", "清除")),
+                ),
             );
         }
 
@@ -725,10 +817,11 @@ impl Workbench {
     fn render_live_plan_limits(
         &self,
         cards: &[PlanCard],
-        narrow: bool,
+        width: f32,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
+        let narrow = width <= 600.0;
         let valid_cards: Vec<&PlanCard> = cards.iter().filter(|c| !c.limits.is_empty()).collect();
         if valid_cards.is_empty() {
             return col()
@@ -833,10 +926,13 @@ impl Workbench {
                     ),
             );
 
-        let cols = if narrow || valid_cards.len() == 1 {
+        let n = valid_cards.len();
+        let cols = if narrow {
             1
-        } else {
+        } else if n <= 2 || width <= 1080.0 {
             2
+        } else {
+            n.min(4) as u16
         };
         let grid = div().grid().grid_cols(cols).gap(px(12.0)).children(
             valid_cards
@@ -844,10 +940,9 @@ impl Workbench {
                 .map(|card| render_live_plan_card(card, view, now, t)),
         );
 
-        surface_card(t)
-            .p(px(15.0))
-            .gap(px(12.0))
-            .child(head)
+        col()
+            .w_full()
+            .child(head.h(px(24.0)).mt(px(2.0)).mb(px(8.0)))
             .child(grid)
     }
 
@@ -900,40 +995,50 @@ impl Workbench {
             .cloned()
             .collect();
 
-        let legend =
-            row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .children(active_agents.iter().enumerate().map(|(leg_i, agent_id)| {
-                    let id_owned = agent_id.clone();
-                    let color = agent_series_color(agent_id, &snapshot.summary.agents, t);
-                    let lbl = display_agent_name(agent_id, &snapshot.agent_names);
-                    let dimmed = agent_flt.is_some_and(|f| f != agent_id.as_str());
-                    row()
-                        .id(("live-usg-trd-leg", leg_i))
-                        .gap(px(5.0))
-                        .cursor_pointer()
-                        .opacity(if dimmed { 0.4 } else { 1.0 })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.live_usage.agent_filter =
-                                if this.live_usage.agent_filter.as_deref()
-                                    == Some(id_owned.as_str())
-                                {
-                                    None
-                                } else {
-                                    Some(id_owned.clone())
-                                };
-                            cx.notify();
-                        }))
-                        .child(status_dot(color, 7.5))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .line_height(px(16.0))
-                                .text_color(t.c("text-secondary"))
-                                .child(lbl),
-                        )
-                }));
+        let legend = row().flex_wrap().gap_x(px(10.0)).gap_y(px(2.0)).children(
+            active_agents.iter().enumerate().map(|(leg_i, agent_id)| {
+                let id_owned = agent_id.clone();
+                let color = agent_series_color(agent_id, &snapshot.summary.agents, t);
+                let lbl = display_agent_name(agent_id, &snapshot.agent_names);
+                let total: f64 = bars
+                    .iter()
+                    .map(|b| b.by_agent.get(agent_id).copied().unwrap_or(0.0))
+                    .sum();
+                let dimmed = agent_flt.is_some_and(|f| f != agent_id.as_str());
+                row()
+                    .id(("live-usg-trd-leg", leg_i))
+                    .h(px(22.0))
+                    .px(px(4.0))
+                    .gap(px(6.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .opacity(if dimmed { 0.45 } else { 1.0 })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.live_usage.agent_filter =
+                            if this.live_usage.agent_filter.as_deref() == Some(id_owned.as_str()) {
+                                None
+                            } else {
+                                Some(id_owned.clone())
+                            };
+                        cx.notify();
+                    }))
+                    .child(div().size(px(8.0)).rounded(px(2.5)).bg(color))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(lbl),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("fill-ink"))
+                            .child(format_metric_value(total, metric)),
+                    )
+            }),
+        );
 
         let max_val = bars.iter().map(|b| b.total).fold(0.0_f64, f64::max);
         let body = if bars.is_empty() || max_val <= 0.0 {
@@ -943,112 +1048,14 @@ impl Workbench {
                 t.tr("No usage in this range.", "这段时间没有用量。")
             };
             row()
-                .h(px(158.0))
+                .flex_1()
+                .min_h(px(200.0))
                 .justify_center()
-                .text_size(px(12.5))
+                .text_size(px(13.0))
                 .text_color(t.c("text-tertiary"))
                 .child(empty_msg)
         } else {
-            let bar_h_max = 136.0_f32;
-            let avg_ratio = (avg / max_val).clamp(0.0, 1.0) as f32;
-            let line_color = t.c("border-strong");
-            let gap_px = if bars.len() > 36 {
-                1.5
-            } else if bars.len() > 16 {
-                3.0
-            } else {
-                8.0
-            };
-            let label_stride = (bars.len() / 7).max(1);
-
-            let mut bars_row = row()
-                .relative()
-                .items_end()
-                .h(px(bar_h_max + 22.0))
-                .pt(px(10.0))
-                .gap(px(gap_px))
-                .child(
-                    gpui::canvas(
-                        move |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            if avg_ratio <= 0.0 {
-                                return;
-                            }
-                            let ox = px_val(bounds.origin.x);
-                            let oy = px_val(bounds.origin.y) + 10.0 + bar_h_max * (1.0 - avg_ratio);
-                            let w = px_val(bounds.size.width);
-                            let mut b =
-                                PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(3.0)]);
-                            b.move_to(point(px(ox), px(oy)));
-                            b.line_to(point(px(ox + w), px(oy)));
-                            if let Ok(path) = b.build() {
-                                window.paint_path(path, line_color);
-                            }
-                        },
-                    )
-                    .size_full()
-                    .absolute()
-                    .top_0()
-                    .left_0(),
-                );
-
-            let last_idx = bars.len().saturating_sub(1);
-            for (i, bucket) in bars.iter().enumerate() {
-                let mut stack = col()
-                    .justify_end()
-                    .w_full()
-                    .max_w(px(34.0))
-                    .h(px(bar_h_max))
-                    .gap(px(1.0));
-
-                let mut segs: Vec<(Hsla, f32)> = Vec::new();
-                for agent_id in snapshot.summary.agents.iter().rev() {
-                    let v = bucket.by_agent.get(agent_id).copied().unwrap_or(0.0);
-                    if v > 0.0 {
-                        let color = agent_series_color(agent_id, &snapshot.summary.agents, t);
-                        segs.push((color, (v / max_val) as f32));
-                    }
-                }
-                let seg_count = segs.len();
-                for (si, (color, ratio)) in segs.into_iter().enumerate() {
-                    let is_top = si == 0;
-                    let is_bottom = si + 1 == seg_count;
-                    let h = (bar_h_max * ratio).max(2.5);
-                    stack = stack.child(
-                        div()
-                            .w_full()
-                            .h(px(h))
-                            .rounded_t(px(if is_top { 3.5 } else { 1.0 }))
-                            .when(is_bottom, |el| el.rounded_b(px(2.5)))
-                            .bg(color),
-                    );
-                }
-
-                let show_label = i == 0
-                    || i == last_idx
-                    || (i % label_stride == 0 && last_idx - i >= label_stride / 2);
-                bars_row = bars_row.child(
-                    col()
-                        .flex_1()
-                        .min_w(px(2.0))
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(stack)
-                        .child(
-                            div()
-                                .h(px(14.0))
-                                .text_size(px(10.5))
-                                .line_height(px(14.0))
-                                .text_color(t.c("text-tertiary"))
-                                .child(if show_label {
-                                    bucket.label.clone()
-                                } else {
-                                    String::new()
-                                }),
-                        ),
-                );
-            }
-            bars_row
+            render_trend_plot(snapshot, bars, max_val, avg, metric, unit, t)
         };
 
         let avg_label: Option<SharedString> = (avg > 0.0).then(|| {
@@ -1059,41 +1066,41 @@ impl Workbench {
                 TrendUnit::Week => t.tr("Weekly avg", "周均"),
                 TrendUnit::Month => t.tr("Monthly avg", "月均"),
             };
-            format!("{kind}: {val}").into()
+            format!("{kind} {val}").into()
         });
 
-        surface_card(t)
-            .p(px(16.0))
-            .gap(px(12.0))
+        well(t)
+            .min_h(px(316.0))
+            .h_full()
             .child(
                 row()
                     .flex_wrap()
                     .justify_between()
                     .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
                     .child(
-                        row()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .line_height(px(18.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("fill-ink"))
-                                    .child(title),
-                            )
-                            .when_some(avg_label, |el, lbl| {
-                                el.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .line_height(px(16.0))
-                                        .text_color(t.c("text-tertiary"))
-                                        .child(lbl),
-                                )
-                            }),
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(px(22.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("fill-ink"))
+                            .child(title),
                     )
-                    .child(legend),
+                    .child(legend.when_some(avg_label, |el, lbl| {
+                        el.child(
+                            row()
+                                .h(px(22.0))
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(t.c("text-secondary"))
+                                .child(dash_key(t))
+                                .child(lbl),
+                        )
+                    })),
             )
             .child(body)
+            .when_some(trend_footer(bars, metric, unit, t), |el, f| el.child(f))
     }
 
     fn render_live_breakdown_card(
@@ -1123,7 +1130,6 @@ impl Workbench {
         );
 
         let tabs = seg_track(t)
-            .flex_wrap()
             .child(
                 seg_btn(
                     "live-usg-bd-mod",
@@ -1222,7 +1228,7 @@ impl Workbench {
 
             let arc_data: Vec<(f32, Hsla)> =
                 colored.iter().map(|(c, s)| (s.share as f32, *c)).collect();
-            let donut = div().flex_none().w(px(88.0)).h(px(88.0)).child(
+            let donut = div().flex_none().size(px(92.0)).child(
                 gpui::canvas(
                     move |_, _, _| (),
                     move |bounds, _, window, _| {
@@ -1230,13 +1236,18 @@ impl Workbench {
                             px(px_val(bounds.origin.x) + px_val(bounds.size.width) * 0.5),
                             px(px_val(bounds.origin.y) + px_val(bounds.size.height) * 0.5),
                         );
-                        let radius = 34.0;
+                        let radius = 39.5;
                         let mut cursor = -FRAC_PI_2;
-                        let gap = if arc_data.len() > 1 { 0.06 } else { 0.002 };
+                        // 1.5px between segments, as an angle on this radius.
+                        let gap = if arc_data.len() > 1 {
+                            1.5 / radius
+                        } else {
+                            0.0
+                        };
                         for &(share, color) in &arc_data {
-                            let sweep = (TAU * share - gap).max(0.03);
+                            let sweep = (TAU * share - gap).max(0.01);
                             if let Some(path) =
-                                stroke_arc_path(center, radius, cursor, sweep, 9.5, LineCap::Butt)
+                                stroke_arc_path(center, radius, cursor, sweep, 13.0, LineCap::Butt)
                             {
                                 window.paint_path(path, color);
                             }
@@ -1247,7 +1258,29 @@ impl Workbench {
                 .size_full(),
             );
 
-            let mut table = col().flex_1().min_w_0().gap(px(4.0));
+            let sum: f64 = colored.iter().map(|(_, s)| s.value).sum();
+            let count = colored.len();
+            let mut table = col().mx(px(-6.0)).child(
+                row()
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .gap(px(8.0))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(div().flex_1().child(match dim {
+                        BreakdownDim::Model => t.tr("Model", "模型"),
+                        BreakdownDim::Project => t.tr("Project", "项目"),
+                        BreakdownDim::Agent => t.tr("Agent", "智能体"),
+                        BreakdownDim::TokenType => t.tr("Type", "类型"),
+                    }))
+                    .child(div().w(px(64.0)).text_right().child(match metric {
+                        _ if dim == BreakdownDim::TokenType => t.tr("Tokens", "Token"),
+                        LiveMetric::Tokens => t.tr("Tokens", "Token"),
+                        LiveMetric::Requests => t.tr("Requests", "请求数"),
+                        LiveMetric::Cost => t.tr("Cost", "费用"),
+                    }))
+                    .child(div().w(px(40.0)).text_right().child(t.tr("Share", "占比"))),
+            );
             for (i, (color, slice)) in colored.into_iter().enumerate() {
                 let val_str = if !slice.priced {
                     t.tr("No price", "无价格").to_string()
@@ -1261,10 +1294,12 @@ impl Workbench {
                 table = table.child(
                     row()
                         .id(("live-usg-bd-row", i))
-                        .justify_between()
-                        .px(px(7.0))
-                        .py(px(4.5))
-                        .rounded(px(6.0))
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .gap(px(8.0))
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .rounded(px(5.0))
                         .when(drillable, |el| {
                             el.cursor_pointer()
                                 .hover(|s| s.bg(t.c("bg-hover")))
@@ -1307,216 +1342,386 @@ impl Workbench {
                         })
                         .child(
                             row()
+                                .flex_1()
                                 .min_w_0()
-                                .gap(px(7.0))
-                                .child(status_dot(color, 7.5))
+                                .gap(px(8.0))
+                                .child(div().flex_none().size(px(8.0)).rounded(px(2.5)).bg(color))
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(12.0))
-                                        .line_height(px(16.0))
-                                        .text_color(t.c("text-primary"))
+                                        .when(dim == BreakdownDim::Model, |el| {
+                                            el.font_family("JetBrains Mono").text_size(px(12.0))
+                                        })
+                                        .when(dim != BreakdownDim::Model, |el| {
+                                            el.text_size(px(12.5))
+                                        })
+                                        .text_color(t.c("fill-ink"))
                                         .child(slice.label.clone()),
                                 ),
                         )
                         .child(
-                            row()
-                                .flex_none()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(11.5))
-                                        .line_height(px(16.0))
-                                        .text_color(t.c("text-secondary"))
-                                        .child(val_str),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(32.0))
-                                        .text_right()
-                                        .text_size(px(11.0))
-                                        .line_height(px(16.0))
-                                        .text_color(t.c("text-tertiary"))
-                                        .child(format!("{:.0}%", slice.share * 100.0)),
-                                ),
+                            div()
+                                .w(px(64.0))
+                                .text_right()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("fill-ink"))
+                                .child(val_str),
+                        )
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .text_right()
+                                .text_size(px(12.5))
+                                .text_color(t.c("text-tertiary"))
+                                .child(format!("{:.0}%", slice.share * 100.0)),
                         ),
                 );
             }
-            row().items_center().gap(px(12.0)).child(donut).child(table)
+            let sum_text = if dim == BreakdownDim::TokenType {
+                format_tokens_compact(sum)
+            } else {
+                format_metric_value(sum, metric)
+            };
+            let in_n = match (dim, t.zh) {
+                (BreakdownDim::Model, false) => format!("in {count} models"),
+                (BreakdownDim::Project, false) => format!("in {count} projects"),
+                (BreakdownDim::Agent, false) => format!("in {count} agents"),
+                (BreakdownDim::TokenType, false) => format!("in {count} types"),
+                (BreakdownDim::Model, true) => format!("共 {count} 个模型"),
+                (BreakdownDim::Project, true) => format!("共 {count} 个项目"),
+                (BreakdownDim::Agent, true) => format!("共 {count} 个智能体"),
+                (BreakdownDim::TokenType, true) => format!("共 {count} 类"),
+            };
+            col()
+                .child(
+                    row().gap(px(18.0)).pb(px(10.0)).child(donut).child(
+                        col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(22.0))
+                                    .line_height(px(28.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("text-primary"))
+                                    .child(sum_text),
+                            )
+                            .child(card_meta(in_n, t)),
+                    ),
+                )
+                .child(table)
         };
 
-        surface_card(t)
-            .p(px(16.0))
-            .gap(px(12.0))
+        well(t)
+            .h_full()
             .child(
-                row()
+                card_head(t.tr("Breakdown", "明细"), t)
                     .flex_wrap()
                     .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .line_height(px(18.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("fill-ink"))
-                            .child(t.tr("Breakdown", "明细")),
-                    )
+                    .py(px(6.0))
                     .child(tabs),
             )
-            .child(body)
+            .child(div().px(px(14.0)).pt(px(4.0)).pb(px(12.0)).child(body))
     }
 
     fn render_live_activity_card(
         &self,
         snapshot: &UsageSnapshot,
         days: &[DayAggregate],
-        small: bool,
+        width: f32,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let max_weeks = if small { 22_usize } else { 32_usize };
-        let cell_px = if small { 9.5 } else { 11.0 };
-        let heat = compute_heatmap(snapshot, days, max_weeks);
+        const WEEKS: usize = 53;
+        const GAP: f32 = 3.0;
+        let heat = compute_heatmap(snapshot, days, WEEKS);
+        let cells_w = (width - 28.0 - 26.0 - 4.0).max(0.0);
+        let cell = ((cells_w - GAP * (WEEKS as f32 - 1.0)) / WEEKS as f32).max(3.0);
         let sel = self.live_usage.selected_day_ms;
-        let base_cell = t.c("heat-0");
-        let peak_cell = t.c("series-1");
+        let palette = heat_palette(t);
 
         let mut selected_info: Option<SharedString> = None;
-        let mut grid = row().gap(px(3.0)).overflow_hidden();
+        let mut month_row = div().relative().h(px(16.0)).ml(px(26.0));
+        let mut last_month_col: Option<usize> = None;
+        let mut grid = row().gap(px(GAP)).items_start();
+        let mut weekday_totals = [0.0_f64; 7];
 
         for (w, column) in heat.columns.iter().enumerate() {
-            let mut week_col = col().gap(px(3.0));
+            if let Some(Some(first)) = column.first() {
+                let dt = local_date_parts(first.day_ms);
+                if dt.2 <= 7 && last_month_col.is_none_or(|c| w - c >= 3) {
+                    last_month_col = Some(w);
+                    month_row = month_row.child(
+                        div()
+                            .absolute()
+                            .left(px(w as f32 * (cell + GAP)))
+                            .top_0()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .line_height(px(14.0))
+                            .text_color(t.c("text-tertiary"))
+                            .child(month_label(dt.1, t)),
+                    );
+                }
+            }
+            let mut week_col = col().gap(px(GAP));
             for (d, cell_opt) in column.iter().enumerate() {
-                if let Some(cell) = cell_opt {
-                    let level_ratio = match cell.level {
-                        0 => 0.0,
-                        1 => 0.25,
-                        2 => 0.48,
-                        3 => 0.72,
-                        _ => 0.94,
-                    };
-                    let fill = if level_ratio == 0.0 {
-                        base_cell
-                    } else if cell.in_range {
-                        mix(base_cell, peak_cell, level_ratio)
-                    } else {
-                        mix(base_cell, t.c("text-tertiary"), level_ratio * 0.55)
-                    };
-                    let day_ms = cell.day_ms;
-                    let is_sel = sel == Some(day_ms);
-                    if is_sel {
-                        let date_str = format_local_date(day_ms);
-                        let tok_str = format_tokens_compact(cell.tokens);
-                        let extra = match cell.cost {
-                            Some(c) if c > 0.0 => format!(" · {}", format_cost(c)),
-                            _ if cell.requests > 0 => {
-                                format!(" · {} {}", cell.requests, t.tr("req", "次"))
-                            }
-                            _ => String::new(),
-                        };
-                        selected_info = Some(
-                            format!("{date_str}: {tok_str} {}{extra}", t.tr("tokens", "token"))
-                                .into(),
-                        );
-                    }
+                let Some(c) = cell_opt else {
+                    week_col = week_col.child(div().size(px(cell)));
+                    continue;
+                };
+                if c.future {
                     week_col = week_col.child(
                         div()
-                            .id(("live-usg-heat", w * 7 + d))
-                            .w(px(cell_px))
-                            .h(px(cell_px))
+                            .size(px(cell))
                             .rounded(px(2.5))
-                            .bg(fill)
-                            .cursor_pointer()
-                            .when(is_sel, |el| el.border_1().border_color(t.c("text-primary")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.live_usage.selected_day_ms =
-                                    if this.live_usage.selected_day_ms == Some(day_ms) {
-                                        None
-                                    } else {
-                                        Some(day_ms)
-                                    };
-                                cx.notify();
-                            })),
+                            .border_1()
+                            .border_color(t.c("border-subtle")),
                     );
-                } else {
-                    week_col = week_col.child(div().w(px(cell_px)).h(px(cell_px)));
+                    continue;
                 }
+                weekday_totals[c.weekday] += c.tokens;
+                let base = palette[usize::from(c.level.min(4))];
+                let fill = if c.in_range || c.level == 0 {
+                    base
+                } else {
+                    Hsla { s: 0.0, ..base }
+                };
+                let day_ms = c.day_ms;
+                let is_sel = sel == Some(day_ms);
+                let is_today = day_ms == snapshot.today;
+                if is_sel {
+                    let extra = match c.cost {
+                        Some(v) if v > 0.0 => format!(" · {}", format_cost(v)),
+                        _ if c.requests > 0 => format!(" · {} {}", c.requests, t.tr("req", "次")),
+                        _ => String::new(),
+                    };
+                    selected_info = Some(
+                        format!(
+                            "{}: {} {}{extra}",
+                            format_local_date(day_ms),
+                            format_tokens_compact(c.tokens),
+                            t.tr("tokens", "token")
+                        )
+                        .into(),
+                    );
+                }
+                let tip: SharedString = format!(
+                    "{} · {}",
+                    format_local_date(day_ms),
+                    format_tokens_compact(c.tokens)
+                )
+                .into();
+                week_col = week_col.child(
+                    div()
+                        .id(("live-usg-heat", w * 7 + d))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .size(px(cell))
+                        .rounded(px(2.5))
+                        .bg(fill)
+                        .cursor_pointer()
+                        .when(is_today && !is_sel, |el| {
+                            el.border_1().border_color(t.c("fill-ink"))
+                        })
+                        .when(is_sel, |el| el.border_1().border_color(t.c("accent")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_usage.selected_day_ms =
+                                if this.live_usage.selected_day_ms == Some(day_ms) {
+                                    None
+                                } else {
+                                    Some(day_ms)
+                                };
+                            cx.notify();
+                        })),
+                );
             }
             grid = grid.child(week_col);
         }
 
-        let subtitle: SharedString = if let Some(info) = selected_info {
-            info
-        } else if heat.active_days > 0 {
-            if t.zh {
-                format!(
-                    "活跃 {}/{} 天 · 当前连续 {} 天 · 最长 {} 天",
-                    heat.active_days, heat.total_days, heat.current_streak, heat.longest_streak
-                )
-                .into()
-            } else {
-                format!(
-                    "{}/{} active days · {}d streak · {}d longest",
-                    heat.active_days, heat.total_days, heat.current_streak, heat.longest_streak
-                )
-                .into()
-            }
-        } else {
-            t.tr("No daily activity recorded yet", "还没有记录到每日活跃数据")
-                .into()
-        };
+        let weekday_col = col()
+            .w(px(26.0))
+            .flex_none()
+            .gap(px(GAP))
+            .children((0..7).map(|d| {
+                let label = match d {
+                    0 => t.tr("Mon", "一"),
+                    2 => t.tr("Wed", "三"),
+                    4 => t.tr("Fri", "五"),
+                    _ => "",
+                };
+                div()
+                    .h(px(cell))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(label)
+            }));
+
+        let meta: SharedString = selected_info.unwrap_or_else(|| {
+            t.tr(
+                "Last 12 months · days outside the range are gray",
+                "最近 12 个月 · 范围外的日期显示为灰色",
+            )
+            .into()
+        });
 
         let legend = row()
-            .gap(px(4.0))
-            .text_size(px(11.0))
-            .line_height(px(14.0))
+            .flex_none()
+            .gap(px(3.0))
+            .text_size(px(11.5))
             .text_color(t.c("text-tertiary"))
-            .child(t.tr("Less", "少"))
-            .children([0.0_f32, 0.25, 0.48, 0.72, 0.94].into_iter().map(|lv| {
-                div()
-                    .w(px(9.5))
-                    .h(px(9.5))
-                    .rounded(px(2.0))
-                    .bg(if lv == 0.0 {
-                        base_cell
-                    } else {
-                        mix(base_cell, peak_cell, lv)
-                    })
-            }))
-            .child(t.tr("More", "多"));
+            .child(div().mr(px(3.0)).child(t.tr("Less", "少")))
+            .children(
+                palette
+                    .iter()
+                    .map(|c| div().size(px(10.0)).rounded(px(2.5)).bg(*c)),
+            )
+            .child(div().ml(px(3.0)).child(t.tr("More", "多")));
 
-        surface_card(t)
-            .p(px(16.0))
-            .gap(px(12.0))
+        let total: f64 = weekday_totals.iter().sum();
+        let busiest = weekday_totals
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .filter(|(_, v)| **v > 0.0)
+            .map(|(i, v)| (i, v / total));
+        let daily_avg = if heat.active_days > 0 {
+            format_tokens_compact(total / heat.active_days as f64)
+        } else {
+            "—".into()
+        };
+        let days_unit = |n: usize| match (t.zh, n) {
+            (true, _) => "天",
+            (false, 1) => "day",
+            _ => "days",
+        };
+        let stats: [(&str, String, String); 5] = [
+            (
+                t.tr("Active days", "活跃天数"),
+                heat.active_days.to_string(),
+                format!("{} {}", t.tr("of", "/"), heat.total_days),
+            ),
+            (t.tr("Daily average", "日均"), daily_avg, String::new()),
+            (
+                t.tr("Current streak", "当前连续"),
+                heat.current_streak.to_string(),
+                days_unit(heat.current_streak).to_string(),
+            ),
+            (
+                t.tr("Longest streak", "最长连续"),
+                heat.longest_streak.to_string(),
+                days_unit(heat.longest_streak).to_string(),
+            ),
+            (
+                t.tr("Busiest weekday", "最忙的一天"),
+                busiest.map_or("—".into(), |(i, _)| weekday_name(i, t).to_string()),
+                busiest.map_or(String::new(), |(_, share)| format!("{:.0}%", share * 100.0)),
+            ),
+        ];
+        let stats_row = row().flex_wrap().px(px(14.0)).pb(px(12.0)).children(
+            stats
+                .into_iter()
+                .enumerate()
+                .map(|(i, (label, value, tail))| {
+                    col()
+                        .flex_1()
+                        .min_w(px(96.0))
+                        .pt(px(8.0))
+                        .pl(px(if i == 0 { 0.0 } else { 12.0 }))
+                        .when(i > 0, |el| {
+                            el.border_l_1().border_color(t.c("border-subtle"))
+                        })
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(t.c("text-tertiary"))
+                                .child(label),
+                        )
+                        .child(
+                            row()
+                                .items_baseline()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .line_height(px(20.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.c("text-primary"))
+                                        .child(value),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(tail),
+                                ),
+                        )
+                }),
+        );
+
+        well(t)
+            .h_full()
             .child(
-                row()
-                    .flex_wrap()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .line_height(px(18.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("fill-ink"))
-                                    .child(t.tr("Activity", "活动")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(16.0))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(subtitle),
-                            ),
-                    )
+                card_head(t.tr("Activity", "活动"), t)
+                    .child(card_meta(meta, t).flex_1())
                     .child(legend),
             )
-            .child(grid)
+            .child(
+                col()
+                    .px(px(14.0))
+                    .pb(px(6.0))
+                    .overflow_hidden()
+                    .child(month_row)
+                    .child(row().items_start().child(weekday_col).child(grid)),
+            )
+            .child(stats_row)
     }
+}
+
+/// Five heat steps: the card's empty cell, then the fox orange laid over the surface.
+fn heat_palette(t: Theme) -> [Hsla; 5] {
+    let surface = t.c("bg-surface");
+    let hue = t.c("heat-hue");
+    let steps: [f32; 3] = if t.dark {
+        [0.20, 0.40, 0.66]
+    } else {
+        [0.16, 0.36, 0.62]
+    };
+    [
+        t.c("heat-0"),
+        mix(surface, hue, steps[0]),
+        mix(surface, hue, steps[1]),
+        mix(surface, hue, steps[2]),
+        mix(hue, t.c("fill-ink"), if t.dark { 0.09 } else { 0.07 }),
+    ]
+}
+
+fn month_label(month: u8, t: Theme) -> String {
+    const EN: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if t.zh {
+        format!("{month}月")
+    } else {
+        EN[usize::from(month.clamp(1, 12) - 1)].to_string()
+    }
+}
+
+fn weekday_name(mon0: usize, t: Theme) -> &'static str {
+    const EN: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    const ZH: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+    if t.zh { ZH[mon0 % 7] } else { EN[mon0 % 7] }
 }
 
 fn compute_previous_figures(
@@ -1546,248 +1751,241 @@ fn compute_previous_figures(
 }
 
 fn render_live_plan_card(card: &PlanCard, view: LimitView, now: i64, t: Theme) -> Div {
-    let primary = &card.limits[0];
-    let secondary = card.limits.get(1);
-
-    let effective_used = |lim: &crate::usage_live::PlanLimit| -> f32 {
-        let stale = lim.resets_at.is_some_and(|r| r <= now);
-        if stale {
+    let used_of = |lim: &crate::usage_live::PlanLimit| -> f32 {
+        if lim.resets_at.is_some_and(|r| r <= now) {
             0.0
         } else {
             (lim.used_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32
         }
     };
-
-    let used_outer = effective_used(primary);
-    let val_outer = if view == LimitView::Used {
-        used_outer
-    } else {
-        (1.0 - used_outer).clamp(0.0, 1.0)
-    };
-    let used_inner = secondary.map(effective_used);
-    let val_inner = used_inner.map(|u| {
-        if view == LimitView::Used {
-            u
-        } else {
-            (1.0 - u).clamp(0.0, 1.0)
-        }
-    });
-
-    let ring_color = |used: f32, state: &str| {
+    let level = |used: f32, state: &str| {
         if state == "reached" || used >= 0.9 {
-            t.c("limit-bad")
+            2
         } else if state == "warning" || used >= 0.7 {
-            t.c("limit-warn")
+            1
         } else {
-            t.c("limit-ok")
+            0
         }
     };
-    let c_outer = ring_color(used_outer, &primary.state);
-    let c_inner = secondary
-        .zip(used_inner)
-        .map(|(lim, u)| ring_color(u, &lim.state));
-    let track_c = t.c("track");
+    let level_color = |l: u8| match l {
+        2 => t.c("limit-bad"),
+        1 => t.c("limit-warn"),
+        _ => t.c("limit-ok"),
+    };
+    let windows: Vec<(f32, u8)> = card
+        .limits
+        .iter()
+        .map(|lim| {
+            let used = used_of(lim);
+            let shown = if view == LimitView::Used {
+                used
+            } else {
+                1.0 - used
+            };
+            (shown, level(used, &lim.state))
+        })
+        .collect();
 
-    let ring = div()
-        .relative()
-        .flex_none()
-        .w(px(58.0))
-        .h(px(58.0))
-        .child(
-            gpui::canvas(
-                move |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let center = point(
-                        px(px_val(bounds.origin.x) + px_val(bounds.size.width) * 0.5),
-                        px(px_val(bounds.origin.y) + px_val(bounds.size.height) * 0.5),
-                    );
-                    if let Some(bg_o) =
-                        stroke_arc_path(center, 24.0, -FRAC_PI_2, TAU - 0.01, 4.5, LineCap::Round)
+    // Concentric rings, first window innermost: the first stroke/gap that keeps the hole open.
+    const SIZE: f32 = 80.0;
+    let n = windows.len().max(1) as f32;
+    let (stroke, gap) = [(6.0, 2.5), (5.0, 1.5), (4.0, 1.5), (3.0, 1.0)]
+        .into_iter()
+        .find(|(st, g)| SIZE / 2.0 - n * (st + g) >= *st)
+        .unwrap_or((2.0, 1.0));
+    let track_alpha = if t.dark { 0.24 } else { 0.16 };
+    let rings: Vec<(f32, f32, Hsla)> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, (v, l))| {
+            let outer_index = windows.len() - 1 - i;
+            let r = SIZE / 2.0 - stroke / 2.0 - outer_index as f32 * (stroke + gap);
+            (r, *v, level_color(*l))
+        })
+        .collect();
+    let ring = div().flex_none().size(px(SIZE)).child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let center = point(
+                    px(px_val(bounds.origin.x) + SIZE / 2.0),
+                    px(px_val(bounds.origin.y) + SIZE / 2.0),
+                );
+                for &(r, v, color) in &rings {
+                    if let Some(path) =
+                        stroke_arc_path(center, r, -FRAC_PI_2, TAU - 0.001, stroke, LineCap::Butt)
                     {
-                        window.paint_path(bg_o, track_c);
+                        window.paint_path(path, color.opacity(track_alpha));
                     }
-                    if let Some(fg_o) = stroke_arc_path(
-                        center,
-                        24.0,
-                        -FRAC_PI_2,
-                        TAU * val_outer,
-                        4.5,
-                        LineCap::Round,
-                    ) {
-                        window.paint_path(fg_o, c_outer);
-                    }
-                    if let (Some(vi), Some(ci)) = (val_inner, c_inner) {
-                        if let Some(bg_i) = stroke_arc_path(
-                            center,
-                            16.5,
-                            -FRAC_PI_2,
-                            TAU - 0.01,
-                            4.0,
-                            LineCap::Round,
-                        ) {
-                            window.paint_path(bg_i, track_c);
-                        }
-                        if let Some(fg_i) =
-                            stroke_arc_path(center, 16.5, -FRAC_PI_2, TAU * vi, 4.0, LineCap::Round)
+                    if v > 0.0 {
+                        let cap = if v >= 1.0 {
+                            LineCap::Butt
+                        } else {
+                            LineCap::Round
+                        };
+                        if let Some(path) =
+                            stroke_arc_path(center, r, -FRAC_PI_2, TAU * v.min(0.999), stroke, cap)
                         {
-                            window.paint_path(fg_i, ci);
+                            window.paint_path(path, color);
                         }
                     }
-                },
-            )
-            .size_full(),
+                }
+            },
         )
-        .child(
+        .size_full(),
+    );
+
+    let lines = col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(if windows.len() <= 2 { 8.0 } else { 3.0 }))
+        .children(card.limits.iter().zip(&windows).map(|(lim, (v, l))| {
             row()
-                .absolute()
-                .inset_0()
-                .justify_center()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.c("text-primary"))
-                .child(format!("{:.0}%", val_outer * 100.0)),
-        );
+                .text_size(px(12.5))
+                .line_height(px(19.0))
+                .text_color(t.c("text-secondary"))
+                .child(div().flex_1().min_w_0().truncate().child(lim.label.clone()))
+                .child(
+                    div()
+                        .ml(px(8.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(match l {
+                            2 => t.c("danger"),
+                            1 => t.c("limit-warn"),
+                            _ => t.c("text-primary"),
+                        })
+                        .child(format!("{:.0}%", v * 100.0)),
+                )
+        }));
+
+    let next_reset = card
+        .limits
+        .iter()
+        .filter_map(|lim| lim.resets_at.filter(|r| *r > now).map(|r| (r, lim)))
+        .min_by_key(|(r, _)| *r);
+    let end_line = row()
+        .h(px(30.0))
+        .pt(px(8.0))
+        .gap(px(6.0))
+        .border_t_1()
+        .border_color(t.c("border-subtle"))
+        .text_size(px(12.5))
+        .text_color(t.c("text-tertiary"))
+        .child(icon("Clock01Icon", 13.0, t.c("text-tertiary")))
+        .child(match next_reset {
+            Some((r, lim)) => row()
+                .gap(px(4.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("text-primary"))
+                        .child(format_reset_relative(r, now, t)),
+                )
+                .child(div().truncate().child(format!("· {}", lim.label))),
+            None => row().child(t.tr("Active plan window", "当前套餐窗口")),
+        });
 
     let mark = live_agent_mark(&card.harness_id);
-    let summary_line = match (secondary, val_inner) {
-        (Some(sec), Some(vi)) => format!(
-            "{}: {:.0}% · {}: {:.0}%",
-            primary.label,
-            val_outer * 100.0,
-            sec.label,
-            vi * 100.0
-        ),
-        _ => format!("{}: {:.0}%", primary.label, val_outer * 100.0),
-    };
-
-    let mut reset_parts = Vec::new();
-    if let Some(r) = primary.resets_at {
-        reset_parts.push(format!(
-            "{} {}",
-            primary.label,
-            format_reset_relative(r, now, t)
-        ));
-    }
-    if let Some(sec) = secondary
-        && let Some(r) = sec.resets_at
-    {
-        reset_parts.push(format!(
-            "{} {}",
-            sec.label,
-            format_reset_relative(r, now, t)
-        ));
-    }
-    let reset_line = if reset_parts.is_empty() {
-        t.tr("Active plan window", "当前套餐窗口").to_string()
-    } else {
-        reset_parts.join(" · ")
-    };
-
-    let mut title_row = row()
-        .gap(px(6.0))
-        .child(icon(mark, 14.5, agent_mark_color(mark, t)))
-        .child(
-            div()
-                .truncate()
-                .text_size(px(12.5))
-                .line_height(px(18.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.c("text-primary"))
-                .child(card.name.clone()),
-        );
-
-    if let Some(tier) = &card.tier {
-        title_row = title_row.child(
-            div()
-                .px(px(5.5))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(t.c("bg-subtle"))
-                .text_size(px(10.5))
-                .line_height(px(14.0))
-                .text_color(t.c("text-tertiary"))
-                .child(tier.clone()),
-        );
-    }
-
-    row()
-        .flex_1()
-        .px(px(13.0))
-        .py(px(11.0))
+    col()
+        .min_w_0()
+        .pt(px(12.0))
+        .px(px(14.0))
+        .pb(px(10.0))
         .gap(px(12.0))
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(t.c("border-subtle"))
-        .bg(t.c("bg-app"))
-        .child(ring)
+        .rounded(px(12.0))
+        .bg(t.c("usage-well"))
         .child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(3.0))
-                .child(title_row)
+            row()
+                .h(px(22.0))
+                .gap(px(8.0))
+                .child(icon(mark, 16.0, agent_mark_color(mark, t)))
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .line_height(px(17.0))
-                        .text_color(t.c("text-secondary"))
-                        .child(summary_line),
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("text-primary"))
+                        .child(card.name.clone()),
                 )
-                .child(
-                    div()
-                        .whitespace_normal()
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
-                        .text_color(t.c("text-tertiary"))
-                        .child(reset_line),
-                ),
+                .when_some(card.tier.clone(), |el, tier| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(t.c("bg-hover"))
+                            .text_size(px(11.5))
+                            .line_height(px(20.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(tier),
+                    )
+                }),
         )
+        .child(row().gap(px(14.0)).child(ring).child(lines))
+        .child(end_line)
 }
 
 fn render_live_figures(
     snapshot: &UsageSnapshot,
     figures: &FiguresSummary,
     before: Option<&FiguresSummary>,
-    trend_bars: &[TrendBucket],
+    days: &[DayAggregate],
     scope: LiveScope,
     narrow: bool,
     t: Theme,
 ) -> Div {
     let used = figures.active_days > 0;
+    // shortcut: one bar per day even for Today, the web page uses hours there; upgrade with hour sums.
+    let in_range: Vec<&DayAggregate> = days
+        .iter()
+        .filter(|d| d.day_ms >= snapshot.range_from && d.day_ms < snapshot.range_to)
+        .collect();
+    let caption = if t.zh {
+        format!("最近 {} 天", in_range.len().max(1))
+    } else {
+        format!("Last {} days", in_range.len().max(1))
+    };
     let p = &figures.parts;
     let total_tok = figures.total_tokens;
 
-    // 1. Token composition bar
-    let comp_bar = if total_tok > 0.0 {
-        let cr = (p.cache_read / total_tok).clamp(0.0, 1.0) as f32;
-        let inp = (p.input / total_tok).clamp(0.0, 1.0) as f32;
-        let cw = (p.cache_write / total_tok).clamp(0.0, 1.0) as f32;
-        let out = ((p.output + p.reasoning) / total_tok).clamp(0.0, 1.0) as f32;
-        row()
-            .w_full()
-            .h(px(6.0))
-            .gap(px(2.0))
-            .rounded(px(3.0))
-            .overflow_hidden()
-            .when(cr > 0.0, |el| {
-                el.child(div().w(gpui::relative(cr)).h_full().bg(t.c("series-1")))
-            })
-            .when(inp > 0.0, |el| {
-                el.child(div().w(gpui::relative(inp)).h_full().bg(t.c("series-2")))
-            })
-            .when(cw > 0.0, |el| {
-                el.child(div().w(gpui::relative(cw)).h_full().bg(t.c("series-3")))
-            })
-            .when(out > 0.0, |el| {
-                el.child(div().w(gpui::relative(out)).h_full().bg(t.c("series-4")))
-            })
-    } else {
-        row()
-            .w_full()
-            .h(px(6.0))
-            .rounded(px(3.0))
-            .bg(t.c("bg-subtle"))
+    // Token mix: the five parts in order, 1.5 apart.
+    let comp_bar = {
+        let parts = [
+            (p.cache_read, "part-cache-read"),
+            (p.cache_write, "part-cache-write"),
+            (p.input, "part-input"),
+            (p.output, "part-output"),
+            (p.reasoning, "part-reasoning"),
+        ];
+        let mut bar = row().w(px(96.0)).h(px(6.0)).mb(px(11.0)).gap(px(1.5));
+        if total_tok > 0.0 {
+            for (v, token) in parts {
+                if v > 0.0 {
+                    bar = bar.child(
+                        div()
+                            .flex_grow((v / total_tok) as f32)
+                            .flex_basis(px(0.0))
+                            .min_w(px(2.0))
+                            .h_full()
+                            .rounded(px(2.0))
+                            .bg(t.c(token)),
+                    );
+                }
+            }
+        } else {
+            bar = bar.child(div().size_full().rounded(px(2.0)).bg(t.c("usage-ghost")));
+        }
+        bar
     };
+    let tok_bars = render_mini_bars(
+        "live-usg-mini-tok",
+        &in_range,
+        |d| d.total_tokens,
+        format_tokens_compact,
+        t,
+    );
 
     let tok_val = if used {
         format_tokens_compact(total_tok)
@@ -1849,7 +2047,13 @@ fn render_live_figures(
         },
         t,
     );
-    let req_bars = render_mini_bars(trend_bars, t.c("series-2"), t);
+    let req_bars = render_mini_bars(
+        "live-usg-mini-req",
+        &in_range,
+        |d| if is_turns { d.parts.turns } else { d.parts.requests } as f64,
+        |v| format_count_compact(v as u64),
+        t,
+    );
 
     // 3. Estimated API cost card
     let cost_val = match p.cost {
@@ -1881,7 +2085,13 @@ fn render_live_figures(
         ),
         _ => cost_fallback,
     };
-    let cost_bars = render_mini_bars(trend_bars, t.c("series-1"), t);
+    let cost_bars = render_mini_bars(
+        "live-usg-mini-cost",
+        &in_range,
+        |d| d.parts.cost.unwrap_or(0.0),
+        format_cost,
+        t,
+    );
 
     // 4. From cache card
     let cache_share = figures.cache_share;
@@ -1889,20 +2099,6 @@ fn render_live_figures(
         Some(s) => format!("{:.1}%", s * 100.0),
         None => "—".into(),
     };
-    let cache_bar = row()
-        .w_full()
-        .h(px(6.0))
-        .rounded(px(3.0))
-        .bg(t.c("bg-subtle"))
-        .overflow_hidden()
-        .when_some(cache_share.filter(|s| *s > 0.0), |el, s| {
-            el.child(
-                div()
-                    .w(gpui::relative(s.clamp(0.0, 1.0) as f32))
-                    .h_full()
-                    .bg(t.c("series-3")),
-            )
-        });
     let cache_hint = if !used || p.cache_read <= 0.0 {
         t.tr("Nothing was read from the cache", "没有从缓存读取")
             .to_string()
@@ -1931,11 +2127,12 @@ fn render_live_figures(
         .grid_cols(if narrow { 2 } else { 4 })
         .gap(px(12.0))
         .child(live_figure_card(
-            "DatabaseIcon",
+            "Activity01Icon",
             t.tr("Total tokens", "总 Token 数"),
+            caption.clone(),
             tok_val,
             tok_hint,
-            comp_bar,
+            tok_bars,
             t,
         ))
         .child(live_figure_card(
@@ -1945,6 +2142,7 @@ fn render_live_figures(
             } else {
                 t.tr("Requests", "请求数")
             },
+            caption.clone(),
             req_val,
             req_hint,
             req_bars,
@@ -1953,17 +2151,19 @@ fn render_live_figures(
         .child(live_figure_card(
             "Coins01Icon",
             t.tr("Estimated API cost", "估算 API 费用"),
+            caption,
             cost_val,
             cost_hint,
             cost_bars,
             t,
         ))
         .child(live_figure_card(
-            "Activity01Icon",
+            "DatabaseIcon",
             t.tr("From cache", "来自缓存"),
+            t.tr("Token mix", "Token 构成").to_string(),
             cache_val,
             cache_hint,
-            cache_bar,
+            comp_bar,
             t,
         ))
 }
@@ -2001,37 +2201,48 @@ fn format_versus_hint(
     fallback
 }
 
-fn render_mini_bars(bars: &[TrendBucket], color: Hsla, t: Theme) -> Div {
-    let take = bars.len().min(12);
-    let slice = &bars[bars.len().saturating_sub(take)..];
-    let max_v = slice.iter().map(|b| b.total).fold(0.0_f64, f64::max);
-    if slice.is_empty() || max_v <= 0.0 {
-        return row()
-            .items_end()
-            .h(px(16.0))
-            .gap(px(3.0))
-            .children((0..7).map(|_| {
-                div()
-                    .flex_1()
-                    .h(px(3.0))
-                    .rounded(px(2.0))
-                    .bg(t.c("bg-subtle"))
-            }));
-    }
+/// 96 x 30 bars, earlier periods in a ghost gray and the latest in the first series color.
+fn render_mini_bars(
+    id: &'static str,
+    days: &[&DayAggregate],
+    value_of: impl Fn(&DayAggregate) -> f64,
+    format: impl Fn(f64) -> String,
+    t: Theme,
+) -> Div {
+    let values: Vec<f64> = days.iter().map(|d| value_of(d)).collect();
+    let tips: Vec<SharedString> = days
+        .iter()
+        .zip(&values)
+        .map(|(d, v)| format!("{} · {}", format_local_date(d.day_ms), format(*v)).into())
+        .collect();
+    let max_v = values.iter().copied().fold(0.0_f64, f64::max);
+    let gap = match values.len() {
+        0..=14 => 3.0,
+        15..=40 => 1.0,
+        _ => 0.5,
+    };
+    let last = values.len().saturating_sub(1);
     row()
+        .w(px(96.0))
+        .h(px(30.0))
         .items_end()
-        .h(px(16.0))
-        .gap(px(3.0))
-        .children(slice.iter().map(|b| {
-            let ratio = (b.total / max_v).clamp(0.0, 1.0) as f32;
+        .justify_end()
+        .gap(px(gap))
+        .children(values.iter().enumerate().map(|(i, v)| {
+            let ratio = if max_v > 0.0 { (v / max_v) as f32 } else { 0.0 };
+            let tip = tips[i].clone();
             div()
+                .id((id, i))
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 .flex_1()
-                .h(px((16.0 * ratio).max(2.5)))
-                .rounded(px(2.0))
-                .bg(if b.total > 0.0 {
-                    color.opacity(0.45 + 0.55 * ratio)
+                .max_w(px(10.0))
+                .min_w(px(0.5))
+                .h(px((28.0 * ratio).max(2.0)))
+                .rounded_t(px(2.0))
+                .bg(if i == last {
+                    t.c("series-1")
                 } else {
-                    t.c("bg-subtle")
+                    t.c("usage-ghost")
                 })
         }))
 }
@@ -2044,79 +2255,158 @@ fn render_live_time_of_day_card(
     t: Theme,
 ) -> Div {
     let tod = compute_time_of_day(&snapshot.summary, agent_filter, metric, scope);
-    let peak_label: SharedString = match tod.peak_window {
-        Some((start, end)) => {
-            if t.zh {
-                format!("高峰 {start:02}:00–{end:02}:00").into()
-            } else {
-                format!("Peak {start:02}:00–{end:02}:00").into()
-            }
-        }
-        None => t.tr("No usage", "无用量").into(),
+    let total: f64 = tod.hours.iter().sum();
+    let peak_hour = tod
+        .hours
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .filter(|(_, v)| **v > 0.0)
+        .map(|(i, _)| i);
+    let in_band = |h: usize| {
+        tod.peak_window
+            .is_some_and(|(start, _)| (h + 24 - start) % 24 < 9)
+    };
+    let hour_text = |h: usize| format!("{h:02}:00");
+
+    let days = snapshot
+        .starts
+        .iter()
+        .filter(|d| **d >= snapshot.range_from && **d < snapshot.range_to)
+        .count()
+        .max(1);
+    let meta = if t.zh {
+        format!("最近 {days} 天")
+    } else {
+        format!("Last {days} days")
     };
 
-    let bars = row()
-        .items_end()
-        .h(px(82.0))
-        .gap(px(3.0))
-        .children(tod.hours.into_iter().map(|v| {
-            let ratio = if tod.max_val > 0.0 {
-                (v / tod.max_val).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            div()
-                .flex_1()
-                .h(px(if v > 0.0 {
-                    (74.0 * ratio).max(3.0)
-                } else {
-                    2.5
-                }))
-                .rounded_t(px(2.5))
-                .bg(if v <= 0.0 {
-                    t.c("bg-subtle")
-                } else if ratio > 0.75 {
-                    t.c("series-1")
-                } else {
-                    t.c("series-1").opacity(0.45)
-                })
-        }));
+    let body = if total <= 0.0 {
+        row()
+            .flex_1()
+            .min_h(px(120.0))
+            .justify_center()
+            .text_size(px(13.0))
+            .text_color(t.c("text-tertiary"))
+            .child(t.tr("No usage in this range.", "这段时间没有用量。"))
+    } else {
+        let bars = row()
+            .flex_1()
+            .min_h(px(96.0))
+            .items_end()
+            .border_b_1()
+            .border_color(t.c("border-strong"))
+            .children(tod.hours.iter().enumerate().map(|(h, v)| {
+                let ratio = (v / tod.max_val).clamp(0.0, 1.0) as f32;
+                let tip: SharedString =
+                    format!("{} · {}", hour_text(h), format_metric_value(*v, metric)).into();
+                div()
+                    .id(("live-usg-tod", h))
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_end()
+                    .justify_center()
+                    .when(in_band(h), |el| el.bg(t.c("usage-band")))
+                    .child(
+                        div()
+                            .w_full()
+                            .mx(px(1.5))
+                            .h(gpui::relative(ratio.max(0.02)))
+                            .rounded_t(px(3.0))
+                            .bg(if peak_hour == Some(h) {
+                                t.c("heat-hue")
+                            } else {
+                                t.c("usage-hour")
+                            }),
+                    )
+            }));
+        let axis = div()
+            .relative()
+            .h(px(18.0))
+            .children([0usize, 6, 12, 18].map(|h| {
+                div()
+                    .absolute()
+                    .left(gpui::relative(h as f32 / 24.0))
+                    .top(px(4.0))
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(hour_text(h))
+            }));
+        col()
+            .flex_1()
+            .px(px(14.0))
+            .pt(px(2.0))
+            .child(bars)
+            .child(axis)
+    };
 
-    surface_card(t)
-        .p(px(16.0))
-        .gap(px(10.0))
-        .child(
-            row()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("fill-ink"))
-                        .child(t.tr("Time of day", "按小时的分布")),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .line_height(px(16.0))
-                        .text_color(t.c("text-tertiary"))
-                        .child(peak_label),
-                ),
-        )
-        .child(bars)
-        .child(
-            row()
-                .justify_between()
-                .text_size(px(10.5))
-                .line_height(px(14.0))
-                .text_color(t.c("text-tertiary"))
-                .child("00:00")
-                .child("06:00")
-                .child("12:00")
-                .child("18:00")
-                .child("23:00"),
-        )
+    let footer = (total > 0.0).then(|| {
+        let quiet = tod
+            .hours
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let fact = |label: &str, bold: String| {
+            row().gap(px(4.0)).child(label.to_string()).child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("fill-ink"))
+                    .child(bold),
+            )
+        };
+        let mut f = row()
+            .flex_wrap()
+            .gap_x(px(14.0))
+            .gap_y(px(4.0))
+            .px(px(14.0))
+            .pt(px(8.0))
+            .pb(px(12.0))
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(t.c("text-tertiary"));
+        if let Some(h) = peak_hour {
+            f = f.child(fact(t.tr("Busiest", "最忙"), hour_text(h)));
+        }
+        if let Some((start, end)) = tod.peak_window {
+            let share: f64 = (0..9).map(|k| tod.hours[(start + k) % 24]).sum::<f64>() / total;
+            f = f.child(
+                row()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .size(px(10.0))
+                            .rounded(px(3.0))
+                            .bg(t.c("usage-band"))
+                            .border_1()
+                            .border_color(t.c("heat-hue").opacity(0.3)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("fill-ink"))
+                            .child(format!("{}–{}", hour_text(start), hour_text(end))),
+                    )
+                    .child(if t.zh {
+                        format!("占 {:.0}%", share * 100.0)
+                    } else {
+                        format!("holds {:.0}%", share * 100.0)
+                    }),
+            );
+        }
+        f.child(fact(t.tr("Quietest", "最闲"), hour_text(quiet)))
+    });
+
+    well(t)
+        .h_full()
+        .child(card_head(t.tr("Time of day", "按小时的分布"), t).child(card_meta(meta, t)))
+        .child(body)
+        .when_some(footer, |el, f| el.child(f))
+        .when(total <= 0.0, |el| el.pb(px(12.0)))
 }
 
 fn render_live_footnote(snapshot: &UsageSnapshot, figures: &FiguresSummary, t: Theme) -> Div {
@@ -2306,7 +2596,7 @@ fn render_live_import_progress(
         }
     });
 
-    surface_card(t)
+    well(t)
         .p(px(16.0))
         .gap(px(10.0))
         .child(
@@ -2345,7 +2635,7 @@ fn render_live_loading_skeleton(narrow: bool, t: Theme) -> Div {
             .bg(t.c("bg-subtle"))
     };
     let card_well = |h: f32| {
-        surface_card(t)
+        well(t)
             .h(px(h))
             .p(px(16.0))
             .gap(px(10.0))
@@ -2374,41 +2664,67 @@ fn render_live_loading_skeleton(narrow: bool, t: Theme) -> Div {
 fn live_figure_card(
     icon_name: &'static str,
     label: &'static str,
+    caption: String,
     value: String,
     hint: String,
     chart: Div,
     t: Theme,
 ) -> Div {
-    surface_card(t)
+    let none = value == "—";
+    well(t)
         .min_w_0()
-        .p(px(14.0))
-        .gap(px(7.0))
+        .pt(px(11.0))
+        .px(px(14.0))
+        .pb(px(12.0))
         .child(
             row()
-                .justify_between()
+                .h(px(18.0))
+                .gap(px(6.0))
+                .child(icon(icon_name, 13.0, t.c("text-tertiary")))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(t.c("text-secondary"))
+                        .text_color(t.c("text-tertiary"))
                         .child(label),
                 )
-                .child(icon(icon_name, 13.5, t.c("text-tertiary"))),
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(t.c("text-tertiary").opacity(0.8))
+                        .child(caption),
+                ),
+        )
+        .child(
+            row()
+                .mt(px(5.0))
+                .items_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(26.0))
+                        .line_height(px(30.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if none {
+                            t.c("text-tertiary")
+                        } else {
+                            t.c("text-primary")
+                        })
+                        .child(value),
+                )
+                .child(chart.flex_none()),
         )
         .child(
             div()
-                .font_family("Manrope")
-                .text_size(px(21.0))
-                .line_height(px(26.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.c("text-primary"))
-                .child(value),
-        )
-        .child(chart)
-        .child(
-            div()
+                .mt(px(6.0))
                 .truncate()
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .line_height(px(16.0))
                 .text_color(t.c("text-tertiary"))
                 .child(hint),
@@ -2416,33 +2732,70 @@ fn live_figure_card(
 }
 
 fn drill_tag(id: &'static str, kind: &'static str, value: String, t: Theme) -> gpui::Stateful<Div> {
+    let accent = t.c("accent");
     row()
         .id(id)
-        .h(px(22.0))
-        .px(px(7.0))
-        .gap(px(4.5))
+        .h(px(24.0))
+        .pl(px(8.0))
+        .pr(px(7.0))
+        .gap(px(5.0))
         .rounded(px(6.0))
+        .bg(accent.opacity(if t.dark { 0.16 } else { 0.08 }))
         .border_1()
-        .border_color(t.c("border-subtle"))
-        .bg(t.c("bg-surface"))
+        .border_color(accent.opacity(0.24))
         .cursor_pointer()
-        .hover(|s| s.bg(t.c("bg-hover")))
+        .hover(move |s| {
+            s.bg(accent.opacity(0.16))
+                .border_color(accent.opacity(0.36))
+        })
+        .child(icon("FilterIcon", 12.0, accent))
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(t.c("text-tertiary"))
                 .child(kind),
         )
         .child(
             div()
-                .max_w(px(180.0))
+                .max_w(px(220.0))
                 .truncate()
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.c("text-primary"))
                 .child(value),
         )
-        .child(icon("Cancel01Icon", 11.0, t.c("text-tertiary")))
+        .child(icon("Cancel01Icon", 12.0, t.c("text-tertiary")))
+}
+
+/// A header menu button: icon, label and chevron on a raised card.
+fn picker_btn(
+    id: &'static str,
+    icon_name: &'static str,
+    label: SharedString,
+    t: Theme,
+) -> gpui::Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(28.0))
+        .pl(px(9.0))
+        .pr(px(8.0))
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .bg(t.c("bg-surface"))
+        .shadow(card_shadow(t))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.c("bg-raised")))
+        .child(icon(icon_name, 14.0, t.c("text-tertiary")))
+        .child(
+            div()
+                .max_w(px(180.0))
+                .truncate()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("fill-ink"))
+                .child(label),
+        )
+        .child(icon("ArrowDown01Icon", 13.0, t.c("text-tertiary")))
 }
 
 fn format_metric_value(value: f64, metric: LiveMetric) -> String {
@@ -2450,5 +2803,394 @@ fn format_metric_value(value: f64, metric: LiveMetric) -> String {
         LiveMetric::Tokens => format_tokens_compact(value),
         LiveMetric::Requests => format_count_compact(value.round().max(0.0) as u64),
         LiveMetric::Cost => format_cost(value),
+    }
+}
+
+/// Usage cards are flat wells: no border or shadow, as on the web page.
+fn well(t: Theme) -> Div {
+    col().rounded(px(12.0)).bg(t.c("usage-well"))
+}
+
+/// Card title row: 40 high, 14 side padding.
+fn card_head(title: impl IntoElement, t: Theme) -> Div {
+    row().min_h(px(40.0)).px(px(14.0)).gap(px(8.0)).child(
+        div()
+            .flex_none()
+            .text_size(px(13.0))
+            .line_height(px(18.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.c("fill-ink"))
+            .child(title),
+    )
+}
+
+fn card_meta(text: impl Into<SharedString>, t: Theme) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+        .text_color(t.c("text-tertiary"))
+        .child(text.into())
+}
+
+/// A tidy axis step: 1, 2, 2.5 or 5 times a power of ten.
+fn nice_step(raw: f64) -> f64 {
+    if raw <= 0.0 || !raw.is_finite() {
+        return 1.0;
+    }
+    let pow = 10f64.powf(raw.log10().floor());
+    let f = raw / pow;
+    let m = if f <= 1.0 {
+        1.0
+    } else if f <= 2.0 {
+        2.0
+    } else if f <= 2.5 {
+        2.5
+    } else if f <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    m * pow
+}
+
+/// The average key: a short dashed rule.
+fn dash_key(t: Theme) -> Div {
+    let color = t.c("fill-ink").opacity(0.55);
+    div().w(px(12.0)).h(px(2.0)).child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let y = px_val(bounds.origin.y) + 1.0;
+                let x = px_val(bounds.origin.x);
+                let mut b = PathBuilder::stroke(px(1.6)).dash_array(&[px(4.0), px(3.0)]);
+                b.move_to(point(px(x), px(y)));
+                b.line_to(point(px(x + 12.0), px(y)));
+                if let Ok(path) = b.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+const PLOT_LEFT: f32 = 40.0;
+const PLOT_TOP: f32 = 22.0;
+const PLOT_BOTTOM: f32 = 20.0;
+const PLOT_H: f32 = 240.0;
+
+/// Stacked bars over a y axis with two or three tidy gridlines, as on the web page.
+fn render_trend_plot(
+    snapshot: &UsageSnapshot,
+    bars: &[TrendBucket],
+    max_val: f64,
+    avg: f64,
+    metric: LiveMetric,
+    unit: TrendUnit,
+    t: Theme,
+) -> Div {
+    let step = nice_step(max_val / 2.0);
+    let axis_max = (max_val / step).ceil().max(1.0) * step;
+    let draw_h = PLOT_H - PLOT_TOP - PLOT_BOTTOM;
+    let y_of = move |v: f64| PLOT_TOP + draw_h * (1.0 - (v / axis_max) as f32);
+
+    let mut plot = div()
+        .relative()
+        .h(px(PLOT_H))
+        .mx(px(14.0))
+        .mt(px(4.0))
+        .mb(px(8.0));
+
+    let mut tick = 0.0;
+    while tick <= axis_max + step * 0.01 {
+        let y = y_of(tick);
+        let line = if tick == 0.0 {
+            t.c("border-strong")
+        } else {
+            t.c("border-subtle")
+        };
+        plot = plot
+            .child(
+                div()
+                    .absolute()
+                    .left(px(PLOT_LEFT))
+                    .right_0()
+                    .top(px(y))
+                    .h(px(1.0))
+                    .bg(line),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .w(px(PLOT_LEFT - 8.0))
+                    .top(px(y - 7.0))
+                    .text_right()
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(format_metric_value(tick, metric)),
+            );
+        tick += step;
+    }
+
+    let peak_idx = bars
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total.total_cmp(&b.1.total))
+        .map(|(i, _)| i);
+    let label_stride = (bars.len() / 7).max(1);
+    let last_idx = bars.len().saturating_sub(1);
+    let ratio = if matches!(unit, TrendUnit::Hour) {
+        0.64
+    } else {
+        0.7
+    };
+
+    let mut slots = row()
+        .absolute()
+        .left(px(PLOT_LEFT))
+        .right_0()
+        .top_0()
+        .bottom_0();
+    for (i, bucket) in bars.iter().enumerate() {
+        let mut stack = col()
+            .w(gpui::relative(ratio))
+            .max_w(px(22.0))
+            .min_w(px(1.5))
+            .gap(px(1.5));
+        let mut first = true;
+        for agent_id in snapshot.summary.agents.iter().rev() {
+            let v = bucket.by_agent.get(agent_id).copied().unwrap_or(0.0);
+            if v <= 0.0 {
+                continue;
+            }
+            let h = (draw_h * (v / axis_max) as f32).max(0.8);
+            stack = stack.child(
+                div()
+                    .w_full()
+                    .h(px(h))
+                    .when(first, |el| el.rounded_t(px(3.0)))
+                    .bg(agent_series_color(agent_id, &snapshot.summary.agents, t)),
+            );
+            first = false;
+        }
+        let show_label =
+            i == last_idx || (i % label_stride == 0 && last_idx - i >= label_stride.div_ceil(2));
+        let label = bucket.label.clone();
+        let tip: SharedString = trend_tip(snapshot, bucket, metric).into();
+        slots = slots.child(
+            div()
+                .id(("live-usg-trd-slot", i))
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .when(bucket.weekend, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(px(PLOT_TOP - 4.0))
+                            .bottom(px(PLOT_BOTTOM))
+                            .bg(t.c("usage-weekend")),
+                    )
+                })
+                .when(bucket.total > 0.0, |el| {
+                    el.hover(|s| s.bg(t.c("bg-hover")))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                })
+                .child(
+                    col()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(PLOT_BOTTOM))
+                        .items_center()
+                        .when(peak_idx == Some(i), |el| {
+                            el.child(
+                                div()
+                                    .mb(px(4.0))
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("fill-ink"))
+                                    .child(format_metric_value(bucket.total, metric)),
+                            )
+                        })
+                        .child(stack),
+                )
+                .when(show_label, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(-30.0))
+                            .right(px(-30.0))
+                            .bottom_0()
+                            .h(px(16.0))
+                            .text_center()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(if i == last_idx {
+                                t.c("fill-ink")
+                            } else {
+                                t.c("text-tertiary")
+                            })
+                            .child(label),
+                    )
+                }),
+        );
+    }
+    plot = plot.child(slots);
+
+    if avg > 0.0 {
+        let y = y_of(avg);
+        let color = t.c("fill-ink").opacity(0.5);
+        plot = plot.child(
+            div()
+                .absolute()
+                .left(px(PLOT_LEFT))
+                .right_0()
+                .top(px(y - 1.0))
+                .h(px(2.0))
+                .child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let x = px_val(bounds.origin.x);
+                            let y = px_val(bounds.origin.y) + 1.0;
+                            let w = px_val(bounds.size.width);
+                            let mut b =
+                                PathBuilder::stroke(px(1.4)).dash_array(&[px(4.0), px(3.0)]);
+                            b.move_to(point(px(x), px(y)));
+                            b.line_to(point(px(x + w), px(y)));
+                            if let Ok(path) = b.build() {
+                                window.paint_path(path, color);
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
+        );
+    }
+    plot
+}
+
+/// "11/17 · Claude Code 7.2K · Codex 3.6K · Total 10.8K"
+fn trend_tip(snapshot: &UsageSnapshot, bucket: &TrendBucket, metric: LiveMetric) -> String {
+    let mut parts = vec![bucket.label.clone()];
+    let shown: Vec<(&String, f64)> = snapshot
+        .summary
+        .agents
+        .iter()
+        .filter_map(|a| bucket.by_agent.get(a).map(|v| (a, *v)))
+        .filter(|(_, v)| *v > 0.0)
+        .collect();
+    for (agent, v) in &shown {
+        parts.push(format!(
+            "{} {}",
+            display_agent_name(agent, &snapshot.agent_names),
+            format_metric_value(*v, metric)
+        ));
+    }
+    if shown.len() > 1 {
+        parts.push(format!("Σ {}", format_metric_value(bucket.total, metric)));
+    }
+    parts.join(" · ")
+}
+
+/// "Busiest 11/17 · 2 of 3 days active", with the weekend key at the right in a chart of days.
+fn trend_footer(
+    bars: &[TrendBucket],
+    metric: LiveMetric,
+    unit: TrendUnit,
+    t: Theme,
+) -> Option<Div> {
+    let busiest = bars
+        .iter()
+        .filter(|b| b.total > 0.0)
+        .max_by(|a, b| a.total.total_cmp(&b.total))?;
+    let active = bars.iter().filter(|b| b.total > 0.0).count();
+    let bold = |text: String| {
+        div()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.c("fill-ink"))
+            .child(text)
+    };
+    let period = match (unit, t.zh) {
+        (TrendUnit::Hour, false) => "hours",
+        (TrendUnit::Day, false) => "days",
+        (TrendUnit::Week, false) => "weeks",
+        (TrendUnit::Month, false) => "months",
+        (TrendUnit::Hour, true) => "小时",
+        (TrendUnit::Day, true) => "天",
+        (TrendUnit::Week, true) => "周",
+        (TrendUnit::Month, true) => "月",
+    };
+    let active_text = if t.zh {
+        format!("活跃 {active}/{} {period}", bars.len())
+    } else {
+        format!("{active} of {} {period} active", bars.len())
+    };
+    Some(
+        row()
+            .flex_wrap()
+            .gap_x(px(14.0))
+            .gap_y(px(4.0))
+            .px(px(14.0))
+            .pt(px(8.0))
+            .pb(px(12.0))
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(t.c("text-tertiary"))
+            .child(
+                row()
+                    .gap(px(4.0))
+                    .child(t.tr("Busiest", "最忙"))
+                    .child(bold(format!(
+                        "{} · {}",
+                        busiest.label,
+                        format_metric_value(busiest.total, metric)
+                    ))),
+            )
+            .child(active_text)
+            .when(
+                unit == TrendUnit::Day && bars.iter().any(|b| b.weekend),
+                |el| {
+                    el.child(
+                        row()
+                            .ml_auto()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .size(px(10.0))
+                                    .rounded(px(3.0))
+                                    .bg(t.c("usage-weekend"))
+                                    .border_1()
+                                    .border_color(t.c("border-strong")),
+                            )
+                            .child(t.tr("Weekend", "周末")),
+                    )
+                },
+            ),
+    )
+}
+
+#[cfg(test)]
+mod usage_view_tests {
+    use super::nice_step;
+
+    #[test]
+    fn nice_step_rounds_up_to_tidy_values() {
+        assert_eq!(nice_step(0.0), 1.0);
+        assert_eq!(nice_step(3.0), 5.0);
+        assert_eq!(nice_step(2_700.0), 5_000.0);
+        assert_eq!(nice_step(1_800.0), 2_000.0);
+        assert_eq!(nice_step(0.24), 0.25);
     }
 }

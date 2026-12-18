@@ -344,6 +344,12 @@ pub(crate) struct InFlight {
     pub(crate) sync: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsagePicker {
+    Agent,
+    Source,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) range: LiveRange,
@@ -353,6 +359,8 @@ pub(crate) struct State {
     pub(crate) model_filter: Option<String>,
     pub(crate) project_filter: Option<String>,
     pub(crate) selected_day_ms: Option<i64>,
+    /// The open header menu and where it was opened.
+    pub(crate) picker: Option<(UsagePicker, gpui::Point<gpui::Pixels>)>,
     pub(crate) snapshot: Option<UsageSnapshot>,
     pub(crate) status_override: Option<UsageStatus>,
     pub(crate) error: Option<String>,
@@ -654,6 +662,8 @@ pub(crate) struct TrendBucket {
     pub(crate) label: String,
     pub(crate) total: f64,
     pub(crate) by_agent: BTreeMap<String, f64>,
+    /// A Saturday or Sunday in a chart of days, shaded behind its bar.
+    pub(crate) weekend: bool,
 }
 
 pub(crate) fn compute_trend(
@@ -681,6 +691,7 @@ pub(crate) fn compute_trend(
                 label: format_local_hour(h.day_ms),
                 total,
                 by_agent,
+                weekend: false,
             });
         }
         let avg = active_average(&buckets);
@@ -720,6 +731,7 @@ pub(crate) fn compute_trend(
                     label,
                     total: 0.0,
                     by_agent: BTreeMap::new(),
+                    weekend: unit == TrendUnit::Day && local_weekday_mon0(day.day_ms) >= 5,
                 },
             ));
         }
@@ -994,6 +1006,9 @@ pub(crate) struct HeatmapCell {
     pub(crate) cost: Option<f64>,
     pub(crate) level: u8,
     pub(crate) in_range: bool,
+    pub(crate) future: bool,
+    /// 0 is Monday.
+    pub(crate) weekday: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1039,66 +1054,83 @@ pub(crate) fn compute_heatmap(
         }
     };
 
-    // Keep the trailing days ending at `today` (up to `max_weeks * 7`).
-    let today_end = snapshot.today + DAY_MS;
-    let eligible: Vec<&DayAggregate> = days.iter().filter(|d| d.day_ms < today_end).collect();
-    let keep = max_weeks.saturating_mul(7);
-    let slice = if eligible.len() > keep {
-        &eligible[eligible.len() - keep..]
-    } else {
-        &eligible[..]
-    };
+    // A fixed grid of `max_weeks` Monday-first weeks ending with this week, as on the web page;
+    // days without a record are empty cells, days after today are placeholders.
+    let by_date: BTreeMap<time::Date, &DayAggregate> = days
+        .iter()
+        .map(|d| (local_datetime(d.day_ms).date(), d))
+        .collect();
+    let today = local_datetime(snapshot.today).date();
+    let back = i64::from(today.weekday().number_days_from_monday()) + (max_weeks as i64 - 1) * 7;
+    let first = today - time::Duration::days(back);
 
+    let mut columns: Vec<Vec<Option<HeatmapCell>>> = Vec::with_capacity(max_weeks);
     let mut active_days = 0usize;
+    let mut total_days = 0usize;
     let mut longest_streak = 0usize;
     let mut run = 0usize;
-    for d in slice {
-        if d.total_tokens > 0.0 {
-            active_days += 1;
-            run += 1;
-            longest_streak = longest_streak.max(run);
-        } else {
-            run = 0;
+    let mut past: Vec<f64> = Vec::new();
+    for w in 0..max_weeks {
+        let mut column = Vec::with_capacity(7);
+        for d in 0..7 {
+            let date = first + time::Duration::days((w * 7 + d) as i64);
+            let rec = by_date.get(&date);
+            // Prefer the host's own day starts so range and today checks match its boundaries.
+            let day_ms = match rec {
+                Some(r) => r.day_ms,
+                None if date == today => snapshot.today,
+                None => local_midnight_ms(date),
+            };
+            let tokens = rec.map_or(0.0, |r| r.total_tokens);
+            let future = date > today;
+            if !future {
+                total_days += 1;
+                past.push(tokens);
+                if tokens > 0.0 {
+                    active_days += 1;
+                    run += 1;
+                    longest_streak = longest_streak.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+            column.push(Some(HeatmapCell {
+                day_ms,
+                tokens,
+                requests: rec.map_or(0, |r| r.parts.requests),
+                cost: rec.and_then(|r| r.parts.cost),
+                level: level_of(tokens),
+                in_range: day_ms >= snapshot.range_from && day_ms < snapshot.range_to,
+                future,
+                weekday: d,
+            }));
         }
+        columns.push(column);
     }
-    let mut tail = slice.len();
-    if tail > 0 && slice[tail - 1].day_ms == snapshot.today && slice[tail - 1].total_tokens <= 0.0 {
+    // Today without usage yet does not break the streak.
+    let mut tail = past.len();
+    if tail > 0 && past[tail - 1] <= 0.0 {
         tail -= 1;
     }
     let mut current_streak = 0usize;
-    while tail > 0 && slice[tail - 1].total_tokens > 0.0 {
+    while tail > 0 && past[tail - 1] > 0.0 {
         current_streak += 1;
         tail -= 1;
-    }
-
-    let mut columns: Vec<Vec<Option<HeatmapCell>>> = Vec::new();
-    for d in slice {
-        let wd = local_weekday_mon0(d.day_ms);
-        if columns.is_empty() || wd == 0 {
-            columns.push(vec![None; 7]);
-        }
-        let col = columns.last_mut().unwrap();
-        col[wd] = Some(HeatmapCell {
-            day_ms: d.day_ms,
-            tokens: d.total_tokens,
-            requests: d.parts.requests,
-            cost: d.parts.cost,
-            level: level_of(d.total_tokens),
-            in_range: d.day_ms >= snapshot.range_from && d.day_ms < snapshot.range_to,
-        });
-    }
-    if columns.len() > max_weeks {
-        let drop_n = columns.len() - max_weeks;
-        columns.drain(0..drop_n);
     }
 
     HeatmapData {
         columns,
         active_days,
-        total_days: slice.len(),
+        total_days,
         current_streak,
         longest_streak,
     }
+}
+
+fn local_midnight_ms(date: time::Date) -> i64 {
+    let naive = date.midnight();
+    let offset = UtcOffset::local_offset_at(naive.assume_utc()).unwrap_or(UtcOffset::UTC);
+    (naive.assume_offset(offset).unix_timestamp_nanos() / 1_000_000) as i64
 }
 
 #[derive(Clone, Debug)]
@@ -1130,13 +1162,14 @@ pub(crate) fn compute_time_of_day(
         let mut best_start = 0usize;
         let mut best_sum = -1.0_f64;
         for start in 0..24 {
-            let sum = hours[start] + hours[(start + 1) % 24] + hours[(start + 2) % 24];
+            // The busiest nine hours in a row, as on the web page; it may wrap past midnight.
+            let sum: f64 = (0..9).map(|k| hours[(start + k) % 24]).sum();
             if sum > best_sum {
                 best_sum = sum;
                 best_start = start;
             }
         }
-        Some((best_start, (best_start + 3) % 24))
+        Some((best_start, (best_start + 9) % 24))
     } else {
         None
     };
@@ -1166,6 +1199,12 @@ fn local_week_key(ms: i64) -> i64 {
 fn local_month_key(ms: i64) -> i64 {
     let dt = local_datetime(ms);
     i64::from(dt.year()) * 12 + i64::from(dt.month() as u8)
+}
+
+/// Local (year, month, day) of a timestamp.
+pub(crate) fn local_date_parts(ms: i64) -> (i32, u8, u8) {
+    let dt = local_datetime(ms);
+    (dt.year(), dt.month() as u8, dt.day())
 }
 
 pub(crate) fn format_local_date(ms: i64) -> String {
@@ -1569,6 +1608,15 @@ mod tests {
         assert_eq!(heat.active_days, 2);
         assert_eq!(heat.current_streak, 1);
         assert_eq!(heat.longest_streak, 1);
+        // A fixed grid of whole weeks ending with today's week; later days are placeholders.
+        assert_eq!(heat.columns.len(), 10);
+        let cells: Vec<&HeatmapCell> = heat.columns.iter().flatten().flatten().collect();
+        assert_eq!(cells.len(), 70);
+        let today = cells.iter().position(|c| c.day_ms == snap.today).unwrap();
+        assert!(today >= 63);
+        assert!(cells[..=today].iter().all(|c| !c.future));
+        assert!(cells[today + 1..].iter().all(|c| c.future));
+        assert_eq!(heat.total_days, today + 1);
 
         let tod = compute_time_of_day(&snap.summary, None, LiveMetric::Tokens, LiveScope::Computer);
         assert_eq!(tod.hours[14], 3_600.0);

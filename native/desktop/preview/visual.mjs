@@ -89,6 +89,7 @@ for (const [name, flags] of runs) {
       'usage-settings',
       'about',
       'usage',
+      'usage-picker',
       'tools',
       'tree',
       'editor',

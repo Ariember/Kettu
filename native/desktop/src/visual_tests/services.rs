@@ -163,8 +163,19 @@ pub(super) async fn exercise(
     })
     .await?;
     frame(path, "usage", cx).await?;
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.live_usage.picker = Some((
+                crate::usage_live::UsagePicker::Agent,
+                gpui::point(gpui::px(720.), gpui::px(96.)),
+            ));
+            cx.notify();
+        })
+    })?;
+    frame(path, "usage-picker", cx).await?;
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
+            app.live_usage.picker = None;
             app.navigate(Page::Chat, window, cx);
             app.show_pane(Some(Pane::Surfaces), cx);
             app.focus_surfaces(window, cx);
