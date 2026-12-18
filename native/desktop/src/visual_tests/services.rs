@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 const PROJECT: &str = "/workspace/Orbit";
+mod pages;
 mod session;
 
 pub(super) async fn exercise(
@@ -73,6 +74,8 @@ pub(super) async fn exercise(
             assert_eq!(app.sessions[app.active].project, PROJECT);
         })
     })?;
+    let tracker = pages::Tracker::default();
+    let response_tracker = tracker.clone();
     let weak = view.downgrade();
     cx.spawn(async move |cx| {
         let mut chat = session::Chat::default();
@@ -99,6 +102,10 @@ pub(super) async fn exercise(
                     ("settings","today") => app.receive_settings(id,token,Ok(json!({
                         "total":48320,"cost":1.84,"unpriced":0,"recorded":true,"logs":[],"scanning":false
                     })),window,cx),
+                    // Fixed mock for startup agentsOverview triggered by settings load.
+                    ("settings","agentsOverview") => {
+                        app.receive_settings(id,token,Ok(pages::agents_overview()),window,cx)
+                    }
                     ("account","status") => app.receive_account(id,token,Ok(json!({
                         "revision":1,"cloud":true,"account":{"state":"signed-out"},
                         "agents":[{"id":"codex","name":"Codex","state":"available"}]
@@ -111,6 +118,10 @@ pub(super) async fn exercise(
                             "limits":snap["limits"],
                             "agentNames":snap["agentNames"]
                         })),window,cx);
+                    }
+                    // Fixed mock for automatic sidebar projects/list read.
+                    ("projects","list") => {
+                        app.receive_projects(id,token,Ok(pages::projects_list()),cx)
                     }
                     ("files","list") => app.receive_files(id,token,Ok(json!({
                         "paths":["src/main.rs","src/lib.rs","Cargo.toml","README.md"], "folders":["src"],
@@ -136,18 +147,17 @@ pub(super) async fn exercise(
                         screen["action"]=json!("screen");
                         app.receive_terminal(id,0,Ok(screen),window,cx);
                     }
-                    ("inbox","list") => app.receive_inbox(id,token,Ok(json!({
-                        "action":"list",
-                        "revision":1,
-                        "status":data["status"].as_str().unwrap_or("all"),
-                        "items":[]
-                    })),window,cx),
-                    ("artifacts","list") => app.receive_artifacts(id,token,Ok(json!({
-                        "items":[],
-                        "deleted":[],
-                        "itemsTruncated":false,
-                        "deletedTruncated":false
-                    })),window,cx),
+                    // Fixed mocks for live workbench pages exercised in this empty scene.
+                    ("inbox","list") => {
+                        app.receive_inbox(id,token,Ok(pages::inbox_list(&data)),window,cx)
+                    }
+                    ("tasks","list") => {
+                        app.receive_tasks(id,token,Ok(pages::tasks_list()),window,cx);
+                        response_tracker.mark_tasks_list();
+                    }
+                    ("artifacts","list") => {
+                        app.receive_artifacts(id,token,Ok(pages::artifacts_list()),window,cx)
+                    }
                     ("routines","list") => app.receive_routines(id,token,Ok(json!({
                         "routines":[],
                         "problem":null,
@@ -165,7 +175,11 @@ pub(super) async fn exercise(
                         "bots":[],
                         "requests":[]
                     })),window,cx),
-                    _ => return,
+                    (other_service, other_action) => {
+                        panic!(
+                            "unexpected service request in visual_tests::services: ({other_service:?}, {other_action:?}) payload={data}"
+                        );
+                    }
                 }
                 cx.notify();
             })).is_err(){break}
@@ -263,7 +277,7 @@ pub(super) async fn exercise(
         })
     })?;
     frame(path, "plan-popover", cx).await?;
-    cx.update(|window, cx| {
+    cx.update(|_, cx| {
         view.update(cx, |app, cx| {
             app.open_plan_popover(false, cx);
             if let Some(snapshot) = app.live_usage.snapshot.as_mut() {
@@ -271,6 +285,11 @@ pub(super) async fn exercise(
                     .limits
                     .retain(|card| card.agent_id != "antigravity");
             }
+        })
+    })?;
+    pages::exercise(path, view, cx, &tracker).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
             app.navigate(Page::Chat, window, cx);
             app.show_pane(Some(Pane::Surfaces), cx);
             app.focus_surfaces(window, cx);
