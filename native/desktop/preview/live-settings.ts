@@ -333,6 +333,145 @@ async function checkFile(path: string): Promise<void> {
   if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new PreviewError('request_failed')
 }
 
+export type SavedSplitDirection = 'row' | 'column'
+
+export type SavedSplitNode =
+  | { kind: 'pane'; session: string; share: number }
+  | { kind: 'split'; direction: SavedSplitDirection; share: number; children: SavedSplitNode[] }
+
+export interface SavedSplitLayout {
+  root: SavedSplitNode
+  focus: string
+}
+
+const MAX_SPLIT_PANES = 9
+const MAX_SPLIT_DEPTH = 9
+const SPLIT_SHARE_SCALE = 10_000
+const ABSOLUTE_PATH_KEY = /^(?:[a-zA-Z]:[\\/]|\/|\\\\)/
+
+function isValidSessionKey(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 512 &&
+    !/[\p{Cc}\ud800-\udfff]/u.test(value) &&
+    !ABSOLUTE_PATH_KEY.test(value)
+  )
+}
+
+function quantizeSplitChildren(children: SavedSplitNode[]): SavedSplitNode[] | null {
+  if (children.length < 2 || children.length > MAX_SPLIT_PANES) return null
+  const total = children.reduce((sum, child) => sum + child.share, 0)
+  if (!Number.isFinite(total) || total <= 0) return null
+  const out: SavedSplitNode[] = []
+  let used = 0
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i]!
+    const units =
+      i + 1 === children.length
+        ? SPLIT_SHARE_SCALE - used
+        : Math.round((child.share / total) * SPLIT_SHARE_SCALE)
+    if (units <= 0 || units >= SPLIT_SHARE_SCALE) return null
+    used += units
+    out.push({ ...child, share: units / SPLIT_SHARE_SCALE })
+  }
+  return used === SPLIT_SHARE_SCALE ? out : null
+}
+
+function normalizeSplitNode(node: SavedSplitNode): SavedSplitNode | null {
+  if (node.kind === 'pane') return node
+  const flat: SavedSplitNode[] = []
+  for (const child of node.children) {
+    const normalized = normalizeSplitNode(child)
+    if (!normalized) return null
+    if (normalized.kind === 'split' && normalized.direction === node.direction) {
+      for (const grand of normalized.children) {
+        flat.push({ ...grand, share: grand.share * normalized.share })
+      }
+    } else {
+      flat.push(normalized)
+    }
+  }
+  if (flat.length === 1) return { ...flat[0]!, share: node.share }
+  const children = quantizeSplitChildren(flat)
+  if (!children) return null
+  return { kind: 'split', direction: node.direction, share: node.share, children }
+}
+
+function parseSavedSplitNode(
+  raw: unknown,
+  depth: number,
+  seen: Set<string>,
+  allowedSession?: (id: string) => boolean,
+): SavedSplitNode | null {
+  if (depth > MAX_SPLIT_DEPTH || !isPlainObject(raw)) return null
+  const { share } = raw
+  if (typeof share !== 'number' || !Number.isFinite(share) || share <= 0 || share > 1) return null
+  const keys = Object.keys(raw)
+  if (raw.kind === 'pane') {
+    if (
+      keys.length !== 3 ||
+      !Object.hasOwn(raw, 'kind') ||
+      !Object.hasOwn(raw, 'session') ||
+      !Object.hasOwn(raw, 'share')
+    ) {
+      return null
+    }
+    if (!isValidSessionKey(raw.session)) return null
+    if (allowedSession && !allowedSession(raw.session)) return null
+    if (seen.has(raw.session) || seen.size >= MAX_SPLIT_PANES) return null
+    seen.add(raw.session)
+    return { kind: 'pane', session: raw.session, share }
+  }
+  if (raw.kind === 'split') {
+    if (
+      keys.length !== 4 ||
+      !Object.hasOwn(raw, 'kind') ||
+      !Object.hasOwn(raw, 'direction') ||
+      !Object.hasOwn(raw, 'share') ||
+      !Object.hasOwn(raw, 'children')
+    ) {
+      return null
+    }
+    if (raw.direction !== 'row' && raw.direction !== 'column') return null
+    if (
+      !Array.isArray(raw.children) ||
+      raw.children.length < 2 ||
+      raw.children.length > MAX_SPLIT_PANES
+    ) {
+      return null
+    }
+    const children: SavedSplitNode[] = []
+    for (const child of raw.children) {
+      const parsed = parseSavedSplitNode(child, depth + 1, seen, allowedSession)
+      if (!parsed) return null
+      children.push(parsed)
+    }
+    return { kind: 'split', direction: raw.direction, share, children }
+  }
+  return null
+}
+
+export function parseSavedSplit(
+  raw: unknown,
+  allowedSession?: (id: string) => boolean,
+): SavedSplitLayout | null {
+  if (!isPlainObject(raw)) return null
+  const keys = Object.keys(raw)
+  if (keys.length !== 2 || !Object.hasOwn(raw, 'root') || !Object.hasOwn(raw, 'focus')) {
+    return null
+  }
+  if (!isValidSessionKey(raw.focus)) return null
+  const seen = new Set<string>()
+  const parsedRoot = parseSavedSplitNode(raw.root, 0, seen, allowedSession)
+  if (!parsedRoot || seen.size < 2 || seen.size > MAX_SPLIT_PANES || !seen.has(raw.focus)) {
+    return null
+  }
+  const normalized = normalizeSplitNode(parsedRoot)
+  if (!normalized || normalized.kind !== 'split') return null
+  return { root: { ...normalized, share: 1 }, focus: raw.focus }
+}
+
 export interface ExternalSettingsUpdate {
   revision: number
   settings: Record<string, unknown>
@@ -348,6 +487,7 @@ export class LiveSettings {
   private current: SettingsFile
   private lastSession: string | null = null
   private lastProject: string | null = null
+  private lastSplit: SavedSplitLayout | null = null
   private apply?: (settings: HostSettings) => Promise<void>
   private unavailable = false
   private detected?: HarnessId[]
@@ -413,6 +553,10 @@ export class LiveSettings {
     delete patch.pluginMarketplace
     const lastProject = patch.lastProject
     delete patch.lastProject
+    const rawLastSplit = patch.lastSplit
+    delete patch.lastSplit
+    // An invalid saved split layout must never block startup or corrupt other settings.
+    const parsedLastSplit = rawLastSplit == null ? null : parseSavedSplit(rawLastSplit)
     if (
       lastProject != null &&
       (typeof lastProject !== 'string' ||
@@ -505,7 +649,10 @@ export class LiveSettings {
         throw new PreviewError('host_start_failed')
       }
     }
-    if (this.current.general.restoreLastSession) this.lastSession = last ?? null
+    if (this.current.general.restoreLastSession) {
+      this.lastSession = last ?? null
+      this.lastSplit = parsedLastSplit
+    }
     this.lastProject = lastProject ?? null
   }
 
@@ -549,6 +696,7 @@ export class LiveSettings {
         ...project(settings),
         lastSession: this.lastSession,
         lastProject: this.lastProject,
+        lastSplit: this.lastSplit,
       },
     }
     for (const listener of [...this.externalListeners]) {
@@ -621,6 +769,7 @@ export class LiveSettings {
     settings: SettingsFile,
     lastSession: string | null,
     lastProject = this.lastProject,
+    lastSplit = this.lastSplit,
   ): Promise<void> {
     await checkFile(this.file)
     await checkFile(`${this.file}.tmp`)
@@ -647,6 +796,7 @@ export class LiveSettings {
         version: 1,
         lastSession,
         lastProject,
+        lastSplit,
         detected: this.detected,
         ...extra,
         ...project(settings),
@@ -655,6 +805,7 @@ export class LiveSettings {
     )
     this.lastSession = lastSession
     this.lastProject = lastProject
+    this.lastSplit = lastSplit
   }
 
   private async mutateLocked(
@@ -675,7 +826,12 @@ export class LiveSettings {
     if (markAgentEdits) this.hasAgentEdits = true
     try {
       if (hostChanged) await this.apply(candidate)
-      await this.save(next, next.general.restoreLastSession ? this.lastSession : null)
+      await this.save(
+        next,
+        next.general.restoreLastSession ? this.lastSession : null,
+        this.lastProject,
+        next.general.restoreLastSession ? this.lastSplit : null,
+      )
     } catch {
       this.hasAgentEdits = prevAgentEdits
       if (hostChanged) {
@@ -745,6 +901,19 @@ export class LiveSettings {
     })
   }
 
+  async rememberSplit(split: SavedSplitLayout | null): Promise<void> {
+    return this.serializeWrite(async () => {
+      if (!this.apply || this.unavailable || !this.current.general.restoreLastSession)
+        throw new PreviewError('operation_restricted')
+      const normalized = split === null ? null : parseSavedSplit(split)
+      if (split !== null && !normalized) throw new PreviewError('invalid_request')
+      if (JSON.stringify(normalized) !== JSON.stringify(this.lastSplit)) {
+        await this.save(this.current, this.lastSession, this.lastProject, normalized)
+        this.revision += 1
+      }
+    })
+  }
+
   private async patchLocked(
     rawPatch: unknown,
     notifyExternal: boolean,
@@ -762,7 +931,12 @@ export class LiveSettings {
     const hostChanged = JSON.stringify(previous) !== JSON.stringify(candidate)
     try {
       if (hostChanged) await this.apply(candidate)
-      await this.save(next, next.general.restoreLastSession ? this.lastSession : null)
+      await this.save(
+        next,
+        next.general.restoreLastSession ? this.lastSession : null,
+        this.lastProject,
+        next.general.restoreLastSession ? this.lastSplit : null,
+      )
     } catch {
       this.defaultAgentCustomized = prevCustomized
       // A failed write is not an acknowledgement. Restore the running host too.
@@ -782,6 +956,7 @@ export class LiveSettings {
       ...project(next),
       lastSession: this.lastSession,
       lastProject: this.lastProject,
+      lastSplit: this.lastSplit,
       revision: this.revision,
     }
   }
@@ -801,6 +976,7 @@ export class LiveSettings {
         ...project(this.current),
         lastSession: this.lastSession,
         lastProject: this.lastProject,
+        lastSplit: this.lastSplit,
         revision: this.revision,
       }
     }
@@ -1414,6 +1590,7 @@ export class SettingsService {
       action === 'remember' ||
       action === 'patch' ||
       action === 'rememberProject' ||
+      action === 'rememberSplit' ||
       isAgentAction
     )
       await this.agentsReady()
@@ -1438,6 +1615,18 @@ export class SettingsService {
         throw new PreviewError('invalid_request')
       const resolved = project === null ? null : this.ctx.project(project)
       await this.settings.rememberProject(resolved)
+      return { remembered: true }
+    }
+    if (action === 'rememberSplit') {
+      if (Object.keys(data).length !== 2 || !Object.hasOwn(data, 'split'))
+        throw new PreviewError('invalid_request')
+      const rawSplit = data.split
+      let clean: SavedSplitLayout | null = null
+      if (rawSplit !== null) {
+        clean = parseSavedSplit(rawSplit, (session) => this.ctx.listed(session))
+        if (!clean) throw new PreviewError('invalid_request')
+      }
+      await this.settings.rememberSplit(clean)
       return { remembered: true }
     }
     if (action !== 'today' && action !== 'sync' && action !== 'clearRecord')

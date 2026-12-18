@@ -15,11 +15,13 @@ use std::collections::{BTreeMap, HashMap};
 mod agents;
 mod close;
 mod onboarding;
+mod split;
 mod updates;
 
 pub(crate) use agents::*;
 pub(crate) use onboarding::LiveOnboardingStep;
 use onboarding::{LiveOnboardingState, WireOnboarding};
+use split::LiveSplitState;
 
 const PAGES: [&str; 6] = [
     "overview",
@@ -249,6 +251,8 @@ pub(super) struct Snapshot {
     last_session: Option<String>,
     #[serde(default, rename = "lastProject")]
     last_project: Option<String>,
+    #[serde(default, rename = "lastSplit")]
+    pub(super) last_split: Option<Value>,
     pub(super) general: General,
     #[serde(rename = "idleSessions", default)]
     idle_sessions: IdleSessions,
@@ -791,6 +795,7 @@ pub(crate) struct State {
     agent_details_token: Option<u32>,
     pub(crate) agents_extra: LiveAgentsExtra,
     pub(crate) onboarding: LiveOnboardingState,
+    pub(super) split: LiveSplitState,
 }
 
 impl State {
@@ -861,6 +866,7 @@ impl State {
         self.agent_details_token = None;
         self.agents_extra.clear();
         self.onboarding.disconnected();
+        self.split.disconnected();
     }
 
     pub(crate) fn active_agent_action(&self) -> Option<&'static str> {
@@ -876,6 +882,52 @@ impl State {
 
     pub(crate) fn loaded(&self) -> bool {
         self.baseline.is_some()
+    }
+}
+
+fn session_key_if_eligible(available: bool, has_error: bool, key: Option<&str>) -> Option<&str> {
+    if available && !has_error { key } else { None }
+}
+
+pub(super) fn available_session_key(session: &crate::Session) -> Option<&str> {
+    session_key_if_eligible(
+        session.session_available(),
+        session.live.error.is_some(),
+        session.live.session_key(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LaunchContext {
+    first_startup: bool,
+    host_ready: bool,
+    on_chat_page: bool,
+    no_overlay: bool,
+    no_pane: bool,
+    no_onboarding: bool,
+    not_split: bool,
+    on_initial_draft: bool,
+    no_project: bool,
+    no_desired_project: bool,
+    has_pending_input: bool,
+}
+
+impl LaunchContext {
+    fn untouched_draft(self) -> bool {
+        self.first_startup
+            && self.host_ready
+            && self.on_chat_page
+            && self.no_overlay
+            && self.no_pane
+            && self.no_onboarding
+            && self.not_split
+            && self.on_initial_draft
+            && self.no_project
+            && self.no_desired_project
+    }
+
+    fn can_displace_draft(self) -> bool {
+        self.untouched_draft() && !self.has_pending_input
     }
 }
 
@@ -933,6 +985,7 @@ impl Workbench {
     }
 
     pub(crate) fn remember_live_selection(&mut self, cx: &mut Context<Self>) {
+        self.remember_live_split(cx);
         let state = &self.live_settings;
         if !state.loaded()
             || state.pending.is_some()
@@ -942,7 +995,7 @@ impl Workbench {
         {
             return;
         }
-        let key = self.sessions[self.active].live.session_key();
+        let key = available_session_key(&self.sessions[self.active]);
         if state.last_session.as_deref() == key {
             return;
         }
@@ -958,39 +1011,55 @@ impl Workbench {
         saved: &Snapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.live_settings.last_session = saved.last_session.clone();
         self.live_settings.last_project = saved.last_project.clone();
+        self.live_settings.split.last_split = if self.settings.restore_last_session {
+            saved.last_split.as_ref().and_then(split::parse_saved_split)
+        } else {
+            None
+        };
         // A reconnect or a slow first catalog must not displace the user's work.
         let first = std::mem::take(&mut self.live_settings.startup);
         let active = &self.sessions[self.active];
-        let untouched_draft = first
-            && self.page == Page::Chat
-            && self.overlay.is_none()
-            && self.pane.is_none()
-            && self.active == 0
-            && active.is_draft()
-            && active.project.is_empty();
-        if untouched_draft
-            && self.settings.restore_last_session
-            && self.composer.value(cx).is_empty()
-            && let Some(key) = saved.last_session.as_deref()
-            && let Some(index) = self.sessions.iter().position(|s| {
-                !s.archived && s.live.error.is_none() && s.live.session_key() == Some(key)
-            })
-        {
-            self.open_session(index, window, cx);
-        } else {
-            if untouched_draft
-                && self.live_settings.desired_project.is_none()
-                && let Some(project) = self.default_draft_project()
-            {
-                self.sessions[self.active].project = project;
-                cx.notify();
+        let launch = LaunchContext {
+            first_startup: first,
+            host_ready: self.host.as_ref().is_some_and(|h| h.ready),
+            on_chat_page: self.page == Page::Chat,
+            no_overlay: self.overlay.is_none(),
+            no_pane: self.pane.is_none(),
+            no_onboarding: self.onboarding.is_none(),
+            not_split: !self.split.is_split(),
+            on_initial_draft: self.active == 0 && active.is_draft(),
+            no_project: active.project.is_empty(),
+            no_desired_project: self.live_settings.desired_project.is_none(),
+            has_pending_input: self.composer.has_pending_input(cx),
+        };
+        let untouched_draft = launch.untouched_draft();
+        let can_displace = launch.can_displace_draft();
+        if can_displace && self.settings.restore_last_session {
+            if self.try_restore_live_split(window, cx) {
+                self.flush_live_project(cx);
+                return false;
             }
-            self.remember_live_selection(cx);
+            if let Some(key) = saved.last_session.as_deref()
+                && let Some(index) = self
+                    .sessions
+                    .iter()
+                    .position(|s| available_session_key(s) == Some(key))
+            {
+                self.open_session(index, window, cx);
+                self.flush_live_project(cx);
+                return false;
+            }
         }
+        if untouched_draft && let Some(project) = self.default_draft_project() {
+            self.sessions[self.active].project = project;
+            cx.notify();
+        }
+        self.remember_live_selection(cx);
         self.flush_live_project(cx);
+        can_displace
     }
 
     pub(crate) fn today_label(&self) -> Option<String> {
@@ -1300,6 +1369,9 @@ impl Workbench {
             }
             return;
         }
+        if self.handle_remember_split_response(token, &result, cx) {
+            return;
+        }
         if self.live_settings.today_token == Some(token) {
             self.live_settings.today_token = None;
             self.live_settings.today = result.ok().and_then(|v| serde_json::from_value(v).ok());
@@ -1471,8 +1543,8 @@ impl Workbench {
                 }
                 self.install_preferences(&saved, window, cx);
                 self.sync_live_settings(cx);
-                self.restore_live_selection(&saved, window, cx);
-                self.handle_initial_live_onboarding(&saved, cx);
+                let can_open_onboarding = self.restore_live_selection(&saved, window, cx);
+                self.handle_initial_live_onboarding(&saved, can_open_onboarding, cx);
                 self.load_live_account(cx);
                 self.ensure_live_plan_limits_loaded(cx);
                 self.refresh_today(cx);
@@ -1650,5 +1722,83 @@ mod tests {
                 "notifications": {"sounds": {"approval": "none"}}
             }))
         );
+    }
+
+    #[test]
+    fn launch_context_guards_pending_input_reconnect_and_explicit_navigation() {
+        let fresh = LaunchContext {
+            first_startup: true,
+            host_ready: true,
+            on_chat_page: true,
+            no_overlay: true,
+            no_pane: true,
+            no_onboarding: true,
+            not_split: true,
+            on_initial_draft: true,
+            no_project: true,
+            no_desired_project: true,
+            has_pending_input: false,
+        };
+        assert!(fresh.untouched_draft());
+        assert!(fresh.can_displace_draft());
+
+        // Pending input (attachments / IME preedit / picker / menu / text) blocks
+        // displacing the draft with restored layout or onboarding while still
+        // permitting default draft project selection.
+        let typing = LaunchContext {
+            has_pending_input: true,
+            ..fresh
+        };
+        assert!(typing.untouched_draft());
+        assert!(!typing.can_displace_draft());
+
+        // Reconnect, explicit project choice, active session, split, pane, or overlay
+        // block both draft displacement and default project overwrite.
+        for blocked in [
+            LaunchContext {
+                first_startup: false,
+                ..fresh
+            },
+            LaunchContext {
+                no_desired_project: false,
+                ..fresh
+            },
+            LaunchContext {
+                no_project: false,
+                ..fresh
+            },
+            LaunchContext {
+                on_initial_draft: false,
+                ..fresh
+            },
+            LaunchContext {
+                not_split: false,
+                ..fresh
+            },
+            LaunchContext {
+                no_overlay: false,
+                ..fresh
+            },
+            LaunchContext {
+                no_pane: false,
+                ..fresh
+            },
+        ] {
+            assert!(!blocked.untouched_draft());
+            assert!(!blocked.can_displace_draft());
+        }
+    }
+
+    #[test]
+    fn session_key_eligibility_rejects_unavailable_errored_and_draft_sessions() {
+        assert_eq!(session_key_if_eligible(true, false, None), None);
+        assert_eq!(
+            session_key_if_eligible(true, false, Some("sess-1")),
+            Some("sess-1")
+        );
+        // Archived or unlisted (`session_available() == false`) must never bind.
+        assert_eq!(session_key_if_eligible(false, false, Some("sess-1")), None);
+        // Errored sessions must never bind.
+        assert_eq!(session_key_if_eligible(true, true, Some("sess-1")), None);
     }
 }

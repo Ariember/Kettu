@@ -1754,6 +1754,291 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     } finally {
       await rm(onboardingProfile, { recursive: true, force: true, maxRetries: 3 })
     }
+
+    // Split layout persistence: validates tree/panes/depth/duplicates/shares/keys, deduplicates
+    // identical writes, clears when restoreLastSession turns off, and ignores corrupt on-disk
+    // split payloads without blocking startup or losing other preferences.
+    const splitProfile = await mkdtemp(join(tmpdir(), 'kettu-live-split-'))
+    const splitSessions = ['sess-a', 'sess-b', 'sess-c', 'sess-d']
+    const splitFrames = []
+    let splitToken = 0
+    const splitSettings = new LiveSettings(splitProfile, 'en')
+    const splitPort = {
+      request: async (method) => {
+        if (method === 'projects.list') return []
+        if (method === 'agents.list') return []
+        if (method === 'sessions.list') {
+          return splitSessions.map((id) => ({
+            origin: 'user',
+            id,
+            agentId: 'codex',
+          }))
+        }
+        return undefined
+      },
+      subscribe: () => () => {},
+    }
+    const splitClient = new LiveClient(splitPort, (frame) => splitFrames.push(frame), {
+      profile: splitProfile,
+      settings: splitSettings,
+      agentsReady: () => Promise.resolve(),
+    })
+    const invokeSplit = async (data) => {
+      const token = (splitToken += 1)
+      splitClient.processLine(
+        JSON.stringify({ v: 1, id: 2, op: 'service', service: 'settings', token, data }),
+      )
+      await splitClient.drain()
+      return splitFrames.find((frame) => frame.token === token)
+    }
+    try {
+      await splitSettings.load()
+      await splitSettings.bind(async () => {})
+      await splitClient.start()
+
+      const initialSplit = (await invokeSplit(get)).data
+      assert.equal(initialSplit.lastSplit, null)
+
+      const nested = {
+        root: {
+          kind: 'split',
+          direction: 'row',
+          share: 1,
+          children: [
+            { kind: 'pane', session: 'sess-a', share: 0.4 },
+            {
+              kind: 'split',
+              direction: 'column',
+              share: 0.6,
+              children: [
+                { kind: 'pane', session: 'sess-b', share: 1 / 3 },
+                { kind: 'pane', session: 'sess-c', share: 2 / 3 },
+              ],
+            },
+          ],
+        },
+        focus: 'sess-b',
+      }
+      assert.equal(
+        (await invokeSplit({ action: 'rememberSplit', split: nested })).data.remembered,
+        true,
+      )
+      const afterSave = (await invokeSplit(get)).data
+      assert.deepEqual(afterSave.lastSplit, {
+        root: {
+          kind: 'split',
+          direction: 'row',
+          share: 1,
+          children: [
+            { kind: 'pane', session: 'sess-a', share: 0.4 },
+            {
+              kind: 'split',
+              direction: 'column',
+              share: 0.6,
+              children: [
+                { kind: 'pane', session: 'sess-b', share: 0.3333 },
+                { kind: 'pane', session: 'sess-c', share: 0.6667 },
+              ],
+            },
+          ],
+        },
+        focus: 'sess-b',
+      })
+      const savedRevision = afterSave.revision
+
+      // Identical normalized layout write must be deduplicated without bumping revision.
+      assert.equal(
+        (await invokeSplit({ action: 'rememberSplit', split: nested })).data.remembered,
+        true,
+      )
+      assert.equal((await invokeSplit(get)).data.revision, savedRevision)
+
+      // Strict write rejection: unlisted session, >9 panes, depth >9, duplicates, bad shares,
+      // missing focus, absolute path session key, extra fields / draft / projectPath.
+      const tooManyPanes = {
+        root: {
+          kind: 'split',
+          direction: 'row',
+          share: 1,
+          children: Array.from({ length: 10 }, (_, idx) => ({
+            kind: 'pane',
+            session: `sess-${idx}`,
+            share: 0.1,
+          })),
+        },
+        focus: 'sess-0',
+      }
+      let tooDeep = {
+        kind: 'split',
+        direction: 'row',
+        share: 1,
+        children: [
+          { kind: 'pane', session: 'sess-a', share: 0.5 },
+          { kind: 'pane', session: 'sess-b', share: 0.5 },
+        ],
+      }
+      for (let d = 0; d < 10; d += 1) {
+        tooDeep = {
+          kind: 'split',
+          direction: d % 2 === 0 ? 'column' : 'row',
+          share: 1,
+          children: [tooDeep, { kind: 'pane', session: `sess-c`, share: 0.5 }],
+        }
+      }
+      const badSplits = [
+        // Unlisted session
+        {
+          root: {
+            kind: 'split',
+            direction: 'row',
+            share: 1,
+            children: [
+              { kind: 'pane', session: 'sess-a', share: 0.5 },
+              { kind: 'pane', session: 'unlisted-session', share: 0.5 },
+            ],
+          },
+          focus: 'sess-a',
+        },
+        // Duplicate session
+        {
+          root: {
+            kind: 'split',
+            direction: 'row',
+            share: 1,
+            children: [
+              { kind: 'pane', session: 'sess-a', share: 0.5 },
+              { kind: 'pane', session: 'sess-a', share: 0.5 },
+            ],
+          },
+          focus: 'sess-a',
+        },
+        // >9 panes
+        tooManyPanes,
+        // Depth >9
+        { root: tooDeep, focus: 'sess-a' },
+        // Invalid share (zero / negative / >1 / degenerate)
+        {
+          root: {
+            kind: 'split',
+            direction: 'row',
+            share: 1,
+            children: [
+              { kind: 'pane', session: 'sess-a', share: 0 },
+              { kind: 'pane', session: 'sess-b', share: 1 },
+            ],
+          },
+          focus: 'sess-a',
+        },
+        {
+          root: {
+            kind: 'split',
+            direction: 'row',
+            share: 1,
+            children: [
+              { kind: 'pane', session: 'sess-a', share: 1e-8 },
+              { kind: 'pane', session: 'sess-b', share: 1 },
+            ],
+          },
+          focus: 'sess-a',
+        },
+        // Focus not in tree
+        {
+          root: {
+            kind: 'split',
+            direction: 'row',
+            share: 1,
+            children: [
+              { kind: 'pane', session: 'sess-a', share: 0.5 },
+              { kind: 'pane', session: 'sess-b', share: 0.5 },
+            ],
+          },
+          focus: 'sess-d',
+        },
+        // Extra draft/path fields must be rejected
+        {
+          root: {
+            kind: 'split',
+            direction: 'row',
+            share: 1,
+            children: [
+              { kind: 'pane', session: 'sess-a', share: 0.5, draft: 'secret' },
+              { kind: 'pane', session: 'sess-b', share: 0.5 },
+            ],
+          },
+          focus: 'sess-a',
+        },
+        {
+          root: {
+            kind: 'split',
+            direction: 'row',
+            share: 1,
+            children: [
+              { kind: 'pane', session: 'C:\\secret\\project', share: 0.5 },
+              { kind: 'pane', session: 'sess-b', share: 0.5 },
+            ],
+          },
+          focus: 'sess-b',
+        },
+        // Single pane is not a split
+        { root: { kind: 'pane', session: 'sess-a', share: 1 }, focus: 'sess-a' },
+      ]
+      for (const bad of badSplits) {
+        assert.equal(
+          (await invokeSplit({ action: 'rememberSplit', split: bad })).error,
+          'invalid_request',
+        )
+      }
+
+      // Reload persists valid split without leaking paths/drafts.
+      const reloadedSplit = new LiveSettings(splitProfile, 'en')
+      await reloadedSplit.load()
+      const reloadedSplitWire = await reloadedSplit.handle(0, 1, get)
+      assert.deepEqual(reloadedSplitWire.lastSplit, afterSave.lastSplit)
+
+      // Turning restoreLastSession off clears stored split immediately and blocks new writes.
+      await invokeSplit({
+        action: 'patch',
+        patch: { general: { restoreLastSession: false, language: 'zh-CN' } },
+      })
+      const afterDisable = (await invokeSplit(get)).data
+      assert.equal(afterDisable.lastSplit, null)
+      assert.equal(
+        (await invokeSplit({ action: 'rememberSplit', split: nested })).error,
+        'operation_restricted',
+      )
+
+      // Re-enable, save, then corrupt lastSplit on disk: load must succeed with lastSplit: null
+      // and preserve language + onboarding + other preferences intact.
+      await invokeSplit({
+        action: 'patch',
+        patch: { general: { restoreLastSession: true }, onboarding: { done: true } },
+      })
+      assert.equal(
+        (await invokeSplit({ action: 'rememberSplit', split: nested })).data.remembered,
+        true,
+      )
+      const splitDisk = JSON.parse(await readFile(join(splitProfile, 'settings.json'), 'utf8'))
+      await writeFile(
+        join(splitProfile, 'settings.json'),
+        JSON.stringify({ ...splitDisk, lastSplit: { root: 'corrupt', focus: 'sess-a' } }) + '\n',
+      )
+      const recovered = new LiveSettings(splitProfile, 'en')
+      await recovered.load()
+      const recoveredWire = await recovered.handle(0, 1, get)
+      assert.equal(recoveredWire.lastSplit, null)
+      assert.equal(recoveredWire.general.language, 'zh-CN')
+      assert.deepEqual(recoveredWire.onboarding, { done: true, step: 'welcome' })
+
+      // Legacy profile missing lastSplit key loads cleanly.
+      delete splitDisk.lastSplit
+      await writeFile(join(splitProfile, 'settings.json'), JSON.stringify(splitDisk) + '\n')
+      const legacyNoSplit = new LiveSettings(splitProfile, 'en')
+      await legacyNoSplit.load()
+      assert.equal((await legacyNoSplit.handle(0, 1, get)).lastSplit, null)
+    } finally {
+      await splitClient.close()
+      await rm(splitProfile, { recursive: true, force: true, maxRetries: 3 })
+    }
   } finally {
     await client.close()
     await rm(profile, { recursive: true, force: true, maxRetries: 3 })

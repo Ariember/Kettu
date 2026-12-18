@@ -8,9 +8,23 @@ use std::cell::RefCell;
 mod tests;
 
 const MAX_PANES: usize = 9;
+const MAX_DEPTH: usize = 9;
 const MIN_W: f32 = 360.;
 const MIN_H: f32 = 240.;
 const EDGE: f32 = 24.;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TreeNode<T> {
+    Pane {
+        item: T,
+        share: f32,
+    },
+    Split {
+        row: bool,
+        share: f32,
+        children: Vec<TreeNode<T>>,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Side {
@@ -33,7 +47,7 @@ struct Node {
 }
 
 #[derive(Clone)]
-pub(super) struct Model {
+pub(crate) struct Model {
     root: Node,
     active: usize,
     visible: RefCell<Vec<usize>>,
@@ -89,6 +103,68 @@ impl Rect {
 }
 
 impl Node {
+    fn to_tree(&self) -> TreeNode<usize> {
+        match &self.content {
+            Content::Pane(id) => TreeNode::Pane {
+                item: *id,
+                share: self.share,
+            },
+            Content::Split { row, children } => TreeNode::Split {
+                row: *row,
+                share: self.share,
+                children: children.iter().map(Self::to_tree).collect(),
+            },
+        }
+    }
+
+    fn from_tree(node: TreeNode<usize>, depth: usize, seen: &mut Vec<usize>) -> Option<Self> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        match node {
+            TreeNode::Pane { item, share } => {
+                if !share.is_finite()
+                    || share <= 0.
+                    || share > 1.
+                    || seen.len() >= MAX_PANES
+                    || seen.contains(&item)
+                {
+                    return None;
+                }
+                seen.push(item);
+                Some(Self {
+                    share,
+                    content: Content::Pane(item),
+                })
+            }
+            TreeNode::Split {
+                row,
+                share,
+                children,
+            } => {
+                if !share.is_finite()
+                    || share <= 0.
+                    || share > 1.
+                    || children.len() < 2
+                    || children.len() > MAX_PANES
+                {
+                    return None;
+                }
+                let mut converted = Vec::with_capacity(children.len());
+                for child in children {
+                    converted.push(Self::from_tree(child, depth + 1, seen)?);
+                }
+                Some(Self {
+                    share,
+                    content: Content::Split {
+                        row,
+                        children: converted,
+                    },
+                })
+            }
+        }
+    }
+
     fn pane(id: usize) -> Self {
         Self {
             share: 1.,
@@ -339,20 +415,42 @@ impl Node {
 }
 
 impl Model {
-    pub fn new(session: usize) -> Self {
+    pub(super) fn new(session: usize) -> Self {
         Self {
             active: session,
             root: Node::pane(session),
             visible: RefCell::default(),
         }
     }
-    pub fn active(&self) -> usize {
+    pub(crate) fn active(&self) -> usize {
         self.active
     }
-    pub fn contains(&self, id: usize) -> bool {
+
+    pub(crate) fn export_tree(&self) -> (TreeNode<usize>, usize) {
+        (self.root.to_tree(), self.active)
+    }
+
+    pub(crate) fn from_tree(root: TreeNode<usize>, active: usize) -> Option<Self> {
+        let mut seen = Vec::new();
+        let mut node = Node::from_tree(root, 0, &mut seen)?;
+        if seen.len() < 2 || seen.len() > MAX_PANES || !seen.contains(&active) {
+            return None;
+        }
+        node.normalize();
+        node.share = 1.;
+        if !matches!(node.content, Content::Split { .. }) {
+            return None;
+        }
+        Some(Self {
+            root: node,
+            active,
+            visible: RefCell::default(),
+        })
+    }
+    pub(super) fn contains(&self, id: usize) -> bool {
         self.root.contains(id)
     }
-    pub fn focus(&mut self, id: usize) -> bool {
+    pub(super) fn focus(&mut self, id: usize) -> bool {
         if !self.contains(id) {
             return false;
         }
@@ -364,11 +462,11 @@ impl Model {
         self.root.order(&mut ids);
         ids
     }
-    pub fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.order().len()
     }
 
-    pub fn replace(&mut self, old: usize, new: usize) -> bool {
+    pub(super) fn replace(&mut self, old: usize, new: usize) -> bool {
         if !self.contains(old) || self.contains(new) {
             return false;
         }
@@ -379,7 +477,7 @@ impl Model {
         true
     }
 
-    pub fn close(&mut self, id: usize) -> bool {
+    pub(super) fn close(&mut self, id: usize) -> bool {
         let order = self.order();
         if order.len() == 1 {
             return false;
@@ -395,7 +493,7 @@ impl Model {
         true
     }
 
-    pub fn drop_session(
+    pub(super) fn drop_session(
         &mut self,
         id: usize,
         target: Option<usize>,
@@ -429,7 +527,7 @@ impl Model {
         true
     }
 
-    pub fn hit(
+    pub(super) fn hit(
         &self,
         x: f32,
         y: f32,
@@ -533,7 +631,7 @@ impl Model {
         best
     }
 
-    pub fn layout(&self, w: f32, h: f32) -> (Vec<Leaf>, Vec<Divider>) {
+    pub(super) fn layout(&self, w: f32, h: f32) -> (Vec<Leaf>, Vec<Divider>) {
         let area = Rect { x: 0., y: 0., w, h };
         let keep = self.visible(area);
         let (mut leaves, mut bars) = (Vec::new(), Vec::new());
@@ -543,7 +641,19 @@ impl Model {
         (leaves, bars)
     }
 
-    pub fn resize(&mut self, bar: &Divider, delta: f32) -> bool {
+    #[cfg(test)]
+    pub(crate) fn layout_summary(&self, w: f32, h: f32) -> (Vec<(usize, f32, f32)>, usize) {
+        let (leaves, bars) = self.layout(w, h);
+        (
+            leaves
+                .into_iter()
+                .map(|leaf| (leaf.session, leaf.w, leaf.h))
+                .collect(),
+            bars.len(),
+        )
+    }
+
+    pub(super) fn resize(&mut self, bar: &Divider, delta: f32) -> bool {
         if !delta.is_finite() {
             return false;
         }
@@ -584,5 +694,80 @@ impl Model {
             children[idx].share = total * (value + change) / length;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn from_tree_validates_and_lays_out_wide_and_narrow_views() {
+        let tree = TreeNode::Split {
+            row: true,
+            share: 1.0,
+            children: vec![
+                TreeNode::Pane {
+                    item: 1,
+                    share: 0.3,
+                },
+                TreeNode::Split {
+                    row: false,
+                    share: 0.7,
+                    children: vec![
+                        TreeNode::Pane {
+                            item: 2,
+                            share: 0.4,
+                        },
+                        TreeNode::Pane {
+                            item: 3,
+                            share: 0.6,
+                        },
+                    ],
+                },
+            ],
+        };
+        let model = Model::from_tree(tree, 2).expect("valid tree");
+        let (wide, wide_bars) = model.layout(1400., 800.);
+        assert_eq!(wide.len(), 3);
+        assert_eq!(wide_bars.len(), 2);
+        assert!((wide[0].w / (1400. - GAP) - 0.3).abs() < 0.002);
+
+        // 640x600 fits the vertically stacked column [2, 3] (360x488 <= 640x600)
+        // with focus 2 preserved and one horizontal divider.
+        let (stacked, stacked_bars) = model.layout(640., 600.);
+        assert_eq!(
+            stacked.iter().map(|leaf| leaf.session).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(model.active(), 2);
+        assert_eq!(stacked_bars.len(), 1);
+        assert!(!stacked_bars[0].vertical);
+
+        // 640x400 cannot fit two stacked panes (488 > 400) or two side-by-side
+        // panes (728 > 640), so it folds to the single focused pane with no divider.
+        let (narrow, narrow_bars) = model.layout(640., 400.);
+        assert_eq!(narrow.len(), 1);
+        assert!(narrow_bars.is_empty());
+        assert_eq!(narrow[0].session, 2);
+
+        // Reject duplicate panes and missing focus.
+        let dup = TreeNode::Split {
+            row: true,
+            share: 1.0,
+            children: vec![
+                TreeNode::Pane {
+                    item: 1,
+                    share: 0.5,
+                },
+                TreeNode::Pane {
+                    item: 1,
+                    share: 0.5,
+                },
+            ],
+        };
+        assert!(Model::from_tree(dup, 1).is_none());
+        let (exported, _) = model.export_tree();
+        assert!(Model::from_tree(exported, 99).is_none());
     }
 }

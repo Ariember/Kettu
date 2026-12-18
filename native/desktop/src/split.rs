@@ -13,11 +13,13 @@ use gpui::{
     MouseDownEvent, Pixels, Point, Render, Window, div, prelude::*, px,
 };
 use model::{Divider, Model};
+pub(crate) use model::{Model as SplitModel, TreeNode as SplitTreeNode};
 
 #[derive(Default)]
 pub(crate) struct Split {
     model: Option<Model>,
     hover: Option<Hint>,
+    resize_dirty: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,6 +88,20 @@ impl Split {
     }
     pub(crate) fn is_split(&self) -> bool {
         self.model.is_some()
+    }
+
+    pub(crate) fn is_resizing(&self) -> bool {
+        self.resize_dirty
+    }
+
+    pub(crate) fn export_tree(&self) -> Option<(SplitTreeNode<usize>, usize)> {
+        self.model.as_ref().map(Model::export_tree)
+    }
+
+    pub(crate) fn install_restored(&mut self, model: SplitModel) {
+        self.model = Some(model);
+        self.hover = None;
+        self.resize_dirty = false;
     }
 
     pub(crate) fn numbered_pane(&self, number: usize) -> Option<usize> {
@@ -316,7 +332,8 @@ impl Workbench {
             .size_full()
             .on_drag_move::<SessionDrag>(cx.listener(Self::session_moved))
             .on_drop(cx.listener(Self::drop_session))
-            .on_drag_move::<Resize>(cx.listener(Self::drag_session_edge));
+            .on_drag_move::<Resize>(cx.listener(Self::drag_session_edge))
+            .on_drop(cx.listener(Self::finish_resize_edge));
         for leaf in leaves {
             let index = leaf.session;
             let active = self.active == index;
@@ -377,6 +394,9 @@ impl Workbench {
         }
         if !cx.has_active_drag() {
             self.split.hover = None;
+            if std::mem::take(&mut self.split.resize_dirty) {
+                self.schedule_live_split_save(cx);
+            }
         }
         if let Some(rect) = self.split.hover {
             container = container.child(
@@ -450,6 +470,7 @@ impl Workbench {
                 if let Some(tree) = this.split.model.as_mut()
                     && tree.resize(&bar, if forward { step } else { -step })
                 {
+                    this.schedule_live_split_save(cx);
                     cx.notify();
                 }
                 window.prevent_default();
@@ -477,7 +498,14 @@ impl Workbench {
         tree.resize(bar, delta);
         if self.split.is_split() {
             self.split.model = Some(tree);
+            self.split.resize_dirty = true;
             cx.notify();
+        }
+    }
+
+    fn finish_resize_edge(&mut self, _: &Resize, _: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.split.resize_dirty) {
+            self.remember_live_split(cx);
         }
     }
 }

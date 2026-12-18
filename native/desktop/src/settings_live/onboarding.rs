@@ -297,13 +297,21 @@ impl Workbench {
     pub(super) fn handle_initial_live_onboarding(
         &mut self,
         saved: &Snapshot,
+        startup_can_open: bool,
         cx: &mut Context<Self>,
     ) {
         let host_healthy = self.host.is_some()
             && !self.live_settings.failed
             && self.live.as_ref().is_some_and(|l| l.error.is_none());
-        let can_open =
-            self.page == Page::Chat && self.overlay.is_none() && self.composer.value(cx).is_empty();
+        let active = &self.sessions[self.active];
+        let can_open = startup_can_open
+            && self.page == Page::Chat
+            && self.overlay.is_none()
+            && self.pane.is_none()
+            && !self.split.is_split()
+            && self.active == 0
+            && active.is_draft()
+            && !self.composer.has_pending_input(cx);
         match initial_action(
             &self.live_settings.onboarding,
             saved.onboarding.as_ref(),
@@ -437,6 +445,12 @@ mod tests {
         assert_eq!(
             initial_action(&state, Some(&wire(true, "welcome")), true, false, true),
             InitialOnboardingAction::None
+        );
+        // Even if the user already started typing or opened a session after connecting
+        // from --local, completion is still persisted in the background.
+        assert_eq!(
+            initial_action(&state, Some(&wire(false, "welcome")), true, false, false),
+            InitialOnboardingAction::PersistLocalComplete
         );
     }
 

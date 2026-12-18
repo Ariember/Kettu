@@ -129,6 +129,7 @@ pub(super) fn apply_external_update(
     }
     if !saved.general.restore_last_session {
         state.last_session = None;
+        state.split.clear_remembered();
     }
     ui_changed
 }
@@ -184,6 +185,7 @@ pub(super) fn apply_patch_ack(
     }
     if !saved.general.restore_last_session {
         state.last_session = None;
+        state.split.clear_remembered();
     }
     ui_changed
 }
@@ -413,5 +415,34 @@ mod tests {
             delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
             None
         );
+    }
+
+    #[test]
+    fn disabling_restore_last_session_clears_remembered_split() {
+        let mut settings = Settings::default();
+        let mut state = loaded_state(&settings, 1);
+        state.split.last_split = super::super::split::parse_saved_split(&json!({
+            "root": {
+                "kind": "split",
+                "direction": "row",
+                "share": 1.0,
+                "children": [
+                    { "kind": "pane", "session": "s1", "share": 0.5 },
+                    { "kind": "pane", "session": "s2", "share": 0.5 }
+                ]
+            },
+            "focus": "s1"
+        }));
+        assert!(state.split.last_split.is_some());
+
+        let disabled = settings_with(|s| s.restore_last_session = false);
+        let event = json!({
+            "event": "updated",
+            "revision": 2,
+            "settings": capture(&disabled),
+        });
+        assert!(apply_external_update(&mut state, &mut settings, &event));
+        assert!(!settings.restore_last_session);
+        assert!(state.split.last_split.is_none());
     }
 }
