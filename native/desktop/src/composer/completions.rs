@@ -9,7 +9,10 @@ use gpui::{
 use super::{
     ComposerMenu, SLASH_COMMANDS, SlashSpec, Workbench, active_mention_query, active_slash_query,
 };
-use crate::ui::{col, icon, row, scrollbar};
+use crate::{
+    commands_live::{CommandKind, LiveCommand},
+    ui::{col, icon, row, scrollbar},
+};
 use live::Feedback;
 
 pub(super) struct MentionTarget {
@@ -33,7 +36,7 @@ pub(super) struct Highlight {
 }
 
 impl Highlight {
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.index = 0;
         self.revision = self.revision.wrapping_add(1);
         self.scroll.scroll_to_top_of_item(0);
@@ -58,6 +61,7 @@ impl Highlight {
 
 enum Choice {
     Slash(&'static SlashSpec),
+    LiveSlash(LiveCommand),
     File {
         path: SharedString,
         scope: SharedString,
@@ -84,6 +88,7 @@ impl Choice {
     fn name(&self) -> &str {
         match self {
             Self::Slash(spec) => spec.command,
+            Self::LiveSlash(cmd) => &cmd.command,
             Self::File { path, .. } => path,
         }
     }
@@ -115,6 +120,17 @@ fn replace_mention(text: &str, path: &str) -> Option<String> {
     Some(format!("{}@{path} ", &text[..at]))
 }
 
+// Demo/--test-host static commands can clear drafts; only trigger on a leading `/`.
+// Live mode keeps inline `/command` and `/skill` detection without clearing text.
+fn slash_query_for_mode(text: &str, live: bool) -> Option<&str> {
+    if live {
+        return active_slash_query(text);
+    }
+    text.trim_start_matches(' ')
+        .strip_prefix('/')
+        .filter(|rest| !rest.contains(char::is_whitespace))
+}
+
 // Inline completion replaces only the last token in committed text.
 fn can_complete(composing: bool, selection: std::ops::Range<usize>, end: usize) -> bool {
     !composing && selection == (end..end)
@@ -136,8 +152,11 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if active_slash_query(text).is_some() {
+        if slash_query_for_mode(text, self.live.is_some()).is_some() {
             self.composer.open_menu = Some(ComposerMenu::Slash);
+            if self.live.is_some() {
+                self.prepare_live_commands(false, window, cx);
+            }
         } else if let Some((_, query)) = active_mention_query(text) {
             self.composer.open_menu = Some(ComposerMenu::Mention);
             if self.live.is_some() {
@@ -154,7 +173,13 @@ impl Workbench {
     fn inline_choices(&self, text: &str) -> Choices {
         let rows = match self.composer.open_menu {
             Some(ComposerMenu::Slash) => {
-                active_slash_query(text).map(slash_rows).unwrap_or_default()
+                let Some(query) = slash_query_for_mode(text, self.live.is_some()) else {
+                    return Choices::default();
+                };
+                if self.live.is_some() {
+                    return self.live_slash_choices(query);
+                }
+                slash_rows(query)
             }
             Some(ComposerMenu::Mention) => {
                 let Some((_, query)) = active_mention_query(text) else {
@@ -213,8 +238,12 @@ impl Workbench {
             if matches!(accept, Accept::Enter)
                 && let Some(feedback) = choices.feedback
             {
-                if feedback.retryable() {
-                    self.retry_live_mentions(window, cx);
+                if feedback.retryable() && feedback.blocks_submit() {
+                    if self.composer.open_menu == Some(ComposerMenu::Slash) {
+                        self.retry_live_commands(window, cx);
+                    } else {
+                        self.retry_live_mentions(window, cx);
+                    }
                 }
                 return feedback.blocks_submit();
             }
@@ -222,6 +251,7 @@ impl Workbench {
         };
         match choice {
             Choice::Slash(spec) => self.apply_slash_command(spec.command, window, cx),
+            Choice::LiveSlash(cmd) => return self.apply_live_slash_choice(cmd, window, cx),
             Choice::File { path, .. } => {
                 let Some(updated) = replace_mention(&text, path) else {
                     return false;
@@ -270,8 +300,13 @@ impl Workbench {
         let revision = self.composer.highlight.revision;
         if let Some(feedback) = choices.feedback {
             let label = feedback.label(t);
+            let status_id = if slash {
+                "composer-slash-status"
+            } else {
+                "composer-mention-status"
+            };
             let status = div()
-                .id("composer-mention-status")
+                .id(status_id)
                 .px(px(8.))
                 .py(px(6.))
                 .text_size(px(12.))
@@ -293,7 +328,11 @@ impl Workbench {
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this.composer.highlight.revision == revision {
-                                this.retry_live_mentions(window, cx);
+                                if slash {
+                                    this.retry_live_commands(window, cx);
+                                } else {
+                                    this.retry_live_mentions(window, cx);
+                                }
                             }
                         }))
                 });
@@ -394,6 +433,93 @@ impl Workbench {
                                 .text_color(t.c("text-tertiary"))
                                 .child(spec.source),
                         ),
+                    Choice::LiveSlash(cmd) => {
+                        let is_skill = cmd.kind == CommandKind::Skill;
+                        let source_label = cmd.source.label(t);
+                        let desc = cmd.description.clone();
+                        let hint = cmd.input_hint.clone();
+                        line.py(px(6.))
+                            .aria_description(if desc.is_empty() {
+                                source_label.clone()
+                            } else {
+                                desc.clone()
+                            })
+                            .child(
+                                col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(px(1.))
+                                    .child(
+                                        row()
+                                            .gap(px(5.))
+                                            .min_w_0()
+                                            .when(is_skill, |r| {
+                                                r.child(icon(
+                                                    "SparklesIcon",
+                                                    12.,
+                                                    t.c("control-on"),
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(t.ui))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.c("control-on"))
+                                                    .truncate()
+                                                    .child(cmd.command),
+                                            )
+                                            .when_some(hint, |r, hint| {
+                                                r.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(11.5))
+                                                        .text_color(t.c("text-tertiary"))
+                                                        .child(hint),
+                                                )
+                                            }),
+                                    )
+                                    .when(!desc.is_empty(), |c| {
+                                        c.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .truncate()
+                                                .child(desc),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .flex_shrink_0()
+                                    .when(is_skill, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(t.c("control-on-tint"))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("control-on"))
+                                                .child(t.tr("Skill", "技能")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .max_w(px(108.))
+                                            .truncate()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(t.c("bg-subtle"))
+                                            .text_size(px(11.))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(source_label),
+                                    ),
+                            )
+                    }
                     Choice::File { path, scope } => line
                         .h(px(30.))
                         .aria_description(scope.clone())
@@ -426,7 +552,7 @@ impl Workbench {
             kind,
             menu_id,
             gpui::Anchor::BottomLeft,
-            (width - 20.).clamp(220., 340.),
+            (width - 20.).clamp(220., if slash { 380. } else { 340. }),
             panel,
             cx,
         )
@@ -525,5 +651,23 @@ mod tests {
         );
         assert!(choices.selection(1, Accept::Click(0, "old.rs")).is_none());
         assert!(choices.selection(0, Accept::Click(2, "src/a.rs")).is_none());
+    }
+
+    #[test]
+    fn non_live_slash_query_only_triggers_at_leading_slash() {
+        assert_eq!(slash_query_for_mode("/", false), Some(""));
+        assert_eq!(slash_query_for_mode("  /clear", false), Some("clear"));
+        assert_eq!(slash_query_for_mode("/review now", false), None);
+        assert_eq!(slash_query_for_mode("保留这段 /clear", false), None);
+        assert_eq!(slash_query_for_mode("keep this /clear", false), None);
+    }
+
+    #[test]
+    fn live_slash_query_keeps_midline_detection_and_ignores_paths() {
+        assert_eq!(slash_query_for_mode("/clear", true), Some("clear"));
+        assert_eq!(slash_query_for_mode("保留这段 /clear", true), Some("clear"));
+        assert_eq!(slash_query_for_mode("检查/sec", true), Some("sec"));
+        assert_eq!(slash_query_for_mode("/review now", true), None);
+        assert_eq!(slash_query_for_mode("src/main.rs", true), None);
     }
 }

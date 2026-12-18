@@ -6,11 +6,13 @@
 mod access_live;
 mod account_live;
 mod actions;
+mod admin_live;
 mod artifacts_live;
 mod board;
 mod bots_live;
 mod catalog;
 mod channels;
+mod commands_live;
 mod composer;
 mod deck;
 mod export;
@@ -259,8 +261,10 @@ struct Workbench {
     live: Option<host::live::Live>,
     live_access: access_live::State,
     live_account: account_live::State,
+    live_admin: admin_live::State,
     live_artifacts: artifacts_live::State,
     live_bots: bots_live::State,
+    live_commands: commands_live::State,
     live_files: files_live::State,
     live_git: git_live::State,
     live_handoff: handoff_live::State,
@@ -399,8 +403,10 @@ impl Workbench {
                 .then(host::live::Live::default),
             live_access: Default::default(),
             live_account: Default::default(),
+            live_admin: Default::default(),
             live_artifacts: Default::default(),
             live_bots: Default::default(),
+            live_commands: Default::default(),
             live_files: Default::default(),
             live_git: Default::default(),
             live_handoff: Default::default(),

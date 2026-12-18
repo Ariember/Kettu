@@ -49,6 +49,8 @@ const services = [
   'handoff',
   'turnundo',
   'sideagents',
+  'admin',
+  'commands',
 ] as const
 export type ServiceName = (typeof services)[number]
 

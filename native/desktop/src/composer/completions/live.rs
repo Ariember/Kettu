@@ -1,5 +1,9 @@
-use super::{Choice, Choices, ComposerMenu, MentionTarget, Workbench, active_mention_query};
+use super::{
+    Choice, Choices, ComposerMenu, MentionTarget, Workbench, active_mention_query,
+    active_slash_query,
+};
 use crate::{
+    commands_live::{AgentState, LiveCommand, apply_slash_draft, filter_commands},
     files_live::{Failure, Matches, State},
     host::live::Project,
     ui::Theme,
@@ -17,6 +21,14 @@ pub(super) enum Feedback {
     Failed(Failure),
     Truncated,
     More,
+    CommandsConnecting,
+    CommandsDisconnected,
+    CommandsLoading,
+    CommandsFailed,
+    CommandsDraft,
+    CommandsArchived,
+    CommandsAgentFailed,
+    CommandsEmpty,
 }
 
 impl Feedback {
@@ -46,26 +58,78 @@ impl Feedback {
                 "Type more to narrow the results.",
                 "继续输入以缩小匹配范围。",
             ),
+            Self::CommandsConnecting => t.tr(
+                "Waiting for the local command service…",
+                "正在等待本机命令服务连接…",
+            ),
+            Self::CommandsDisconnected => t.tr(
+                "The command service is unavailable.",
+                "命令服务当前不可用。",
+            ),
+            Self::CommandsLoading => t.tr("Loading commands…", "正在加载命令…"),
+            Self::CommandsFailed => t.tr(
+                "Couldn’t load commands. Click or press Enter to retry.",
+                "无法加载命令。点击或按回车键重试。",
+            ),
+            Self::CommandsDraft => t.tr(
+                "Showing Kettu commands. Agent commands appear after the session starts.",
+                "当前显示 Kettu 命令；会话启动后将加载智能体命令。",
+            ),
+            Self::CommandsArchived => t.tr(
+                "Archived session: showing Kettu commands only.",
+                "已归档会话：仅显示 Kettu 命令。",
+            ),
+            Self::CommandsAgentFailed => t.tr(
+                "Couldn’t load agent commands. Click to retry.",
+                "无法加载智能体命令。点击重试。",
+            ),
+            Self::CommandsEmpty => t.tr(
+                "No commands available for this session.",
+                "当前会话没有可用命令。",
+            ),
         }
     }
 
     pub(super) fn partial(self) -> bool {
-        matches!(self, Self::Truncated | Self::More)
+        matches!(
+            self,
+            Self::Truncated
+                | Self::More
+                | Self::CommandsDraft
+                | Self::CommandsArchived
+                | Self::CommandsAgentFailed
+        )
     }
 
     pub(super) fn retryable(self) -> bool {
-        matches!(self, Self::Failed(_))
+        matches!(
+            self,
+            Self::Failed(_) | Self::CommandsFailed | Self::CommandsAgentFailed
+        )
     }
 
     pub(super) fn error(self) -> bool {
         matches!(
             self,
-            Self::Failed(_) | Self::Unavailable | Self::Disconnected
+            Self::Failed(_)
+                | Self::Unavailable
+                | Self::Disconnected
+                | Self::CommandsDisconnected
+                | Self::CommandsFailed
+                | Self::CommandsAgentFailed
         )
     }
 
     pub(super) fn blocks_submit(self) -> bool {
-        matches!(self, Self::Connecting | Self::Loading | Self::Failed(_))
+        matches!(
+            self,
+            Self::Connecting
+                | Self::Loading
+                | Self::Failed(_)
+                | Self::CommandsConnecting
+                | Self::CommandsLoading
+                | Self::CommandsFailed
+        )
     }
 }
 
@@ -242,6 +306,118 @@ impl Workbench {
             }
         }
     }
+
+    pub(in crate::composer) fn prepare_live_commands(
+        &mut self,
+        retry: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || self.composer.open_menu != Some(ComposerMenu::Slash)
+            || !self.composer.editor_focused(window, cx)
+            || !self.inline_open(cx)
+        {
+            return;
+        }
+        if active_slash_query(&self.composer.value(cx)).is_none() {
+            return;
+        }
+        if self.live.as_ref().is_none_or(|live| live.error.is_some())
+            || self.host.as_ref().is_some_and(|h| h.disconnected())
+            || !self.services_ready()
+        {
+            return;
+        }
+        self.request_live_commands(self.active, retry, cx);
+    }
+
+    pub(super) fn retry_live_commands(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.prepare_live_commands(true, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn live_slash_choices(&self, query: &str) -> Choices {
+        let Some(live) = self.live.as_ref() else {
+            return Choices::default();
+        };
+        if live.error.is_some() || self.host.as_ref().is_some_and(|h| h.disconnected()) {
+            return Choices {
+                feedback: Some(Feedback::CommandsDisconnected),
+                ..Choices::default()
+            };
+        }
+        if !self.services_ready() {
+            return Choices {
+                feedback: Some(Feedback::CommandsConnecting),
+                ..Choices::default()
+            };
+        }
+        let Some(key) = self.live_commands_row_key(self.active) else {
+            return Choices {
+                feedback: Some(Feedback::CommandsDisconnected),
+                ..Choices::default()
+            };
+        };
+        let Some(row) = self.live_commands.row_for(self.active, &key) else {
+            return Choices {
+                feedback: Some(Feedback::CommandsLoading),
+                ..Choices::default()
+            };
+        };
+        if row.error.is_some() {
+            return Choices {
+                feedback: Some(Feedback::CommandsFailed),
+                ..Choices::default()
+            };
+        }
+        if !row.loaded {
+            return Choices {
+                feedback: Some(Feedback::CommandsLoading),
+                ..Choices::default()
+            };
+        }
+
+        let rows = filter_commands(&row.commands, query)
+            .into_iter()
+            .map(Choice::LiveSlash)
+            .collect();
+        let feedback = match row.agent_state {
+            AgentState::Failed => Some(Feedback::CommandsAgentFailed),
+            AgentState::Draft => Some(Feedback::CommandsDraft),
+            AgentState::Archived => Some(Feedback::CommandsArchived),
+            AgentState::Loaded if row.commands.is_empty() && query.is_empty() => {
+                Some(Feedback::CommandsEmpty)
+            }
+            AgentState::Loaded => None,
+        };
+        Choices { rows, feedback }
+    }
+
+    pub(super) fn apply_live_slash_choice(
+        &mut self,
+        chosen: &LiveCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none() {
+            return false;
+        }
+        let text = self.composer.value(cx);
+        let all_commands = self
+            .live_commands_row_key(self.active)
+            .and_then(|key| self.live_commands.row_for(self.active, &key))
+            .map(|row| row.commands.as_slice())
+            .unwrap_or(&[]);
+        let Some(updated) = apply_slash_draft(&text, chosen, all_commands) else {
+            return false;
+        };
+        // Fill the real draft only; preserve attachments and never auto-send.
+        self.composer.set_value(updated, window, cx);
+        self.composer.focus(window, cx);
+        cx.notify();
+        true
+    }
 }
 
 #[cfg(test)]
@@ -308,5 +484,24 @@ mod tests {
         assert!(!Feedback::Loading.retryable());
         assert!(Feedback::Failed(Failure::Disconnected).retryable());
         assert!(!Feedback::Truncated.blocks_submit());
+    }
+
+    #[test]
+    fn live_command_feedback_distinguishes_blocking_errors_from_capability_notes() {
+        for feedback in [
+            Feedback::CommandsConnecting,
+            Feedback::CommandsLoading,
+            Feedback::CommandsFailed,
+        ] {
+            assert!(feedback.blocks_submit());
+        }
+        assert!(Feedback::CommandsFailed.retryable());
+        assert!(Feedback::CommandsAgentFailed.retryable());
+        assert!(!Feedback::CommandsAgentFailed.blocks_submit());
+        assert!(Feedback::CommandsAgentFailed.partial());
+        assert!(Feedback::CommandsDraft.partial());
+        assert!(!Feedback::CommandsDraft.blocks_submit());
+        assert!(!Feedback::CommandsEmpty.blocks_submit());
+        assert!(!Feedback::CommandsEmpty.partial());
     }
 }

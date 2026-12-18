@@ -546,11 +546,7 @@ fn is_image_extension(name: &str) -> bool {
 }
 
 fn active_slash_query(text: &str) -> Option<&str> {
-    let trimmed = text.trim_start_matches(' ');
-    if !trimmed.starts_with('/') || trimmed.contains(char::is_whitespace) {
-        return None;
-    }
-    Some(&trimmed[1..])
+    crate::commands_live::active_slash_token(text).map(|(_, query)| query)
 }
 
 fn active_mention_query(text: &str) -> Option<(usize, &str)> {
@@ -900,6 +896,10 @@ impl Composer {
 
     pub(crate) fn reset_launch_mode(&mut self) {
         self.drafts.current.launch_mode = LaunchMode::Chat;
+    }
+
+    pub(crate) fn reset_inline_highlight(&mut self) {
+        self.highlight.reset();
     }
 
     pub(crate) fn remembered_project(&self) -> Option<String> {
@@ -1252,6 +1252,13 @@ impl Workbench {
     ) {
         let t = self.theme;
         self.composer.open_menu = None;
+        if self.live.is_some() {
+            // Live mode never runs demo commands or shows isolated-mode notices.
+            self.composer.set_value(format!("{command} "), window, cx);
+            self.composer.focus(window, cx);
+            cx.notify();
+            return;
+        }
         match command {
             "/clear" => {
                 self.composer.drafts.current.selecting = None;
@@ -3257,6 +3264,9 @@ impl Workbench {
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Mention)
         {
             self.prepare_live_mentions(window, cx);
+        }
+        if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Slash) {
+            self.prepare_live_commands(false, window, cx);
         }
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Model) {
             self.prepare_model_picker(window, cx);

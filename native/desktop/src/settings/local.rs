@@ -1,7 +1,12 @@
 //! Live sections use the workbench's normal navigation, cards and controls.
 //! Never seed account, usage or tool rows from the sample projects.
+mod client;
+mod controls;
+mod devtools;
+mod system;
+
 use super::{
-    SectionId, TokenUnit,
+    SectionId, SubPage, TokenUnit,
     controls::{
         PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn, group_head,
         page_header, secondary_btn, segmented, setting_row, status_pill, switch_btn,
@@ -51,31 +56,79 @@ pub(super) fn connection(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveRoute {
+    Account,
+    CloudSync,
+    Browser,
+    Usage,
+    Agents,
+    Roles,
+    Admin,
+    Memory,
+    Providers,
+    Remote,
+    Workflows,
+    Bots,
+    Devtools,
+    Advanced,
+    Updates,
+    About,
+    SharedPage,
+}
+
+fn route_for(section: SectionId, subpage: Option<&SubPage>) -> LiveRoute {
+    use SectionId::*;
+    match section {
+        Account if subpage == Some(&SubPage::CloudSync) => LiveRoute::CloudSync,
+        Account => LiveRoute::Account,
+        Browser => LiveRoute::Browser,
+        Usage => LiveRoute::Usage,
+        Agents => LiveRoute::Agents,
+        Roles => LiveRoute::Roles,
+        Harnesses | Permissions | Storage | Artifacts => LiveRoute::Admin,
+        Memory => LiveRoute::Memory,
+        Providers => LiveRoute::Providers,
+        Remote => LiveRoute::Remote,
+        Workflows => LiveRoute::Workflows,
+        Bots => LiveRoute::Bots,
+        Devtools => LiveRoute::Devtools,
+        Advanced => LiveRoute::Advanced,
+        Updates => LiveRoute::Updates,
+        About => LiveRoute::About,
+        General | Appearance | Conversation | Notifications | Shortcuts => LiveRoute::SharedPage,
+    }
+}
+
 pub(super) fn section(
     this: &mut Workbench,
     title_input: &Entity<InputState>,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
-    use SectionId::*;
-    match this.settings.section {
-        Account if this.settings.subpage != Some(super::SubPage::CloudSync) => {
-            Some(this.render_live_account(cx))
-        }
-        Usage => Some(usage(this, cx)),
-        Agents => Some(super::agents_page::render_live_agents_page(
+    match route_for(this.settings.section, this.settings.subpage.as_ref()) {
+        LiveRoute::Account => Some(this.render_live_account(cx)),
+        LiveRoute::CloudSync => Some(client::cloud_sync(this, cx)),
+        LiveRoute::Browser => Some(client::browser(this, cx)),
+        LiveRoute::Usage => Some(usage(this, cx)),
+        LiveRoute::Agents => Some(super::agents_page::render_live_agents_page(
             this,
             title_input,
             window,
             cx,
         )),
-        Roles => Some(this.render_live_roles_settings(window, cx)),
-        Memory => Some(this.render_live_memory_settings(window, cx)),
-        Providers => Some(this.render_live_providers_settings(window, cx)),
-        Remote => Some(this.render_live_access_settings(window, cx)),
-        Workflows => Some(workflows(this, cx)),
-        Bots => Some(bots(this, cx)),
-        _ => None,
+        LiveRoute::Roles => Some(this.render_live_roles_settings(window, cx)),
+        LiveRoute::Admin => Some(this.render_live_admin_settings(window, cx)),
+        LiveRoute::Memory => Some(this.render_live_memory_settings(window, cx)),
+        LiveRoute::Providers => Some(this.render_live_providers_settings(window, cx)),
+        LiveRoute::Remote => Some(this.render_live_access_settings(window, cx)),
+        LiveRoute::Workflows => Some(workflows(this, cx)),
+        LiveRoute::Bots => Some(bots(this, cx)),
+        LiveRoute::Devtools => Some(devtools::render(this, cx)),
+        LiveRoute::Advanced => Some(system::advanced(this, cx)),
+        LiveRoute::Updates => Some(system::updates(this, cx)),
+        LiveRoute::About => Some(system::about(this, cx)),
+        LiveRoute::SharedPage => None,
     }
 }
 
@@ -476,4 +529,43 @@ fn bots(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 },
             ),
         )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LiveRoute, route_for};
+    use crate::settings::{SectionId, SubPage, catalog::ALL_SECTIONS};
+
+    #[test]
+    fn live_routes_cover_every_host_app_and_isolated_section() {
+        use SectionId::*;
+        for &section in ALL_SECTIONS {
+            let route = route_for(section, None);
+            match section {
+                Harnesses | Permissions | Storage | Artifacts => {
+                    assert_eq!(route, LiveRoute::Admin);
+                }
+                General | Appearance | Conversation | Notifications | Shortcuts => {
+                    assert_eq!(route, LiveRoute::SharedPage);
+                }
+                _ => {
+                    assert_ne!(
+                        route,
+                        LiveRoute::SharedPage,
+                        "live section {section:?} must not fall back to preview pages"
+                    );
+                }
+            }
+        }
+        assert_eq!(route_for(Account, None), LiveRoute::Account);
+        assert_eq!(
+            route_for(Account, Some(&SubPage::CloudSync)),
+            LiveRoute::CloudSync
+        );
+        assert_eq!(route_for(Browser, None), LiveRoute::Browser);
+        assert_eq!(route_for(Devtools, None), LiveRoute::Devtools);
+        assert_eq!(route_for(Advanced, None), LiveRoute::Advanced);
+        assert_eq!(route_for(Updates, None), LiveRoute::Updates);
+        assert_eq!(route_for(About, None), LiveRoute::About);
+    }
 }

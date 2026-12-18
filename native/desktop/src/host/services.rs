@@ -11,8 +11,10 @@ use serde_json::Value;
 enum Service {
     Access,
     Account,
+    Admin,
     Artifacts,
     Bots,
+    Commands,
     Files,
     Git,
     Handoff,
@@ -99,8 +101,10 @@ impl Workbench {
         match service {
             Service::Access => self.receive_access(id, token, result, window, cx),
             Service::Account => self.receive_account(id, token, result, window, cx),
+            Service::Admin => self.receive_admin(id, token, result, window, cx),
             Service::Artifacts => self.receive_artifacts(id, token, result, window, cx),
             Service::Bots => self.receive_bots(id, token, result, window, cx),
+            Service::Commands => self.receive_commands(id, token, result, window, cx),
             Service::Files => self.receive_files(id, token, result, window, cx),
             Service::Git => self.receive_git(id, token, result, window, cx),
             Service::Handoff => self.receive_handoff(id, token, result, window, cx),
@@ -157,6 +161,8 @@ impl Workbench {
         self.live_handoff = Default::default();
         self.live_turnundo = Default::default();
         self.live_sideagents = Default::default();
+        self.live_admin = Default::default();
+        self.live_commands = Default::default();
     }
 }
 
@@ -222,6 +228,8 @@ mod tests {
             ("handoff", Service::Handoff),
             ("turnundo", Service::Turnundo),
             ("sideagents", Service::Sideagents),
+            ("admin", Service::Admin),
+            ("commands", Service::Commands),
         ] {
             let frame: Response = serde_json::from_value(json!({
                 "v": 1,
@@ -250,6 +258,8 @@ mod tests {
             "sessions.undoTurn",
             "sessions.switchAgent",
             "sessions.sideAgents",
+            "commands.list",
+            "admin.reset",
         ] {
             assert!(
                 serde_json::from_value::<Response>(json!({

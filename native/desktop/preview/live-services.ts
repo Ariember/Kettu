@@ -5,8 +5,10 @@ import type { Locale } from '@shared/locale'
 import type { SessionView, ThreadEntry } from '@shared/thread'
 import { AccessService } from './live-access'
 import { AccountService } from './live-account'
+import { AdminService } from './live-admin'
 import { ArtifactsService } from './live-artifacts'
 import { BotsService } from './live-bots'
+import { CommandsService } from './live-commands'
 import { FilesService } from './live-files'
 import { GitService } from './live-git'
 import { HandoffService } from './live-handoff'
@@ -144,6 +146,10 @@ export class LiveServices {
         return new TurnundoService(context)
       case 'sideagents':
         return new SideagentsService(context)
+      case 'admin':
+        return new AdminService(context)
+      case 'commands':
+        return new CommandsService(context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings, runtime.agentsReady)
