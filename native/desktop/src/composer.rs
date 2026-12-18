@@ -27,8 +27,8 @@ use gpui::{
 use gpui_component::{
     Sizable as _,
     input::{
-        Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp,
-        OutdentInline, Rope, Textarea, TextareaState,
+        Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight,
+        MoveUp, OutdentInline, Rope, Textarea, TextareaState,
     },
     tooltip::Tooltip,
 };
@@ -767,6 +767,9 @@ pub(crate) struct Composer {
     input_history: input_history::InputHistory,
     highlight: completions::Highlight,
     mention_target: Option<completions::MentionTarget>,
+    mention_browse: Option<completions::MentionBrowse>,
+    mention_restore: Option<String>,
+    mention_applying: Option<String>,
     dismissed_at: Option<(ComposerMenu, Point<Pixels>)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -795,7 +798,9 @@ impl Composer {
                         let text = this.composer.committed.to_string();
                         if !this.composer.input_history.consume_apply(&text) {
                             this.composer.input_history.clear();
-                            this.sync_inline_trigger_menu(&text, window, cx);
+                            if !this.composer.consume_mention_apply(&text) {
+                                this.sync_inline_trigger_menu(&text, window, cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -882,6 +887,9 @@ impl Composer {
             input_history: input_history::InputHistory::default(),
             highlight: completions::Highlight::default(),
             mention_target: None,
+            mention_browse: None,
+            mention_restore: None,
+            mention_applying: None,
             dismissed_at: None,
             _subscriptions: vec![
                 input_sub,
@@ -965,6 +973,38 @@ impl Composer {
         self.set_value_with_selection(text, end..end, window, cx);
     }
 
+    pub(super) fn clear_mention_browse(&mut self) {
+        self.mention_browse = None;
+        self.mention_restore = None;
+        self.mention_applying = None;
+    }
+
+    fn consume_mention_apply(&mut self, text: &str) -> bool {
+        let matched = self.mention_applying.as_deref() == Some(text);
+        self.mention_applying = None;
+        matched
+    }
+
+    pub(super) fn replace_draft_preserving_menu(
+        &mut self,
+        text: String,
+        selection: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        self.input_history.clear();
+        self.mention_applying = Some(text.clone());
+        self.committed = self.input.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            let current = state.text().to_string();
+            let clamped = mentions::clamp_selection(&current, selection);
+            if clamped != (0..0) {
+                state.set_selected_range(clamped, cx);
+            }
+            state.text().clone()
+        });
+    }
+
     pub(super) fn set_value_with_selection(
         &mut self,
         text: String,
@@ -973,11 +1013,10 @@ impl Composer {
         cx: &mut Context<Workbench>,
     ) {
         self.open_menu = None;
+        self.clear_mention_browse();
         self.input_history.clear();
         self.committed = self.input.update(cx, |state, cx| {
             state.set_value(text, window, cx);
-            // Multiline set_value resets to 0..0. Restore the caret even when
-            // search still owns focus, without focusing a background editor.
             let current = state.text().to_string();
             let clamped = mentions::clamp_selection(&current, selection);
             if clamped != (0..0) {
@@ -997,6 +1036,7 @@ impl Composer {
         self.open_menu = None;
         self.input_history.clear();
         self.mention_target = None;
+        self.clear_mention_browse();
         self.dismissed_at = None;
         self.drafts.switch(from, to);
     }
@@ -4233,6 +4273,16 @@ impl Workbench {
                         cx.stop_propagation();
                     }
                 }))
+                .capture_action(cx.listener(move |this, _: &MoveRight, window, cx| {
+                    if this.step_mention_folder(true, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(move |this, _: &MoveLeft, window, cx| {
+                    if this.step_mention_folder(false, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
                 .capture_action(cx.listener(|this, action: &Enter, window, cx| {
                     if this.accept_model(window, cx) {
                         cx.stop_propagation();
@@ -4312,6 +4362,7 @@ impl Workbench {
                     if this.close_more_models(window, cx) {
                         cx.stop_propagation();
                     } else if this.composer.open_menu.take().is_some() {
+                        this.composer.clear_mention_browse();
                         this.composer.focus(window, cx);
                         cx.stop_propagation();
                         cx.notify();

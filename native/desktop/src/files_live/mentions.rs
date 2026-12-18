@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 // Match the desktop mention menu. Apply the limit after filtering and ranking the index.
 const LIMIT: usize = 50;
+// Higher cap when browsing direct children of a folder so large folders stay browsable.
+const BROWSE_LIMIT: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MentionItem {
@@ -14,12 +16,14 @@ pub(crate) struct MentionItem {
 
 pub(crate) struct Matches {
     query: String,
+    browse_folder: Option<String>,
     access_fingerprint: u64,
     #[cfg_attr(not(any(test, feature = "visual-tests")), allow(dead_code))]
     pub paths: Vec<SharedString>,
     pub items: Vec<MentionItem>,
     pub more: bool,
     pub truncated: bool,
+    pub folder_missing: bool,
 }
 
 fn is_safe_mention_path(path: &str) -> bool {
@@ -142,9 +146,21 @@ fn build_access_weights(accessed_files: &[String]) -> (HashMap<&str, i32>, HashM
 }
 
 impl Tree {
-    fn match_mentions(
+    fn has_safe_folder(&self, folder: &str) -> bool {
+        if !is_safe_mention_path(folder) {
+            return false;
+        }
+        self.children.get(parent(folder)).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.path.as_ref() == folder && e.kind == Kind::Folder && !e.ignored)
+        })
+    }
+
+    fn match_mentions_in_folder(
         &self,
         query: &str,
+        browse_folder: Option<&str>,
         accessed_files: &[String],
         access_fingerprint: u64,
     ) -> Matches {
@@ -152,6 +168,143 @@ impl Tree {
         let q_chars: Vec<char> = needle.chars().filter(|c| !c.is_whitespace()).collect();
         let (file_weights, folder_weights) = build_access_weights(accessed_files);
         let empty_query = needle.is_empty();
+
+        if let Some(folder) = browse_folder {
+            if !self.has_safe_folder(folder) {
+                return Matches {
+                    query: query.to_owned(),
+                    browse_folder: Some(folder.to_owned()),
+                    access_fingerprint,
+                    paths: Vec::new(),
+                    items: Vec::new(),
+                    more: false,
+                    truncated: self.truncated,
+                    folder_missing: true,
+                };
+            }
+
+            if empty_query {
+                let mut folders: Vec<MentionItem> = Vec::new();
+                let mut files: Vec<MentionItem> = Vec::new();
+                if let Some(entries) = self.children.get(folder) {
+                    for entry in entries {
+                        if entry.ignored || !is_safe_mention_path(&entry.path) {
+                            continue;
+                        }
+                        match entry.kind {
+                            Kind::Folder => {
+                                let accessed = folder_weights.contains_key(entry.path.as_ref());
+                                folders.push(MentionItem {
+                                    path: entry.path.clone(),
+                                    folder: true,
+                                    accessed,
+                                });
+                            }
+                            Kind::File => {
+                                let accessed = file_weights.contains_key(entry.path.as_ref());
+                                files.push(MentionItem {
+                                    path: entry.path.clone(),
+                                    folder: false,
+                                    accessed,
+                                });
+                            }
+                            Kind::External => {}
+                        }
+                    }
+                }
+                folders.sort_by_cached_key(|a| (a.path.to_lowercase(), a.path.clone()));
+                files.sort_by_cached_key(|a| (a.path.to_lowercase(), a.path.clone()));
+                let total = folders.len() + files.len();
+                let more = total > BROWSE_LIMIT;
+                let items: Vec<MentionItem> = folders
+                    .into_iter()
+                    .chain(files)
+                    .take(BROWSE_LIMIT)
+                    .collect();
+                let paths = items.iter().map(|item| item.path.clone()).collect();
+                return Matches {
+                    query: query.to_owned(),
+                    browse_folder: Some(folder.to_owned()),
+                    access_fingerprint,
+                    paths,
+                    items,
+                    more,
+                    truncated: self.truncated,
+                    folder_missing: false,
+                };
+            }
+
+            // Non-empty query inside a browsed folder searches strictly within `folder/`.
+            let prefix = format!("{folder}/");
+            let prefix_len = prefix.len();
+            let mut scored: Vec<(i32, bool, SharedString, bool)> = Vec::new();
+            for (_, entry) in &self.names {
+                if entry.ignored
+                    || entry.kind != Kind::File
+                    || !entry.path.starts_with(&prefix)
+                    || !is_safe_mention_path(&entry.path)
+                {
+                    continue;
+                }
+                let rel_lower = entry.path[prefix_len..].to_lowercase();
+                let Some(base_score) = score_mention_path(&needle, &q_chars, &rel_lower, false)
+                else {
+                    continue;
+                };
+                let access = file_weights.get(entry.path.as_ref()).copied().unwrap_or(0);
+                scored.push((base_score + access, false, entry.path.clone(), access > 0));
+            }
+            let mut seen_folders: HashSet<&str> = HashSet::new();
+            for entries in self.children.values() {
+                for entry in entries {
+                    if entry.ignored
+                        || entry.kind != Kind::Folder
+                        || !entry.path.starts_with(&prefix)
+                        || !seen_folders.insert(entry.path.as_ref())
+                        || !is_safe_mention_path(&entry.path)
+                    {
+                        continue;
+                    }
+                    let rel_display = format!("{}/", entry.path[prefix_len..].to_lowercase());
+                    let Some(base_score) =
+                        score_mention_path(&needle, &q_chars, &rel_display, true)
+                    else {
+                        continue;
+                    };
+                    let access = folder_weights
+                        .get(entry.path.as_ref())
+                        .copied()
+                        .unwrap_or(0);
+                    scored.push((base_score + access, true, entry.path.clone(), access > 0));
+                }
+            }
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.as_ref().cmp(b.2.as_ref()))
+            });
+            let more = scored.len() > LIMIT;
+            scored.truncate(LIMIT);
+            let paths = scored.iter().map(|(_, _, path, _)| path.clone()).collect();
+            let items = scored
+                .into_iter()
+                .map(|(_, folder, path, accessed)| MentionItem {
+                    path,
+                    folder,
+                    accessed,
+                })
+                .collect();
+            return Matches {
+                query: query.to_owned(),
+                browse_folder: Some(folder.to_owned()),
+                access_fingerprint,
+                paths,
+                items,
+                more,
+                truncated: self.truncated,
+                folder_missing: false,
+            };
+        }
 
         let mut scored: Vec<(i32, bool, SharedString, bool)> = Vec::new();
         for (lower, entry) in &self.names {
@@ -227,12 +380,24 @@ impl Tree {
             .collect();
         Matches {
             query: query.to_owned(),
+            browse_folder: None,
             access_fingerprint,
             paths,
             items,
             more,
             truncated: self.truncated,
+            folder_missing: false,
         }
+    }
+
+    #[cfg(test)]
+    fn match_mentions(
+        &self,
+        query: &str,
+        accessed_files: &[String],
+        access_fingerprint: u64,
+    ) -> Matches {
+        self.match_mentions_in_folder(query, None, accessed_files, access_fingerprint)
     }
 
     #[cfg(test)]
@@ -297,31 +462,38 @@ impl Workspace {
 
     // Store just the current query on the tree that produced it. Replacing a
     // listing invalidates its rows even if the new tree has the same length.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn prepare_mentions(&mut self, query: &str) -> bool {
-        self.prepare_mentions_weighted(query, &[], 0)
+        self.prepare_mentions_in_folder(query, None, &[], 0)
     }
 
-    pub(crate) fn prepare_mentions_weighted(
+    pub(crate) fn prepare_mentions_in_folder(
         &mut self,
         query: &str,
+        browse_folder: Option<&str>,
         accessed_files: &[String],
         access_fingerprint: u64,
     ) -> bool {
         if !self.refresh
             && let Some(tree) = &mut self.tree
-            && tree
-                .mentions
-                .as_ref()
-                .is_none_or(|m| m.query != query || m.access_fingerprint != access_fingerprint)
+            && tree.mentions.as_ref().is_none_or(|m| {
+                m.query != query
+                    || m.browse_folder.as_deref() != browse_folder
+                    || m.access_fingerprint != access_fingerprint
+            })
         {
-            tree.mentions = Some(tree.match_mentions(query, accessed_files, access_fingerprint));
+            tree.mentions = Some(tree.match_mentions_in_folder(
+                query,
+                browse_folder,
+                accessed_files,
+                access_fingerprint,
+            ));
             return true;
         }
         false
     }
 
-    #[cfg_attr(not(any(test, feature = "visual-tests")), allow(dead_code))]
+    #[cfg(any(test, feature = "visual-tests"))]
     pub(crate) fn mentions(&self, query: &str) -> Result<Option<&Matches>, Failure> {
         if self.refresh {
             return Ok(None);
@@ -333,12 +505,13 @@ impl Workspace {
             .tree
             .as_ref()
             .and_then(|tree| tree.mentions.as_ref())
-            .filter(|m| m.query == query))
+            .filter(|m| m.query == query && m.browse_folder.is_none()))
     }
 
-    pub(crate) fn mentions_weighted(
+    pub(crate) fn mentions_in_folder(
         &self,
         query: &str,
+        browse_folder: Option<&str>,
         access_fingerprint: u64,
     ) -> Result<Option<&Matches>, Failure> {
         if self.refresh {
@@ -351,7 +524,11 @@ impl Workspace {
             .tree
             .as_ref()
             .and_then(|tree| tree.mentions.as_ref())
-            .filter(|m| m.query == query && m.access_fingerprint == access_fingerprint))
+            .filter(|m| {
+                m.query == query
+                    && m.browse_folder.as_deref() == browse_folder
+                    && m.access_fingerprint == access_fingerprint
+            }))
     }
 }
 
@@ -423,6 +600,53 @@ mod tests {
         assert!(tree.match_files("private").paths.is_empty());
         assert!(tree.match_files("cache").paths.is_empty());
         assert!(tree.match_files("outside").paths.is_empty());
+    }
+
+    #[test]
+    fn folder_browsing_lists_direct_children_handles_empty_and_rejects_unsafe_folders() {
+        let tree = listing(
+            &[
+                "src/lib.rs",
+                "src/panes/files.rs",
+                "src/panes/git/live.rs",
+                "docs/说明.md",
+            ],
+            false,
+        );
+        // Direct children of `src`: subfolder `src/panes` first, then direct file `src/lib.rs`
+        // (never nested `src/panes/files.rs` or unrelated `docs/说明.md`).
+        let direct = tree.match_mentions_in_folder("", Some("src"), &[], 0);
+        assert!(!direct.folder_missing);
+        let direct_pairs: Vec<(&str, bool)> = direct
+            .items
+            .iter()
+            .map(|item| (item.path.as_ref(), item.folder))
+            .collect();
+        assert_eq!(direct_pairs, [("src/panes", true), ("src/lib.rs", false)]);
+
+        // Filtering inside `src` only matches descendants of `src/`.
+        let filtered = tree.match_mentions_in_folder("live", Some("src"), &[], 0);
+        assert!(!filtered.folder_missing);
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].path, "src/panes/git/live.rs");
+        assert!(!filtered.items[0].folder);
+        assert!(
+            tree.match_mentions_in_folder("说明", Some("src"), &[], 0)
+                .items
+                .is_empty()
+        );
+
+        // Empty non-ignored folder is valid and empty (not missing).
+        let empty = tree.match_mentions_in_folder("", Some("empty"), &[], 0);
+        assert!(!empty.folder_missing);
+        assert!(empty.items.is_empty());
+
+        // Ignored, external, non-existent, and traversal folders fail closed as missing.
+        for bad in ["cache", "outside", "missing", "../etc", "src/lib.rs"] {
+            let miss = tree.match_mentions_in_folder("", Some(bad), &[], 0);
+            assert!(miss.folder_missing, "expected missing for {bad}");
+            assert!(miss.items.is_empty(), "expected empty items for {bad}");
+        }
     }
 
     #[test]

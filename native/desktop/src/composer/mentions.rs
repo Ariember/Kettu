@@ -128,6 +128,106 @@ pub(crate) fn format_mention_token(
     Some(format!("@{path}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MentionArrowAction {
+    None,
+    EnterFolder,
+    NavigateUp,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MentionArrowInput<'a> {
+    pub forward: bool,
+    pub mention_open: bool,
+    pub composing: bool,
+    pub text: &'a str,
+    pub selection: Range<usize>,
+    pub query: &'a str,
+    pub has_browse_folder: bool,
+    pub active_is_folder: bool,
+}
+
+/// Whether `caret` sits at the end of the active `@` token (end of text or followed
+/// by whitespace) so Right/Left never hijack cursor movement inside a typed word.
+pub(crate) fn is_caret_at_mention_end(text: &str, caret: usize) -> bool {
+    if caret > text.len() || !text.is_char_boundary(caret) {
+        return false;
+    }
+    caret == text.len()
+        || text[caret..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+}
+
+/// Decides whether `MoveRight` (`forward = true`) or `MoveLeft` (`forward = false`)
+/// drills into a highlighted folder or steps up to the parent folder without
+/// interfering with normal cursor movement inside typed text or selections.
+pub(crate) fn resolve_mention_arrow(input: MentionArrowInput<'_>) -> MentionArrowAction {
+    if !input.mention_open || input.composing || input.selection.start != input.selection.end {
+        return MentionArrowAction::None;
+    }
+    if !is_caret_at_mention_end(input.text, input.selection.start) {
+        return MentionArrowAction::None;
+    }
+    if input.forward {
+        if input.active_is_folder {
+            return MentionArrowAction::EnterFolder;
+        }
+        return MentionArrowAction::None;
+    }
+    if input.has_browse_folder && input.query.is_empty() {
+        return MentionArrowAction::NavigateUp;
+    }
+    MentionArrowAction::None
+}
+
+/// Clears only the typed query after `@` or full-width `＠` (preserving prefix,
+/// trigger sign, and suffix, without adding a trailing space) when drilling into
+/// or stepping out of a folder. Returns `(updated_text, new_caret, span_start)`.
+pub(crate) fn clear_mention_query(
+    text: &str,
+    selection: Range<usize>,
+) -> Option<(String, usize, usize)> {
+    let span = active_mention_in_selection(text, selection)?;
+    let sign_len = text[span.start..].chars().next()?.len_utf8();
+    let after_sign = span.start + sign_len;
+    if span.query.is_empty() {
+        return Some((text.to_owned(), after_sign, span.start));
+    }
+    let updated = format!("{}{}", &text[..after_sign], &text[span.end..]);
+    Some((updated, after_sign, span.start))
+}
+
+/// Steps up one directory level from a safe relative folder path, or returns `None`
+/// when stepping up exits folder browsing back to the root mention list.
+pub(crate) fn parent_folder_path(folder: &str) -> Option<String> {
+    if folder.is_empty()
+        || folder.contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        || relative_path("", folder).as_deref() != Some(folder)
+    {
+        return None;
+    }
+    folder
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.to_owned())
+        .filter(|parent| !parent.is_empty())
+}
+
+/// Formats a row's display label inside the mention popover, stripping the active
+/// browse folder prefix so direct children show concise names while preserving
+/// workspace-relative paths for insertion.
+pub(crate) fn child_display_label(path: &str, browse_folder: Option<&str>, folder: bool) -> String {
+    let shown = browse_folder
+        .and_then(|base| path.strip_prefix(base)?.strip_prefix('/'))
+        .unwrap_or(path);
+    if folder {
+        format!("{shown}/")
+    } else {
+        shown.to_owned()
+    }
+}
+
 /// Replaces only `[span.start .. span.end]` with the formatted mention token and a
 /// trailing space (reusing an existing space right after the caret), preserving all
 /// prefix and suffix text. Returns `(updated_text, new_caret)`.
@@ -361,6 +461,119 @@ mod tests {
         assert_eq!(editor_line_range(false, 4, 4, 2), Some((5, 5)));
         assert_eq!(editor_line_range(true, 3, 5, 0), Some((4, 5)));
         assert_eq!(editor_line_range(true, 3, 5, 4), Some((4, 6)));
+    }
+
+    #[test]
+    fn folder_browse_helpers_handle_arrows_query_clear_cjk_and_parent_steps() {
+        // Right enters folder at mention end; Left steps up only when query is empty.
+        let mid_text = "请看 ＠src 后文";
+        let mid_caret = "请看 ＠src".len();
+        assert_eq!(
+            resolve_mention_arrow(MentionArrowInput {
+                forward: true,
+                mention_open: true,
+                composing: false,
+                text: mid_text,
+                selection: mid_caret..mid_caret,
+                query: "src",
+                has_browse_folder: false,
+                active_is_folder: true,
+            }),
+            MentionArrowAction::EnterFolder
+        );
+        // Right inside word ("请看 ＠sr|c 后文") passes through to textarea.
+        let inside_word = "请看 ＠sr".len();
+        assert_eq!(
+            resolve_mention_arrow(MentionArrowInput {
+                forward: true,
+                mention_open: true,
+                composing: false,
+                text: mid_text,
+                selection: inside_word..inside_word,
+                query: "sr",
+                has_browse_folder: false,
+                active_is_folder: true,
+            }),
+            MentionArrowAction::None
+        );
+        // Right on a file or during IME composition or non-empty selection passes through.
+        assert_eq!(
+            resolve_mention_arrow(MentionArrowInput {
+                forward: true,
+                mention_open: true,
+                composing: false,
+                text: mid_text,
+                selection: mid_caret..mid_caret,
+                query: "src",
+                has_browse_folder: false,
+                active_is_folder: false,
+            }),
+            MentionArrowAction::None
+        );
+        assert_eq!(
+            resolve_mention_arrow(MentionArrowInput {
+                forward: true,
+                mention_open: true,
+                composing: true,
+                text: mid_text,
+                selection: mid_caret..mid_caret,
+                query: "src",
+                has_browse_folder: false,
+                active_is_folder: true,
+            }),
+            MentionArrowAction::None
+        );
+        assert_eq!(
+            resolve_mention_arrow(MentionArrowInput {
+                forward: false,
+                mention_open: true,
+                composing: false,
+                text: "请看 ＠ 后文",
+                selection: "请看 ＠".len().."请看 ＠".len(),
+                query: "",
+                has_browse_folder: true,
+                active_is_folder: false,
+            }),
+            MentionArrowAction::NavigateUp
+        );
+        // Left with non-empty filter query moves caret inside query instead of stepping up.
+        assert_eq!(
+            resolve_mention_arrow(MentionArrowInput {
+                forward: false,
+                mention_open: true,
+                composing: false,
+                text: mid_text,
+                selection: mid_caret..mid_caret,
+                query: "src",
+                has_browse_folder: true,
+                active_is_folder: false,
+            }),
+            MentionArrowAction::None
+        );
+
+        // Clearing query preserves full-width `＠` and suffix with no added space.
+        let (cleared, caret, start) = clear_mention_query(mid_text, mid_caret..mid_caret).unwrap();
+        assert_eq!(cleared, "请看 ＠ 后文");
+        assert_eq!(&cleared[..caret], "请看 ＠");
+        assert_eq!(&cleared[caret..], " 后文");
+        assert_eq!(start, "请看 ".len());
+
+        // Parent stepping and concise child display labels.
+        assert_eq!(
+            parent_folder_path("src/panes/files").as_deref(),
+            Some("src/panes")
+        );
+        assert_eq!(parent_folder_path("src"), None);
+        assert_eq!(parent_folder_path("../escape"), None);
+        assert_eq!(
+            child_display_label("src/panes/files.rs", Some("src/panes"), false),
+            "files.rs"
+        );
+        assert_eq!(
+            child_display_label("src/panes/git", Some("src/panes"), true),
+            "git/"
+        );
+        assert_eq!(child_display_label("src/panes", None, true), "src/panes/");
     }
 
     #[test]

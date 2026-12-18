@@ -18,6 +18,7 @@ pub(super) enum Feedback {
     Disconnected,
     Loading,
     Failed(Failure),
+    FolderMissing,
     Truncated,
     More,
     CommandsConnecting,
@@ -52,6 +53,9 @@ impl Feedback {
                 "Couldn’t load files. Click or press Enter to retry.",
                 "无法加载文件。点击或按回车键重试。",
             ),
+            Self::FolderMissing => {
+                t.tr("This folder is no longer available.", "此文件夹已不可用。")
+            }
             Self::Truncated => t.tr("Some files were omitted.", "部分文件未列出。"),
             Self::More => t.tr(
                 "Type more to narrow the results.",
@@ -125,6 +129,7 @@ impl Feedback {
             Self::Connecting
                 | Self::Loading
                 | Self::Failed(_)
+                | Self::FolderMissing
                 | Self::CommandsConnecting
                 | Self::CommandsLoading
                 | Self::CommandsFailed
@@ -132,11 +137,20 @@ impl Feedback {
     }
 }
 
+struct MentionLookup<'a> {
+    session: usize,
+    project: &'a str,
+    workspace_root: &'a str,
+    query: &'a str,
+    browse_folder: Option<&'a str>,
+}
+
 impl MentionTarget {
     fn current(&self, session: usize, project: &str, workspace_root: &str) -> bool {
         self.session == session && self.project == project && self.workspace_root == workspace_root
     }
 
+    #[cfg(test)]
     fn files<'a>(
         &self,
         state: &'a State,
@@ -145,14 +159,31 @@ impl MentionTarget {
         workspace_root: &str,
         query: &str,
     ) -> Result<&'a Matches, Feedback> {
-        if !self.current(session, project, workspace_root) {
+        self.files_in_folder(
+            state,
+            MentionLookup {
+                session,
+                project,
+                workspace_root,
+                query,
+                browse_folder: None,
+            },
+        )
+    }
+
+    fn files_in_folder<'a>(
+        &self,
+        state: &'a State,
+        lookup: MentionLookup<'_>,
+    ) -> Result<&'a Matches, Feedback> {
+        if !self.current(lookup.session, lookup.project, lookup.workspace_root) {
             return Err(Feedback::Loading);
         }
         state
             .projects
             .get(&self.workspace)
             .ok_or(Feedback::Loading)?
-            .mentions_weighted(query, self.access_fingerprint)
+            .mentions_in_folder(lookup.query, lookup.browse_folder, self.access_fingerprint)
             .map_err(Feedback::Failed)?
             .ok_or(Feedback::Loading)
     }
@@ -200,13 +231,15 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Some(query) = self.active_mention_query_at_caret(cx) {
-            self.prepare_mention_list(&query, false, window, cx);
+            let browse = self.active_mention_browse_folder(cx);
+            self.prepare_mention_list(&query, browse.as_deref(), false, window, cx);
         }
     }
 
     pub(super) fn retry_live_mentions(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(query) = self.active_mention_query_at_caret(cx) {
-            self.prepare_mention_list(&query, true, window, cx);
+            let browse = self.active_mention_browse_folder(cx);
+            self.prepare_mention_list(&query, browse.as_deref(), true, window, cx);
             cx.notify();
         }
     }
@@ -214,6 +247,7 @@ impl Workbench {
     pub(super) fn prepare_mention_list(
         &mut self,
         query: &str,
+        browse_folder: Option<&str>,
         retry: bool,
         window: &Window,
         cx: &mut Context<Self>,
@@ -226,6 +260,7 @@ impl Workbench {
         }
         let Ok((project, workspace_root)) = self.mention_project() else {
             self.composer.mention_target = None;
+            self.composer.clear_mention_browse();
             return;
         };
         let id = self.active;
@@ -253,6 +288,7 @@ impl Workbench {
                 workspace,
                 access_fingerprint,
             });
+            self.composer.clear_mention_browse();
             self.composer.highlight.reset();
             workspace
         };
@@ -287,12 +323,13 @@ impl Workbench {
                 .entry(index)
                 .or_default()
                 .start_mention_list(id, workspace_root, token);
-        } else if ws.prepare_mentions_weighted(query, &accessed, access_fingerprint) {
-            self.composer.highlight.reset();
+        } else if ws.prepare_mentions_in_folder(query, browse_folder, &accessed, access_fingerprint)
+        {
+            self.apply_mention_restore_or_reset(cx);
         }
     }
 
-    pub(super) fn live_mention_choices(&self, query: &str) -> Choices {
+    pub(super) fn live_mention_choices(&self, query: &str, browse_folder: Option<&str>) -> Choices {
         let result = self
             .mention_project()
             .and_then(|(project, workspace_root)| {
@@ -301,12 +338,15 @@ impl Workbench {
                     .mention_target
                     .as_ref()
                     .ok_or(Feedback::Loading)?
-                    .files(
+                    .files_in_folder(
                         &self.live_files,
-                        self.active,
-                        &project.path,
-                        workspace_root,
-                        query,
+                        MentionLookup {
+                            session: self.active,
+                            project: &project.path,
+                            workspace_root,
+                            query,
+                            browse_folder,
+                        },
                     )?;
                 Ok((project, matches))
             });
@@ -314,6 +354,10 @@ impl Workbench {
             Err(feedback) => Choices {
                 feedback: Some(feedback),
                 ..Choices::default()
+            },
+            Ok((_, matches)) if matches.folder_missing => Choices {
+                rows: Vec::new(),
+                feedback: Some(Feedback::FolderMissing),
             },
             Ok((project, matches)) => {
                 let scope = SharedString::from(project.name.clone());
@@ -534,6 +578,78 @@ mod tests {
             target.files(&state, 4, "/one", "/one", "src/one"),
             Err(Feedback::Failed(Failure::Restricted))
         ));
+    }
+
+    #[test]
+    fn folder_browse_lookup_isolates_folder_and_reports_missing_folder() {
+        let target = MentionTarget {
+            session: 2,
+            project: "/repo".into(),
+            workspace_root: "/repo/wt".into(),
+            workspace: 1,
+            access_fingerprint: 0,
+        };
+        let mut state = State::default();
+        let ws = state.projects.entry(1).or_default();
+        ws.tree = Some(
+            Tree::parse(
+                json!({
+                    "paths": ["src/a.rs", "src/sub/b.rs"], "folders": ["empty"],
+                    "ignored": [], "ignoredFolders": ["cache"], "externalSymlinks": [],
+                    "truncated": false
+                }),
+                None,
+            )
+            .unwrap(),
+        );
+        assert!(ws.prepare_mentions_in_folder("", Some("src"), &[], 0));
+        let in_src = target
+            .files_in_folder(
+                &state,
+                MentionLookup {
+                    session: 2,
+                    project: "/repo",
+                    workspace_root: "/repo/wt",
+                    query: "",
+                    browse_folder: Some("src"),
+                },
+            )
+            .unwrap();
+        let in_src_paths: Vec<&str> = in_src.paths.iter().map(|p| p.as_ref()).collect();
+        assert_eq!(in_src_paths, ["src/sub", "src/a.rs"]);
+        assert!(!in_src.folder_missing);
+        // Requesting root or another folder does not reuse `src`'s cached rows.
+        assert!(matches!(
+            target.files_in_folder(
+                &state,
+                MentionLookup {
+                    session: 2,
+                    project: "/repo",
+                    workspace_root: "/repo/wt",
+                    query: "",
+                    browse_folder: None,
+                },
+            ),
+            Err(Feedback::Loading)
+        ));
+        // Removed or ignored folder marks `folder_missing` cleanly.
+        let ws = state.projects.get_mut(&1).unwrap();
+        assert!(ws.prepare_mentions_in_folder("", Some("cache"), &[], 0));
+        let missing = target
+            .files_in_folder(
+                &state,
+                MentionLookup {
+                    session: 2,
+                    project: "/repo",
+                    workspace_root: "/repo/wt",
+                    query: "",
+                    browse_folder: Some("cache"),
+                },
+            )
+            .unwrap();
+        assert!(missing.folder_missing);
+        assert!(missing.items.is_empty());
+        assert!(Feedback::FolderMissing.blocks_submit());
     }
 
     #[test]

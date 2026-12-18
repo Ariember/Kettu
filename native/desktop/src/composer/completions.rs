@@ -22,6 +22,14 @@ pub(super) struct MentionTarget {
     access_fingerprint: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MentionBrowse {
+    session: usize,
+    scope_key: String,
+    start: usize,
+    folder: String,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Accept<'a> {
     Enter,
@@ -41,6 +49,12 @@ impl Highlight {
         self.index = 0;
         self.revision = self.revision.wrapping_add(1);
         self.scroll.scroll_to_top_of_item(0);
+    }
+
+    pub(super) fn select(&mut self, index: usize) {
+        self.index = index;
+        self.revision = self.revision.wrapping_add(1);
+        self.scroll.scroll_to_item(index);
     }
 
     fn step(&mut self, count: usize, down: bool) -> bool {
@@ -137,8 +151,84 @@ fn file_rows(query: &str, files: Vec<(String, String)>) -> Vec<Choice> {
         .collect()
 }
 
-fn preview_mention_rows(query: &str, files: Vec<(String, String)>) -> Vec<Choice> {
+fn preview_mention_rows(
+    query: &str,
+    browse_folder: Option<&str>,
+    files: Vec<(String, String)>,
+) -> Vec<Choice> {
     let needle = query.replace('\\', "/").to_lowercase();
+    if let Some(folder) = browse_folder {
+        let prefix = format!("{folder}/");
+        if needle.is_empty() {
+            let mut child_folders = BTreeSet::<(String, String)>::new();
+            let mut child_files = BTreeSet::<(String, String)>::new();
+            for (path, scope) in files {
+                let Some(rest) = path.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if let Some((dir, _)) = rest.split_once('/') {
+                    if !dir.is_empty() {
+                        child_folders.insert((format!("{prefix}{dir}"), scope));
+                    }
+                } else if !rest.is_empty() {
+                    child_files.insert((path, scope));
+                }
+            }
+            return child_folders
+                .into_iter()
+                .map(|(path, scope)| Choice::File {
+                    path: path.into(),
+                    scope: scope.into(),
+                    folder: true,
+                    accessed: false,
+                })
+                .chain(child_files.into_iter().map(|(path, scope)| Choice::File {
+                    path: path.into(),
+                    scope: scope.into(),
+                    folder: false,
+                    accessed: false,
+                }))
+                .collect();
+        }
+        let scoped: Vec<(String, String)> = files
+            .into_iter()
+            .filter(|(path, _)| path.starts_with(&prefix))
+            .collect();
+        let mut folders = BTreeSet::<(String, String)>::new();
+        for (path, scope) in &scoped {
+            let mut cursor = path.as_str();
+            while let Some((parent, _)) = cursor.rsplit_once('/') {
+                if parent.len() <= folder.len() || !parent.starts_with(&prefix) {
+                    break;
+                }
+                folders.insert((parent.to_owned(), scope.clone()));
+                cursor = parent;
+            }
+        }
+        let mut rows: Vec<Choice> = scoped
+            .into_iter()
+            .filter(|(path, _)| path[prefix.len()..].to_lowercase().contains(&needle))
+            .map(|(path, scope)| Choice::File {
+                path: path.into(),
+                scope: scope.into(),
+                folder: false,
+                accessed: false,
+            })
+            .collect();
+        for (dir, scope) in folders {
+            let display = format!("{}/", dir[prefix.len()..].to_lowercase());
+            if display.contains(&needle) {
+                rows.push(Choice::File {
+                    path: dir.into(),
+                    scope: scope.into(),
+                    folder: true,
+                    accessed: false,
+                });
+            }
+        }
+        return rows;
+    }
+
     let mut folders = BTreeSet::<(String, String)>::new();
     for (path, scope) in &files {
         let mut cursor = path.as_str();
@@ -199,19 +289,210 @@ impl Workbench {
             Some(ComposerMenu::Slash | ComposerMenu::Mention)
         ) {
             self.composer.open_menu = None;
+            self.composer.clear_mention_browse();
         }
     }
 
-    pub(super) fn active_mention_query_at_caret(&self, cx: &App) -> Option<String> {
+    fn current_mention_scope_key(&self) -> Option<String> {
+        let session = self.sessions.get(self.active)?;
+        if self.live.is_some() {
+            session.workspace_folder().map(str::to_owned)
+        } else {
+            Some(session.project.clone())
+        }
+    }
+
+    fn active_mention_span_at_caret(&self, cx: &App) -> Option<(usize, String)> {
         let input = self.composer.input.read(cx);
         if input.is_composing() {
             let committed = self.composer.committed.to_string();
             let caret = mentions::clamp_char_boundary(&committed, input.selected_range().start);
-            return mentions::mention_at(&committed, caret).map(|span| span.query.to_owned());
+            return mentions::mention_at(&committed, caret)
+                .map(|span| (span.start, span.query.to_owned()));
         }
         let text = input.text().to_string();
         mentions::active_mention_in_selection(&text, input.selected_range())
-            .map(|span| span.query.to_owned())
+            .map(|span| (span.start, span.query.to_owned()))
+    }
+
+    pub(super) fn active_mention_query_at_caret(&self, cx: &App) -> Option<String> {
+        self.active_mention_span_at_caret(cx).map(|(_, q)| q)
+    }
+
+    pub(super) fn active_mention_browse_folder(&self, cx: &App) -> Option<String> {
+        if self.composer.open_menu != Some(ComposerMenu::Mention) {
+            return None;
+        }
+        let browse = self.composer.mention_browse.as_ref()?;
+        if browse.session != self.active {
+            return None;
+        }
+        let scope_key = self.current_mention_scope_key()?;
+        if browse.scope_key != scope_key {
+            return None;
+        }
+        let (start, _) = self.active_mention_span_at_caret(cx)?;
+        if browse.start != start {
+            return None;
+        }
+        mentions::format_mention_token(&browse.folder, true, None)?;
+        Some(browse.folder.clone())
+    }
+
+    pub(super) fn apply_mention_restore_or_reset(&mut self, cx: &App) {
+        if self.composer.open_menu == Some(ComposerMenu::Mention)
+            && self.composer.mention_restore.is_some()
+        {
+            let choices = self.inline_choices(cx);
+            if choices
+                .feedback
+                .is_some_and(|f| matches!(f, Feedback::Loading | Feedback::Connecting))
+            {
+                return;
+            }
+            if let Some(target) = self.composer.mention_restore.take()
+                && let Some(idx) = choices
+                    .rows
+                    .iter()
+                    .position(|row| row.click_token() == target)
+            {
+                self.composer.highlight.select(idx);
+                return;
+            }
+        }
+        self.composer.highlight.reset();
+    }
+
+    pub(super) fn open_mention_folder(
+        &mut self,
+        folder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composer.open_menu != Some(ComposerMenu::Mention)
+            || !self.composer.editor_focused(window, cx)
+            || !self.inline_open(cx)
+            || mentions::format_mention_token(folder, true, None).is_none()
+        {
+            return false;
+        }
+        let Some(scope_key) = self.current_mention_scope_key() else {
+            return false;
+        };
+        let text = self.composer.value(cx);
+        let selection = self.composer.input.read(cx).selected_range();
+        let Some(span) = mentions::active_mention_in_selection(&text, selection.clone()) else {
+            return false;
+        };
+        let span_start = span.start;
+        let had_query = !span.query.is_empty();
+        self.composer.mention_browse = Some(MentionBrowse {
+            session: self.active,
+            scope_key,
+            start: span_start,
+            folder: folder.to_owned(),
+        });
+        self.composer.mention_restore = None;
+        if had_query
+            && let Some((updated, caret, _)) = mentions::clear_mention_query(&text, selection)
+        {
+            self.composer
+                .replace_draft_preserving_menu(updated, caret..caret, window, cx);
+        }
+        if self.live.is_some() {
+            self.prepare_mention_list("", Some(folder), false, window, cx);
+        }
+        self.composer.highlight.reset();
+        self.composer.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn navigate_mention_up(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composer.open_menu != Some(ComposerMenu::Mention)
+            || !self.composer.editor_focused(window, cx)
+            || !self.inline_open(cx)
+        {
+            return false;
+        }
+        let Some(current_folder) = self.active_mention_browse_folder(cx) else {
+            return false;
+        };
+        let text = self.composer.value(cx);
+        let selection = self.composer.input.read(cx).selected_range();
+        let Some(span) = mentions::active_mention_in_selection(&text, selection.clone()) else {
+            return false;
+        };
+        let had_query = !span.query.is_empty();
+        self.composer.mention_restore = Some(format!("{current_folder}/"));
+        let next_folder = mentions::parent_folder_path(&current_folder);
+        if let Some(parent) = next_folder.clone() {
+            if let Some(browse) = self.composer.mention_browse.as_mut() {
+                browse.folder = parent;
+            }
+        } else {
+            self.composer.mention_browse = None;
+        }
+        if had_query
+            && let Some((updated, caret, _)) = mentions::clear_mention_query(&text, selection)
+        {
+            self.composer
+                .replace_draft_preserving_menu(updated, caret..caret, window, cx);
+        }
+        if self.live.is_some() {
+            self.prepare_mention_list("", next_folder.as_deref(), false, window, cx);
+        }
+        self.apply_mention_restore_or_reset(cx);
+        self.composer.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn step_mention_folder(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composer.open_menu != Some(ComposerMenu::Mention)
+            || !self.composer.editor_focused(window, cx)
+            || !self.inline_open(cx)
+        {
+            return false;
+        }
+        let text = self.composer.value(cx);
+        let selection = self.composer.input.read(cx).selected_range();
+        let Some(span) = mentions::active_mention_in_selection(&text, selection.clone()) else {
+            return false;
+        };
+        let has_browse = self.active_mention_browse_folder(cx).is_some();
+        let choices = self.inline_choices(cx);
+        let folder_path = match choices.rows.get(self.composer.highlight.index) {
+            Some(Choice::File {
+                path, folder: true, ..
+            }) => Some(path.to_string()),
+            _ => None,
+        };
+        match mentions::resolve_mention_arrow(mentions::MentionArrowInput {
+            forward,
+            mention_open: true,
+            composing: self.composer.is_composing(cx),
+            text: &text,
+            selection,
+            query: span.query,
+            has_browse_folder: has_browse,
+            active_is_folder: folder_path.is_some(),
+        }) {
+            mentions::MentionArrowAction::EnterFolder => {
+                folder_path.is_some_and(|path| self.open_mention_folder(&path, window, cx))
+            }
+            mentions::MentionArrowAction::NavigateUp => self.navigate_mention_up(window, cx),
+            mentions::MentionArrowAction::None => false,
+        }
     }
 
     pub(super) fn sync_inline_trigger_menu(
@@ -224,20 +505,31 @@ impl Workbench {
         let at_end = selection == (text.len()..text.len());
         if at_end && slash_query_for_mode(text, self.live.is_some()).is_some() {
             self.composer.open_menu = Some(ComposerMenu::Slash);
+            self.composer.clear_mention_browse();
             if self.live.is_some() {
                 self.prepare_live_commands(false, window, cx);
             }
+            self.composer.highlight.reset();
         } else if let Some(span) = mentions::active_mention_in_selection(text, selection) {
             self.composer.open_menu = Some(ComposerMenu::Mention);
+            let scope_key = self.current_mention_scope_key();
+            let keep_browse = self.composer.mention_browse.as_ref().is_some_and(|b| {
+                b.session == self.active
+                    && scope_key.as_deref() == Some(b.scope_key.as_str())
+                    && b.start == span.start
+            });
+            if !keep_browse {
+                self.composer.mention_browse = None;
+            }
+            let browse = self.active_mention_browse_folder(cx);
             if self.live.is_some() {
                 // A keyboard choice can arrive before the next paint.
-                self.prepare_mention_list(span.query, false, window, cx);
+                self.prepare_mention_list(span.query, browse.as_deref(), false, window, cx);
             }
+            self.apply_mention_restore_or_reset(cx);
         } else {
             self.dismiss_inline_menu();
-            return;
         }
-        self.composer.highlight.reset();
     }
 
     fn inline_choices(&self, cx: &App) -> Choices {
@@ -256,10 +548,11 @@ impl Workbench {
                 let Some(query) = self.active_mention_query_at_caret(cx) else {
                     return Choices::default();
                 };
+                let browse = self.active_mention_browse_folder(cx);
                 if self.live.is_some() {
-                    return self.live_mention_choices(&query);
+                    return self.live_mention_choices(&query, browse.as_deref());
                 }
-                preview_mention_rows(&query, self.preview_mention_candidates())
+                preview_mention_rows(&query, browse.as_deref(), self.preview_mention_candidates())
             }
             _ => Vec::new(),
         };
@@ -314,17 +607,20 @@ impl Workbench {
         let selection = self.composer.input.read(cx).selected_range();
         let choices = self.inline_choices(cx);
         let Some(choice) = choices.selection(self.composer.highlight.index, accept) else {
-            if matches!(accept, Accept::Enter)
-                && let Some(feedback) = choices.feedback
-            {
-                if feedback.retryable() && feedback.blocks_submit() {
-                    if self.composer.open_menu == Some(ComposerMenu::Slash) {
-                        self.retry_live_commands(window, cx);
-                    } else {
-                        self.retry_live_mentions(window, cx);
+            if matches!(accept, Accept::Enter) {
+                if let Some(feedback) = choices.feedback {
+                    if feedback.retryable() && feedback.blocks_submit() {
+                        if self.composer.open_menu == Some(ComposerMenu::Slash) {
+                            self.retry_live_commands(window, cx);
+                        } else {
+                            self.retry_live_mentions(window, cx);
+                        }
                     }
+                    return feedback.blocks_submit();
                 }
-                return feedback.blocks_submit();
+                if self.active_mention_browse_folder(cx).is_some() {
+                    return true;
+                }
             }
             return false;
         };
@@ -332,6 +628,10 @@ impl Workbench {
             Choice::Slash(spec) => self.apply_slash_command(spec.command, window, cx),
             Choice::LiveSlash(cmd) => return self.apply_live_slash_choice(cmd, window, cx),
             Choice::File { path, folder, .. } => {
+                if matches!(accept, Accept::Tab) && *folder {
+                    let folder_path = path.to_string();
+                    return self.open_mention_folder(&folder_path, window, cx);
+                }
                 let Some((updated, caret)) =
                     mentions::replace_mention_at(&text, selection, path, *folder)
                 else {
@@ -354,6 +654,16 @@ impl Workbench {
     ) -> impl IntoElement {
         let t = self.theme;
         let slash = kind == ComposerMenu::Slash;
+        let browse_folder = if slash {
+            None
+        } else {
+            self.active_mention_browse_folder(cx)
+        };
+        let active_query = if slash {
+            None
+        } else {
+            self.active_mention_query_at_caret(cx)
+        };
         let (menu_id, item_id, heading, empty) = if slash {
             (
                 "composer-menu-slash",
@@ -362,24 +672,76 @@ impl Workbench {
                 t.tr("No matching commands", "没有匹配的命令"),
             )
         } else {
+            let empty_label =
+                if browse_folder.is_some() && active_query.as_deref().is_none_or(str::is_empty) {
+                    t.tr("This folder is empty", "此文件夹为空")
+                } else {
+                    t.tr("No matching files or folders", "没有匹配的文件或文件夹")
+                };
             (
                 "composer-menu-mention",
                 "composer-mention-item",
                 t.tr("Files & folders", "文件与文件夹"),
-                t.tr("No matching files or folders", "没有匹配的文件或文件夹"),
+                empty_label,
             )
         };
         let choices = self.inline_choices(cx);
-        let mut panel = col().gap(px(2.)).child(
-            div()
-                .px(px(8.))
-                .py(px(4.))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("text-tertiary"))
-                .child(heading),
-        );
         let revision = self.composer.highlight.revision;
+        let active = self.active;
+        let header = if let Some(folder) = browse_folder.as_deref() {
+            let crumb = SharedString::from(format!("{folder}/"));
+            row()
+                .px(px(6.))
+                .py(px(3.))
+                .gap(px(4.))
+                .border_b_1()
+                .border_color(t.c("border-subtle"))
+                .child(
+                    div()
+                        .id("composer-mention-back")
+                        .role(Role::Button)
+                        .aria_label(t.tr("Parent folder", "返回上级目录"))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active == active
+                                && this.composer.open_menu == Some(ComposerMenu::Mention)
+                                && this.composer.highlight.revision == revision
+                            {
+                                this.navigate_mention_up(window, cx);
+                            }
+                        }))
+                        .child(icon("ArrowLeft01Icon", 13., t.c("text-secondary"))),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-secondary"))
+                        .child(crumb),
+                )
+        } else {
+            row().px(px(8.)).py(px(4.)).child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-tertiary"))
+                    .child(heading),
+            )
+        };
+        let mut panel = col().gap(px(2.)).child(header);
         if let Some(feedback) = choices.feedback {
             let label = feedback.label(t);
             let status_id = if slash {
@@ -431,7 +793,6 @@ impl Workbench {
             );
         } else if !choices.rows.is_empty() {
             let highlight = &self.composer.highlight;
-            let active = self.active;
             let mut list = col()
                 .id("composer-completions")
                 .role(Role::ListBox)
@@ -608,11 +969,12 @@ impl Workbench {
                         folder,
                         accessed,
                     } => {
-                        let display = if folder {
-                            SharedString::from(format!("{path}/"))
-                        } else {
-                            path
-                        };
+                        let open_folder_path = path.to_string();
+                        let display = SharedString::from(mentions::child_display_label(
+                            &path,
+                            browse_folder.as_deref(),
+                            folder,
+                        ));
                         let glyph = if folder { "Folder01Icon" } else { "File02Icon" };
                         let folder_badge = t.tr("Folder", "文件夹");
                         let recent_badge = t.tr("Recent", "近期");
@@ -657,6 +1019,47 @@ impl Workbench {
                                                 .text_size(px(10.5))
                                                 .text_color(t.c("text-tertiary"))
                                                 .child(folder_badge),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("composer-mention-open", idx))
+                                                .role(Role::Button)
+                                                .aria_label(t.tr("Browse folder", "浏览文件夹"))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(20.))
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.c("bg-selected")))
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    |_, window, cx| {
+                                                        window.prevent_default();
+                                                        cx.stop_propagation();
+                                                    },
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        if this.active == active
+                                                            && this.composer.open_menu == Some(kind)
+                                                            && this.composer.highlight.revision
+                                                                == revision
+                                                        {
+                                                            this.open_mention_folder(
+                                                                &open_folder_path,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ))
+                                                .child(icon(
+                                                    "ArrowRight01Icon",
+                                                    12.,
+                                                    t.c("text-tertiary"),
+                                                )),
                                         )
                                     })
                                     .when(!folder, |r| {
@@ -798,6 +1201,25 @@ mod tests {
         assert_eq!(slash_query_for_mode("/review now", false), None);
         assert_eq!(slash_query_for_mode("保留这段 /clear", false), None);
         assert_eq!(slash_query_for_mode("keep this /clear", false), None);
+    }
+
+    #[test]
+    fn preview_folder_browse_lists_direct_children_and_scopes_filter() {
+        let files = vec![
+            ("src/lib.rs".into(), "repo".into()),
+            ("src/panes/files.rs".into(), "repo".into()),
+            ("src/panes/git/live.rs".into(), "repo".into()),
+            ("docs/readme.md".into(), "repo".into()),
+        ];
+        let direct = preview_mention_rows("", Some("src"), files.clone());
+        let direct_tokens: Vec<String> = direct.iter().map(Choice::click_token).collect();
+        assert_eq!(direct_tokens, ["src/panes/", "src/lib.rs"]);
+
+        let nested = preview_mention_rows("live", Some("src"), files.clone());
+        let nested_tokens: Vec<String> = nested.iter().map(Choice::click_token).collect();
+        assert_eq!(nested_tokens, ["src/panes/git/live.rs"]);
+
+        assert!(preview_mention_rows("readme", Some("src"), files).is_empty());
     }
 
     #[test]
