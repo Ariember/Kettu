@@ -17,9 +17,10 @@ use crate::{
 };
 
 use super::model::{
-    CircuitBreakerKind, DetailTab, ListFilter, RoundView, StepBy, StepState, StuckReason,
-    TaskDeliverable, TaskNeed, TaskStatus, TaskSummary, TaskView, WorkflowStep,
-    blocked_reason_text, error_label, format_timestamp, latest_round_for_step, round_state_label,
+    CircuitBreakerKind, ConfirmAction, ConfirmKind, DetailTab, ListFilter, RoundView, StepBy,
+    StepMode, StepState, StuckReason, TaskDeliverable, TaskNeed, TaskStatus, TaskSummary, TaskView,
+    WorkflowStep, blocked_reason_text, error_label, format_timestamp, is_live_round_state,
+    is_reopenable_round_state, latest_round_for_step, round_state_label, session_status_label,
     status_label, step_mode_label, step_state_label, step_title, stuck_reason_text,
 };
 
@@ -791,7 +792,7 @@ fn render_detail_pane(wb: &Workbench, narrow: bool, cx: &mut Context<Workbench>)
     };
 
     let header = render_detail_header(&view, wb, narrow, act, cx);
-    let cancel_bar = render_cancel_confirm_bar(&view, wb, act, cx);
+    let confirm_bar = render_confirm_action_bar(&view, wb, act, cx);
     let needs_banner = render_needs_summary_banner(&view, t, cx);
     let steps_strip = render_steps_strip(&view, &active_step_id, t, cx);
     let tab_bar = render_detail_tabs(&view, tab, t, cx);
@@ -809,7 +810,7 @@ fn render_detail_pane(wb: &Workbench, narrow: bool, cx: &mut Context<Workbench>)
         .min_h_0()
         .overflow_hidden()
         .child(header)
-        .when_some(cancel_bar, |el, b| el.child(b))
+        .when_some(confirm_bar, |el, b| el.child(b))
         .when_some(needs_banner, |el, b| el.child(b))
         .child(tab_bar)
         .child(
@@ -862,8 +863,11 @@ fn render_detail_header(
     let next_pinned = !view.summary.pinned;
     let task_id_cancel = view.summary.id.clone();
     let is_running = view.summary.status == TaskStatus::Running;
-    let confirming_cancel =
-        wb.live_tasks.confirm_cancel_task_id.as_deref() == Some(view.summary.id.as_str());
+    let confirming_cancel = wb
+        .live_tasks
+        .confirm_action
+        .as_ref()
+        .is_some_and(|c| c.kind == ConfirmKind::Cancel && c.task_id == view.summary.id);
 
     col()
         .flex_none()
@@ -977,9 +981,7 @@ fn render_detail_header(
                                 .when(disabled, |btn| btn.opacity(0.5))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.live_tasks.confirm_cancel_task_id =
-                                            Some(task_id_cancel.clone());
-                                        cx.notify();
+                                        this.stage_cancel_task(task_id_cancel.clone(), cx);
                                     },
                                 )),
                             )
@@ -988,19 +990,102 @@ fn render_detail_header(
         )
 }
 
-fn render_cancel_confirm_bar(
+fn render_confirm_action_bar(
     view: &TaskView,
     wb: &Workbench,
     act: ActionCtx,
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
-    if view.summary.status != TaskStatus::Running
-        || wb.live_tasks.confirm_cancel_task_id.as_deref() != Some(view.summary.id.as_str())
-    {
-        return None;
-    }
+    let confirm: &ConfirmAction = wb
+        .live_tasks
+        .confirm_action
+        .as_ref()
+        .filter(|c| c.task_id == view.summary.id)?;
     let t = wb.theme;
-    let task_id = view.summary.id.clone();
+    let is_destructive = matches!(
+        confirm.kind,
+        ConfirmKind::Cancel | ConfirmKind::RetriggerStep
+    );
+    let (bg, border, accent) = if is_destructive {
+        (t.c("danger-tint"), t.c("danger-border"), t.c("danger"))
+    } else {
+        (t.c("warning-tint"), t.c("border-subtle"), t.c("warning"))
+    };
+
+    let target_badge = confirm.step_id.as_deref().map(|sid| {
+        let name = step_title(view, sid);
+        match confirm.round_n {
+            Some(n) => format!("{name} · R{n}"),
+            None => name.to_owned(),
+        }
+    });
+
+    let (summary, confirm_label) = match confirm.kind {
+        ConfirmKind::Cancel => (
+            t.tr(
+                "Cancel this running task? Active steps will stop immediately.",
+                "确认取消此运行中的任务？当前执行中的步骤将立即停止。",
+            )
+            .to_owned(),
+            t.tr("Confirm cancel", "确认取消"),
+        ),
+        ConfirmKind::CompleteStep => {
+            let out = confirm
+                .outcome_label
+                .as_deref()
+                .or(confirm.outcome.as_deref())
+                .unwrap_or("done");
+            (
+                if t.zh {
+                    format!("手动完成当前协作步骤并按结果「{out}」推进后续流程？")
+                } else {
+                    format!("Complete this active collab step with outcome “{out}” and advance?")
+                },
+                t.tr("Confirm complete", "确认完成"),
+            )
+        }
+        ConfirmKind::RetriggerStep => (
+            if confirm.restarts_ended {
+                t.tr(
+                    "Reopen this ended task and re-run from this step? Downstream outputs will be replaced.",
+                    "重新打开已结束任务并从此步骤重跑？下游步骤进度将被停止并重置。",
+                )
+                .to_owned()
+            } else {
+                t.tr(
+                    "Stop downstream work and re-run from this step with your new instructions?",
+                    "停止下游步骤并按新指令从此步骤重新触发执行？",
+                )
+                .to_owned()
+            },
+            t.tr("Confirm re-run", "确认重跑"),
+        ),
+        ConfirmKind::ClearAsking => (
+            t.tr(
+                "Withdraw stale pending prompt on this round and nudge the agent to continue?",
+                "清除本轮卡死的待答标志与挂起提问，并唤醒智能体继续执行？",
+            )
+            .to_owned(),
+            t.tr("Clear & resume", "确认清除并继续"),
+        ),
+        ConfirmKind::ReopenRound => (
+            t.tr(
+                "Reopen this round in place to resume execution? Downstream rounds (if any) will stop.",
+                "原地重开本轮以恢复执行？若存在已运行的下游步骤将会停止。",
+            )
+            .to_owned(),
+            t.tr("Confirm reopen", "确认重开"),
+        ),
+    };
+
+    let preview_text = confirm.text.as_deref().map(|txt| {
+        let clipped: String = txt.chars().take(120).collect();
+        if txt.chars().count() > 120 {
+            format!("“{clipped}…”")
+        } else {
+            format!("“{clipped}”")
+        }
+    });
 
     Some(
         row()
@@ -1011,25 +1096,40 @@ fn render_cancel_confirm_bar(
             .px(px(16.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(t.c("danger-border"))
-            .bg(t.c("danger-tint"))
+            .border_color(border)
+            .bg(bg)
             .child(
-                row()
+                col()
                     .min_w_0()
                     .flex_1()
-                    .gap(px(8.0))
-                    .child(icon("Alert02Icon", 14.5, t.c("danger")))
+                    .gap(px(4.0))
                     .child(
-                        div()
+                        row()
                             .min_w_0()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("danger"))
-                            .child(t.tr(
-                                "Cancel this running task? Active steps will stop immediately.",
-                                "确认取消此运行中的任务？当前执行中的步骤将立即停止。",
-                            )),
-                    ),
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(icon("Alert02Icon", 14.5, accent))
+                            .when_some(target_badge, |el, badge| {
+                                el.child(pill_badge(badge, t.c("bg-surface"), accent))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(accent)
+                                    .child(summary),
+                            ),
+                    )
+                    .when_some(preview_text, |el, txt| {
+                        el.child(
+                            div()
+                                .pl(px(22.0))
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-secondary"))
+                                .child(txt),
+                        )
+                    }),
             )
             .child(
                 row()
@@ -1037,33 +1137,37 @@ fn render_cancel_confirm_bar(
                     .gap(px(6.0))
                     .child(
                         action_btn(
-                            "tasks-cancel-abort",
+                            "tasks-confirm-abort",
                             None,
-                            t.tr("Keep running", "继续运行"),
+                            t.tr("Dismiss", "取消"),
                             false,
                             t,
                         )
                         .h(px(26.0))
                         .text_size(px(12.0))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.live_tasks.confirm_cancel_task_id = None;
+                            this.live_tasks.confirm_action = None;
                             cx.notify();
                         })),
                     )
                     .child(
                         action_btn(
-                            "tasks-cancel-confirm",
-                            Some("Cancel01Icon"),
-                            t.tr("Confirm cancel", "确认取消"),
+                            "tasks-confirm-exec",
+                            Some(if is_destructive {
+                                "Alert02Icon"
+                            } else {
+                                "CheckmarkCircle02Icon"
+                            }),
+                            confirm_label,
                             true,
                             t,
                         )
                         .h(px(26.0))
                         .text_size(px(12.0))
-                        .bg(t.c("danger"))
+                        .when(is_destructive, |el| el.bg(t.c("danger")))
                         .when(!act.ready || act.busy, |el| el.opacity(0.5))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.submit_live_task_cancel(task_id.clone(), cx);
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_live_task_action(cx);
                         })),
                     ),
             ),
@@ -1421,6 +1525,12 @@ fn render_steps_tab(
             card = card.child(render_round_summary_box(round, t, cx));
         }
 
+        if !view.circuit_breaker_tripped {
+            card = card.child(render_step_intervention_box(
+                view, step, latest, wb, act, cx,
+            ));
+        }
+
         if !step.prompt.is_empty() {
             card = card.child(
                 col()
@@ -1521,9 +1631,270 @@ fn render_steps_tab(
         }
     }
 
+    // Linked sessions card
+    if !wb.live_tasks.sessions.is_empty() {
+        stack = stack.child(render_linked_sessions_card(view, wb, cx));
+    }
+
     // Task notes section
     stack = stack.child(render_notes_card(view, wb, act, cx));
     stack
+}
+
+fn render_step_intervention_box(
+    view: &TaskView,
+    step: &WorkflowStep,
+    latest: Option<&RoundView>,
+    wb: &Workbench,
+    act: ActionCtx,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = wb.theme;
+    let disabled = !act.ready || act.busy;
+    let running = view.summary.status == TaskStatus::Running;
+    let can_complete = running
+        && step.mode == StepMode::Collab
+        && latest.is_some_and(|r| is_live_round_state(r.state));
+    let can_reopen = running
+        && latest.is_some_and(|r| {
+            is_reopenable_round_state(r.state)
+                && r.stuck
+                    .as_ref()
+                    .is_none_or(|s| s.reason != StuckReason::SendBackLimit)
+        });
+
+    let mut box_el = col()
+        .p(px(10.0))
+        .gap(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(t.c("border-subtle"))
+        .bg(t.c("bg-app"))
+        .child(
+            row()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("text-secondary"))
+                        .child(t.tr(
+                            "Step controls (preview & confirm)",
+                            "步骤干预（预览并二次确认）",
+                        )),
+                )
+                .when_some(latest, |el, r| {
+                    el.child(pill_badge(
+                        format!("R{} · {}", r.n, round_state_label(r.state, t)),
+                        t.c("bg-subtle"),
+                        t.c("text-tertiary"),
+                    ))
+                }),
+        );
+
+    if let Some(inp) = wb.live_tasks.step_action_input.as_ref() {
+        box_el = box_el.child(render_input_box(inp, t));
+    }
+
+    let mut actions = row().justify_end().flex_wrap().gap(px(6.0));
+
+    if can_complete && let Some(round) = latest {
+        if step.outcomes.len() > 1 {
+            for (o_idx, outcome) in step.outcomes.iter().enumerate() {
+                let tid = view.summary.id.clone();
+                let sid = step.id.clone();
+                let rid = round.id.clone();
+                let oname = outcome.name.clone();
+                actions = actions.child(
+                    action_btn(
+                        SharedString::from(format!("tasks-complete-{}-{o_idx}", step.id)),
+                        Some("CheckmarkCircle02Icon"),
+                        if t.zh {
+                            format!("完成: {}", outcome.label)
+                        } else {
+                            format!("Complete: {}", outcome.label)
+                        },
+                        o_idx == 0,
+                        t,
+                    )
+                    .h(px(26.0))
+                    .text_size(px(11.5))
+                    .when(disabled, |el| el.opacity(0.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stage_complete_step(
+                            tid.clone(),
+                            sid.clone(),
+                            rid.clone(),
+                            Some(oname.clone()),
+                            cx,
+                        );
+                    })),
+                );
+            }
+        } else {
+            let tid = view.summary.id.clone();
+            let sid = step.id.clone();
+            let rid = round.id.clone();
+            let first = step.outcomes.first().map(|o| o.name.clone());
+            actions = actions.child(
+                action_btn(
+                    SharedString::from(format!("tasks-complete-{}", step.id)),
+                    Some("CheckmarkCircle02Icon"),
+                    t.tr("Complete step", "手动完成此步"),
+                    true,
+                    t,
+                )
+                .h(px(26.0))
+                .text_size(px(11.5))
+                .when(disabled, |el| el.opacity(0.5))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.stage_complete_step(
+                        tid.clone(),
+                        sid.clone(),
+                        rid.clone(),
+                        first.clone(),
+                        cx,
+                    );
+                })),
+            );
+        }
+    }
+
+    if can_reopen && let Some(round) = latest {
+        let tid = view.summary.id.clone();
+        let sid = step.id.clone();
+        let rid = round.id.clone();
+        actions = actions.child(
+            action_btn(
+                SharedString::from(format!("tasks-reopen-{}", round.id)),
+                Some("RefreshIcon"),
+                if t.zh {
+                    format!("重开 R{}", round.n)
+                } else {
+                    format!("Reopen R{}", round.n)
+                },
+                false,
+                t,
+            )
+            .h(px(26.0))
+            .text_size(px(11.5))
+            .when(disabled, |el| el.opacity(0.5))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.stage_reopen_round(tid.clone(), sid.clone(), rid.clone(), false, cx);
+            })),
+        );
+    }
+
+    let tid_retrigger = view.summary.id.clone();
+    let sid_retrigger = step.id.clone();
+    actions = actions.child(
+        action_btn(
+            SharedString::from(format!("tasks-retrigger-{}", step.id)),
+            Some("PlayIcon"),
+            t.tr("Re-run from step", "从此步骤重跑"),
+            false,
+            t,
+        )
+        .h(px(26.0))
+        .text_size(px(11.5))
+        .when(disabled, |el| el.opacity(0.5))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.stage_retrigger_step(tid_retrigger.clone(), sid_retrigger.clone(), cx);
+        })),
+    );
+
+    box_el.child(actions)
+}
+
+fn render_linked_sessions_card(
+    view: &TaskView,
+    wb: &Workbench,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = wb.theme;
+    let mut card = surface_card(t).p(px(12.0)).gap(px(8.0)).child(
+        row()
+            .gap(px(6.0))
+            .child(icon("LinkSquare02Icon", 13.5, t.c("icon-default")))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("text-secondary"))
+                    .child(format!(
+                        "{} ({})",
+                        t.tr("Linked step sessions", "关联步骤会话"),
+                        wb.live_tasks.sessions.len()
+                    )),
+            ),
+    );
+
+    for (idx, sess) in wb.live_tasks.sessions.iter().enumerate() {
+        let sid = sess.id.clone();
+        let label = sess
+            .title
+            .clone()
+            .unwrap_or_else(|| agent_display_name(mark(&sess.agent_id)).to_owned());
+        let step_tag = sess
+            .step_id
+            .as_deref()
+            .map(|id| step_title(view, id).to_owned());
+        card = card.child(
+            row()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .bg(t.c("bg-subtle"))
+                .child(
+                    row()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("text-primary"))
+                                .child(label),
+                        )
+                        .when_some(step_tag, |el, tag| {
+                            el.child(pill_badge(tag, t.c("bg-surface"), t.c("text-secondary")))
+                        })
+                        .child(pill_badge(
+                            session_status_label(&sess.status, t),
+                            t.c("bg-surface"),
+                            t.c("text-tertiary"),
+                        ))
+                        .when(sess.permission_count > 0, |el| {
+                            el.child(pill_badge(
+                                format!("{} {}", sess.permission_count, t.tr("pending", "待确认")),
+                                t.c("warning-tint"),
+                                t.c("warning"),
+                            ))
+                        }),
+                )
+                .child(
+                    action_btn(
+                        SharedString::from(format!("tasks-linked-sess-{idx}")),
+                        Some("LinkSquare02Icon"),
+                        t.tr("Open", "打开"),
+                        false,
+                        t,
+                    )
+                    .h(px(24.0))
+                    .text_size(px(11.5))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_live_task_session(&sid, window, cx);
+                    })),
+                ),
+        );
+    }
+    card
 }
 
 fn render_round_summary_box(round: &RoundView, t: Theme, cx: &mut Context<Workbench>) -> Div {
@@ -1735,10 +2106,15 @@ fn render_need_card(
         }
         TaskNeed::Asking {
             step_id,
+            round_id,
             session_id,
             host_name,
         } => {
             let sid = session_id.clone();
+            let tid_clear = view.summary.id.clone();
+            let step_clear = step_id.clone();
+            let round_clear = round_id.clone();
+            let disabled = !act.ready || act.busy;
             let title = if t.zh {
                 format!("步骤「{}」正在会话中等待回复", step_title(view, step_id))
             } else {
@@ -1776,20 +2152,44 @@ fn render_need_card(
                         .child(desc),
                 )
                 .child(
-                    row().justify_end().child(
-                        action_btn(
-                            SharedString::from(format!("tasks-asking-open-{idx}")),
-                            Some("LinkSquare02Icon"),
-                            t.tr("Open session", "打开会话"),
-                            true,
-                            t,
+                    row()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            action_btn(
+                                SharedString::from(format!("tasks-asking-clear-{idx}")),
+                                Some("RefreshIcon"),
+                                t.tr("Clear stale prompt", "清除卡死提问"),
+                                false,
+                                t,
+                            )
+                            .when(disabled, |el| el.opacity(0.5))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.stage_clear_asking(
+                                        tid_clear.clone(),
+                                        step_clear.clone(),
+                                        round_clear.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.open_live_task_session(&sid, window, cx);
-                            },
-                        )),
-                    ),
+                        .child(
+                            action_btn(
+                                SharedString::from(format!("tasks-asking-open-{idx}")),
+                                Some("LinkSquare02Icon"),
+                                t.tr("Open session", "打开会话"),
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_live_task_session(&sid, window, cx);
+                                },
+                            )),
+                        ),
                 )
         }
         TaskNeed::Stuck {
@@ -2274,8 +2674,11 @@ fn render_retry_card(
     }
 
     let tid = view.summary.id.clone();
+    let tid_reopen = view.summary.id.clone();
     let sid_retry = step_id.to_owned();
+    let sid_reopen = step_id.to_owned();
     let sid_pin = step_id.to_owned();
+    let reopen_round = if can_retry { round_id.clone() } else { None };
 
     card.child(
         row()
@@ -2296,6 +2699,27 @@ fn render_retry_card(
                         this.live_tasks.detail_tab = DetailTab::Pin;
                         this.prepare_pin_editor(sid_pin.clone(), window, cx);
                         cx.notify();
+                    })),
+                )
+            })
+            .when_some(reopen_round, |el, rid| {
+                el.child(
+                    action_btn(
+                        SharedString::from(format!("tasks-stuck-reopen-{idx}")),
+                        Some("PlayIcon"),
+                        t.tr("Reopen round", "重开本轮"),
+                        false,
+                        t,
+                    )
+                    .when(disabled, |btn| btn.opacity(0.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stage_reopen_round(
+                            tid_reopen.clone(),
+                            sid_reopen.clone(),
+                            rid.clone(),
+                            true,
+                            cx,
+                        );
                     })),
                 )
             })

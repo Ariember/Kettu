@@ -82,6 +82,25 @@ const ROUND_STATES = new Set<RoundState>([
   'done',
   'stopped',
 ])
+const LIVE_ROUND_STATES = new Set<RoundState>([
+  'queued',
+  'starting',
+  'working',
+  'picking',
+  'reviewing',
+  'person',
+  'stuck',
+])
+const REOPEN_ROUND_STATES = new Set<RoundState>(['stuck', 'working', 'picking', 'stopped', 'done'])
+const SESSION_STATUSES = new Set([
+  'starting',
+  'running',
+  'awaiting_permission',
+  'ready',
+  'closed',
+  'failed',
+  'auth_required',
+])
 const STUCK_REASONS = new Set<StuckReason>([
   'send_back_limit',
   'no_report',
@@ -114,6 +133,28 @@ const PIN_KEYS = new Set(['action', 'taskId', 'stepId', 'pick'])
 const PIN_PICK_KEYS = new Set(['agentId', 'model', 'effort'])
 const NOTE_KEYS = new Set(['action', 'taskId', 'text'])
 const UPDATE_KEYS = new Set(['action', 'taskId', 'pinned', 'unread'])
+const COMPLETE_STEP_KEYS = new Set([
+  'action',
+  'taskId',
+  'stepId',
+  'roundId',
+  'outcome',
+  'note',
+  'confirmed',
+])
+const RETRIGGER_STEP_KEYS = new Set([
+  'action',
+  'taskId',
+  'stepId',
+  'expectedRoundId',
+  'text',
+  'choice',
+  'outcome',
+  'confirmed',
+])
+const CLEAR_ASKING_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'confirmed'])
+const REOPEN_ROUND_KEYS = new Set(['action', 'taskId', 'stepId', 'roundId', 'note', 'confirmed'])
+const SESSIONS_KEYS = new Set(['action', 'taskId'])
 
 type ParsedRequest =
   | { action: 'list' }
@@ -154,6 +195,35 @@ type ParsedRequest =
   | { action: 'pin'; taskId: string; stepId: string; pick: WireStepPick | null }
   | { action: 'note'; taskId: string; text: string }
   | { action: 'update'; taskId: string; pinned?: boolean; unread?: boolean }
+  | {
+      action: 'completeStep'
+      taskId: string
+      stepId: string
+      roundId: string
+      outcome?: string
+      note?: string
+      confirmed: true
+    }
+  | {
+      action: 'retriggerStep'
+      taskId: string
+      stepId: string
+      expectedRoundId: string | null
+      text?: string
+      choice?: string
+      outcome?: string
+      confirmed: true
+    }
+  | { action: 'clearAsking'; taskId: string; stepId: string; roundId: string; confirmed: true }
+  | {
+      action: 'reopenRound'
+      taskId: string
+      stepId: string
+      roundId: string
+      note?: string
+      confirmed: true
+    }
+  | { action: 'sessions'; taskId: string }
 
 export interface WireStepPick {
   agentId: string
@@ -341,9 +411,39 @@ export interface WireTasksListResult {
   tasks: WireTaskSummary[]
 }
 
+export interface WireTaskSession {
+  id: string
+  agentId: string
+  title?: string
+  status: string
+  permissionCount: number
+  updatedAt: number
+  stepId?: string
+  roundId?: string
+}
+
+export interface WireTaskSessionsResult {
+  action: 'sessions'
+  revision: number
+  taskId: string
+  sessions: WireTaskSession[]
+}
+
 export interface WireTaskResult {
   action:
-    'get' | 'review' | 'answer' | 'triggerInput' | 'retry' | 'cancel' | 'pin' | 'note' | 'update'
+    | 'get'
+    | 'review'
+    | 'answer'
+    | 'triggerInput'
+    | 'retry'
+    | 'cancel'
+    | 'pin'
+    | 'note'
+    | 'update'
+    | 'completeStep'
+    | 'retriggerStep'
+    | 'clearAsking'
+    | 'reopenRound'
   revision: number
   task: WireTaskView
 }
@@ -363,6 +463,7 @@ export interface WireTaskRemovedEvent {
 interface KnownStepMeta {
   id: string
   by: StepBy
+  mode: StepMode
   outcomes: string[]
   inputRequired: boolean
   inputChoices: string[] | null
@@ -373,6 +474,8 @@ interface KnownRoundMeta {
   stepId: string
   n: number
   state: RoundState
+  asking: boolean
+  stuckReason?: StuckReason
 }
 
 interface KnownTaskView {
@@ -583,6 +686,68 @@ function parseRequest(data: unknown): ParsedRequest {
         ...(data.pinned !== undefined ? { pinned: data.pinned } : {}),
         ...(data.unread !== undefined ? { unread: data.unread } : {}),
       }
+    }
+    case 'completeStep': {
+      checkAllowedKeys(data, COMPLETE_STEP_KEYS)
+      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      const outcome = parseOptionalId(data.outcome, MAX_OUTCOME_CHARS)
+      const note = parseOptionalMultiline(data.note, TASK_NOTE_CHARS)
+      return {
+        action: 'completeStep',
+        taskId: parseRequiredId(data.taskId),
+        stepId: parseRequiredId(data.stepId),
+        roundId: parseRequiredId(data.roundId),
+        ...(outcome !== undefined ? { outcome } : {}),
+        ...(note !== undefined ? { note } : {}),
+        confirmed: true,
+      }
+    }
+    case 'retriggerStep': {
+      checkAllowedKeys(data, RETRIGGER_STEP_KEYS)
+      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      const expectedRoundId =
+        data.expectedRoundId === null ? null : parseRequiredId(data.expectedRoundId)
+      const text = parseOptionalMultiline(data.text, TASK_TEXT_CHARS)
+      const choice = parseOptionalSingleLine(data.choice, STEP_INPUT_CHOICE_CHARS)
+      const outcome = parseOptionalId(data.outcome, MAX_OUTCOME_CHARS)
+      return {
+        action: 'retriggerStep',
+        taskId: parseRequiredId(data.taskId),
+        stepId: parseRequiredId(data.stepId),
+        expectedRoundId,
+        ...(text !== undefined ? { text } : {}),
+        ...(choice !== undefined ? { choice } : {}),
+        ...(outcome !== undefined ? { outcome } : {}),
+        confirmed: true,
+      }
+    }
+    case 'clearAsking': {
+      checkAllowedKeys(data, CLEAR_ASKING_KEYS)
+      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      return {
+        action: 'clearAsking',
+        taskId: parseRequiredId(data.taskId),
+        stepId: parseRequiredId(data.stepId),
+        roundId: parseRequiredId(data.roundId),
+        confirmed: true,
+      }
+    }
+    case 'reopenRound': {
+      checkAllowedKeys(data, REOPEN_ROUND_KEYS)
+      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      const note = parseOptionalMultiline(data.note, TASK_NOTE_CHARS)
+      return {
+        action: 'reopenRound',
+        taskId: parseRequiredId(data.taskId),
+        stepId: parseRequiredId(data.stepId),
+        roundId: parseRequiredId(data.roundId),
+        ...(note !== undefined ? { note } : {}),
+        confirmed: true,
+      }
+    }
+    case 'sessions': {
+      checkAllowedKeys(data, SESSIONS_KEYS)
+      return { action: 'sessions', taskId: parseRequiredId(data.taskId) }
     }
     default:
       throw new PreviewError('unsupported_op')
@@ -1193,12 +1358,43 @@ function projectTaskView(raw: unknown, locale: string): WireTaskView | null {
   }
 }
 
+function projectTaskSession(raw: unknown): WireTaskSession | null {
+  if (!isRecord(raw)) return null
+  const id = sanitizeLine(raw.id, MAX_ID_CHARS)
+  const agentId = sanitizeAgentId(raw.agentId)
+  const status =
+    typeof raw.status === 'string' && SESSION_STATUSES.has(raw.status) ? raw.status : null
+  const updatedAt = sanitizeTimestamp(raw.updatedAt)
+  if (!id || !agentId || !status || updatedAt === undefined) return null
+  const title = sanitizeLine(raw.title, MAX_DISPLAY_CHARS)
+  const permissionCount =
+    typeof raw.permissionCount === 'number' &&
+    Number.isSafeInteger(raw.permissionCount) &&
+    raw.permissionCount >= 0
+      ? raw.permissionCount
+      : 0
+  const taskRef = isRecord(raw.task) ? raw.task : null
+  const stepId = taskRef ? sanitizeLine(taskRef.stepId, MAX_ID_CHARS) : undefined
+  const roundId = taskRef ? sanitizeLine(taskRef.roundId, MAX_ID_CHARS) : undefined
+  return {
+    id,
+    agentId,
+    ...(title !== undefined ? { title } : {}),
+    status,
+    permissionCount,
+    updatedAt,
+    ...(stepId !== undefined ? { stepId } : {}),
+    ...(roundId !== undefined ? { roundId } : {}),
+  }
+}
+
 function buildKnownTaskView(view: WireTaskView): KnownTaskView {
   const steps = new Map<string, KnownStepMeta>()
   for (const step of view.workflowSteps) {
     steps.set(step.id, {
       id: step.id,
       by: step.by,
+      mode: step.mode,
       outcomes: step.outcomes.map((o) => o.name),
       inputRequired: step.input?.required === true,
       inputChoices: step.input?.choices ?? null,
@@ -1209,7 +1405,14 @@ function buildKnownTaskView(view: WireTaskView): KnownTaskView {
     status: view.status,
     circuitBreakerTripped: view.circuitBreakerTripped,
     steps,
-    rounds: view.rounds.map((r) => ({ id: r.id, stepId: r.stepId, n: r.n, state: r.state })),
+    rounds: view.rounds.map((r) => ({
+      id: r.id,
+      stepId: r.stepId,
+      n: r.n,
+      state: r.state,
+      asking: r.asking,
+      ...(r.stuck ? { stuckReason: r.stuck.reason } : {}),
+    })),
     needs: view.needs,
   }
 }
@@ -1511,6 +1714,157 @@ export class TasksService {
             action: 'update',
             revision: this.nextRevision(),
             task,
+          }
+          return result
+        }
+
+        case 'completeStep': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'running' || known.circuitBreakerTripped) {
+            throw new PreviewError('conflict')
+          }
+          const step = known.steps.get(req.stepId)
+          if (!step) throw new PreviewError('not_found')
+          if (step.mode !== 'collab') throw new PreviewError('conflict')
+          const stepRounds = known.rounds.filter((r) => r.stepId === req.stepId)
+          const latest = stepRounds[stepRounds.length - 1]
+          if (!latest || latest.id !== req.roundId || !LIVE_ROUND_STATES.has(latest.state)) {
+            throw new PreviewError('conflict')
+          }
+          if (req.outcome !== undefined && !step.outcomes.includes(req.outcome)) {
+            throw new PreviewError('invalid_request')
+          }
+          const resolvedOutcome =
+            req.outcome ?? (step.outcomes.length === 1 ? step.outcomes[0] : undefined)
+          if (!resolvedOutcome) throw new PreviewError('invalid_request')
+          const raw = await this.ctx.port.request('tasks.completeStep', {
+            taskId: req.taskId,
+            stepId: req.stepId,
+            roundId: req.roundId,
+            outcome: resolvedOutcome,
+            ...(req.note !== undefined ? { note: req.note } : {}),
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'completeStep',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
+        case 'retriggerStep': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.circuitBreakerTripped) throw new PreviewError('conflict')
+          const step = known.steps.get(req.stepId)
+          if (!step) throw new PreviewError('not_found')
+          const stepRounds = known.rounds.filter((r) => r.stepId === req.stepId)
+          const latest = stepRounds[stepRounds.length - 1]
+          const currentRoundId = latest?.id ?? null
+          if (req.expectedRoundId !== currentRoundId) {
+            throw new PreviewError('conflict')
+          }
+          if (step.by === 'you') {
+            if (
+              step.inputChoices &&
+              req.choice !== undefined &&
+              !step.inputChoices.includes(req.choice)
+            ) {
+              throw new PreviewError('invalid_request')
+            }
+            if (req.outcome !== undefined && !step.outcomes.includes(req.outcome)) {
+              throw new PreviewError('invalid_request')
+            }
+            if (step.inputRequired && !req.text && !req.choice) {
+              throw new PreviewError('empty_text')
+            }
+          } else if (!req.text) {
+            throw new PreviewError('empty_text')
+          }
+          const raw = await this.ctx.port.request('tasks.retriggerStep', {
+            taskId: req.taskId,
+            stepId: req.stepId,
+            ...(req.text !== undefined ? { text: req.text } : {}),
+            ...(req.choice !== undefined ? { choice: req.choice } : {}),
+            ...(req.outcome !== undefined ? { outcome: req.outcome } : {}),
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'retriggerStep',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
+        case 'clearAsking': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'running' || known.circuitBreakerTripped) {
+            throw new PreviewError('conflict')
+          }
+          const stepRounds = known.rounds.filter((r) => r.stepId === req.stepId)
+          const latest = stepRounds[stepRounds.length - 1]
+          const hasAskingNeed = known.needs.some(
+            (n) => n.kind === 'asking' && n.stepId === req.stepId && n.roundId === req.roundId,
+          )
+          if (!latest || latest.id !== req.roundId || (!latest.asking && !hasAskingNeed)) {
+            throw new PreviewError('conflict')
+          }
+          const raw = await this.ctx.port.request('tasks.clearAsking', {
+            taskId: req.taskId,
+            roundId: req.roundId,
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'clearAsking',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
+        case 'reopenRound': {
+          const known = this.requireKnownView(req.taskId)
+          if (known.status !== 'running' || known.circuitBreakerTripped) {
+            throw new PreviewError('conflict')
+          }
+          const stepRounds = known.rounds.filter((r) => r.stepId === req.stepId)
+          const latest = stepRounds[stepRounds.length - 1]
+          if (!latest || latest.id !== req.roundId || !REOPEN_ROUND_STATES.has(latest.state)) {
+            throw new PreviewError('conflict')
+          }
+          if (latest.state === 'stuck' && latest.stuckReason === 'send_back_limit') {
+            throw new PreviewError('operation_restricted')
+          }
+          const raw = await this.ctx.port.request('tasks.reopenRound', {
+            taskId: req.taskId,
+            roundId: req.roundId,
+            ...(req.note !== undefined ? { note: req.note } : {}),
+          })
+          const task = this.rememberView(raw)
+          const result: WireTaskResult = {
+            action: 'reopenRound',
+            revision: this.nextRevision(),
+            task,
+          }
+          return result
+        }
+
+        case 'sessions': {
+          const known = this.knownViews.get(req.taskId) ?? this.knownSummaries.get(req.taskId)
+          if (!known) throw new PreviewError('not_found')
+          const rawList = await this.ctx.port.request('tasks.sessions', { taskId: req.taskId })
+          if (!Array.isArray(rawList)) throw new PreviewError('request_failed')
+          const sessions: WireTaskSession[] = []
+          for (const raw of rawList) {
+            const projected = projectTaskSession(raw)
+            if (projected) sessions.push(projected)
+          }
+          const result: WireTaskSessionsResult = {
+            action: 'sessions',
+            revision: this.nextRevision(),
+            taskId: req.taskId,
+            sessions,
           }
           return result
         }

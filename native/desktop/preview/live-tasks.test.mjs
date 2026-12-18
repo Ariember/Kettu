@@ -408,6 +408,76 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
             task.updatedAt += 1000
             return task
           }
+          case 'tasks.completeStep': {
+            const task = store.get(params.taskId)
+            const r = task.rounds.find((x) => x.id === params.roundId)
+            r.state = 'done'
+            r.outcome = params.outcome
+            r.note = params.note ?? null
+            task.steps[2].state = 'done'
+            task.status = 'done'
+            task.running = false
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.retriggerStep': {
+            const task = store.get(params.taskId)
+            task.status = 'running'
+            task.running = true
+            task.rounds.push({
+              ...task.rounds[0],
+              id: 'round-retriggered-2',
+              stepId: params.stepId,
+              n: 2,
+              state: 'working',
+              note: params.text ?? null,
+            })
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.clearAsking': {
+            const task = store.get(params.taskId)
+            const r = task.rounds.find((x) => x.id === params.roundId)
+            r.asking = false
+            task.needs = task.needs.filter((n) => n.kind !== 'asking')
+            task.needsYou = task.needs.length > 0
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.reopenRound': {
+            const task = store.get(params.taskId)
+            const r = task.rounds.find((x) => x.id === params.roundId)
+            r.state = 'working'
+            r.stuck = null
+            task.needs = []
+            task.error = false
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.sessions': {
+            return [
+              {
+                id: 'sess-plan-1',
+                agentId: 'codex',
+                projectPath: `/secret/${SECRET}/repo`,
+                title: '01 Plan · Draft architecture',
+                status: 'ready',
+                permissionCount: 0,
+                updatedAt: 1_700_000_015_000,
+                task: { taskId: params.taskId, stepId: 'plan', roundId: 'round-plan-1' },
+                error: `raw error ${SECRET}`,
+              },
+              {
+                id: 'sess-fake-9',
+                agentId: 'fake-agent',
+                projectPath: `/secret/${SECRET}/repo`,
+                title: 'Fake session must drop',
+                status: 'ready',
+                permissionCount: 0,
+                updatedAt: 1_700_000_016_000,
+              },
+            ]
+          }
           default:
             throw new Error(`Unexpected host call: ${method}`)
         }
@@ -755,6 +825,164 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
   await assert.rejects(
     () => service.handle(0, 26, { action: 'cancel', taskId: 'task-101', confirmed: true }),
     { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // 8b. Recovery, manual collab completion, retrigger, linked sessions, and blocked auto-approve.
+  const collabWf = makeWorkflow()
+  collabWf.steps[2].mode = 'collab'
+  collabWf.steps[2].interactive = true
+  const recoveryTask = makeTaskView({
+    id: 'task-recovery',
+    workflow: collabWf,
+    rounds: [
+      {
+        ...makeTaskView().rounds[0],
+        id: 'round-ask-1',
+        stepId: 'build',
+        n: 1,
+        state: 'working',
+        asking: true,
+        sessionId: 'sess-build-ask',
+      },
+    ],
+    needs: [
+      {
+        kind: 'asking',
+        stepId: 'build',
+        roundId: 'round-ask-1',
+        sessionId: 'sess-build-ask',
+      },
+    ],
+  })
+  store.set('task-recovery', recoveryTask)
+  await service.handle(0, 201, { action: 'get', taskId: 'task-recovery' })
+
+  // clearAsking requires confirmation and exact bound roundId.
+  await assert.rejects(
+    () =>
+      service.handle(0, 202, {
+        action: 'clearAsking',
+        taskId: 'task-recovery',
+        stepId: 'build',
+        roundId: 'round-ask-1',
+        confirmed: false,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 203, {
+        action: 'clearAsking',
+        taskId: 'task-recovery',
+        stepId: 'build',
+        roundId: 'round-stale',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const cleared = await service.handle(0, 204, {
+    action: 'clearAsking',
+    taskId: 'task-recovery',
+    stepId: 'build',
+    roundId: 'round-ask-1',
+    confirmed: true,
+  })
+  assert.equal(cleared.action, 'clearAsking')
+  assert.equal(cleared.task.needs.length, 0)
+
+  // reopenRound enforces confirmation, round binding, and send_back_limit restriction.
+  await assert.rejects(
+    () =>
+      service.handle(0, 205, {
+        action: 'reopenRound',
+        taskId: 'task-limit',
+        stepId: 'plan',
+        roundId: 'round-lim-1',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  const reopened = await service.handle(0, 206, {
+    action: 'reopenRound',
+    taskId: 'task-recovery',
+    stepId: 'build',
+    roundId: 'round-ask-1',
+    note: 'Resume final verification.',
+    confirmed: true,
+  })
+  assert.equal(reopened.action, 'reopenRound')
+
+  // completeStep only runs on live collab steps with confirmation.
+  await assert.rejects(
+    () =>
+      service.handle(0, 207, {
+        action: 'completeStep',
+        taskId: 'task-recovery',
+        stepId: 'plan',
+        roundId: 'round-ask-1',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const completed = await service.handle(0, 208, {
+    action: 'completeStep',
+    taskId: 'task-recovery',
+    stepId: 'build',
+    roundId: 'round-ask-1',
+    note: 'Collab finished.',
+    confirmed: true,
+  })
+  assert.equal(completed.action, 'completeStep')
+  assert.equal(completed.task.status, 'done')
+
+  // retriggerStep requires confirmation, exact expectedRoundId, non-empty instructions on agent steps.
+  await assert.rejects(
+    () =>
+      service.handle(0, 209, {
+        action: 'retriggerStep',
+        taskId: 'task-recovery',
+        stepId: 'build',
+        expectedRoundId: 'round-wrong',
+        text: 'Try again with new spec.',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 210, {
+        action: 'retriggerStep',
+        taskId: 'task-recovery',
+        stepId: 'build',
+        expectedRoundId: 'round-ask-1',
+        text: '   ',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'empty_text' },
+  )
+  const retriggered = await service.handle(0, 211, {
+    action: 'retriggerStep',
+    taskId: 'task-recovery',
+    stepId: 'build',
+    expectedRoundId: 'round-ask-1',
+    text: 'Re-run build with stricter check.',
+    confirmed: true,
+  })
+  assert.equal(retriggered.action, 'retriggerStep')
+  assert.equal(retriggered.task.status, 'running')
+
+  // Linked sessions project safely and drop fake-agent and raw secrets.
+  const linked = await service.handle(0, 212, { action: 'sessions', taskId: 'task-recovery' })
+  assert.equal(linked.action, 'sessions')
+  assert.equal(linked.sessions.length, 1)
+  assert.equal(linked.sessions[0].id, 'sess-plan-1')
+  assert.equal(linked.sessions[0].stepId, 'plan')
+  assert.ok(!JSON.stringify(linked).includes(SECRET))
+
+  // saveWorkflow is intentionally not exposed because host saveDraft auto-approves.
+  await assert.rejects(
+    () => service.handle(0, 213, { action: 'saveWorkflow', taskId: 'task-recovery' }),
+    { name: 'PreviewError', code: 'unsupported_op' },
   )
 
   // 9. Host failures never return empty list and never leak secrets.

@@ -10,8 +10,10 @@ use crate::{Page, Workbench};
 
 pub(crate) use model::State;
 use model::{
-    ActionKind, DetailTab, NoticeKind, PendingAction, PendingDetail, PendingList, ReceiveOutcome,
-    RoundState, StepBy, StuckReason, TaskNeed, TaskStatus, error_label, latest_round_for_step,
+    ActionKind, ConfirmAction, ConfirmKind, DetailTab, NoticeKind, PendingAction, PendingDetail,
+    PendingList, PendingSessions, ReceiveOutcome, RoundState, StepBy, StepMode, StuckReason,
+    TaskNeed, TaskStatus, error_label, is_live_round_state, is_reopenable_round_state,
+    latest_round_for_step,
 };
 
 impl Workbench {
@@ -40,6 +42,7 @@ impl Workbench {
             None => {
                 self.live_tasks.selected_task_id = None;
                 self.live_tasks.detail = None;
+                self.live_tasks.sessions.clear();
                 self.live_tasks.detail_error = None;
                 self.live_tasks.selected_step_id = None;
                 self.live_tasks.reset_step_drafts();
@@ -97,6 +100,17 @@ impl Workbench {
                 NoticeKind::PinSaved => t.tr("Step pin updated.", "步骤模型固定已更新。"),
                 NoticeKind::NoteAdded => t.tr("Note sent to task.", "任务备注已添加。"),
                 NoticeKind::Updated => t.tr("Task updated.", "任务状态已更新。"),
+                NoticeKind::StepCompleted => {
+                    t.tr("Step completed and advanced.", "步骤已手动完成并推进。")
+                }
+                NoticeKind::StepRetriggered => {
+                    t.tr("Step re-run started.", "已从此步骤重新触发执行。")
+                }
+                NoticeKind::AskingCleared => t.tr(
+                    "Stale prompt cleared; step resumed.",
+                    "已清除卡死提问并唤醒步骤。",
+                ),
+                NoticeKind::RoundReopened => t.tr("Round reopened.", "已原地重开当前轮次。"),
                 NoticeKind::Conflict => error_label("conflict", t),
                 NoticeKind::ActionFailed => {
                     let code = self
@@ -165,6 +179,7 @@ impl Workbench {
         self.live_tasks.detail_error = None;
         if changed {
             self.live_tasks.detail = None;
+            self.live_tasks.sessions.clear();
             self.live_tasks.selected_step_id = None;
             self.live_tasks.detail_tab = DetailTab::Steps;
             self.live_tasks.pin_step_id = None;
@@ -182,20 +197,34 @@ impl Workbench {
         let id = self.active;
         let payload = json!({ "action": "get", "taskId": task_id });
         if let Some(token) = self.send_service("tasks", id, payload, cx) {
-            self.live_tasks.pending_detail = Some(PendingDetail { id, token, task_id });
+            self.live_tasks.pending_detail = Some(PendingDetail {
+                id,
+                token,
+                task_id: task_id.clone(),
+            });
             self.live_tasks.detail_error = None;
+            self.request_live_task_sessions(task_id, cx);
             cx.notify();
         }
     }
 
+    fn request_live_task_sessions(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let id = self.active;
+        let payload = json!({ "action": "sessions", "taskId": task_id });
+        if let Some(token) = self.send_service("tasks", id, payload, cx) {
+            self.live_tasks.pending_sessions = Some(PendingSessions { id, token, task_id });
+        }
+    }
+
     pub(super) fn close_live_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.live_tasks.confirm_cancel_task_id = None;
+        self.live_tasks.confirm_action = None;
         self.navigate(Page::Overview, window, cx);
     }
 
     pub(super) fn back_to_live_tasks_list(&mut self, cx: &mut Context<Self>) {
         self.live_tasks.selected_task_id = None;
         self.live_tasks.detail = None;
+        self.live_tasks.sessions.clear();
         self.live_tasks.detail_error = None;
         self.live_tasks.selected_step_id = None;
         self.live_tasks.reset_step_drafts();
@@ -471,28 +500,342 @@ impl Workbench {
         }
     }
 
-    pub(super) fn submit_live_task_cancel(&mut self, task_id: String, cx: &mut Context<Self>) {
+    pub(super) fn stage_cancel_task(&mut self, task_id: String, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
             return;
         }
-        if self.live_tasks.confirm_cancel_task_id.as_deref() != Some(task_id.as_str()) {
-            self.live_tasks.confirm_cancel_task_id = Some(task_id);
+        self.live_tasks.confirm_action = Some(ConfirmAction {
+            kind: ConfirmKind::Cancel,
+            task_id,
+            step_id: None,
+            round_id: None,
+            round_n: None,
+            outcome: None,
+            outcome_label: None,
+            text: None,
+            restarts_ended: false,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn stage_complete_step(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        round_id: String,
+        outcome: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
+            return;
+        }
+        let info = self.live_tasks.detail.as_ref().and_then(|view| {
+            if view.summary.id != task_id
+                || view.summary.status != TaskStatus::Running
+                || view.circuit_breaker_tripped
+            {
+                return None;
+            }
+            let step = view.workflow_steps.iter().find(|s| s.id == step_id)?;
+            if step.mode != StepMode::Collab {
+                return None;
+            }
+            let round = latest_round_for_step(view, &step_id)?;
+            if round.id != round_id || !is_live_round_state(round.state) {
+                return None;
+            }
+            let chosen = if let Some(ref name) = outcome {
+                step.outcomes.iter().find(|o| &o.name == name)
+            } else if step.outcomes.len() == 1 {
+                step.outcomes.first()
+            } else {
+                None
+            }?;
+            Some((round.n, chosen.name.clone(), chosen.label.clone()))
+        });
+        let Some((round_n, outcome_name, outcome_label)) = info else {
+            self.live_tasks.action_error = Some("conflict".into());
+            self.notice(error_label("conflict", self.theme), cx);
+            self.request_live_task_detail(task_id, cx);
+            return;
+        };
+        let note = self
+            .live_tasks
+            .step_action_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.live_tasks.confirm_action = Some(ConfirmAction {
+            kind: ConfirmKind::CompleteStep,
+            task_id,
+            step_id: Some(step_id),
+            round_id: Some(round_id),
+            round_n: Some(round_n),
+            outcome: Some(outcome_name),
+            outcome_label: Some(outcome_label),
+            text: note,
+            restarts_ended: false,
+        });
+        self.live_tasks.action_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn stage_retrigger_step(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
+            return;
+        }
+        let info = self.live_tasks.detail.as_ref().and_then(|view| {
+            if view.summary.id != task_id || view.circuit_breaker_tripped {
+                return None;
+            }
+            let step = view.workflow_steps.iter().find(|s| s.id == step_id)?;
+            let latest = latest_round_for_step(view, &step_id);
+            Some((
+                step.by,
+                step.input.as_ref().is_some_and(|cfg| cfg.required),
+                latest.map(|r| r.id.clone()),
+                latest.map(|r| r.n),
+                view.summary.status != TaskStatus::Running,
+            ))
+        });
+        let Some((by, input_required, expected_round_id, round_n, restarts_ended)) = info else {
+            self.live_tasks.action_error = Some("conflict".into());
+            self.notice(error_label("conflict", self.theme), cx);
+            self.request_live_task_detail(task_id, cx);
+            return;
+        };
+        let text = self
+            .live_tasks
+            .step_action_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        if (by == StepBy::Agent || input_required) && text.is_empty() {
+            self.live_tasks.action_error = Some("empty_text".into());
+            self.notice(
+                self.theme.tr(
+                    "Enter new instructions before re-running from this step.",
+                    "重新触发此步骤前请先输入新的指示或说明。",
+                ),
+                cx,
+            );
             cx.notify();
             return;
         }
-        let id = self.active;
-        let payload = json!({
-            "action": "cancel",
-            "taskId": task_id,
-            "confirmed": true,
+        self.live_tasks.confirm_action = Some(ConfirmAction {
+            kind: ConfirmKind::RetriggerStep,
+            task_id,
+            step_id: Some(step_id),
+            round_id: expected_round_id,
+            round_n,
+            outcome: None,
+            outcome_label: None,
+            text: (!text.is_empty()).then_some(text),
+            restarts_ended,
         });
-        if let Some(token) = self.send_service("tasks", id, payload, cx) {
+        self.live_tasks.action_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn stage_clear_asking(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        round_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
+            return;
+        }
+        let round_n = self.live_tasks.detail.as_ref().and_then(|view| {
+            if view.summary.id != task_id
+                || view.summary.status != TaskStatus::Running
+                || view.circuit_breaker_tripped
+            {
+                return None;
+            }
+            let latest = latest_round_for_step(view, &step_id)?;
+            if latest.id != round_id {
+                return None;
+            }
+            Some(latest.n)
+        });
+        let Some(round_n) = round_n else {
+            self.live_tasks.action_error = Some("conflict".into());
+            self.notice(error_label("conflict", self.theme), cx);
+            self.request_live_task_detail(task_id, cx);
+            return;
+        };
+        self.live_tasks.confirm_action = Some(ConfirmAction {
+            kind: ConfirmKind::ClearAsking,
+            task_id,
+            step_id: Some(step_id),
+            round_id: Some(round_id),
+            round_n: Some(round_n),
+            outcome: None,
+            outcome_label: None,
+            text: None,
+            restarts_ended: false,
+        });
+        self.live_tasks.action_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn stage_reopen_round(
+        &mut self,
+        task_id: String,
+        step_id: String,
+        round_id: String,
+        from_retry_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
+            return;
+        }
+        let check = self.live_tasks.detail.as_ref().and_then(|view| {
+            if view.summary.id != task_id
+                || view.summary.status != TaskStatus::Running
+                || view.circuit_breaker_tripped
+            {
+                return None;
+            }
+            let latest = latest_round_for_step(view, &step_id)?;
+            if latest.id != round_id || !is_reopenable_round_state(latest.state) {
+                return None;
+            }
+            if latest
+                .stuck
+                .as_ref()
+                .is_some_and(|s| s.reason == StuckReason::SendBackLimit)
+            {
+                return Some(Err("operation_restricted"));
+            }
+            Some(Ok(latest.n))
+        });
+        let round_n = match check {
+            Some(Ok(n)) => n,
+            Some(Err(code)) => {
+                self.live_tasks.action_error = Some(code.into());
+                self.notice(error_label(code, self.theme), cx);
+                cx.notify();
+                return;
+            }
+            None => {
+                self.live_tasks.action_error = Some("conflict".into());
+                self.notice(error_label("conflict", self.theme), cx);
+                self.request_live_task_detail(task_id, cx);
+                return;
+            }
+        };
+        let input_slot = if from_retry_input {
+            self.live_tasks.retry_note_input.as_ref()
+        } else {
+            self.live_tasks.step_action_input.as_ref()
+        };
+        let note = input_slot
+            .map(|inp| inp.read(cx).value().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.live_tasks.confirm_action = Some(ConfirmAction {
+            kind: ConfirmKind::ReopenRound,
+            task_id,
+            step_id: Some(step_id),
+            round_id: Some(round_id),
+            round_n: Some(round_n),
+            outcome: None,
+            outcome_label: None,
+            text: note,
+            restarts_ended: false,
+        });
+        self.live_tasks.action_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn confirm_live_task_action(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
+            return;
+        }
+        let Some(action) = self.live_tasks.confirm_action.clone() else {
+            return;
+        };
+        let mut payload = serde_json::Map::new();
+        let kind = match action.kind {
+            ConfirmKind::Cancel => {
+                payload.insert("action".into(), json!("cancel"));
+                payload.insert("taskId".into(), json!(action.task_id));
+                payload.insert("confirmed".into(), json!(true));
+                ActionKind::Cancel
+            }
+            ConfirmKind::CompleteStep => {
+                let (Some(step_id), Some(round_id)) = (action.step_id, action.round_id) else {
+                    return;
+                };
+                payload.insert("action".into(), json!("completeStep"));
+                payload.insert("taskId".into(), json!(action.task_id));
+                payload.insert("stepId".into(), json!(step_id));
+                payload.insert("roundId".into(), json!(round_id));
+                if let Some(outcome) = action.outcome {
+                    payload.insert("outcome".into(), json!(outcome));
+                }
+                if let Some(note) = action.text {
+                    payload.insert("note".into(), json!(note));
+                }
+                payload.insert("confirmed".into(), json!(true));
+                ActionKind::CompleteStep
+            }
+            ConfirmKind::RetriggerStep => {
+                let Some(step_id) = action.step_id else {
+                    return;
+                };
+                payload.insert("action".into(), json!("retriggerStep"));
+                payload.insert("taskId".into(), json!(action.task_id));
+                payload.insert("stepId".into(), json!(step_id));
+                payload.insert("expectedRoundId".into(), json!(action.round_id));
+                if let Some(text) = action.text {
+                    payload.insert("text".into(), json!(text));
+                }
+                payload.insert("confirmed".into(), json!(true));
+                ActionKind::RetriggerStep
+            }
+            ConfirmKind::ClearAsking => {
+                let (Some(step_id), Some(round_id)) = (action.step_id, action.round_id) else {
+                    return;
+                };
+                payload.insert("action".into(), json!("clearAsking"));
+                payload.insert("taskId".into(), json!(action.task_id));
+                payload.insert("stepId".into(), json!(step_id));
+                payload.insert("roundId".into(), json!(round_id));
+                payload.insert("confirmed".into(), json!(true));
+                ActionKind::ClearAsking
+            }
+            ConfirmKind::ReopenRound => {
+                let (Some(step_id), Some(round_id)) = (action.step_id, action.round_id) else {
+                    return;
+                };
+                payload.insert("action".into(), json!("reopenRound"));
+                payload.insert("taskId".into(), json!(action.task_id));
+                payload.insert("stepId".into(), json!(step_id));
+                payload.insert("roundId".into(), json!(round_id));
+                if let Some(note) = action.text {
+                    payload.insert("note".into(), json!(note));
+                }
+                payload.insert("confirmed".into(), json!(true));
+                ActionKind::ReopenRound
+            }
+        };
+
+        let id = self.active;
+        if let Some(token) = self.send_service("tasks", id, Value::Object(payload), cx) {
             self.live_tasks.action_error = None;
             self.live_tasks.pending_action = Some(PendingAction {
                 id,
                 token,
-                task_id,
-                kind: ActionKind::Cancel,
+                task_id: action.task_id,
+                kind,
             });
             cx.notify();
         }
@@ -725,6 +1068,14 @@ impl Workbench {
             let entity = self.make_task_input(ph, window, cx);
             self.live_tasks.retry_note_input = Some(entity);
         }
+        if self.live_tasks.step_action_input.is_none() {
+            let ph = t.tr(
+                "Note for completing/reopening, or new instructions to re-run step…",
+                "完成/重开备注，或重新触发此步骤的新指令…",
+            );
+            let entity = self.make_task_input(ph, window, cx);
+            self.live_tasks.step_action_input = Some(entity);
+        }
         if self.live_tasks.task_note_input.is_none() {
             let ph = t.tr(
                 "Add a note for running & upcoming steps…",
@@ -776,6 +1127,7 @@ impl Workbench {
             self.live_tasks.review_note_input.clone(),
             self.live_tasks.person_input.clone(),
             self.live_tasks.retry_note_input.clone(),
+            self.live_tasks.step_action_input.clone(),
             self.live_tasks.task_note_input.clone(),
         ]
         .into_iter()

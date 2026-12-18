@@ -250,6 +250,8 @@ pub(super) enum TaskNeed {
     Asking {
         #[serde(rename = "stepId")]
         step_id: String,
+        #[serde(rename = "roundId")]
+        round_id: String,
         #[serde(rename = "sessionId")]
         session_id: String,
         #[serde(default, rename = "hostName")]
@@ -381,6 +383,42 @@ pub(super) enum DetailTab {
     Pin,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TaskSession {
+    pub(super) id: String,
+    pub(super) agent_id: String,
+    #[serde(default)]
+    pub(super) title: Option<String>,
+    pub(super) status: String,
+    #[serde(default)]
+    pub(super) permission_count: usize,
+    #[serde(default)]
+    pub(super) step_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConfirmKind {
+    Cancel,
+    CompleteStep,
+    RetriggerStep,
+    ClearAsking,
+    ReopenRound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ConfirmAction {
+    pub(super) kind: ConfirmKind,
+    pub(super) task_id: String,
+    pub(super) step_id: Option<String>,
+    pub(super) round_id: Option<String>,
+    pub(super) round_n: Option<usize>,
+    pub(super) outcome: Option<String>,
+    pub(super) outcome_label: Option<String>,
+    pub(super) text: Option<String>,
+    pub(super) restarts_ended: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ActionKind {
     ReviewApprove,
@@ -392,6 +430,17 @@ pub(super) enum ActionKind {
     Pin,
     Note,
     Update,
+    CompleteStep,
+    RetriggerStep,
+    ClearAsking,
+    ReopenRound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingSessions {
+    pub(super) id: usize,
+    pub(super) token: u32,
+    pub(super) task_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -427,6 +476,10 @@ pub(super) enum NoticeKind {
     PinSaved,
     NoteAdded,
     Updated,
+    StepCompleted,
+    StepRetriggered,
+    AskingCleared,
+    RoundReopened,
     Conflict,
     ActionFailed,
 }
@@ -456,6 +509,13 @@ struct TaskResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionsResponse {
+    task_id: String,
+    sessions: Vec<TaskSession>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 enum PushEvent {
     Changed {
@@ -480,21 +540,24 @@ pub(crate) struct State {
     pub(super) tasks: Vec<TaskSummary>,
     pub(super) selected_task_id: Option<String>,
     pub(super) detail: Option<TaskView>,
+    pub(super) sessions: Vec<TaskSession>,
     pub(super) selected_step_id: Option<String>,
     pub(super) filter: ListFilter,
     pub(super) detail_tab: DetailTab,
-    pub(super) confirm_cancel_task_id: Option<String>,
+    pub(super) confirm_action: Option<ConfirmAction>,
     pub(super) input_choice: Option<String>,
     pub(super) pin_step_id: Option<String>,
     pub(super) pin_agent_id: Option<String>,
     pub(super) review_note_input: Option<Entity<InputState>>,
     pub(super) person_input: Option<Entity<InputState>>,
     pub(super) retry_note_input: Option<Entity<InputState>>,
+    pub(super) step_action_input: Option<Entity<InputState>>,
     pub(super) task_note_input: Option<Entity<InputState>>,
     pub(super) pin_model_input: Option<Entity<InputState>>,
     pub(super) pin_effort_input: Option<Entity<InputState>>,
     pub(super) pending_list: Option<PendingList>,
     pub(super) pending_detail: Option<PendingDetail>,
+    pub(super) pending_sessions: Option<PendingSessions>,
     pub(super) pending_action: Option<PendingAction>,
     pub(super) subscriptions: Vec<Subscription>,
 }
@@ -577,7 +640,7 @@ impl State {
 
     pub(super) fn reset_step_drafts(&mut self) {
         self.input_choice = None;
-        self.confirm_cancel_task_id = None;
+        self.confirm_action = None;
         self.action_error = None;
     }
 
@@ -600,10 +663,32 @@ impl State {
             if !keep_step {
                 self.selected_step_id = default_step_id(&view).map(str::to_owned);
             }
-            if view.summary.status != TaskStatus::Running
-                && self.confirm_cancel_task_id.as_deref() == Some(id.as_str())
+            if let Some(pending) = &self.confirm_action
+                && pending.task_id == id
             {
-                self.confirm_cancel_task_id = None;
+                let stale = match pending.kind {
+                    ConfirmKind::Cancel => view.summary.status != TaskStatus::Running,
+                    ConfirmKind::RetriggerStep => {
+                        view.circuit_breaker_tripped
+                            || pending.step_id.as_deref().is_none_or(|sid| {
+                                latest_round_for_step(&view, sid).map(|r| r.id.as_str())
+                                    != pending.round_id.as_deref()
+                            })
+                    }
+                    ConfirmKind::CompleteStep
+                    | ConfirmKind::ClearAsking
+                    | ConfirmKind::ReopenRound => {
+                        view.summary.status != TaskStatus::Running
+                            || view.circuit_breaker_tripped
+                            || pending.step_id.as_deref().is_none_or(|sid| {
+                                latest_round_for_step(&view, sid).map(|r| r.id.as_str())
+                                    != pending.round_id.as_deref()
+                            })
+                    }
+                };
+                if stale {
+                    self.confirm_action = None;
+                }
             }
             self.detail = Some(view);
             self.detail_error = None;
@@ -647,6 +732,7 @@ impl State {
                     if self.selected_task_id.as_deref() == Some(task_id.as_str()) {
                         self.selected_task_id = None;
                         self.detail = None;
+                        self.sessions.clear();
                         self.selected_step_id = None;
                         self.detail_error = None;
                         self.reset_step_drafts();
@@ -755,6 +841,31 @@ impl State {
         }
 
         if self
+            .pending_sessions
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.token == token)
+        {
+            let pending = self.pending_sessions.take().unwrap();
+            if id != active_row
+                || self.selected_task_id.as_deref() != Some(pending.task_id.as_str())
+            {
+                return ReceiveOutcome::Ignored;
+            }
+            if let Ok(value) = result
+                && let Ok(resp) = serde_json::from_value::<SessionsResponse>(value)
+                && resp.task_id == pending.task_id
+            {
+                self.sessions = resp.sessions;
+                return ReceiveOutcome::Updated {
+                    reload_detail: None,
+                    clear_inputs: false,
+                    notice: None,
+                };
+            }
+            return ReceiveOutcome::Ignored;
+        }
+
+        if self
             .pending_action
             .as_ref()
             .is_some_and(|p| p.id == id && p.token == token)
@@ -778,7 +889,7 @@ impl State {
                         self.apply_view(resp.task);
                     }
                     self.action_error = None;
-                    self.confirm_cancel_task_id = None;
+                    self.confirm_action = None;
                     self.input_choice = None;
                     let notice = match pending.kind {
                         ActionKind::ReviewApprove => NoticeKind::ReviewApproved,
@@ -789,6 +900,10 @@ impl State {
                         ActionKind::Pin => NoticeKind::PinSaved,
                         ActionKind::Note => NoticeKind::NoteAdded,
                         ActionKind::Update => NoticeKind::Updated,
+                        ActionKind::CompleteStep => NoticeKind::StepCompleted,
+                        ActionKind::RetriggerStep => NoticeKind::StepRetriggered,
+                        ActionKind::ClearAsking => NoticeKind::AskingCleared,
+                        ActionKind::ReopenRound => NoticeKind::RoundReopened,
                     };
                     return ReceiveOutcome::Updated {
                         reload_detail: None,
@@ -799,6 +914,9 @@ impl State {
                 Err(code) => {
                     let is_conflict = code == "conflict";
                     self.action_error = Some(code);
+                    if is_conflict {
+                        self.confirm_action = None;
+                    }
                     let reload_detail = if is_conflict
                         && self.selected_task_id.as_deref() == Some(pending.task_id.as_str())
                     {
@@ -852,6 +970,43 @@ pub(super) fn latest_round_for_step<'a>(
     step_id: &str,
 ) -> Option<&'a RoundView> {
     view.rounds.iter().rev().find(|r| r.step_id == step_id)
+}
+
+pub(super) fn is_live_round_state(state: RoundState) -> bool {
+    matches!(
+        state,
+        RoundState::Queued
+            | RoundState::Starting
+            | RoundState::Working
+            | RoundState::Picking
+            | RoundState::Reviewing
+            | RoundState::Person
+            | RoundState::Stuck
+    )
+}
+
+pub(super) fn is_reopenable_round_state(state: RoundState) -> bool {
+    matches!(
+        state,
+        RoundState::Stuck
+            | RoundState::Working
+            | RoundState::Picking
+            | RoundState::Stopped
+            | RoundState::Done
+    )
+}
+
+pub(super) fn session_status_label(status: &str, t: Theme) -> &'static str {
+    match status {
+        "starting" => t.tr("Starting", "启动中"),
+        "running" => t.tr("Running", "运行中"),
+        "awaiting_permission" => t.tr("Waiting", "待确认"),
+        "ready" => t.tr("Ready", "就绪"),
+        "closed" => t.tr("Closed", "已关闭"),
+        "failed" => t.tr("Failed", "失败"),
+        "auth_required" => t.tr("Auth needed", "需登录"),
+        _ => t.tr("Unknown", "未知"),
+    }
 }
 
 pub(super) fn step_title<'a>(view: &'a TaskView, step_id: &'a str) -> &'a str {
@@ -1287,5 +1442,58 @@ mod tests {
             }
         );
         assert_eq!(state.action_error.as_deref(), Some("conflict"));
+    }
+
+    #[test]
+    fn confirm_action_clears_when_round_changes_on_push() {
+        let mut state = State {
+            selected_task_id: Some("t1".into()),
+            confirm_action: Some(ConfirmAction {
+                kind: ConfirmKind::ReopenRound,
+                task_id: "t1".into(),
+                step_id: Some("plan".into()),
+                round_id: Some("r-old".into()),
+                round_n: Some(1),
+                outcome: None,
+                outcome_label: None,
+                text: None,
+                restarts_ended: false,
+            }),
+            ..Default::default()
+        };
+        let outcome = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({ "event": "changed", "revision": 5, "task": sample_view("t1", "running") })),
+        );
+        assert!(matches!(outcome, ReceiveOutcome::Updated { .. }));
+        assert!(state.confirm_action.is_none());
+    }
+
+    #[test]
+    fn linked_sessions_drop_stale_task_response() {
+        let mut state = State {
+            selected_task_id: Some("t2".into()),
+            pending_sessions: Some(PendingSessions {
+                id: 0,
+                token: 11,
+                task_id: "t1".into(),
+            }),
+            ..Default::default()
+        };
+        let ignored = state.apply_response(
+            0,
+            11,
+            0,
+            Ok(json!({
+                "action": "sessions",
+                "revision": 1,
+                "taskId": "t1",
+                "sessions": [{ "id": "s1", "agentId": "codex", "status": "ready", "updatedAt": 1000 }]
+            })),
+        );
+        assert_eq!(ignored, ReceiveOutcome::Ignored);
+        assert!(state.sessions.is_empty());
     }
 }
