@@ -15,7 +15,7 @@ use std::{
 pub(super) const MAX_BYTES: u64 = 20 * 1024 * 1024;
 // The live host reads at most 7 MiB per line. 3.75 MiB becomes 5 MiB of
 // base64, leaving space for 256 Ki UTF-16 units even with JSON escapes.
-pub(super) const COPY_BYTES: u64 = 15 * 1024 * 1024 / 4;
+pub(in crate::composer) const COPY_BYTES: u64 = 15 * 1024 * 1024 / 4;
 const RETAINED_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]

@@ -90,6 +90,7 @@ mod tests {
             name: format!("{id}.txt"),
             detail: "1 KB".into(),
             kind: AttachmentKind::File,
+            preview: None,
         }
     }
 

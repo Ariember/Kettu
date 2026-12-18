@@ -16,6 +16,7 @@ pub(crate) enum Overlay {
     History,
     HistoryMenu(bool, Point<Pixels>),
     Shortcuts,
+    ImagePreview,
 }
 
 impl Page {
@@ -49,6 +50,7 @@ impl Workbench {
         self.sidebar.peek.clear();
         self.thread.clear_selection();
         self.overlay = None;
+        self.close_image_lightbox();
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
         self.layout.maximized = false;
@@ -124,6 +126,7 @@ impl Workbench {
             self.history.push(self.place());
         }
         self.overlay = None;
+        self.close_image_lightbox();
         self.sidebar.peek.clear();
         self.layout.drawer = false;
         self.layout.tabs_menu = false;

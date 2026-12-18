@@ -1,7 +1,15 @@
-use super::selection::{COPY_BYTES, MAX_BYTES, Problem, Selection, check, selected};
+use super::{
+    preview::ImagePreview,
+    selection::{COPY_BYTES, MAX_BYTES, Problem, Selection, check, selected},
+};
 use crate::{Theme, composer::ATTACHMENT_LIMIT};
 use gpui::{Image, ImageFormat};
 use std::path::PathBuf;
+
+pub(in crate::composer) struct Prepared {
+    pub(super) selection: Selection,
+    pub(super) preview: Option<ImagePreview>,
+}
 
 pub(in crate::composer) enum Input {
     Paths(Vec<PathBuf>),
@@ -93,6 +101,10 @@ fn clipboard_image(image: Image, remaining: u64) -> Result<(Vec<u8>, &'static st
     }
 }
 
+pub(in crate::composer) fn decode_clipboard_image(image: Image) -> Option<(Vec<u8>, &'static str)> {
+    clipboard_image(image, COPY_BYTES).ok()
+}
+
 impl Input {
     pub(super) fn len(&self) -> usize {
         match self {
@@ -106,17 +118,26 @@ impl Input {
         project: &str,
         first: usize,
         zh: bool,
-    ) -> Result<Vec<Selection>, Problem> {
+    ) -> Result<Vec<Prepared>, Problem> {
         let mut items = Vec::new();
         let mut remaining = COPY_BYTES;
         match self {
             Self::Paths(paths) => {
                 for path in paths {
-                    let item = selected(path, project, remaining)?;
-                    if item.copy().is_some() {
-                        remaining -= item.size();
+                    let selection = selected(path.clone(), project, remaining)?;
+                    if selection.copy().is_some() {
+                        remaining -= selection.size();
                     }
-                    items.push(item);
+                    let preview = if selection.image() {
+                        if let Some(copy) = selection.copy() {
+                            ImagePreview::from_bytes(copy.clone())
+                        } else {
+                            ImagePreview::from_path(&path, COPY_BYTES)
+                        }
+                    } else {
+                        None
+                    };
+                    items.push(Prepared { selection, preview });
                 }
             }
             Self::Clipboard(images) => {
@@ -129,11 +150,19 @@ impl Input {
                     } else {
                         format!("Image {number}.{ext}")
                     };
-                    items.push(Selection::from_bytes(name, bytes, true)?);
+                    let selection = Selection::from_bytes(name, bytes, true)?;
+                    let preview = selection
+                        .copy()
+                        .and_then(|copy| ImagePreview::from_bytes(copy.clone()));
+                    items.push(Prepared { selection, preview });
                 }
             }
         }
-        check(project, items.len(), items.iter())?;
+        check(
+            project,
+            items.len(),
+            items.iter().map(|item| &item.selection),
+        )?;
         Ok(items)
     }
 }
@@ -174,7 +203,8 @@ mod tests {
         let items = Input::Paths(vec![file, folder, outside.clone()])
             .prepare(project, 1, false)
             .unwrap();
-        let wire = serde_json::to_value(items).unwrap();
+        let selections: Vec<_> = items.into_iter().map(|item| item.selection).collect();
+        let wire = serde_json::to_value(selections).unwrap();
         assert_eq!(wire[0]["path"], "sample.txt");
         assert_eq!(wire[0]["size"], 5);
         assert!(wire[0]["modified"].is_u64());
@@ -204,7 +234,7 @@ mod tests {
         let image = Image::from_bytes(ImageFormat::Png, b"text".to_vec());
         assert_eq!(clipboard_image(image.clone(), 1), Err(Problem::CopySize));
         let batch = pasted(&[&image]).unwrap();
-        assert_eq!(batch.prepare("", 1, true), Err(Problem::Image));
+        assert!(matches!(batch.prepare("", 1, true), Err(Problem::Image)));
         assert!(matches!(
             pasted(&[&image; ATTACHMENT_LIMIT + 1]),
             Err(Problem::Limit)
@@ -222,8 +252,16 @@ mod tests {
         assert_eq!(clipboard_image(image.clone(), 1), Err(Problem::CopySize));
         let batch = pasted(&[&image]).unwrap();
         let items = batch.prepare("", 2, true).unwrap();
-        assert_eq!(items[0].name(), "图片 2.png");
-        assert!(items[0].image());
-        assert!(items[0].copy().unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(items[0].selection.name(), "图片 2.png");
+        assert!(items[0].selection.image());
+        assert!(
+            items[0]
+                .selection
+                .copy()
+                .unwrap()
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+        );
+        let preview = items[0].preview.as_ref().unwrap();
+        assert_eq!(preview.dimensions(), Some((1, 1)));
     }
 }

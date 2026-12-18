@@ -1,6 +1,7 @@
 //! Live submissions keep their original editable draft until the host has
 //! accepted the operation. Only the selection and prompt cross the pipe.
 mod input;
+mod preview;
 mod selection;
 
 use super::{
@@ -8,9 +9,10 @@ use super::{
     format_bytes, host_attachment_notice, row,
 };
 use gpui::{App, Context, Div, Image, Window, div, prelude::*, px};
-pub(super) use input::Input;
+pub(super) use input::{Input, Prepared, decode_clipboard_image};
+pub(crate) use preview::{ImagePreview, display_image_title};
 use selection::Problem;
-pub(super) use selection::Selection;
+pub(super) use selection::{COPY_BYTES, Selection};
 use serde::Serialize;
 
 #[derive(Clone)]
@@ -300,7 +302,7 @@ impl Workbench {
         &mut self,
         id: usize,
         project: &str,
-        items: Vec<Selection>,
+        items: Vec<Prepared>,
     ) -> Result<(), Problem> {
         let t = self.theme;
         let session = self
@@ -318,10 +320,15 @@ impl Workbench {
             existing
                 .iter()
                 .filter_map(Attachment::selection)
-                .chain(&items),
+                .chain(items.iter().map(|item| &item.selection)),
         )?;
-        selection::remember_copies(&mut self.composer.attachment_copies, &items)?;
-        for item in items {
+        let selections: Vec<_> = items.iter().map(|item| item.selection.clone()).collect();
+        selection::remember_copies(&mut self.composer.attachment_copies, &selections)?;
+        for Prepared {
+            selection: item,
+            preview,
+        } in items
+        {
             let detail = if item.folder() {
                 t.tr("Folder link", "文件夹链接").to_owned()
             } else if item.copy().is_some() {
@@ -334,6 +341,7 @@ impl Workbench {
                 name: item.name().to_owned(),
                 detail,
                 kind: AttachmentKind::Selected(item),
+                preview,
             };
             self.composer
                 .drafts
@@ -476,6 +484,7 @@ mod tests {
             name: "note.txt".into(),
             detail: "display only".into(),
             kind,
+            preview: None,
         }
     }
 

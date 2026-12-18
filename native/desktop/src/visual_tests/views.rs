@@ -391,3 +391,70 @@ pub(super) async fn catalog(
     );
     Ok(())
 }
+
+pub(super) async fn image_attachment(
+    dir: &Path,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let png = include_bytes!("../../assets/kettu-apple-touch-icon.png").to_vec();
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.navigate(Page::Chat, window, cx);
+            app.composer.focus(window, cx);
+            app.paste_test_image(png, cx);
+        })
+    })?;
+    let mut id = None;
+    for _ in 0..40 {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(25))
+            .await;
+        id = cx.update(|_, cx| view.read(cx).latest_image_attachment_id())?;
+        if id.is_some() {
+            break;
+        }
+    }
+    let id = id.ok_or_else(|| std::io::Error::other("Pasted image thumbnail was not prepared"))?;
+    frame(dir, "image-thumb", cx).await?;
+    super::controls::hit(&format!("composer-att-thumb-{id}"), cx).await?;
+    check(
+        view,
+        cx,
+        "clicking image thumbnail opens lightbox at 100%",
+        |app, _| {
+            app.overlay == Some(crate::actions::Overlay::ImagePreview)
+                && app
+                    .composer
+                    .lightbox
+                    .as_ref()
+                    .is_some_and(|lb| lb.zoom_pct == 100 && lb.preview.dimensions().is_some())
+        },
+    )?;
+    frame(dir, "image-lightbox", cx).await?;
+    super::controls::hit("lightbox-zoom-in", cx).await?;
+    check(view, cx, "zoom in button raises zoom to 125%", |app, _| {
+        app.composer
+            .lightbox
+            .as_ref()
+            .is_some_and(|lb| lb.zoom_pct == 125)
+    })?;
+    super::controls::hit("lightbox-zoom-reset", cx).await?;
+    check(
+        view,
+        cx,
+        "clicking zoom readout resets to 100%",
+        |app, _| {
+            app.composer
+                .lightbox
+                .as_ref()
+                .is_some_and(|lb| lb.zoom_pct == 100)
+        },
+    )?;
+    key("escape", cx).await?;
+    check(view, cx, "Escape closes the image lightbox", |app, _| {
+        app.overlay.is_none() && app.composer.lightbox.is_none()
+    })?;
+    cx.update(|_, cx| view.update(cx, |app, cx| app.remove_attachment_by_id(id, cx)))?;
+    Ok(())
+}

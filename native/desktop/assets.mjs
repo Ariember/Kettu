@@ -159,6 +159,33 @@ for (const [, key, value] of roles.matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g)) {
   for (const palette of [light, dark]) palette.set(key, value.trim().replace(/\s+/g, ' '))
 }
 
+function parseOklch(value) {
+  const match = value.match(
+    /^oklch\(\s*([\d.]+)(%?)\s+([\d.]+)\s+([\d.]+)(?:deg)?(?:\s*\/\s*([\d.]+)(%?))?\s*\)$/,
+  )
+  if (!match) return
+  const L = Number(match[1]) / (match[2] ? 100 : 1)
+  const C = Number(match[3])
+  const H = (Number(match[4]) * Math.PI) / 180
+  const alpha = match[5] ? Number(match[5]) / (match[6] ? 100 : 1) : 1
+  const a = C * Math.cos(H)
+  const b = C * Math.sin(H)
+  const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+  const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+  const s = (L - 0.0894841775 * a - 1.291485548 * b) ** 3
+  const toSrgb = (c) => {
+    const clamped = Math.min(1, Math.max(0, c))
+    const gamma = clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * clamped ** (1 / 2.4) - 0.055
+    return gamma * 255
+  }
+  return [
+    toSrgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    toSrgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    toSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
+    Math.min(1, Math.max(0, alpha)),
+  ]
+}
+
 // Resolve the built-in palette's sRGB aliases and alpha mixes. Gradients, shadows and sizes
 // are not colors. Refuse a new color expression at build time when a view first uses it.
 function resolve(value, palette, depth = 0) {
@@ -166,7 +193,7 @@ function resolve(value, palette, depth = 0) {
   if (value === 'transparent') return [0, 0, 0, 0]
   if (value === 'white') return [255, 255, 255, 1]
   if (value === 'black') return [0, 0, 0, 1]
-  const color = parseRgba(value)
+  const color = parseRgba(value) ?? parseOklch(value)
   if (color) return color
   const alias = value.match(/^var\((--[\w-]+)\)$/)
   const next = (v) => resolve(v, palette, depth + 1)

@@ -249,5 +249,6 @@ async fn run(
     }
     views::artifact_draft(path, &view, cx).await?;
     views::external_link(path, &view, cx).await?;
+    views::image_attachment(path, &view, cx).await?;
     Ok(())
 }
