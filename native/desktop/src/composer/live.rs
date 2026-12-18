@@ -1,7 +1,8 @@
 //! Drafts choose an agent. An open conversation can only change its own host options.
 mod model;
 mod picker;
-pub(super) use model::show_model_filter;
+pub(super) use model::{model_rating, show_model_filter};
+pub(super) use picker::render_rating_bars;
 
 use self::model::{DotTone, SessionSnapshot, SpeedTone, build_trigger};
 use super::{ComposerMenu, host_controls_notice, inset_ring};

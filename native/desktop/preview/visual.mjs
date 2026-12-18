@@ -90,6 +90,7 @@ for (const [name, flags] of runs) {
       'about',
       'usage',
       'usage-picker',
+      'plan-popover',
       'tools',
       'tree',
       'editor',

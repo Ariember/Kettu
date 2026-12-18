@@ -116,6 +116,7 @@ enum HoveredItem {
 enum SidebarPopup {
     Host,
     Account,
+    PlanLimits,
     Project { project: String, pos: Point<Pixels> },
 }
 
@@ -2317,10 +2318,18 @@ impl Workbench {
         self.theme.tr("Not signed in", "未登录").into()
     }
 
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn open_plan_popover(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.layout.drawer = open && self.layout.narrow;
+        self.sidebar.popup = open.then_some(SidebarPopup::PlanLimits);
+        cx.notify();
+    }
+
     fn render_user_footer(&self, signed_in: bool, m: Metrics, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let account_open = matches!(self.sidebar.popup, Some(SidebarPopup::Account));
-        let usage_active = self.page == Page::Usage;
+        let usage_active = self.page == Page::Usage
+            || matches!(self.sidebar.popup, Some(SidebarPopup::PlanLimits));
         let settings_active =
             self.page == Page::Settings || matches!(self.overlay, Some(Overlay::Settings));
         let hover_bg = t.c("shell-hover");
@@ -2441,9 +2450,14 @@ impl Workbench {
                         .when(usage_active, |b| b.bg(t.c("shell-select")))
                         .hover(move |s| s.bg(hover_bg))
                         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.sidebar.close_popups();
-                            this.navigate(Page::Usage, window, cx);
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if matches!(this.sidebar.popup, Some(SidebarPopup::PlanLimits)) {
+                                this.sidebar.popup = None;
+                            } else {
+                                this.sidebar.popup = Some(SidebarPopup::PlanLimits);
+                                this.ensure_live_usage_loaded(cx);
+                            }
+                            cx.notify();
                         }))
                         .child(render_plan_rings_glyph(t)),
                 )
@@ -2692,6 +2706,14 @@ impl Workbench {
                             )),
                     )
             }
+            SidebarPopup::PlanLimits => anchored()
+                .position(point(px(10.), px(99999.)))
+                .anchor(Anchor::BottomLeft)
+                .snap_to_window_with_margin(px(52.))
+                .child(
+                    card_shell("popup-plan-limits", Self::PLAN_POPOVER_W, cx)
+                        .child(self.render_plan_popover(self.sidebar.host_name.clone().into(), cx)),
+                ),
             SidebarPopup::Project { project, pos } => {
                 let pin = self.render_project_pin(&project, cx);
                 let by_title = self.sidebar.title_sorted_projects.contains(&project);

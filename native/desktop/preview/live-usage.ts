@@ -2,6 +2,7 @@
 // with strict parameter validation and credential-free wire payloads.
 import type { AgentStatus, HostEvent, PlanLimit } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
+import { formatPlanPoolTitle, groupPlanCardModelPools, windowParts } from '@shared/plan-limits'
 import type {
   ClockRequest,
   ClockZone,
@@ -122,6 +123,8 @@ export interface WirePlanLimit {
   usedPercent: number | null
   resetsAt: number | null
   observedAt: number
+  /** The model pool column the window shows in, such as Antigravity's "Gemini"; null for one ring. */
+  pool: string | null
 }
 
 export interface WirePlanCard {
@@ -370,7 +373,22 @@ function sanitizeLimit(limit: PlanLimit): WirePlanLimit | null {
     usedPercent,
     resetsAt: optTimestamp(limit.resetsAt),
     observedAt: nonNegInt(limit.observedAt),
+    pool: null,
   }
+}
+
+/** Names each window's pool when the card splits into model pools, as the web popover does. */
+function withPools(limits: WirePlanLimit[]): WirePlanLimit[] {
+  const windows = limits.map((limit) => {
+    const scoped = /^(seven_day|five_hour)_/.exec(limit.window)?.[1]
+    return {
+      limit,
+      window: scoped ?? limit.window,
+      model: scoped ? (windowParts(limit).scope ?? limit.label) : null,
+    }
+  })
+  if (!groupPlanCardModelPools(windows)) return limits
+  return windows.map(({ limit, model }) => ({ ...limit, pool: formatPlanPoolTitle(model ?? '') }))
 }
 
 function windowSortRank(window: string): number {
@@ -443,7 +461,7 @@ function sanitizeAgentLimits(status: AgentStatus): WirePlanCard[] {
       harnessId: status.harnessId,
       name: agentName,
       tier: sanitizeTier(status),
-      limits,
+      limits: withPools(limits),
     })
   }
   return cards

@@ -1902,23 +1902,26 @@ impl Workbench {
     fn render_model_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let index = self.active;
-        let (selected_idx, _) = self.active_model();
+        let (selected_idx, selected_model) = self.active_model();
         let current_effort = self.active_effort();
         let thumb_border = t
             .c("composer-border")
             .opacity(if t.dark { 0.85 } else { 0.65 });
-        let pop_w = (width - 16.).clamp(240., 340.);
+        let pop_w = (width - 16.).clamp(260., 380.);
+        let show_bars = pop_w >= 340.;
 
-        let mut panel = col().gap(px(2.)).child(
+        let mut panel = col().gap(px(0.)).child(
             row()
+                .h(px(30.))
                 .px(px(8.))
-                .py(px(5.))
+                .pt(px(2.))
                 .justify_between()
+                .items_center()
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-tertiary"))
+                        .text_color(t.c("text-primary"))
                         .child(t.tr("Agent & model", "智能体和模型")),
                 )
                 .child(
@@ -1927,8 +1930,8 @@ impl Workbench {
                         .px(px(6.))
                         .py(px(2.))
                         .rounded(px(5.))
-                        .text_size(px(11.))
-                        .text_color(t.c("text-secondary"))
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-tertiary"))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1941,17 +1944,18 @@ impl Workbench {
 
         for (idx, item) in MODELS.iter().copied().enumerate() {
             let selected = idx == selected_idx;
+            let rating = live::model_rating(item.agent_name, item.name);
             panel = panel.child(
                 row()
                     .id(("composer-model-item", idx))
+                    .min_h(px(44.))
                     .px(px(8.))
                     .py(px(6.))
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .items_start()
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .items_center()
                     .cursor_pointer()
-                    .when(selected, |d| d.bg(t.c("bg-selected")))
-                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .hover(|s| s.bg(t.c("bg-selected")))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.active != index {
                             return;
@@ -1962,11 +1966,17 @@ impl Workbench {
                         this.composer.focus(window, cx);
                         cx.notify();
                     }))
-                    .child(div().pt(px(2.)).child(icon(
-                        item.agent_mark,
-                        14.,
-                        agent_mark_color(item.agent_mark, t),
-                    )))
+                    .child(
+                        row()
+                            .size(px(20.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .child(icon(
+                                item.agent_mark,
+                                16.,
+                                agent_mark_color(item.agent_mark, t),
+                            )),
+                    )
                     .child(
                         col()
                             .flex_1()
@@ -1974,101 +1984,93 @@ impl Workbench {
                             .gap(px(1.))
                             .child(
                                 row()
-                                    .gap(px(6.))
+                                    .gap(px(5.))
                                     .min_w_0()
+                                    .items_center()
                                     .child(
                                         div()
                                             .min_w_0()
                                             .text_size(px(t.ui))
+                                            .line_height(px(18.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.c("text-primary"))
                                             .truncate()
                                             .child(item.name),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.))
-                                            .text_color(t.c("text-tertiary"))
-                                            .child(item.agent_name),
-                                    ),
+                                    .when(selected, |d| {
+                                        d.child(icon("Tick02Icon", 14., t.c("control-on")))
+                                    }),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(t.c("text-tertiary"))
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(t.c("text-secondary"))
                                     .truncate()
                                     .child(t.tr(item.desc_en, item.desc_zh)),
                             ),
                     )
-                    .when(selected, |d| {
-                        d.child(div().pt(px(2.)).child(icon(
-                            "Tick02Icon",
-                            14.,
-                            t.c("text-primary"),
-                        )))
+                    .when(show_bars, |d| {
+                        d.when_some(rating, |d, r| {
+                            d.child(live::render_rating_bars(t, r, selected))
+                        })
                     }),
             );
         }
 
         panel = panel
-            .child(div().my(px(4.)).h(px(1.)).bg(t.c("border-subtle")))
             .child(
-                col()
-                    .px(px(6.))
-                    .pb(px(4.))
-                    .gap(px(6.))
+                row()
+                    .mt(px(4.))
+                    .pt(px(4.))
+                    .px(px(8.))
+                    .h(px(36.))
+                    .gap(px(8.))
+                    .items_center()
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
                     .child(
                         row()
-                            .px(px(2.))
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("text-secondary"))
-                                    .child(t.tr("Effort", "思考强度")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(if current_effort == EffortLevel::Max {
-                                        t.c("composer-ultra-text")
-                                    } else {
-                                        t.c("text-tertiary")
-                                    })
-                                    .child(current_effort.menu_label(t)),
-                            ),
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .child(icon("BulbIcon", 16., t.c("icon-default"))),
                     )
                     .child(
                         row()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(24.))
                             .p(px(2.))
-                            .gap(px(2.))
-                            .rounded(px(8.))
-                            .bg(t.c("segment-track"))
+                            .gap(px(1.))
+                            .rounded(px(6.))
+                            .bg(t.c("bg-selected"))
                             .children(EffortLevel::ALL.into_iter().enumerate().map(
                                 |(i, level)| {
                                     let active = level == current_effort;
                                     let fg = if active && level == EffortLevel::Max {
                                         t.c("composer-ultra-text")
                                     } else if active {
-                                        t.c("segment-text-active")
+                                        t.c("text-primary")
                                     } else {
-                                        t.c("segment-text")
+                                        t.c("text-secondary")
                                     };
                                     row()
                                         .id(("composer-effort-seg", i))
                                         .flex_1()
-                                        .h(px(24.))
+                                        .h(px(20.))
                                         .justify_center()
-                                        .rounded(px(6.))
+                                        .rounded(px(4.5))
                                         .cursor_pointer()
                                         .when(active, |d| {
-                                            d.bg(t.c("segment-thumb"))
+                                            d.bg(t.c("composer-thumb"))
                                                 .border_1()
                                                 .border_color(thumb_border)
                                         })
-                                        .when(!active, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
+                                        .when(!active, |d| {
+                                            d.hover(|s| s.text_color(t.c("text-primary")))
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if this.active != index {
                                                 return;
@@ -2078,23 +2080,68 @@ impl Workbench {
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(12.))
+                                                .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(fg)
                                                 .child(level.menu_label(t)),
                                         )
                                 },
                             )),
-                    )
+                    ),
+            )
+            .child(
+                row()
+                    .mt(px(4.))
+                    .pt(px(6.))
+                    .pb(px(2.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
                     .child(
                         div()
-                            .px(px(2.))
-                            .text_size(px(11.))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
                             .text_color(t.c("text-tertiary"))
-                            .child(t.tr(
-                                "Higher thinks longer and uses more of your plan",
-                                "强度越高，思考越久，消耗的套餐额度也越多",
-                            )),
+                            .child(selected_model.name),
+                    )
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .min_w(px(20.))
+                                    .h(px(20.))
+                                    .px(px(5.))
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(t.c("border-default"))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-tertiary"))
+                                    .child("↑↓"),
+                            )
+                            .child(
+                                row()
+                                    .min_w(px(20.))
+                                    .h(px(20.))
+                                    .px(px(5.))
+                                    .pb(px(1.5))
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(t.c("border-default"))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-tertiary"))
+                                    .child("↵"),
+                            ),
                     ),
             );
 
@@ -3416,7 +3463,9 @@ impl Workbench {
                     if this.composer.is_composing(cx) || this.model_composing(cx) {
                         return;
                     }
-                    if this.composer.open_menu.take().is_some() {
+                    if this.close_more_models(window, cx) {
+                        cx.stop_propagation();
+                    } else if this.composer.open_menu.take().is_some() {
                         this.composer.focus(window, cx);
                         cx.stop_propagation();
                         cx.notify();
