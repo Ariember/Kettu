@@ -31,6 +31,13 @@ const PADDING: f32 = 8.;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Turn(usize, usize);
 
+#[derive(Clone, Copy)]
+struct RowView {
+    width: f32,
+    live: bool,
+    theme: Theme,
+}
+
 #[derive(Default)]
 pub(super) struct Changes {
     cards: HashMap<Turn, Card>,
@@ -160,9 +167,14 @@ impl Changes {
             .child(turn.header(files, open, width, live, t, cx));
         if open {
             let hidden = files.len().saturating_sub(SHOWN);
+            let view = RowView {
+                width,
+                live,
+                theme: t,
+            };
             for (index, file) in visible_files(files, state.show_all).into_iter().enumerate() {
                 let expanded = state.file_open(&file.path);
-                panel = panel.child(turn.file(index, file, expanded, width, live, t, cx));
+                panel = panel.child(turn.file(index, file, expanded, view, cx));
             }
             if hidden > 0 {
                 let all = state.show_all;
@@ -375,11 +387,14 @@ impl Turn {
         index: usize,
         file: &FileChange,
         open: bool,
-        width: f32,
-        live: bool,
-        t: Theme,
+        view: RowView,
         cx: &mut Context<Workbench>,
     ) -> Stateful<Div> {
+        let RowView {
+            width,
+            live,
+            theme: t,
+        } = view;
         let key: SharedString = file.path.clone().into();
         let path = display_path(&file.path);
         let short_name = file_name(&file.path);

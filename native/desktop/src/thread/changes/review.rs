@@ -9,8 +9,8 @@ use gpui::{
 use gpui_component::{scroll::ScrollableElement as _, tooltip::Tooltip};
 
 use super::{
-    Changes, Turn, button, counts, diff, display_path, file_icon, icon_button, preview, summary,
-    visible_files,
+    Changes, RowView, Turn, button, counts, diff, display_path, file_icon, icon_button, preview,
+    summary, visible_files,
 };
 use crate::{
     Message, Page, Pane, Workbench,
@@ -211,15 +211,18 @@ impl Workbench {
         let live = self.live.is_some();
         let (review, files) = self.reviewed_files()?;
         let t = self.theme;
+        let view = RowView {
+            width,
+            live,
+            theme: t,
+        };
         let mut rows = col().w_full().min_w_0().p(px(8.)).gap(px(2.));
         for (index, file) in visible_files(files, true).into_iter().enumerate() {
             rows = rows.child(turn.review_row(
                 file,
                 index,
                 review.expanded.contains(&file.path),
-                width,
-                live,
-                t,
+                view,
                 cx,
             ));
         }
@@ -348,11 +351,14 @@ impl Turn {
         file: &FileChange,
         index: usize,
         expanded: bool,
-        width: f32,
-        live: bool,
-        t: Theme,
+        view: RowView,
         cx: &mut Context<Workbench>,
     ) -> impl IntoElement + use<> {
+        let RowView {
+            width,
+            live,
+            theme: t,
+        } = view;
         let path: SharedString = file.path.clone().into();
         let shown = display_path(&file.path);
         let (folder, name) = shown.rsplit_once(['/', '\\']).unwrap_or(("", &shown));
