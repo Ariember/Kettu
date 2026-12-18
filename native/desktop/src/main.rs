@@ -31,9 +31,11 @@ mod pages;
 mod panes;
 mod providers_live;
 mod queue;
+mod queueundo_live;
 mod recovery_live;
 mod requests;
 mod review_live;
+mod rewind_live;
 mod roles_live;
 mod routines_live;
 mod search;
@@ -272,8 +274,10 @@ struct Workbench {
     live_market: market_live::State,
     live_memory: memory_live::State,
     live_providers: providers_live::State,
+    live_queueundo: queueundo_live::State,
     live_recovery: recovery_live::State,
     live_review: review_live::State,
+    live_rewind: rewind_live::State,
     live_roles: roles_live::State,
     live_routines: routines_live::State,
     live_settings: settings_live::State,
@@ -414,8 +418,10 @@ impl Workbench {
             live_market: Default::default(),
             live_memory: Default::default(),
             live_providers: Default::default(),
+            live_queueundo: Default::default(),
             live_recovery: Default::default(),
             live_review: Default::default(),
+            live_rewind: Default::default(),
             live_roles: Default::default(),
             live_routines: Default::default(),
             live_settings: settings_live::State::new(options),

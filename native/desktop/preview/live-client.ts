@@ -137,6 +137,10 @@ export class LiveClient {
           const sessionId = this.boundSession(id)
           return sessionId ? this.replicas.turnTools(id, sessionId, anchor) : undefined
         },
+        rewindTarget: (id, anchor) => {
+          const sessionId = this.boundSession(id)
+          return sessionId ? this.replicas.rewindTarget(id, sessionId, anchor) : undefined
+        },
       },
       emit,
       runtime,

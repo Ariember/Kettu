@@ -236,9 +236,22 @@ pub(super) struct ValidationReport {
     pub(super) step_count: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StartProjectGuard {
+    Unavailable {
+        path: String,
+    },
+    SwitchConflict {
+        existing_path: String,
+        incoming_path: String,
+        incoming_draft_text: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct StartDraft {
     pub(super) project_path: String,
+    pub(super) project_guard: Option<StartProjectGuard>,
     pub(super) agent_id: String,
     pub(super) title: String,
     pub(super) text: String,
@@ -492,12 +505,137 @@ impl State {
             .unwrap_or_default()
     }
 
-    pub(super) fn default_selectable_project_path(&self) -> String {
-        self.projects
-            .iter()
-            .find(|p| !p.missing)
-            .map(|p| p.path.clone())
-            .unwrap_or_default()
+    pub(super) fn is_project_active(&self, path: &str) -> bool {
+        !path.is_empty() && self.projects.iter().any(|p| !p.missing && p.path == path)
+    }
+
+    pub(super) fn selected_project_valid(&self) -> bool {
+        self.start_draft.project_guard.is_none()
+            && self.is_project_active(&self.start_draft.project_path)
+    }
+
+    pub(super) fn selected_agent_valid(&self) -> bool {
+        !self.start_draft.agent_id.is_empty()
+            && self
+                .agents
+                .iter()
+                .any(|a| a.selectable() && a.id == self.start_draft.agent_id)
+    }
+
+    pub(super) fn start_ready_to_confirm(&self) -> bool {
+        self.start_options_ready() && self.selected_project_valid() && self.selected_agent_valid()
+    }
+
+    pub(super) fn project_label(&self, path: &str) -> String {
+        if let Some(proj) = self.projects.iter().find(|p| p.path == path) {
+            return proj.name.clone();
+        }
+        path.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|seg| !seg.is_empty())
+            .unwrap_or(path)
+            .to_owned()
+    }
+
+    fn has_written_start_task(&self) -> bool {
+        !self.start_draft.title.trim().is_empty() || !self.start_draft.text.trim().is_empty()
+    }
+
+    fn validate_start_project(&mut self) {
+        if !self.options_loaded {
+            return;
+        }
+        if !self.start_draft.project_path.is_empty()
+            && !self.is_project_active(&self.start_draft.project_path)
+        {
+            let invalid_path = std::mem::take(&mut self.start_draft.project_path);
+            if !matches!(
+                self.start_draft.project_guard,
+                Some(StartProjectGuard::SwitchConflict { .. })
+            ) {
+                self.start_draft.project_guard =
+                    Some(StartProjectGuard::Unavailable { path: invalid_path });
+            }
+            self.start_draft.confirm_open = false;
+        }
+        if self.start_draft.project_guard.is_some() {
+            self.start_draft.confirm_open = false;
+        }
+    }
+
+    fn apply_session_launch_context(&mut self, project_path: String, raw_draft: String) -> bool {
+        let project_path = project_path.trim().to_owned();
+        if project_path.is_empty() {
+            return false;
+        }
+        let trimmed = raw_draft.trim();
+        let safe_draft = (!trimmed.is_empty() && trimmed.chars().count() <= MAX_TASK_TEXT_CHARS)
+            .then(|| trimmed.to_owned());
+
+        if self.has_written_start_task() {
+            if self.start_draft.project_path == project_path
+                && self.start_draft.project_guard.is_none()
+            {
+                self.validate_start_project();
+                return false;
+            }
+            self.start_draft.project_guard = Some(StartProjectGuard::SwitchConflict {
+                existing_path: self.start_draft.project_path.clone(),
+                incoming_path: project_path,
+                incoming_draft_text: safe_draft,
+            });
+            self.start_draft.confirm_open = false;
+            self.action_error = None;
+            self.validate_start_project();
+            return false;
+        }
+
+        self.start_draft.project_path = project_path;
+        self.start_draft.project_guard = None;
+        self.start_draft.confirm_open = false;
+        self.action_error = None;
+        self.validate_start_project();
+        if let Some(draft) = safe_draft {
+            self.start_draft.text = draft;
+            return true;
+        }
+        false
+    }
+
+    fn select_start_project(&mut self, project_path: String) -> bool {
+        if !self.is_project_active(&project_path) {
+            return false;
+        }
+        self.start_draft.project_path = project_path;
+        self.start_draft.project_guard = None;
+        self.start_draft.confirm_open = false;
+        self.action_error = None;
+        true
+    }
+
+    fn resolve_project_conflict_with_incoming(&mut self) -> bool {
+        if !self.options_loaded {
+            return false;
+        }
+        let Some(StartProjectGuard::SwitchConflict {
+            incoming_path,
+            incoming_draft_text,
+            ..
+        }) = self.start_draft.project_guard.clone()
+        else {
+            return false;
+        };
+        if !self.is_project_active(&incoming_path) {
+            return false;
+        }
+        self.start_draft.project_path = incoming_path;
+        self.start_draft.project_guard = None;
+        self.start_draft.confirm_open = false;
+        self.action_error = None;
+        self.start_draft.title.clear();
+        self.start_draft.text = incoming_draft_text.unwrap_or_default();
+        true
     }
 
     pub(super) fn next_selectable_agent_after(&self, current: Option<&str>) -> Option<String> {
@@ -625,16 +763,8 @@ impl State {
         self.projects = projects;
         self.options_loaded = true;
         self.options_error = None;
-        // Keep start draft selections grounded in real projects/agents without fake defaults.
-        if self.start_draft.project_path.is_empty()
-            || !self
-                .projects
-                .iter()
-                .any(|p| !p.missing && p.path == self.start_draft.project_path)
-        {
-            self.start_draft.project_path = self.default_selectable_project_path();
-            self.start_draft.confirm_open = false;
-        }
+        // Validate the chosen project without ever silently defaulting or switching to another project.
+        self.validate_start_project();
         if self.start_draft.agent_id.is_empty()
             || !self
                 .agents
@@ -1048,6 +1178,7 @@ impl State {
                             self.action_error = None;
                             self.start_draft.title.clear();
                             self.start_draft.text.clear();
+                            self.start_draft.project_guard = None;
                             self.start_draft.confirm_open = false;
                             self.mode = WorkflowMode::Browse;
                             fx.sync_start_inputs = true;
@@ -1092,6 +1223,10 @@ pub(super) fn workflows_error_label(code: &str, t: Theme) -> &'static str {
         "project_unavailable" | "invalid_path" => t.tr(
             "Choose an active, accessible local project folder.",
             "请选择一个可用且存在的本地项目文件夹。",
+        ),
+        "project_switch_conflict" => t.tr(
+            "Project changed while an unsaved task draft was open. Choose the target project explicitly below.",
+            "当前存在未发送的任务草稿且切换了项目，请在下方明确重选目标项目后再启动。",
         ),
         "agent_unavailable" => t.tr(
             "Selected agent is unavailable. Pick another ready agent.",
@@ -1208,6 +1343,38 @@ impl Workbench {
             cx,
         );
         self.ensure_live_workflows_loaded(cx);
+        cx.notify();
+    }
+
+    /// Opens the live workflows page from a new session, carrying its selected project and
+    /// safely prefilling its draft text without overwriting an existing written task.
+    pub(crate) fn open_live_workflows_from_session(
+        &mut self,
+        project_path: String,
+        raw_draft: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_live_workflows(window, cx);
+        if self.live.is_none() {
+            return;
+        }
+        if matches!(
+            self.live_workflows.mode,
+            WorkflowMode::Create | WorkflowMode::Edit(_)
+        ) {
+            self.live_workflows.stash_active_draft_if_dirty();
+            self.live_workflows.mode = WorkflowMode::Browse;
+        }
+        let sync_inputs = self
+            .live_workflows
+            .apply_session_launch_context(project_path, raw_draft);
+        if sync_inputs && self.live_workflows.inputs.is_some() {
+            self.sync_live_workflows_start_inputs(window, cx);
+        }
+        if matches!(self.live_workflows.mode, WorkflowMode::Start(_)) {
+            self.ensure_live_workflows_options_loaded(cx);
+        }
         cx.notify();
     }
 
@@ -1971,10 +2138,7 @@ impl Workbench {
         }
         self.live_workflows.stash_active_draft_if_dirty();
         self.ensure_live_workflows_inputs(window, cx);
-        if self.live_workflows.start_draft.project_path.is_empty() {
-            self.live_workflows.start_draft.project_path =
-                self.live_workflows.default_selectable_project_path();
-        }
+        self.live_workflows.validate_start_project();
         if self.live_workflows.start_draft.agent_id.is_empty() {
             self.live_workflows.start_draft.agent_id =
                 self.live_workflows.default_selectable_agent_id();
@@ -1988,6 +2152,27 @@ impl Workbench {
         self.sync_live_workflows_start_inputs(window, cx);
         self.ensure_live_workflows_options_loaded(cx);
         cx.notify();
+    }
+
+    pub(super) fn select_live_workflow_start_project(
+        &mut self,
+        project_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_workflows.select_start_project(project_path) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn resolve_live_workflow_project_conflict_with_incoming(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_workflows.resolve_project_conflict_with_incoming() {
+            self.sync_live_workflows_start_inputs(window, cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn request_live_workflow_start_confirm(&mut self, cx: &mut Context<Self>) {
@@ -2007,22 +2192,23 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let project_ok = self
-            .live_workflows
-            .projects
-            .iter()
-            .any(|p| !p.missing && p.path == self.live_workflows.start_draft.project_path);
-        if !project_ok {
+        if let Some(guard) = &self.live_workflows.start_draft.project_guard {
+            self.live_workflows.action_error = Some(
+                match guard {
+                    StartProjectGuard::SwitchConflict { .. } => "project_switch_conflict",
+                    StartProjectGuard::Unavailable { .. } => "project_unavailable",
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if !self.live_workflows.selected_project_valid() {
             self.live_workflows.action_error = Some("project_unavailable".into());
             cx.notify();
             return;
         }
-        let agent_ok = self
-            .live_workflows
-            .agents
-            .iter()
-            .any(|a| a.selectable() && a.id == self.live_workflows.start_draft.agent_id);
-        if !agent_ok {
+        if !self.live_workflows.selected_agent_valid() {
             self.live_workflows.action_error = Some("agent_unavailable".into());
             cx.notify();
             return;
@@ -2068,6 +2254,28 @@ impl Workbench {
         };
         if !wf.usable {
             self.live_workflows.action_error = Some("operation_restricted".into());
+            self.live_workflows.start_draft.confirm_open = false;
+            cx.notify();
+            return;
+        }
+        if !self.live_workflows.selected_project_valid() {
+            self.live_workflows.action_error = Some(
+                if matches!(
+                    self.live_workflows.start_draft.project_guard,
+                    Some(StartProjectGuard::SwitchConflict { .. })
+                ) {
+                    "project_switch_conflict"
+                } else {
+                    "project_unavailable"
+                }
+                .into(),
+            );
+            self.live_workflows.start_draft.confirm_open = false;
+            cx.notify();
+            return;
+        }
+        if !self.live_workflows.selected_agent_valid() {
+            self.live_workflows.action_error = Some("agent_unavailable".into());
             self.live_workflows.start_draft.confirm_open = false;
             cx.notify();
             return;
@@ -2337,6 +2545,7 @@ mod tests {
             mode: WorkflowMode::Start("feature-flow".into()),
             start_draft: StartDraft {
                 project_path: "/repo/kettu".into(),
+                project_guard: None,
                 agent_id: "codex".into(),
                 title: "My Task".into(),
                 text: "Ship feature".into(),
@@ -2417,7 +2626,7 @@ mod tests {
         assert!(state.projects.is_empty());
         assert!(!state.start_options_ready());
 
-        // Retry success populates real agents/projects and unlocks start readiness.
+        // Retry success populates real agents/projects without auto-picking project A.
         state.options_pending = Some(PendingSlot { id: 0, token: 7 });
         let fx = state.apply_response(
             0,
@@ -2430,13 +2639,172 @@ mod tests {
                     { "id": "claude-code", "name": "Claude Code", "state": "auth_required" }
                 ],
                 "projects": [
-                    { "path": "/repo/kettu", "name": "Kettu", "missing": false }
+                    { "path": "/repo/project-a", "name": "Project A", "missing": false },
+                    { "path": "/repo/project-b", "name": "Project B", "missing": false }
                 ]
             })),
         );
         assert!(fx.changed);
         assert!(state.start_options_ready());
-        assert_eq!(state.start_draft.project_path, "/repo/kettu");
+        assert!(state.start_draft.project_path.is_empty());
+        assert!(!state.start_ready_to_confirm());
         assert_eq!(state.start_draft.agent_id, "codex");
+
+        // Explicit project selection unlocks start readiness and survives subsequent refreshes.
+        assert!(state.select_start_project("/repo/project-b".into()));
+        assert!(state.start_ready_to_confirm());
+        state.options_pending = Some(PendingSlot { id: 0, token: 8 });
+        let _ = state.apply_response(
+            0,
+            0,
+            8,
+            Ok(json!({
+                "action": "options",
+                "agents": [{ "id": "codex", "name": "Codex", "state": "available" }],
+                "projects": [
+                    { "path": "/repo/project-a", "name": "Project A", "missing": false },
+                    { "path": "/repo/project-b", "name": "Project B", "missing": false }
+                ]
+            })),
+        );
+        assert_eq!(state.start_draft.project_path, "/repo/project-b");
+        assert!(state.start_ready_to_confirm());
+    }
+
+    #[test]
+    fn session_handoff_carries_project_b_and_draft_without_falling_back_to_project_a() {
+        let mut state = State {
+            bound_row: Some(0),
+            ..Default::default()
+        };
+        let synced = state.apply_session_launch_context(
+            "/repo/project-b".into(),
+            "  Add regression tests for auth  ".into(),
+        );
+        assert!(synced);
+        assert_eq!(state.start_draft.project_path, "/repo/project-b");
+        assert_eq!(state.start_draft.text, "Add regression tests for auth");
+        assert!(state.start_draft.project_guard.is_none());
+
+        state.options_pending = Some(PendingSlot { id: 0, token: 11 });
+        let fx = state.apply_response(
+            0,
+            0,
+            11,
+            Ok(json!({
+                "action": "options",
+                "agents": [{ "id": "codex", "name": "Codex", "state": "available" }],
+                "projects": [
+                    { "path": "/repo/project-a", "name": "Project A", "missing": false },
+                    { "path": "/repo/project-b", "name": "Project B", "missing": false }
+                ]
+            })),
+        );
+        assert!(fx.changed);
+        assert_eq!(state.start_draft.project_path, "/repo/project-b");
+        assert!(state.start_draft.project_guard.is_none());
+        assert!(state.start_ready_to_confirm());
+    }
+
+    #[test]
+    fn missing_session_project_blocks_start_and_requires_explicit_reselection() {
+        let mut state = State {
+            bound_row: Some(0),
+            ..Default::default()
+        };
+        state.apply_session_launch_context("/repo/project-b".into(), "Ship parser fix".into());
+        state.start_draft.confirm_open = true;
+
+        state.options_pending = Some(PendingSlot { id: 0, token: 15 });
+        let _ = state.apply_response(
+            0,
+            0,
+            15,
+            Ok(json!({
+                "action": "options",
+                "agents": [{ "id": "codex", "name": "Codex", "state": "available" }],
+                "projects": [
+                    { "path": "/repo/project-a", "name": "Project A", "missing": false },
+                    { "path": "/repo/project-b", "name": "Project B", "missing": true }
+                ]
+            })),
+        );
+        assert!(state.start_draft.project_path.is_empty());
+        assert!(!state.start_draft.confirm_open);
+        assert_eq!(state.start_draft.text, "Ship parser fix");
+        assert_eq!(
+            state.start_draft.project_guard,
+            Some(StartProjectGuard::Unavailable {
+                path: "/repo/project-b".into(),
+            })
+        );
+        assert!(!state.start_ready_to_confirm());
+
+        // Selecting a missing project is rejected; selecting an active project clears the guard.
+        assert!(!state.select_start_project("/repo/project-b".into()));
+        assert!(state.select_start_project("/repo/project-a".into()));
+        assert!(state.start_draft.project_guard.is_none());
+        assert_eq!(state.start_draft.project_path, "/repo/project-a");
+        assert!(state.start_ready_to_confirm());
+    }
+
+    #[test]
+    fn switching_project_with_written_task_preserves_draft_and_blocks_until_resolved() {
+        let mut state = State {
+            bound_row: Some(0),
+            options_loaded: true,
+            agents: vec![WireWorkflowAgent {
+                id: "codex".into(),
+                name: "Codex".into(),
+                state: Availability::Available,
+            }],
+            projects: vec![
+                WireWorkflowProject {
+                    path: "/repo/project-a".into(),
+                    name: "Project A".into(),
+                    missing: false,
+                },
+                WireWorkflowProject {
+                    path: "/repo/project-b".into(),
+                    name: "Project B".into(),
+                    missing: false,
+                },
+            ],
+            start_draft: StartDraft {
+                project_path: "/repo/project-a".into(),
+                project_guard: None,
+                agent_id: "codex".into(),
+                title: "Release notes".into(),
+                text: "Draft changelog for A".into(),
+                confirm_open: true,
+            },
+            ..Default::default()
+        };
+
+        let synced =
+            state.apply_session_launch_context("/repo/project-b".into(), "Refactor B login".into());
+        assert!(!synced);
+        // Existing written task is preserved and never silently moved to Project B.
+        assert_eq!(state.start_draft.project_path, "/repo/project-a");
+        assert_eq!(state.start_draft.title, "Release notes");
+        assert_eq!(state.start_draft.text, "Draft changelog for A");
+        assert!(!state.start_draft.confirm_open);
+        assert!(!state.start_ready_to_confirm());
+        assert_eq!(
+            state.start_draft.project_guard,
+            Some(StartProjectGuard::SwitchConflict {
+                existing_path: "/repo/project-a".into(),
+                incoming_path: "/repo/project-b".into(),
+                incoming_draft_text: Some("Refactor B login".into()),
+            })
+        );
+
+        // User can explicitly switch to the incoming project & session draft.
+        assert!(state.resolve_project_conflict_with_incoming());
+        assert_eq!(state.start_draft.project_path, "/repo/project-b");
+        assert!(state.start_draft.title.is_empty());
+        assert_eq!(state.start_draft.text, "Refactor B login");
+        assert!(state.start_draft.project_guard.is_none());
+        assert!(state.start_ready_to_confirm());
     }
 }

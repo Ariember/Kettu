@@ -576,6 +576,58 @@ export class ReplicaManager {
   }
 
   /**
+   * Resolves a currently visible, synced, real non-fake user message anchor to its raw
+   * `ThreadEntry`. Rejects detached/wrong rows, stale or unsynced threads, non-user/approval
+   * entries, altered content, incomplete projections, and ambiguous anchors. Node-only.
+   */
+  rewindTarget(
+    id: number,
+    sessionId: string,
+    anchor: string,
+  ): { sessionId: string; entry: ThreadEntry } | undefined {
+    if (!/^[a-f0-9]{64}$/.test(anchor)) return undefined
+    const active = this.liveSlot(id, sessionId)
+    if (!active) return undefined
+    const { slot, state, lastSent } = active
+
+    let paintedIx = -1
+    for (let i = 0; i < lastSent.messages.length; i++) {
+      const message = lastSent.messages[i]!
+      if (message.anchor !== anchor) continue
+      if (paintedIx !== -1) return undefined
+      paintedIx = i
+    }
+    if (paintedIx === -1) return undefined
+    const painted = lastSent.messages[paintedIx]!
+    if (painted.kind !== 'user' || painted.text.length === 0) return undefined
+
+    let matchedIx = -1
+    for (let i = 0; i < state.order.length; i++) {
+      const entryId = state.order[i]!
+      const entry = state.byId[entryId]
+      if (!entry || entry.id !== entryId) return undefined
+      if (this.entryAnchor(slot, entryId) !== anchor) continue
+      if (matchedIx !== -1) return undefined
+      matchedIx = i
+    }
+    if (matchedIx === -1) return undefined
+    const matched = state.byId[state.order[matchedIx]!]!
+    if (matched.kind !== 'user' || matched.approval) return undefined
+
+    const current = this.mapper.entry(matched, slot.sessionId)
+    if (!current || current.kind !== 'user' || current.text.length === 0) return undefined
+    if (!sameWireMessage(painted, current)) return undefined
+
+    const currentMessages = this.mapper.mapThread(state)
+    if (currentMessages.length !== lastSent.messages.length) return undefined
+    if (currentMessages[paintedIx]?.anchor !== anchor) return undefined
+    for (let i = paintedIx; i < currentMessages.length; i++) {
+      if (!sameWireMessage(lastSent.messages[i]!, currentMessages[i]!)) return undefined
+    }
+    return { sessionId: slot.sessionId, entry: matched }
+  }
+
+  /**
    * Registers `(id, sessionId)`, watches and opens the session while buffering any pre-snapshot or
    * out-of-order `session.patches`, and waits until its initial snapshot has settled.
    */

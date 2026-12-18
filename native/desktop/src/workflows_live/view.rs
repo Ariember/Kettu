@@ -4,9 +4,9 @@ use gpui::{AnyElement, Div, SharedString, div, px};
 use gpui_component::scroll::ScrollableElement as _;
 
 use super::{
-    ReviewSnapshot, WireWorkflowItem, WireWorkflowStep, WorkflowFilter, WorkflowMode,
-    approval_label, availability_label, review_blocked_label, risk_flag_label, source_label,
-    step_mode_label, workflows_error_label,
+    ReviewSnapshot, StartProjectGuard, WireWorkflowItem, WireWorkflowStep, WorkflowFilter,
+    WorkflowMode, approval_label, availability_label, review_blocked_label, risk_flag_label,
+    source_label, step_mode_label, workflows_error_label,
 };
 use crate::Workbench;
 use crate::catalog::widgets::{
@@ -239,7 +239,40 @@ impl Workbench {
                             },
                             PillTone::Neutral,
                         ))
-                    }),
+                    })
+                    .when(
+                        self.live_workflows.start_draft.project_guard.is_some(),
+                        |el| {
+                            el.child(status_pill(
+                                t,
+                                t.tr("Reselect project", "需重选项目"),
+                                PillTone::Warn,
+                            ))
+                        },
+                    )
+                    .when(
+                        self.live_workflows.start_draft.project_guard.is_none()
+                            && !self.live_workflows.start_draft.project_path.is_empty(),
+                        |el| {
+                            let label = self
+                                .live_workflows
+                                .project_label(&self.live_workflows.start_draft.project_path);
+                            el.child(
+                                row()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .gap(px(5.0))
+                                    .rounded_full()
+                                    .bg(t.c("bg-subtle"))
+                                    .border_1()
+                                    .border_color(t.c("border-subtle"))
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(icon("Folder01Icon", 12.5, t.c("shell-muted")))
+                                    .child(label),
+                            )
+                        },
+                    ),
             )
             .child(
                 row()
@@ -2219,6 +2252,7 @@ impl Workbench {
         let options_loading = self.live_workflows.is_options_loading();
         let options_loaded = self.live_workflows.options_loaded;
         let options_error = self.live_workflows.options_error.clone();
+        let project_guard = self.live_workflows.start_draft.project_guard.clone();
         let active_projects: Vec<_> = self
             .live_workflows
             .projects
@@ -2226,16 +2260,14 @@ impl Workbench {
             .filter(|p| !p.missing)
             .cloned()
             .collect();
-        let has_selectable_agent = self.live_workflows.agents.iter().any(|a| a.selectable());
-        let start_ready = self.live_workflows.start_options_ready()
-            && !active_projects.is_empty()
-            && has_selectable_agent;
+        let project_valid = self.live_workflows.selected_project_valid();
+        let start_ready = self.live_workflows.start_ready_to_confirm();
         let draft = &self.live_workflows.start_draft;
         let selected_project_name = self
             .live_workflows
             .projects
             .iter()
-            .find(|p| p.path == draft.project_path)
+            .find(|p| !p.missing && p.path == draft.project_path)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| t.tr("None selected", "未选择").to_string());
         let selected_agent_name = if draft.agent_id.is_empty() {
@@ -2304,6 +2336,139 @@ impl Workbench {
                         )),
                 ),
         );
+
+        // Surface invalid/missing project or cross-project switch conflict before launch.
+        if let Some(guard) = &project_guard {
+            match guard {
+                StartProjectGuard::Unavailable { path } => {
+                    let label = self.live_workflows.project_label(path);
+                    card = card.child(
+                        col()
+                            .w_full()
+                            .p(px(12.0))
+                            .gap(px(6.0))
+                            .rounded(px(9.0))
+                            .bg(t.c("tone-red-fill"))
+                            .border_1()
+                            .border_color(t.c("tone-red-edge"))
+                            .child(
+                                row()
+                                    .gap(px(7.0))
+                                    .child(icon("AlertCircleIcon", 14.0, t.c("tone-red")))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(ui_medium(t))
+                                            .text_color(t.c("shell-strong"))
+                                            .child(t.tr(
+                                                "Selected project is unavailable",
+                                                "所选项目已失效或找不到",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(if t.zh {
+                                        format!(
+                                            "项目“{label}”已缺失或不在本机可用项目列表中，已阻止启动。请在下方明确重选目标项目。"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Project \"{label}\" is missing or no longer registered on this host. Starting is blocked until you choose an active project below."
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+                StartProjectGuard::SwitchConflict {
+                    existing_path,
+                    incoming_path,
+                    incoming_draft_text,
+                } => {
+                    let incoming_label = self.live_workflows.project_label(incoming_path);
+                    let incoming_active =
+                        options_loaded && self.live_workflows.is_project_active(incoming_path);
+                    let detail_msg = if existing_path.is_empty() {
+                        if t.zh {
+                            format!(
+                                "本次从项目“{incoming_label}”进入，但当前已有未指定项目的任务草稿。已保留原草稿并阻止启动，请在下方明确点选目标项目。"
+                            )
+                        } else {
+                            format!(
+                                "Entered from project \"{incoming_label}\" while an unsaved task draft has no project selected. Your draft was kept; choose the target project below to continue."
+                            )
+                        }
+                    } else {
+                        let existing_label = self.live_workflows.project_label(existing_path);
+                        if t.zh {
+                            format!(
+                                "本次从项目“{incoming_label}”进入，但当前已有针对项目“{existing_label}”的未发送任务草稿。已保留原草稿并阻止启动，请在下方明确点选目标项目。"
+                            )
+                        } else {
+                            format!(
+                                "Entered from project \"{incoming_label}\" while an unsaved task draft exists for \"{existing_label}\". Your draft was kept; choose the target project below to continue."
+                            )
+                        }
+                    };
+                    let mut conflict_box = col()
+                        .w_full()
+                        .p(px(12.0))
+                        .gap(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(t.c("tone-amber-fill"))
+                        .border_1()
+                        .border_color(t.c("tone-amber-edge"))
+                        .child(
+                            row()
+                                .gap(px(7.0))
+                                .child(icon("Alert02Icon", 14.0, t.c("tone-amber")))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(ui_medium(t))
+                                        .text_color(t.c("shell-strong"))
+                                        .child(t.tr(
+                                            "Project switch conflict — confirm target project",
+                                            "项目切换冲突 — 请明确重选目标项目",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.c("text-secondary"))
+                                .child(detail_msg),
+                        );
+                    if incoming_active && incoming_draft_text.is_some() {
+                        conflict_box =
+                            conflict_box.child(
+                                row().child(
+                                    button_base(
+                                        "wf-start-conflict-use-incoming",
+                                        if t.zh {
+                                            format!("改用“{incoming_label}”并带入新会话草稿")
+                                        } else {
+                                            format!("Use \"{incoming_label}\" & session draft")
+                                        },
+                                        Some("Folder01Icon"),
+                                        BtnVariant::Secondary,
+                                        BtnSize::Xs,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.resolve_live_workflow_project_conflict_with_incoming(
+                                            window, cx,
+                                        );
+                                    })),
+                                ),
+                            );
+                    }
+                    card = card.child(conflict_box);
+                }
+            }
+        }
 
         // Project & agent selection (loaded lazily when entering start flow).
         if options_loading {
@@ -2447,11 +2612,22 @@ impl Workbench {
                         )),
                 );
             } else {
+                let duplicate_names: Vec<String> = active_projects
+                    .iter()
+                    .filter(|p| active_projects.iter().filter(|o| o.name == p.name).count() > 1)
+                    .map(|p| p.name.clone())
+                    .collect();
                 proj_section =
                     proj_section.child(row().w_full().flex_wrap().gap(px(6.0)).children(
                         active_projects.into_iter().enumerate().map(|(idx, proj)| {
-                            let active = draft.project_path == proj.path;
+                            let active = project_valid && draft.project_path == proj.path;
                             let path_val = proj.path.clone();
+                            let show_disambig = duplicate_names.iter().any(|n| n == &proj.name);
+                            let short_hint = if show_disambig {
+                                Some(truncate_chars(&proj.path, 32))
+                            } else {
+                                None
+                            };
                             row()
                                 .id(("wf-start-proj", idx))
                                 .h(px(30.0))
@@ -2480,14 +2656,33 @@ impl Workbench {
                                     t.c("shell-ink")
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.live_workflows.start_draft.project_path = path_val.clone();
-                                    this.live_workflows.start_draft.confirm_open = false;
-                                    this.live_workflows.action_error = None;
-                                    cx.notify();
+                                    this.select_live_workflow_start_project(path_val.clone(), cx);
                                 }))
+                                .when(active, |el| {
+                                    el.child(icon("Tick02Icon", 13.0, t.c("control-on")))
+                                })
                                 .child(proj.name)
+                                .when_some(short_hint, |el, hint| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(format!("· {hint}")),
+                                    )
+                                })
                         }),
                     ));
+                if project_guard.is_none() && draft.project_path.is_empty() {
+                    proj_section = proj_section.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("tone-amber"))
+                            .child(t.tr(
+                                "Choose a target project above before starting.",
+                                "请先在上方选择一个目标项目后再启动。",
+                            )),
+                    );
+                }
             }
             card = card.child(proj_section);
 
@@ -2762,6 +2957,10 @@ impl Workbench {
                             "wf-start-review-disabled",
                             if options_loading {
                                 t.tr("Loading options…", "正在加载选项…")
+                            } else if project_guard.is_some() {
+                                t.tr("Reselect project to start", "重选项目后可启动")
+                            } else if options_loaded && !project_valid {
+                                t.tr("Choose project to start", "选择项目后可启动")
                             } else {
                                 t.tr("Review & confirm start", "核对并确认启动")
                             },

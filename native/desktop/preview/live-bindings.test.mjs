@@ -97,6 +97,10 @@ export async function verifyLiveBindings({
     'handoff',
     'turnundo',
     'sideagents',
+    'admin',
+    'commands',
+    'rewind',
+    'queueundo',
   ]) {
     const parsed = parseLiveRequest(
       JSON.stringify({ v: 1, op: 'service', id: 0, service, token: 1, data: { action: 'list' } }),
@@ -111,6 +115,10 @@ export async function verifyLiveBindings({
     'sessions.undoTurn',
     'sessions.switchAgent',
     'sessions.sideAgents',
+    'commands.list',
+    'admin.reset',
+    'sessions.rewind',
+    'sessions.restoreUnqueued',
   ]) {
     assert.throws(
       () =>
@@ -866,6 +874,147 @@ export async function verifyLiveBindings({
   assert.ok(!JSON.stringify(b7Frames).includes(SECRET))
 
   await b7Client.close()
+
+  // 7. ReplicaManager rewindTarget strict user-message, sync, non-fake, and detachment checks.
+  const rwUser1 = {
+    kind: 'user',
+    id: 'rw-u-1',
+    content: [{ type: 'text', text: 'First prompt' }],
+    secretNote: SECRET,
+  }
+  const rwApproval = {
+    kind: 'user',
+    id: 'rw-u-approval',
+    approval: true,
+    content: [{ type: 'text', text: 'Approved' }],
+  }
+  const rwEmptyUser = {
+    kind: 'user',
+    id: 'rw-u-empty',
+    content: [{ type: 'text', text: '' }],
+  }
+  const rwAgent1 = makeAgent('rw-a-1', 'First reply')
+  const rwUser2 = {
+    kind: 'user',
+    id: 'rw-u-2',
+    content: [{ type: 'text', text: 'Second prompt' }],
+  }
+  const rwAgent2 = makeAgent('rw-a-2', 'Second reply')
+
+  let rwSeq = 1
+  let rwHoldSnapshot = false
+  let rwReleaseSnapshot
+  const rwSession = makeSessionView(project, {
+    id: 'sess-rewind',
+    status: 'ready',
+    interrupted: null,
+  })
+  const rwPort = {
+    async request(method) {
+      if (method === 'sessions.open' || method === 'sessions.snapshot') {
+        if (method === 'sessions.snapshot' && rwHoldSnapshot) {
+          await new Promise((resolve) => {
+            rwReleaseSnapshot = resolve
+          })
+        }
+        return {
+          session: rwSession,
+          entries: [rwUser1, rwApproval, rwEmptyUser, rwAgent1, rwUser2, rwAgent2],
+          older: null,
+          plan: null,
+          seq: rwSeq,
+        }
+      }
+      return undefined
+    },
+  }
+
+  const rwReplicas = new ReplicaManager({
+    port: rwPort,
+    projectPath: null,
+    live: true,
+    emit: () => {},
+    batchWindowMs: 5_000,
+  })
+  const rwU1Anchor = messageAnchor(rwSession.id, rwUser1.id)
+  const rwU2Anchor = messageAnchor(rwSession.id, rwUser2.id)
+  const rwApprovalAnchor = messageAnchor(rwSession.id, rwApproval.id)
+  const rwEmptyAnchor = messageAnchor(rwSession.id, rwEmptyUser.id)
+  const rwAgentAnchor = messageAnchor(rwSession.id, rwAgent1.id)
+
+  await rwReplicas.attachNewSession(0, rwSession.id, { suppressInitialEmit: true })
+  // Unpainted / suppressed replica must refuse rewindTarget.
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwU1Anchor), undefined)
+
+  rwReplicas.setSuppressEmit(0, false)
+  // Valid visible synced user messages resolve cleanly.
+  const rwHit1 = rwReplicas.rewindTarget(0, rwSession.id, rwU1Anchor)
+  assert.equal(rwHit1?.sessionId, rwSession.id)
+  assert.equal(rwHit1?.entry.id, rwUser1.id)
+  const rwHit2 = rwReplicas.rewindTarget(0, rwSession.id, rwU2Anchor)
+  assert.equal(rwHit2?.entry.id, rwUser2.id)
+
+  // Rejects non-user, approval, empty/unprojected user, malformed, wrong row, and wrong session.
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwAgentAnchor), undefined)
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwApprovalAnchor), undefined)
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwEmptyAnchor), undefined)
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, 'bad-anchor'), undefined)
+  assert.equal(rwReplicas.rewindTarget(1, rwSession.id, rwU1Anchor), undefined)
+  assert.equal(rwReplicas.rewindTarget(0, 'wrong-session', rwU1Anchor), undefined)
+
+  // Unflushed content change on target user entry invalidates rewindTarget.
+  rwReplicas.receivePatchBatch({
+    sessionId: rwSession.id,
+    seq: 2,
+    patches: [
+      {
+        op: 'entry.update',
+        id: rwUser2.id,
+        changes: { content: [{ type: 'text', text: 'Mutated second prompt' }] },
+      },
+    ],
+  })
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwU2Anchor), undefined)
+  // Unflushed change after u1 also makes u1 suffix unsynced until flushed.
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwU1Anchor), undefined)
+
+  // Sequence-gap snapshot refetch in flight invalidates rewindTarget.
+  rwHoldSnapshot = true
+  rwReplicas.receivePatchBatch({
+    sessionId: rwSession.id,
+    seq: 9,
+    patches: [{ op: 'session.update', changes: { title: 'Gap' } }],
+  })
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwU1Anchor), undefined)
+  rwSeq = 9
+  rwHoldSnapshot = false
+  rwReleaseSnapshot?.()
+  await new Promise((resolve) => globalThis.setTimeout(resolve, 20))
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwU1Anchor)?.entry.id, rwUser1.id)
+
+  // Fake agentId in live mode must be refused.
+  rwReplicas.receivePatchBatch({
+    sessionId: rwSession.id,
+    seq: 10,
+    patches: [{ op: 'session.update', changes: { agentId: 'fake-agent', status: 'ready' } }],
+  })
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwU1Anchor), undefined)
+
+  // Detaching removes replica binding.
+  await rwReplicas.detach(0)
+  assert.equal(rwReplicas.rewindTarget(0, rwSession.id, rwU1Anchor), undefined)
+
+  // Non-live ReplicaManager must refuse rewindTarget.
+  const rwFakeReplicas = new ReplicaManager({
+    port: rwPort,
+    projectPath: project,
+    live: false,
+    emit: () => {},
+  })
+  await rwFakeReplicas.attachNewSession(0, rwSession.id)
+  assert.equal(rwFakeReplicas.rewindTarget(0, rwSession.id, rwU1Anchor), undefined)
+  await rwFakeReplicas.close()
+  await rwReplicas.close()
 }
 
 if (import.meta.main) {

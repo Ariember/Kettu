@@ -220,6 +220,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let id = self.active;
+        if self.is_queue_entry_busy_undo(id, entry) {
+            return;
+        }
         let queue = &self.sessions[id].queue;
         if queue.editing.contains_key(entry) {
             return;
@@ -282,6 +285,7 @@ impl Workbench {
         let target = &self.sessions[id];
         if !target.running
             || target.queue.editing.contains_key(entry)
+            || self.is_queue_entry_busy_undo(id, entry)
             || !target.queue.items.iter().any(|item| item.entry == entry)
         {
             return;
@@ -419,6 +423,9 @@ impl Workbench {
                             }
                             let ids: Vec<_> =
                                 q.items.iter().map(|item| item.entry.clone()).collect();
+                            if this.live.is_some() {
+                                this.discard_queued_undo(session, cx);
+                            }
                             for id in ids {
                                 this.remove_queued(&id, false, window, cx);
                             }
@@ -507,7 +514,8 @@ impl Workbench {
         let item = &queue.items[index];
         let mut actions = row().gap(px(1.)).flex_shrink_0();
         let focused = self.active == session;
-        let busy = queue.editing.contains_key(&item.entry);
+        let busy = queue.editing.contains_key(&item.entry)
+            || self.is_queue_entry_busy_undo(session, &item.entry);
         for (action, (symbol, label)) in [
             (None, t.tr("Send now", "立即发送")),
             (
@@ -549,7 +557,12 @@ impl Workbench {
                             }
                             match action {
                                 0 => this.send_queued_now(&entry, cx),
-                                _ => this.remove_queued(&entry, action == 1, window, cx),
+                                1 => this.remove_queued(&entry, true, window, cx),
+                                _ if this.live.is_some() => {
+                                    this.sessions[session].queue.confirm_remove_all = false;
+                                    this.remove_queued_with_undo(session, &entry, cx);
+                                }
+                                _ => this.remove_queued(&entry, false, window, cx),
                             }
                         }))
                 });
@@ -570,7 +583,7 @@ impl Workbench {
     ) -> Option<Div> {
         let queue = &self.sessions[session].queue;
         let count = queue.items.len();
-        let first = queue.items.first()?;
+        let undo_bar = self.queue_undo_bar(session, width, cx);
         let t = self.theme;
         let depth = queue.depth();
         let tray = col()
@@ -580,6 +593,9 @@ impl Workbench {
             .text_size(px(t.ui))
             .line_height(px(20.))
             .text_color(t.c("composer-muted"));
+        let Some(first) = queue.items.first() else {
+            return undo_bar.map(|bar| tray.child(bar));
+        };
         let shadow = || {
             vec![
                 BoxShadow::new(px(0.), px(0.), t.c("composer-line-strong")).spread_radius(px(0.5)),
@@ -692,7 +708,10 @@ impl Workbench {
                             .child(icon("ArrowUp01Icon", 12., t.c("composer-ink"))),
                     )
                 });
-            return Some(tray.child(stack.child(card)));
+            return Some(
+                tray.child(stack.child(card))
+                    .when_some(undo_bar, |t, bar| t.child(bar)),
+            );
         }
 
         let compact = count > 5;
@@ -731,14 +750,16 @@ impl Workbench {
             rows = rows.child(card);
         }
         Some(
-            tray.child(self.queue_header(session, width, cx)).child(
-                col()
-                    .p(px(4.))
-                    .rounded(px(12.))
-                    .bg(t.c("composer-bg"))
-                    .shadow(shadow())
-                    .child(rows),
-            ),
+            tray.child(self.queue_header(session, width, cx))
+                .child(
+                    col()
+                        .p(px(4.))
+                        .rounded(px(12.))
+                        .bg(t.c("composer-bg"))
+                        .shadow(shadow())
+                        .child(rows),
+                )
+                .when_some(undo_bar, |t, bar| t.child(bar)),
         )
     }
 }

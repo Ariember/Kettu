@@ -19,8 +19,10 @@ import { OptionsService } from './live-options'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
 import { ProvidersService } from './live-providers'
+import { QueueundoService } from './live-queueundo'
 import { RecoveryService } from './live-recovery'
 import { ReviewService } from './live-review'
+import { RewindService } from './live-rewind'
 import { RolesService } from './live-roles'
 import { RoutinesService } from './live-routines'
 import { SearchService } from './live-search'
@@ -55,6 +57,7 @@ interface Bindings {
   reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
   recoverySession?(id: number): SessionView | undefined
   turnTools?(id: number, anchor: string): { sessionId: string; toolIds: string[] } | undefined
+  rewindTarget?(id: number, anchor: string): { sessionId: string; entry: ThreadEntry } | undefined
 }
 
 export interface ServiceContext extends Bindings {
@@ -150,6 +153,10 @@ export class LiveServices {
         return new AdminService(context)
       case 'commands':
         return new CommandsService(context)
+      case 'rewind':
+        return new RewindService(context)
+      case 'queueundo':
+        return new QueueundoService(context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings, runtime.agentsReady)

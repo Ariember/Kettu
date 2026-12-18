@@ -513,6 +513,10 @@ fn compute_tray_fold(width: f32, is_new_session: bool, context_percent: u8) -> T
     }
 }
 
+fn show_new_session_mode_labels(fold: TrayFold, width: f32, has_worktree: bool) -> bool {
+    fold.show_mode_labels && (!has_worktree || width >= 500.)
+}
+
 fn middle_truncate(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars || max_chars < 5 {
@@ -3127,12 +3131,27 @@ impl Workbench {
             t.c("segment-icon")
         };
 
+        let tooltip_text = if requires_project {
+            Some(SharedString::new(t.tr(
+                "A workflow runs in a project: choose one first",
+                "工作流要在项目里运行，请先选一个项目",
+            )))
+        } else if !show_label {
+            Some(SharedString::new(label))
+        } else {
+            None
+        };
+
         row()
             .id(id)
             .h(px(22.))
             .px(px(if show_label { 10. } else { 7. }))
             .gap(px(5.))
             .rounded_full()
+            .aria_label(label)
+            .when_some(tooltip_text, |d, tip| {
+                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
             .when(!requires_project, |d| d.cursor_pointer())
             .when(requires_project, |d| d.opacity(0.45))
             .when(active, |d| {
@@ -3280,6 +3299,7 @@ impl Workbench {
         if focused && self.composer.open_menu == Some(ComposerMenu::Worktree) {
             self.prepare_worktree_menu(window, cx);
         }
+        let rewind_tray = self.rewind_tray(index, width, cx);
         let session = &self.sessions[index];
         let context = usage::Tray::for_session(session, self.settings.usage_composer_pills);
         if focused && context.is_none() && self.composer.open_menu == Some(ComposerMenu::Context) {
@@ -3371,6 +3391,7 @@ impl Workbench {
 
         let trays = [
             self.recovery_tray(index, width, cx),
+            rewind_tray,
             in_workflow
                 .then(|| self.render_workflow_cap(index, width, cx))
                 .flatten(),
@@ -3608,6 +3629,9 @@ impl Workbench {
             };
             let proj_open = open_menu == Some(ComposerMenu::Project);
             let proj_git = self.project_is_git(project);
+            let worktree_chip = self.render_worktree_tray_chip(index, focused, width, cx);
+            let show_mode_labels =
+                show_new_session_mode_labels(fold, width, worktree_chip.is_some());
 
             row()
                 .w_full()
@@ -3682,41 +3706,39 @@ impl Workbench {
                                     )
                                 }),
                         )
-                        .children(self.render_worktree_tray_chip(index, focused, width, cx)),
+                        .children(worktree_chip),
                 )
-                .when(self.live.is_none(), |tray| {
-                    tray.child(
-                        row()
-                            .h(px(26.))
-                            .p(px(2.))
-                            .mr(px(2.))
-                            .gap(px(2.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(t.c("segment-track"))
-                            .shadow(inset_ring(t.c("segment-track-border").opacity(if t.dark {
-                                0.85
-                            } else {
-                                0.65
-                            })))
-                            .child(self.render_mode_segment(
-                                focused,
-                                state.launch_mode,
-                                LaunchMode::Chat,
-                                fold.show_mode_labels,
-                                has_project,
-                                cx,
-                            ))
-                            .child(self.render_mode_segment(
-                                focused,
-                                state.launch_mode,
-                                LaunchMode::Workflow,
-                                fold.show_mode_labels,
-                                has_project,
-                                cx,
-                            )),
-                    )
-                })
+                .child(
+                    row()
+                        .h(px(26.))
+                        .p(px(2.))
+                        .mr(px(2.))
+                        .gap(px(2.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(t.c("segment-track"))
+                        .shadow(inset_ring(t.c("segment-track-border").opacity(if t.dark {
+                            0.85
+                        } else {
+                            0.65
+                        })))
+                        .child(self.render_mode_segment(
+                            focused,
+                            state.launch_mode,
+                            LaunchMode::Chat,
+                            show_mode_labels,
+                            has_project,
+                            cx,
+                        ))
+                        .child(self.render_mode_segment(
+                            focused,
+                            state.launch_mode,
+                            LaunchMode::Workflow,
+                            show_mode_labels,
+                            has_project,
+                            cx,
+                        )),
+                )
         } else {
             let shown_project = if has_project {
                 self.live
@@ -4565,6 +4587,17 @@ mod tests {
         assert!(!narrow_new.show_host_label);
         assert!(narrow_new.show_project_label && narrow_new.show_mode_labels);
         assert!(!compute_tray_fold(390., true, 0).show_mode_labels);
+        assert!(show_new_session_mode_labels(narrow_new, 565., true));
+        assert!(!show_new_session_mode_labels(
+            compute_tray_fold(460., true, 0),
+            460.,
+            true
+        ));
+        assert!(show_new_session_mode_labels(
+            compute_tray_fold(460., true, 0),
+            460.,
+            false
+        ));
 
         let mid_active = compute_tray_fold(370., false, 14);
         assert!(!mid_active.show_host_label);

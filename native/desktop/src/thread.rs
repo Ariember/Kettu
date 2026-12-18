@@ -1359,7 +1359,32 @@ impl Workbench {
                 if let Some(slot) = docs.get_mut(msg_ix) {
                     *slot = None;
                 }
-                render_user_message(text, card, &thread.user_edits, self.host.is_some(), cx)
+                let edit_mode = if self.live.is_some() {
+                    cards::UserEditMode::LiveRewind
+                } else if self.host.is_some() {
+                    cards::UserEditMode::HostCopyOnly
+                } else {
+                    cards::UserEditMode::LocalFork
+                };
+                let rewind_panel = matches!(edit_mode, cards::UserEditMode::LiveRewind)
+                    .then(|| {
+                        self.live_rewind.render_message_panel(
+                            crate::rewind_live::MessagePanelContext {
+                                session_ix,
+                                msg_ix,
+                                session_key: session.live.session_key(),
+                                anchor: review_anchor,
+                                source: text,
+                                width,
+                                focused,
+                                ready: review_ready,
+                                t,
+                            },
+                            cx,
+                        )
+                    })
+                    .flatten();
+                render_user_message(text, card, &thread.user_edits, edit_mode, rewind_panel, cx)
                     .into_any_element()
             }
 

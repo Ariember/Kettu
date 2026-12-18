@@ -24,8 +24,10 @@ enum Service {
     Options,
     Projects,
     Providers,
+    Queueundo,
     Recovery,
     Review,
+    Rewind,
     Roles,
     Routines,
     Search,
@@ -114,8 +116,10 @@ impl Workbench {
             Service::Options => self.receive_options(id, token, result, window, cx),
             Service::Projects => self.receive_projects(id, token, result, cx),
             Service::Providers => self.receive_providers(id, token, result, window, cx),
+            Service::Queueundo => self.receive_queueundo(id, token, result, window, cx),
             Service::Recovery => self.receive_recovery(id, token, result, window, cx),
             Service::Review => self.receive_review(id, token, result, window, cx),
+            Service::Rewind => self.receive_rewind(id, token, result, window, cx),
             Service::Roles => self.receive_roles(id, token, result, window, cx),
             Service::Routines => self.receive_routines(id, token, result, window, cx),
             Service::Search => self.receive_search(id, token, result, window, cx),
@@ -163,6 +167,8 @@ impl Workbench {
         self.live_sideagents = Default::default();
         self.live_admin = Default::default();
         self.live_commands = Default::default();
+        self.live_rewind = Default::default();
+        self.live_queueundo = Default::default();
     }
 }
 
@@ -230,6 +236,8 @@ mod tests {
             ("sideagents", Service::Sideagents),
             ("admin", Service::Admin),
             ("commands", Service::Commands),
+            ("rewind", Service::Rewind),
+            ("queueundo", Service::Queueundo),
         ] {
             let frame: Response = serde_json::from_value(json!({
                 "v": 1,
@@ -260,6 +268,8 @@ mod tests {
             "sessions.sideAgents",
             "commands.list",
             "admin.reset",
+            "sessions.rewind",
+            "sessions.restoreUnqueued",
         ] {
             assert!(
                 serde_json::from_value::<Response>(json!({

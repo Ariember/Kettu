@@ -317,11 +317,19 @@ fn command_button(
         )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UserEditMode {
+    LocalFork,
+    HostCopyOnly,
+    LiveRewind,
+}
+
 pub(super) fn render_user_message(
     text: &str,
     card: CardContext<'_>,
     edits: &UserEdits,
-    hosted: bool,
+    edit_mode: UserEditMode,
+    rewind_panel: Option<Div>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     if let Some(editor) = edits.render(card, cx) {
@@ -509,6 +517,8 @@ pub(super) fn render_user_message(
         t.tr("Copy", "复制")
     };
 
+    let has_rewind_panel = rewind_panel.is_some();
+
     col()
         .w_full()
         .min_w_0()
@@ -531,8 +541,12 @@ pub(super) fn render_user_message(
                 .h(px(28.0))
                 .gap(px(4.0))
                 .child(
-                    edit::action(card, hosted, full_copy.clone(), cx)
-                        .opacity(if msg_copied { 1.0 } else { 0.0 })
+                    edit::action(card, edit_mode, full_copy.clone(), cx)
+                        .opacity(if msg_copied || has_rewind_panel {
+                            1.0
+                        } else {
+                            0.0
+                        })
                         .group_hover("user-row", |s| s.opacity(1.0)),
                 )
                 .child(
@@ -583,6 +597,7 @@ pub(super) fn render_user_message(
                         .when(msg_copied, |d| d.child(copy_label)),
                 ),
         )
+        .children(rewind_panel)
 }
 
 // ---------- Assistant Reply Footer ----------

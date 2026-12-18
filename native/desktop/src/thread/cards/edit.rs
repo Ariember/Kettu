@@ -68,7 +68,7 @@ fn edited_session(session: &Session, index: usize, source: &str) -> Option<Sessi
 
 pub(super) fn action(
     card: CardContext<'_>,
-    hosted: bool,
+    mode: super::UserEditMode,
     source: SharedString,
     cx: &mut Context<Workbench>,
 ) -> Stateful<Div> {
@@ -78,7 +78,8 @@ pub(super) fn action(
         t,
         ..
     } = card;
-    let label = if hosted {
+    let copy_only = matches!(mode, super::UserEditMode::HostCopyOnly);
+    let label = if copy_only {
         t.tr("Copy to composer", "复制到输入框")
     } else {
         t.tr("Edit from here", "从这里重新编辑")
@@ -114,7 +115,7 @@ pub(super) fn action(
             this.begin_message_edit(session_ix, msg_ix, source.clone(), window, cx);
         }))
         .child(icon("PencilEdit02Icon", 12.5, t.c("thread-muted")))
-        .when(hosted, |el| el.child(label))
+        .when(copy_only, |el| el.child(label))
 }
 
 impl Workbench {
@@ -150,6 +151,10 @@ impl Workbench {
         }
         self.focus_split(session, window, cx);
         self.thread.clear_selection();
+        if self.live.is_some() {
+            self.begin_live_rewind(session, index, source, window, cx);
+            return;
+        }
         if self.host.is_some() {
             let Some(draft) = copy_to_draft(&source, &self.composer.value(cx)) else {
                 self.notice(crate::host::draft_limit_notice(t), cx);

@@ -75,11 +75,12 @@ impl Workbench {
         if !self.is_new_session() {
             return;
         }
-        let has_project = self
+        let project_path = self
             .sessions
             .get(self.active)
-            .is_some_and(|s| !s.project.is_empty());
-        if !has_project {
+            .map(|s| s.project.trim().to_owned())
+            .unwrap_or_default();
+        if project_path.is_empty() {
             let msg = self.theme.tr(
                 "A workflow runs in a project: choose one first",
                 "工作流要在项目里运行，请先选一个项目",
@@ -88,10 +89,10 @@ impl Workbench {
             self.notice(msg, cx);
             return;
         }
-        self.preserve_draft_for_navigation(cx);
+        let raw_draft = self.preserve_draft_for_navigation(cx);
         self.composer.open_menu = None;
         self.composer.drafts.current.launch_mode = LaunchMode::Chat;
-        self.open_live_workflows(window, cx);
+        self.open_live_workflows_from_session(project_path, raw_draft, window, cx);
     }
 
     pub(crate) fn select_workflow_mode(&mut self, cx: &mut Context<Self>) {
