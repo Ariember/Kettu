@@ -59,7 +59,7 @@ impl Workbench {
             while matches!(session.messages.get(end), Some(Message::Tool { .. })) {
                 end += 1;
             }
-            if end > start + 1 && self.thread.open_groups.insert((id, start)) {
+            if end > start + 1 && self.thread.open_groups.insert((id, start), true) != Some(true) {
                 session.list.remeasure_items(start..end);
             }
         }

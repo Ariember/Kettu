@@ -69,6 +69,96 @@ enum ToolRowPlan {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoExpandTools {
+    None,
+    Failed,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoExpandDepth {
+    Groups,
+    Details,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolExpandPrefs {
+    thinking_mode: usize,
+    tools_mode: AutoExpandTools,
+    depth: AutoExpandDepth,
+    collapse_after_turn: bool,
+}
+
+impl ToolExpandPrefs {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            thinking_mode: settings.thinking_mode,
+            tools_mode: auto_expand_tools_mode(settings),
+            depth: auto_expand_depth_mode(settings),
+            collapse_after_turn: settings.collapse_after_turn,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ExpandPrefChanges {
+    pub(super) tool_changed: bool,
+    pub(super) code_changed: bool,
+}
+
+impl ExpandPrefChanges {
+    pub(super) fn any(self) -> bool {
+        self.tool_changed || self.code_changed
+    }
+}
+
+fn auto_expand_tools_mode(settings: &Settings) -> AutoExpandTools {
+    match settings.auto_expand_tools_mode {
+        1 => AutoExpandTools::Failed,
+        2 => AutoExpandTools::All,
+        _ if settings.auto_expand_tools => AutoExpandTools::All,
+        _ => AutoExpandTools::None,
+    }
+}
+
+fn auto_expand_depth_mode(settings: &Settings) -> AutoExpandDepth {
+    match settings.auto_expand_depth {
+        0 => AutoExpandDepth::Groups,
+        2 => AutoExpandDepth::Full,
+        _ => AutoExpandDepth::Details,
+    }
+}
+
+fn should_auto_expand_run(run: &[Message], settings: &Settings) -> bool {
+    let mode = auto_expand_tools_mode(settings);
+    let mut has_thought = false;
+    let mut has_non_thought = false;
+    let mut has_failed_tool = false;
+    for msg in run {
+        let Message::Tool {
+            title, body, info, ..
+        } = msg
+        else {
+            continue;
+        };
+        if is_thought_title(title) {
+            if tool_has_real_body(body) {
+                has_thought = true;
+            }
+        } else {
+            has_non_thought = true;
+            if cards::tool_is_failed(title, body, info.as_deref(), false) {
+                has_failed_tool = true;
+            }
+        }
+    }
+    (settings.thinking_mode == 1 && has_thought)
+        || (mode == AutoExpandTools::Failed && has_failed_tool)
+        || (mode == AutoExpandTools::All && has_non_thought)
+}
+
 #[derive(Default)]
 struct SessionTrack {
     reveal: Option<usize>,
@@ -82,7 +172,8 @@ struct SessionTrack {
     was_waiting: bool,
     was_failed: bool,
     unseen_ended: bool,
-    expand_prefs: Option<(usize, bool, bool)>,
+    tool_expand_prefs: Option<ToolExpandPrefs>,
+    code_expand_pref: Option<bool>,
     docs: Vec<Option<CachedMarkdown>>,
     changes_by_reply: HashMap<usize, Vec<crate::session::FileChange>>,
 }
@@ -98,10 +189,11 @@ pub(crate) struct ThreadState {
     focus_handle: Option<FocusHandle>,
     last_active: Option<usize>,
     pub(crate) code_wrap: HashSet<(usize, usize, usize)>,
-    pub(super) code_unfolded: HashSet<(usize, usize, usize)>,
-    pub(super) tool_show_all: HashSet<(usize, usize)>,
+    pub(super) code_fold_overrides: HashMap<(usize, usize, usize), bool>,
+    pub(super) live_streamed_msgs: HashSet<(usize, usize)>,
+    pub(super) tool_show_all: HashMap<(usize, usize), bool>,
     pub(super) manual_tools: HashMap<(usize, usize), bool>,
-    pub(super) open_groups: HashSet<(usize, usize)>,
+    pub(super) open_groups: HashMap<(usize, usize), bool>,
     pub(super) jump_hovered: bool,
     pub(super) stage_hovered: bool,
     pub(super) deck_hovered: Option<usize>,
@@ -206,14 +298,27 @@ impl ThreadState {
                     .collect();
             }
 
-            if !self.code_unfolded.is_empty() {
-                self.code_unfolded = std::mem::take(&mut self.code_unfolded)
+            if !self.code_fold_overrides.is_empty() {
+                self.code_fold_overrides = std::mem::take(&mut self.code_fold_overrides)
                     .into_iter()
-                    .map(|(s, m, c)| {
+                    .map(|((s, m, c), folded)| {
                         if s == session_ix && m >= from {
-                            (s, m + prepended, c)
+                            ((s, m + prepended, c), folded)
                         } else {
-                            (s, m, c)
+                            ((s, m, c), folded)
+                        }
+                    })
+                    .collect();
+            }
+
+            if !self.live_streamed_msgs.is_empty() {
+                self.live_streamed_msgs = std::mem::take(&mut self.live_streamed_msgs)
+                    .into_iter()
+                    .map(|(s, m)| {
+                        if s == session_ix && m >= from {
+                            (s, m + prepended)
+                        } else {
+                            (s, m)
                         }
                     })
                     .collect();
@@ -222,11 +327,11 @@ impl ThreadState {
             if !self.tool_show_all.is_empty() {
                 self.tool_show_all = std::mem::take(&mut self.tool_show_all)
                     .into_iter()
-                    .map(|(s, m)| {
+                    .map(|((s, m), all)| {
                         if s == session_ix && m >= from {
-                            (s, m + prepended)
+                            ((s, m + prepended), all)
                         } else {
-                            (s, m)
+                            ((s, m), all)
                         }
                     })
                     .collect();
@@ -248,11 +353,11 @@ impl ThreadState {
             if !self.open_groups.is_empty() {
                 self.open_groups = std::mem::take(&mut self.open_groups)
                     .into_iter()
-                    .map(|(s, m)| {
+                    .map(|((s, m), open)| {
                         if s == session_ix && m >= from {
-                            (s, m + prepended)
+                            ((s, m + prepended), open)
                         } else {
-                            (s, m)
+                            ((s, m), open)
                         }
                     })
                     .collect();
@@ -290,14 +395,143 @@ impl ThreadState {
         }
         self.code_wrap
             .retain(|&(s, m, _)| s != session_ix || m <= from);
-        self.code_unfolded
-            .retain(|&(s, m, _)| s != session_ix || m <= from);
-        self.tool_show_all
+        self.code_fold_overrides
+            .retain(|&(s, m, _), _| s != session_ix || m <= from);
+        self.live_streamed_msgs
             .retain(|&(s, m)| s != session_ix || m <= from);
+        self.tool_show_all
+            .retain(|&(s, m), _| s != session_ix || m <= from);
         self.manual_tools
             .retain(|&(s, m), _| s != session_ix || m <= from);
         self.open_groups
-            .retain(|&(s, m)| s != session_ix || m <= from);
+            .retain(|&(s, m), _| s != session_ix || m <= from);
+    }
+
+    pub(super) fn mark_live_streamed_msg(&mut self, session_ix: usize, msg_ix: usize) {
+        self.live_streamed_msgs.insert((session_ix, msg_ix));
+    }
+
+    pub(super) fn is_live_streamed_msg(&self, session_ix: usize, msg_ix: usize) -> bool {
+        self.live_streamed_msgs.contains(&(session_ix, msg_ix))
+    }
+
+    pub(super) fn sync_expand_prefs(
+        &mut self,
+        session_ix: usize,
+        messages: &mut [Message],
+        running: bool,
+        waiting: bool,
+        settings: &Settings,
+        list: Option<&ListState>,
+    ) -> ExpandPrefChanges {
+        let cur_tool = ToolExpandPrefs::from_settings(settings);
+        let cur_code = settings.expand_long_code_blocks;
+        let prev_tool = self
+            .sessions
+            .get(session_ix)
+            .and_then(|tr| tr.tool_expand_prefs);
+        let prev_code = self
+            .sessions
+            .get(session_ix)
+            .and_then(|tr| tr.code_expand_pref);
+        let tool_changed = prev_tool.is_some_and(|p| p != cur_tool);
+        let code_changed = prev_code.is_some_and(|p| p != cur_code);
+
+        if tool_changed {
+            self.manual_tools.retain(|&(s, _), _| s != session_ix);
+            self.open_groups.retain(|&(s, _), _| s != session_ix);
+            self.tool_show_all.retain(|&(s, _), _| s != session_ix);
+            for m in messages.iter_mut() {
+                if let Message::Tool { expanded, .. } = m {
+                    *expanded = false;
+                }
+            }
+        }
+
+        if code_changed {
+            self.code_fold_overrides
+                .retain(|&(s, _, _), _| s != session_ix);
+            let active_stream_ix =
+                (running && !waiting && matches!(messages.last(), Some(Message::Assistant(_))))
+                    .then(|| messages.len() - 1);
+            self.live_streamed_msgs
+                .retain(|&(s, m)| s != session_ix || active_stream_ix == Some(m));
+        }
+
+        if let Some(list) = list
+            && (tool_changed || code_changed)
+            && !list.is_following_tail()
+        {
+            let top_ix = list.logical_scroll_top().item_ix;
+            if top_ix < messages.len() {
+                if tool_changed && is_groupable_tool(&messages[top_ix]) {
+                    match self.resolve_tool_row(session_ix, messages, top_ix, running, settings) {
+                        ToolRowPlan::FoldedGroupSummary { run_start, run_end } => {
+                            anchor_list_before_collapse(list, run_start, run_end);
+                        }
+                        ToolRowPlan::FoldedGroupHidden => {
+                            let (run_start, run_end) = tool_run(messages, top_ix);
+                            anchor_list_before_collapse(list, run_start, run_end);
+                        }
+                        ToolRowPlan::UnfoldedGroupItem { .. } | ToolRowPlan::Standalone { .. } => {
+                            anchor_list_before_collapse(list, top_ix, top_ix);
+                        }
+                    }
+                } else if code_changed
+                    && prev_code == Some(true)
+                    && !cur_code
+                    && matches!(messages[top_ix], Message::Assistant(_))
+                {
+                    anchor_list_before_collapse(list, top_ix, top_ix);
+                }
+            }
+        }
+
+        if self.sessions.len() <= session_ix {
+            self.sessions
+                .resize_with(session_ix + 1, SessionTrack::default);
+        }
+        self.sessions[session_ix].tool_expand_prefs = Some(cur_tool);
+        self.sessions[session_ix].code_expand_pref = Some(cur_code);
+
+        ExpandPrefChanges {
+            tool_changed,
+            code_changed,
+        }
+    }
+
+    pub(super) fn effective_tool_show_all(
+        &self,
+        session_ix: usize,
+        msg_ix: usize,
+        messages: &[Message],
+        running: bool,
+        settings: &Settings,
+    ) -> bool {
+        if let Some(&manual) = self.tool_show_all.get(&(session_ix, msg_ix)) {
+            return manual;
+        }
+        let Some(Message::Tool {
+            title, body, info, ..
+        }) = messages.get(msg_ix)
+        else {
+            return false;
+        };
+        let depth = auto_expand_depth_mode(settings);
+        if is_thought_title(title) {
+            return settings.thinking_mode == 1 || depth == AutoExpandDepth::Full;
+        }
+        if depth != AutoExpandDepth::Full {
+            return false;
+        }
+        let is_running_step = running && msg_ix + 1 == messages.len();
+        match auto_expand_tools_mode(settings) {
+            AutoExpandTools::All => true,
+            AutoExpandTools::Failed => {
+                cards::tool_is_failed(title, body, info.as_deref(), is_running_step)
+            }
+            AutoExpandTools::None => false,
+        }
     }
 
     fn effective_tool_expanded(
@@ -339,10 +573,22 @@ impl ThreadState {
                 1 => !settings.collapse_after_turn || in_active_turn,
                 _ => false,
             }
-        } else if settings.auto_expand_tools {
-            !settings.collapse_after_turn || in_active_turn
         } else {
-            false
+            let mode = auto_expand_tools_mode(settings);
+            let depth = auto_expand_depth_mode(settings);
+            if mode == AutoExpandTools::None || depth == AutoExpandDepth::Groups {
+                return false;
+            }
+            if settings.collapse_after_turn && !in_active_turn {
+                return false;
+            }
+            match mode {
+                AutoExpandTools::All => true,
+                AutoExpandTools::Failed => {
+                    cards::tool_is_failed(title, body, info.as_deref(), is_live_tail)
+                }
+                AutoExpandTools::None => false,
+            }
         }
     }
 
@@ -358,11 +604,7 @@ impl ThreadState {
         let expanded =
             self.effective_tool_expanded(session_ix, msg_ix, messages, running, settings);
 
-        // Adjacent finished steps share one summary even with whole-turn
-        // collapse off. Explicitly expanded tools and review cards stay visible.
-        if !messages.get(msg_ix).is_some_and(is_groupable_tool)
-            || (!settings.collapse_after_turn && settings.auto_expand_tools)
-        {
+        if !messages.get(msg_ix).is_some_and(is_groupable_tool) {
             return ToolRowPlan::Standalone {
                 expanded,
                 is_running_step,
@@ -394,8 +636,16 @@ impl ThreadState {
                 matches!(messages.get(ix), Some(Message::Tool { expanded: true, body, .. }) if tool_has_real_body(body))
             }
         };
-        if self.open_groups.contains(&(session_ix, run_start)) || (run_start..=run_end).any(pinned)
-        {
+        let any_pinned = (run_start..=run_end).any(pinned);
+        let auto_open_run = !settings.collapse_after_turn
+            && should_auto_expand_run(&messages[run_start..=run_end], settings);
+        let group_open = match self.open_groups.get(&(session_ix, run_start)).copied() {
+            Some(true) => true,
+            Some(false) => any_pinned,
+            None => auto_open_run || any_pinned,
+        };
+
+        if group_open {
             ToolRowPlan::UnfoldedGroupItem {
                 run_start,
                 run_end,
@@ -796,32 +1046,28 @@ impl Workbench {
             self.thread.deck_hovered = None;
         }
 
-        let cur_prefs = (
-            self.settings.thinking_mode,
-            self.settings.auto_expand_tools,
-            self.settings.collapse_after_turn,
-        );
-        let prev_prefs = self
-            .thread
-            .sessions
-            .get(session_ix)
-            .and_then(|tr| tr.expand_prefs);
-        let prefs_changed = prev_prefs.is_some_and(|p| p != cur_prefs);
-        if prefs_changed {
-            self.thread
-                .manual_tools
-                .retain(|&(s, _), _| s != session_ix);
-            self.thread.open_groups.retain(|&(s, _)| s != session_ix);
-            if prev_prefs.is_some_and(|p| !p.2 && cur_prefs.2)
-                && let Some(session_mut) = self.sessions.get_mut(session_ix)
+        let pref_changes = if let Some(session) = self.sessions.get_mut(session_ix) {
+            let list_state = session.list.clone();
+            let running = session.running;
+            let waiting = session.waiting;
+            let changes = self.thread.sync_expand_prefs(
+                session_ix,
+                &mut session.messages,
+                running,
+                waiting,
+                &self.settings,
+                Some(&list_state),
+            );
+            if running && !waiting && matches!(session.messages.last(), Some(Message::Assistant(_)))
             {
-                for m in &mut session_mut.messages {
-                    if let Message::Tool { expanded, .. } = m {
-                        *expanded = false;
-                    }
-                }
+                self.thread
+                    .mark_live_streamed_msg(session_ix, session.messages.len() - 1);
             }
-        }
+            changes
+        } else {
+            return div().size_full().min_h_0().into_any_element();
+        };
+        let prefs_changed = pref_changes.any();
 
         let Some(session) = self.sessions.get(session_ix) else {
             return div().size_full().min_h_0().into_any_element();
@@ -916,7 +1162,7 @@ impl Workbench {
                 (ix, ix)
             };
             if grouped {
-                self.thread.open_groups.insert((session_ix, start));
+                self.thread.open_groups.insert((session_ix, start), true);
                 if ix > start {
                     reserve_header = Some(ix);
                 }
@@ -935,7 +1181,6 @@ impl Workbench {
                 .resize_with(session_ix + 1, SessionTrack::default);
         }
         let track = &mut self.thread.sessions[session_ix];
-        track.expand_prefs = Some(cur_prefs);
         if !focused {
             track
                 .secondary_selection
@@ -1335,8 +1580,15 @@ impl Workbench {
                 .clone()
         };
         let code_wrap = &thread.code_wrap;
-        let code_unfolded = &thread.code_unfolded;
-        let show_all = thread.tool_show_all.contains(&(session_ix, msg_ix));
+        let code_fold_overrides = &thread.code_fold_overrides;
+        let live_streamed = thread.live_streamed_msgs.contains(&(session_ix, msg_ix));
+        let show_all = thread.effective_tool_show_all(
+            session_ix,
+            msg_ix,
+            &session.messages,
+            running,
+            &self.settings,
+        );
         let track = &mut thread.sessions[session_ix];
         let docs = &mut track.docs;
 
@@ -1402,11 +1654,12 @@ impl Workbench {
                     theme: t,
                     settings: &self.settings,
                     is_streaming_tail,
+                    started_live: is_streaming_tail || live_streamed,
                     tail_layout: tail_viewport.map(|height| (px(width), height)),
                     unclosed_fence: doc.unclosed_fence,
                     selection: selection.clone(),
                     code_wrap,
-                    code_unfolded,
+                    code_fold_overrides,
                     copied,
                 };
 
@@ -1954,6 +2207,62 @@ impl Workbench {
         }
     }
 
+    pub(super) fn toggle_code_block_folded(
+        &mut self,
+        key: (usize, usize, usize),
+        cx: &mut Context<Self>,
+    ) {
+        let started_live = self.thread.is_live_streamed_msg(key.0, key.1);
+        let cur_folded = markdown::code_block_is_folded(
+            false,
+            true,
+            self.settings.expand_long_code_blocks,
+            started_live,
+            self.thread.code_fold_overrides.get(&key).copied(),
+        );
+        let next_folded = !cur_folded;
+        if let Some(session) = self.sessions.get(key.0) {
+            if next_folded {
+                anchor_list_before_collapse(&session.list, key.1, key.1);
+            }
+            if key.1 < session.list.item_count() {
+                session.list.remeasure_items(key.1..(key.1 + 1));
+            }
+        }
+        self.thread.code_fold_overrides.insert(key, next_folded);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_tool_show_all(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cur) = self.sessions.get(session_ix).map(|s| {
+            self.thread.effective_tool_show_all(
+                session_ix,
+                msg_ix,
+                &s.messages,
+                s.running,
+                &self.settings,
+            )
+        }) else {
+            return;
+        };
+        let next = !cur;
+        if let Some(session) = self.sessions.get(session_ix) {
+            if cur {
+                anchor_list_before_collapse(&session.list, msg_ix, msg_ix);
+            }
+            if msg_ix < session.list.item_count() {
+                session.list.remeasure_items(msg_ix..(msg_ix + 1));
+            }
+        }
+        self.thread.tool_show_all.insert((session_ix, msg_ix), next);
+        cx.notify();
+    }
+
     pub(super) fn toggle_tool_expanded(
         &mut self,
         msg_ix: usize,
@@ -2028,8 +2337,17 @@ impl Workbench {
         // Keep keyboard events routed to the thread after either transition.
         window.focus(self.thread.focus_handle.as_ref().unwrap_or(&self.focus), cx);
         if collapsing {
-            self.thread.open_groups.remove(&key);
             self.anchor_range_before_collapse(run_start, run_end);
+            let auto_open = !self.settings.collapse_after_turn
+                && self.sessions.get(session_ix).is_some_and(|s| {
+                    run_end < s.messages.len()
+                        && should_auto_expand_run(&s.messages[run_start..=run_end], &self.settings)
+                });
+            if auto_open {
+                self.thread.open_groups.insert(key, false);
+            } else {
+                self.thread.open_groups.remove(&key);
+            }
             for ix in run_start..=run_end {
                 self.thread.manual_tools.remove(&(session_ix, ix));
                 if let Some(session) = self.sessions.get_mut(session_ix)
@@ -2039,7 +2357,7 @@ impl Workbench {
                 }
             }
         } else {
-            self.thread.open_groups.insert(key);
+            self.thread.open_groups.insert(key, true);
         }
         if let Some(session) = self.sessions.get(session_ix) {
             let count = session.list.item_count();

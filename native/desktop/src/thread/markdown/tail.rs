@@ -21,6 +21,8 @@ struct Layout {
     fonts: [&'static str; 3],
     sizes: [f32; 3],
     wrap: bool,
+    expand_code: bool,
+    started_live: bool,
     zh: bool,
 }
 
@@ -34,7 +36,10 @@ impl Layout {
             || ctx
                 .code_wrap
                 .iter()
-                .chain(ctx.code_unfolded)
+                .any(|&(s, m, _)| (s, m) == (ctx.session_ix, ctx.msg_ix))
+            || ctx
+                .code_fold_overrides
+                .keys()
                 .any(|&(s, m, _)| (s, m) == (ctx.session_ix, ctx.msg_ix))
         {
             return None;
@@ -50,6 +55,8 @@ impl Layout {
             ],
             sizes: [ctx.theme.prose, settings.code_px(), ctx.theme.ui],
             wrap: settings.wrap_code_blocks,
+            expand_code: settings.expand_long_code_blocks,
+            started_live: ctx.started_live,
             zh: ctx.theme.zh,
         })
     }
@@ -229,7 +236,8 @@ mod tests {
     #[test]
     fn actual_selection_resizes_and_changed_prefixes_restore_the_whole_reply() {
         let settings = Settings::default();
-        let overrides = std::collections::HashSet::new();
+        let wrap_overrides = std::collections::HashSet::new();
+        let fold_overrides = std::collections::HashMap::new();
         let mut ctx = MarkdownRenderCtx {
             session_ix: 0,
             msg_ix: 1,
@@ -243,9 +251,10 @@ mod tests {
                 reduce_transparency: false,
             },
             is_streaming_tail: true,
+            started_live: true,
             tail_layout: Some((px(470.), px(50.))),
-            code_wrap: &overrides,
-            code_unfolded: &overrides,
+            code_wrap: &wrap_overrides,
+            code_fold_overrides: &fold_overrides,
             unclosed_fence: false,
             selection: Default::default(),
             copied: None,
@@ -284,8 +293,27 @@ mod tests {
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
         ctx.theme.prose -= 2.;
         cache.0.set(Some(seed));
+        ctx.started_live = false;
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        ctx.started_live = true;
+        cache.0.set(Some(seed));
         ctx.tail_layout = Some((px(460.), px(50.)));
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        ctx.tail_layout = Some((px(470.), px(50.)));
+        cache.0.set(Some(seed));
+        let mut expanded_settings = Settings::default();
+        expanded_settings.expand_long_code_blocks = true;
+        ctx.settings = &expanded_settings;
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        ctx.settings = &settings;
+        cache.0.set(Some(seed));
+        let other_msg_folds = std::collections::HashMap::from([((0, 2, 0), true)]);
+        ctx.code_fold_overrides = &other_msg_folds;
+        assert_eq!(cache.prepare(&ctx, 8).prefix, prefix);
+        let same_msg_folds = std::collections::HashMap::from([((0, 1, 0), true)]);
+        ctx.code_fold_overrides = &same_msg_folds;
+        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
+        ctx.code_fold_overrides = &fold_overrides;
         cache.0.set(Some(seed));
         ctx.tail_layout = None;
         assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);

@@ -24,7 +24,7 @@ use super::{
 
 mod tail;
 
-const CODE_FOLD_THRESHOLD: usize = 24;
+const CODE_FOLD_THRESHOLD: usize = 20;
 const CODE_FOLD_HEAD_LINES: usize = 16;
 
 const INLINE_CODE_PAD: char = '\u{00A0}';
@@ -1360,12 +1360,29 @@ pub(super) struct MarkdownRenderCtx<'a> {
     pub theme: Theme,
     pub settings: &'a crate::settings::Settings,
     pub is_streaming_tail: bool,
+    pub started_live: bool,
     pub tail_layout: Option<(gpui::Pixels, gpui::Pixels)>,
     pub unclosed_fence: bool,
     pub selection: Rc<RefCell<SelectionState>>,
     pub code_wrap: &'a std::collections::HashSet<(usize, usize, usize)>,
-    pub code_unfolded: &'a std::collections::HashSet<(usize, usize, usize)>,
+    pub code_fold_overrides: &'a std::collections::HashMap<(usize, usize, usize), bool>,
     pub copied: Option<CopiedTarget>,
+}
+
+pub(super) fn code_block_is_folded(
+    is_incomplete: bool,
+    has_folded_code: bool,
+    default_expand: bool,
+    started_live: bool,
+    manual_folded: Option<bool>,
+) -> bool {
+    if is_incomplete || !has_folded_code {
+        return false;
+    }
+    match manual_folded {
+        Some(folded) => folded,
+        None => !started_live && !default_expand,
+    }
 }
 
 pub(super) fn render_markdown_doc(
@@ -1646,10 +1663,15 @@ fn render_code_frame(
     let t = rctx.theme;
     let key = (rctx.session_ix, rctx.msg_ix, code_ix);
     let wrap = rctx.settings.wrap_code_blocks ^ rctx.code_wrap.contains(&key);
-    let unfolded = rctx.code_unfolded.contains(&key);
     let is_copied = rctx.copied == Some(CopiedTarget::CodeBlock(key));
 
-    let show_folded = !is_incomplete && !unfolded && code.folded_code.is_some();
+    let show_folded = code_block_is_folded(
+        is_incomplete,
+        code.folded_code.is_some(),
+        rctx.settings.expand_long_code_blocks,
+        rctx.started_live,
+        rctx.code_fold_overrides.get(&key).copied(),
+    );
     let (shown_code, hidden_lines, active_spans, shown_line_count) =
         if show_folded && let Some((head, hidden, head_spans)) = &code.folded_code {
             (
@@ -1904,14 +1926,7 @@ fn render_code_frame(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    let collapsing = this.thread.code_unfolded.remove(&key);
-                    if collapsing {
-                        this.anchor_before_collapse(key.1);
-                    } else {
-                        this.thread.code_unfolded.insert(key);
-                    }
-                    this.remeasure_thread_item(key.1);
-                    cx.notify();
+                    this.toggle_code_block_folded(key, cx);
                 }))
                 .child(icon(
                     if show_folded {

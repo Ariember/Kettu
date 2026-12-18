@@ -9,7 +9,7 @@ use super::{
     cards::{
         ToolStatus, inspect_tool, selection_pill_origin, summarize_tool_group, tool_has_real_body,
     },
-    markdown::{CachedMarkdown, MdBlockKind},
+    markdown::{CachedMarkdown, MdBlockKind, build_code_block_data, code_block_is_folded},
     quote::{QuoteDraftResult, format_quote_block, merge_quote_into_draft, normalize_quote_text},
     selection::{AnchorSpan, PaintedSegment, SelectableId, SelectionState, TextPoint, word_bounds},
     sync_list_count, turn_changes_end, turn_reply_text,
@@ -87,13 +87,19 @@ fn prepending_pages_preserves_utf8_selection_and_expansion_in_its_session() {
     }
     thread.code_wrap.insert((1, 2, 0));
     thread.code_wrap.insert((0, 2, 0));
+    thread.code_fold_overrides.insert((1, 2, 0), true);
+    thread.live_streamed_msgs.insert((1, 2));
+    thread.tool_show_all.insert((1, 3), true);
     thread.manual_tools.insert((1, 3), true);
-    thread.open_groups.insert((1, 1));
+    thread.open_groups.insert((1, 1), true);
     thread.changed(1, 0, 60);
     assert!(thread.code_wrap.contains(&(1, 62, 0)));
     assert!(thread.code_wrap.contains(&(0, 2, 0)));
+    assert_eq!(thread.code_fold_overrides.get(&(1, 62, 0)), Some(&true));
+    assert!(thread.live_streamed_msgs.contains(&(1, 62)));
+    assert_eq!(thread.tool_show_all.get(&(1, 63)), Some(&true));
     assert_eq!(thread.manual_tools.get(&(1, 63)), Some(&true));
-    assert!(thread.open_groups.contains(&(1, 61)));
+    assert_eq!(thread.open_groups.get(&(1, 61)), Some(&true));
     let mut segments = Vec::new();
     let mut doc = CachedMarkdown::default();
     doc.sync("你好");
@@ -241,6 +247,7 @@ fn thinking_mode_auto_expand_tools_and_empty_tool_honesty() {
     assert!(!thread.effective_tool_expanded(0, 1, &messages, false, &settings));
 
     settings.auto_expand_tools = true;
+    settings.auto_expand_depth = 1;
     assert!(thread.effective_tool_expanded(0, 2, &messages, false, &settings));
     messages.push(Message::Tool {
         title: "Bash".into(),
@@ -384,6 +391,7 @@ fn collapse_after_turn_folds_completed_runs_and_preserves_active_or_single_steps
     let mut settings = Settings::default();
     settings.collapse_after_turn = true;
     settings.auto_expand_tools = true;
+    settings.auto_expand_depth = 1;
     settings.thinking_mode = 1;
     let mut thread = ThreadState::default();
 
@@ -464,7 +472,7 @@ fn collapse_after_turn_folds_completed_runs_and_preserves_active_or_single_steps
     let folded_segs = thread.collect_range_segments(0, &multi, false, &settings, 0..=4);
     assert_eq!(folded_segs.len(), 2);
 
-    thread.open_groups.insert((0, 1));
+    thread.open_groups.insert((0, 1), true);
     assert!(matches!(
         thread.resolve_tool_row(0, &multi, 1, false, &settings),
         ToolRowPlan::UnfoldedGroupItem {
@@ -483,7 +491,7 @@ fn collapse_after_turn_folds_completed_runs_and_preserves_active_or_single_steps
     settings.collapse_after_turn = false;
     assert!(matches!(
         thread.resolve_tool_row(0, &multi, 2, false, &settings),
-        ToolRowPlan::Standalone { expanded: true, .. }
+        ToolRowPlan::UnfoldedGroupItem { expanded: true, .. }
     ));
 }
 
@@ -831,4 +839,319 @@ fn review_cards_stay_standalone_and_split_tool_runs() {
         thread.resolve_tool_row(0, &messages, 5, false, &settings),
         ToolRowPlan::FoldedGroupHidden
     );
+}
+
+#[test]
+fn code_block_fold_threshold_defaults_streaming_and_manual_overrides() {
+    let lines = |n: usize| {
+        (1..=n)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let at_limit = build_code_block_data("rs", &lines(20));
+    assert_eq!(at_limit.line_count, 20);
+    assert!(at_limit.folded_code.is_none());
+
+    let over_limit = build_code_block_data("rs", &lines(21));
+    assert_eq!(over_limit.line_count, 21);
+    let (_, hidden, _) = over_limit
+        .folded_code
+        .as_ref()
+        .expect("blocks over 20 lines should prepare a folded preview");
+    assert_eq!(*hidden, 5);
+
+    // Incomplete streaming fences and short blocks never fold.
+    assert!(!code_block_is_folded(true, true, false, false, Some(true)));
+    assert!(!code_block_is_folded(
+        false,
+        false,
+        false,
+        false,
+        Some(true)
+    ));
+
+    // Historical long blocks follow expand_long_code_blocks unless overridden.
+    assert!(code_block_is_folded(false, true, false, false, None));
+    assert!(!code_block_is_folded(false, true, true, false, None));
+    assert!(!code_block_is_folded(
+        false,
+        true,
+        false,
+        false,
+        Some(false)
+    ));
+    assert!(code_block_is_folded(false, true, true, false, Some(true)));
+
+    // Live-streamed blocks stay open after their fence closes, yet still allow manual folding.
+    assert!(!code_block_is_folded(false, true, false, true, None));
+    assert!(code_block_is_folded(false, true, false, true, Some(true)));
+}
+
+#[test]
+fn auto_expand_tools_modes_and_depths_control_runs_steps_and_full_bodies() {
+    use crate::session::ToolInfo;
+
+    let ok_tool = |name: &str| Message::Tool {
+        title: name.into(),
+        body: "line 1\nline 2".into(),
+        info: Some(Arc::new(ToolInfo {
+            kind: "read".into(),
+            status: "completed".into(),
+            path: None,
+            changes: vec![],
+            review: None,
+        })),
+        expanded: false,
+    };
+    let failed_tool = |body: &str| Message::Tool {
+        title: "Bash".into(),
+        body: body.into(),
+        info: Some(Arc::new(ToolInfo {
+            kind: "bash".into(),
+            status: "failed".into(),
+            path: None,
+            changes: vec![],
+            review: None,
+        })),
+        expanded: false,
+    };
+
+    let messages = vec![
+        Message::User("Run checks".into()),
+        ok_tool("Read a.rs"),
+        ok_tool("Read b.rs"),
+        Message::Assistant("First run ok.".into()),
+        Message::User("Run tests".into()),
+        Message::Tool {
+            title: "Thinking".into(),
+            body: "Checking failure output.".into(),
+            info: None,
+            expanded: false,
+        },
+        ok_tool("Read c.rs"),
+        failed_tool("Error: assertion failed at line 42"),
+        failed_tool("Failed"),
+        Message::Assistant("Found failure.".into()),
+    ];
+
+    let mut thread = ThreadState::default();
+    let mut settings = Settings::default();
+    settings.thinking_mode = 2;
+
+    // mode = none: both runs stay folded and nothing shows full body.
+    settings.auto_expand_tools_mode = 0;
+    settings.auto_expand_depth = 1;
+    assert!(matches!(
+        thread.resolve_tool_row(0, &messages, 1, false, &settings),
+        ToolRowPlan::FoldedGroupSummary {
+            run_start: 1,
+            run_end: 2
+        }
+    ));
+    assert!(matches!(
+        thread.resolve_tool_row(0, &messages, 5, false, &settings),
+        ToolRowPlan::FoldedGroupSummary {
+            run_start: 5,
+            run_end: 8
+        }
+    ));
+    assert!(!thread.effective_tool_show_all(0, 7, &messages, false, &settings));
+
+    // mode = failed + depth = groups: only the failing run unfolds; steps stay collapsed.
+    settings.auto_expand_tools_mode = 1;
+    settings.auto_expand_depth = 0;
+    assert!(matches!(
+        thread.resolve_tool_row(0, &messages, 1, false, &settings),
+        ToolRowPlan::FoldedGroupSummary { .. }
+    ));
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 7, false, &settings),
+        ToolRowPlan::UnfoldedGroupItem {
+            run_start: 5,
+            run_end: 8,
+            show_header: false,
+            expanded: false,
+            is_running_step: false,
+        }
+    );
+
+    // mode = failed + depth = details: failed step with real body opens; succeeded & empty sentinel stay closed.
+    settings.auto_expand_depth = 1;
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 6, false, &settings),
+        ToolRowPlan::UnfoldedGroupItem {
+            run_start: 5,
+            run_end: 8,
+            show_header: false,
+            expanded: false,
+            is_running_step: false,
+        }
+    );
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 7, false, &settings),
+        ToolRowPlan::UnfoldedGroupItem {
+            run_start: 5,
+            run_end: 8,
+            show_header: false,
+            expanded: true,
+            is_running_step: false,
+        }
+    );
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 8, false, &settings),
+        ToolRowPlan::UnfoldedGroupItem {
+            run_start: 5,
+            run_end: 8,
+            show_header: false,
+            expanded: false,
+            is_running_step: false,
+        }
+    );
+    assert!(!thread.effective_tool_show_all(0, 7, &messages, false, &settings));
+
+    // mode = failed + depth = full: failed step (and thoughts) default to full content, while manual cap still works.
+    settings.auto_expand_depth = 2;
+    assert!(thread.effective_tool_show_all(0, 7, &messages, false, &settings));
+    assert!(!thread.effective_tool_show_all(0, 6, &messages, false, &settings));
+    assert!(thread.effective_tool_show_all(0, 5, &messages, false, &settings));
+    thread.tool_show_all.insert((0, 7), false);
+    assert!(!thread.effective_tool_show_all(0, 7, &messages, false, &settings));
+    thread.tool_show_all.clear();
+
+    // mode = all + depth = groups: all tool runs unfold, individual steps stay collapsed; manual group close folds it.
+    settings.auto_expand_tools_mode = 2;
+    settings.auto_expand_tools = true;
+    settings.auto_expand_depth = 0;
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 1, false, &settings),
+        ToolRowPlan::UnfoldedGroupItem {
+            run_start: 1,
+            run_end: 2,
+            show_header: true,
+            expanded: false,
+            is_running_step: false,
+        }
+    );
+    thread.open_groups.insert((0, 1), false);
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 1, false, &settings),
+        ToolRowPlan::FoldedGroupSummary {
+            run_start: 1,
+            run_end: 2,
+        }
+    );
+    thread.open_groups.clear();
+
+    // mode = all + depth = full: all real tool steps open with full output.
+    settings.auto_expand_depth = 2;
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 2, false, &settings),
+        ToolRowPlan::UnfoldedGroupItem {
+            run_start: 1,
+            run_end: 2,
+            show_header: false,
+            expanded: true,
+            is_running_step: false,
+        }
+    );
+    assert!(thread.effective_tool_show_all(0, 2, &messages, false, &settings));
+}
+
+#[test]
+fn expand_pref_changes_clear_matching_overrides_preserve_others_and_anchor_scroll() {
+    let mut messages = vec![
+        Message::User("Inspect".into()),
+        Message::Tool {
+            title: "Read a.rs".into(),
+            body: "fn a() {}".into(),
+            info: None,
+            expanded: true,
+        },
+        Message::Tool {
+            title: "Read b.rs".into(),
+            body: "fn b() {}".into(),
+            info: None,
+            expanded: false,
+        },
+        Message::Assistant("```rs\nfn main() {}\n```".into()),
+    ];
+    let list = ListState::new(messages.len(), ListAlignment::Top, px(480.0));
+    list.pause_following_tail();
+    list.scroll_to(ListOffset {
+        item_ix: 2,
+        offset_in_item: px(32.0),
+    });
+
+    let mut thread = ThreadState::default();
+    let mut settings = Settings::default();
+    settings.auto_expand_tools_mode = 2;
+    settings.auto_expand_tools = true;
+    settings.auto_expand_depth = 2;
+    settings.expand_long_code_blocks = true;
+
+    // Seed initial prefs without clearing temporary state.
+    let first = thread.sync_expand_prefs(0, &mut messages, false, false, &settings, Some(&list));
+    assert!(!first.any());
+
+    thread.manual_tools.insert((0, 1), true);
+    thread.open_groups.insert((0, 1), true);
+    thread.tool_show_all.insert((0, 1), false);
+    thread.code_fold_overrides.insert((0, 3, 0), true);
+    thread.mark_live_streamed_msg(0, 3);
+    // Unrelated session overrides must remain untouched.
+    thread.manual_tools.insert((1, 1), true);
+    thread.code_fold_overrides.insert((1, 3, 0), false);
+
+    // Changing tool prefs clears tool overrides and anchors a newly folded run,
+    // while keeping code-block overrides intact.
+    settings.auto_expand_tools_mode = 0;
+    settings.auto_expand_tools = false;
+    let tool_change =
+        thread.sync_expand_prefs(0, &mut messages, false, false, &settings, Some(&list));
+    assert!(tool_change.tool_changed);
+    assert!(!tool_change.code_changed);
+    assert!(!thread.manual_tools.contains_key(&(0, 1)));
+    assert!(!thread.open_groups.contains_key(&(0, 1)));
+    assert!(!thread.tool_show_all.contains_key(&(0, 1)));
+    assert!(matches!(
+        messages[1],
+        Message::Tool {
+            expanded: false,
+            ..
+        }
+    ));
+    assert_eq!(thread.code_fold_overrides.get(&(0, 3, 0)), Some(&true));
+    assert!(thread.is_live_streamed_msg(0, 3));
+    assert_eq!(thread.manual_tools.get(&(1, 1)), Some(&true));
+    assert_eq!(list.logical_scroll_top().item_ix, 1);
+    assert_eq!(list.logical_scroll_top().offset_in_item, px(0.0));
+
+    // Re-add a temporary tool override, scroll mid-way into the assistant message,
+    // then flip expand_long_code_blocks to false: code overrides clear & anchor,
+    // while temporary tool override and active streaming msg stay intact.
+    thread.manual_tools.insert((0, 2), true);
+    list.scroll_to(ListOffset {
+        item_ix: 3,
+        offset_in_item: px(120.0),
+    });
+    settings.expand_long_code_blocks = false;
+    let code_change =
+        thread.sync_expand_prefs(0, &mut messages, false, false, &settings, Some(&list));
+    assert!(!code_change.tool_changed);
+    assert!(code_change.code_changed);
+    assert!(!thread.code_fold_overrides.contains_key(&(0, 3, 0)));
+    assert!(!thread.is_live_streamed_msg(0, 3));
+    assert_eq!(thread.manual_tools.get(&(0, 2)), Some(&true));
+    assert_eq!(thread.code_fold_overrides.get(&(1, 3, 0)), Some(&false));
+    assert_eq!(list.logical_scroll_top().item_ix, 3);
+    assert_eq!(list.logical_scroll_top().offset_in_item, px(0.0));
+
+    // While an assistant tail is actively streaming, toggling expand_long_code_blocks keeps it live.
+    thread.mark_live_streamed_msg(0, 3);
+    settings.expand_long_code_blocks = true;
+    let live_change =
+        thread.sync_expand_prefs(0, &mut messages, true, false, &settings, Some(&list));
+    assert!(live_change.code_changed);
+    assert!(thread.is_live_streamed_msg(0, 3));
 }

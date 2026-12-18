@@ -520,7 +520,7 @@ async fn verify_changes(
     frame(path, "tools-top", cx).await?;
     hit("tool-group-summary", cx).await?;
     check(view, cx, "open the complete tool run", |app, _| {
-        app.thread.open_groups.contains(&(id, first))
+        app.thread.open_groups.get(&(id, first)) == Some(&true)
     })?;
     // Align the first step with the reference capture after opening the run.
     cx.update(|_, cx| {
@@ -546,7 +546,7 @@ async fn verify_changes(
     )?;
     hit("tool-group-open", cx).await?;
     check(view, cx, "collapse the tool run again", |app, _| {
-        !app.thread.open_groups.contains(&(id, first))
+        !tool_group_is_open(app, id, first)
     })?;
     for (control, capture) in [
         ("tool-group-sticky", "tools-sticky"),
@@ -573,7 +573,7 @@ async fn verify_changes(
             view,
             cx,
             "close a run while reading its later steps",
-            |app, _| !app.thread.open_groups.contains(&(id, first)),
+            |app, _| !tool_group_is_open(app, id, first),
         )?;
     }
     verify_tool_search(path, id, first, false, view, cx).await
@@ -670,7 +670,7 @@ async fn verify_tool_search(
             let viewport = list.viewport_bounds();
             app.active == id
                 && app.overlay.is_none()
-                && app.thread.open_groups.contains(&(id, first))
+                && app.thread.open_groups.get(&(id, first)) == Some(&true)
                 && app.thread.manual_tools.get(&(id, target)) == Some(&true)
                 && list.bounds_for_item(target).is_some_and(|row| {
                     row.top() >= viewport.top() + gpui::px(31.)
@@ -681,9 +681,35 @@ async fn verify_tool_search(
     )?;
     hit("tool-group-sticky", cx).await?;
     check(view, cx, "collapse a tool search result", |app, _| {
-        !app.thread.open_groups.contains(&(id, first))
+        !tool_group_is_open(app, id, first)
     })?;
     Ok(())
+}
+
+fn tool_group_is_open(app: &Workbench, id: usize, first: usize) -> bool {
+    let messages = &app.sessions[id].messages;
+    let mut end = first;
+    while matches!(
+        messages.get(end),
+        Some(crate::Message::Tool { info, .. })
+            if !info.as_deref().is_some_and(|i| i.review.is_some())
+    ) {
+        end += 1;
+    }
+    let any_pinned = (first..end).any(|ix| {
+        if let Some(&choice) = app.thread.manual_tools.get(&(id, ix)) {
+            choice
+        } else {
+            matches!(
+                messages.get(ix),
+                Some(crate::Message::Tool { expanded: true, .. })
+            )
+        }
+    });
+    match app.thread.open_groups.get(&(id, first)).copied() {
+        Some(true) => true,
+        Some(false) | None => any_pinned,
+    }
 }
 
 async fn composer_approvals(

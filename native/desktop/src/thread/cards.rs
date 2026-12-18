@@ -1077,6 +1077,31 @@ fn tool_status(status: &str) -> ToolStatus {
     }
 }
 
+pub(super) fn tool_is_failed(
+    title: &str,
+    body: &str,
+    info: Option<&crate::session::ToolInfo>,
+    is_running_step: bool,
+) -> bool {
+    if is_thought_title(title) {
+        return false;
+    }
+    if let Some(info) = info {
+        return tool_status(&info.status) == ToolStatus::Failed;
+    }
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let trimmed_body = body.trim();
+    let running = (is_running_step
+        && (trimmed_body.is_empty() || matches!(trimmed_body, "Running..." | "Running…")))
+        || lower.contains("(in_progress)");
+    !running
+        && (trimmed_body == "Failed"
+            || lower.contains("(failed)")
+            || trimmed_body.starts_with("Error:")
+            || trimmed_body.starts_with("error:"))
+}
+
 struct ToolPartCount {
     kind: ToolPart,
     count: usize,
@@ -2008,14 +2033,7 @@ pub(super) fn render_tool_message(
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    let key = (session_ix, msg_ix);
-                                    if this.thread.tool_show_all.remove(&key) {
-                                        this.anchor_before_collapse(msg_ix);
-                                    } else {
-                                        this.thread.tool_show_all.insert(key);
-                                    }
-                                    this.remeasure_thread_item(msg_ix);
-                                    cx.notify();
+                                    this.toggle_tool_show_all(session_ix, msg_ix, cx);
                                 }))
                                 .child(icon(
                                     if is_capped {
@@ -2227,14 +2245,7 @@ pub(super) fn render_tool_message(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        let key = (session_ix, msg_ix);
-                        if this.thread.tool_show_all.remove(&key) {
-                            this.anchor_before_collapse(msg_ix);
-                        } else {
-                            this.thread.tool_show_all.insert(key);
-                        }
-                        this.remeasure_thread_item(msg_ix);
-                        cx.notify();
+                        this.toggle_tool_show_all(session_ix, msg_ix, cx);
                     }))
                     .child(icon(
                         if is_capped {
