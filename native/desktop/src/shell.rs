@@ -14,6 +14,7 @@ use std::time::Duration;
 mod dialogs;
 pub(crate) mod glide;
 pub(crate) mod greeting;
+mod start_list;
 pub(crate) mod tabs;
 
 pub(super) fn button(
@@ -669,11 +670,15 @@ impl Workbench {
             .min_h_0()
             .items_center()
             .pr(px(crate::thread::SCROLLBAR_GUTTER));
+        let mut start_list_el = None;
         if empty {
             let top = (window.viewport_size().height.as_f32() * 0.22 - 8.)
                 .max(56.)
                 .min((height - 238.).max(0.));
             available_height -= top + 64.;
+            if focused {
+                start_list_el = self.render_start_list(column, height, top, cx);
+            }
             stage = stage.pt(px(top)).gap(px(30.)).child(greeting::title(
                 self.greetings.heading(index, &self.sessions, t, window, cx),
                 self.settings.ui_family(),
@@ -803,6 +808,7 @@ impl Workbench {
             } else {
                 self.render_secondary_composer(index, column, available_height.max(1.), window, cx)
             }))
+            .when_some(start_list_el, |el, list| el.child(list))
             .into_any_element()
     }
 
