@@ -554,6 +554,7 @@ export class LiveSettings {
   private boardView: SavedBoardView | null = null
   private terminalDock: SavedTerminalDock | null = null
   private apply?: (settings: HostSettings) => Promise<void>
+  private loaded = false
   private unavailable = false
   private detected?: HarnessId[]
   private defaultAgentCustomized = false
@@ -582,20 +583,30 @@ export class LiveSettings {
   }
 
   async load(): Promise<void> {
+    this.loaded = false
     await checkFile(this.file)
     const saved = await readJsonFile(this.file)
-    if (saved.kind === 'missing') return
+    if (saved.kind === 'missing') {
+      this.loaded = true
+      return
+    }
     if (saved.kind !== 'ok' || !object(saved.value) || saved.value.version !== 1)
       throw new PreviewError('host_start_failed')
     const hasOnboarding = Object.hasOwn(saved.value, 'onboarding')
     const patch = { ...saved.value }
     delete patch.version
+    let next = structuredClone(this.current)
+    let nextDetected = this.detected
+    let nextDefaultAgentCustomized = this.defaultAgentCustomized
+    let nextHasAgentEdits = this.hasAgentEdits
     const detected = patch.detected
     delete patch.detected
     if (detected !== undefined) {
       if (!Array.isArray(detected) || !detected.every((id) => typeof id === 'string'))
         throw new PreviewError('host_start_failed')
-      this.register(detected)
+      const registered = this.computeRegistered(next, detected, false, false)
+      nextDetected = registered.detected
+      next = registered.next
     }
     const last = patch.lastSession
     delete patch.lastSession
@@ -605,7 +616,7 @@ export class LiveSettings {
     delete patch.defaultAgentCustomized
     if (defaultAgentCustomized !== undefined) {
       if (typeof defaultAgentCustomized !== 'boolean') throw new PreviewError('host_start_failed')
-      this.defaultAgentCustomized = defaultAgentCustomized
+      nextDefaultAgentCustomized = defaultAgentCustomized
     }
     const disabledAgents = patch.disabledAgents
     delete patch.disabledAgents
@@ -640,17 +651,17 @@ export class LiveSettings {
         /[\p{Cc}\ud800-\udfff]/u.test(lastProject))
     )
       throw new PreviewError('host_start_failed')
-    this.current = mergeSettings(this.current, checked(patch))
+    next = mergeSettings(next, checked(patch))
     if (!hasOnboarding) {
       // Existing GPUI profiles written before onboarding support must not be re-prompted.
-      this.current = { ...this.current, onboarding: { done: true, step: 'welcome' } }
+      next = { ...next, onboarding: { done: true, step: 'welcome' } }
     }
     if (disabledAgents !== undefined || startModes !== undefined) {
       const extraPatch: Record<string, unknown> = {}
       if (disabledAgents !== undefined) extraPatch.disabledAgents = disabledAgents
       if (startModes !== undefined) extraPatch.startModes = startModes
       try {
-        this.current = mergeSettings(this.current, validateSettingsPatch(extraPatch))
+        next = mergeSettings(next, validateSettingsPatch(extraPatch))
       } catch {
         throw new PreviewError('host_start_failed')
       }
@@ -658,11 +669,8 @@ export class LiveSettings {
     if (agentOverrides !== undefined) {
       if (!object(agentOverrides)) throw new PreviewError('host_start_failed')
       try {
-        this.current = mergeSettings(
-          this.current,
-          validateSettingsPatch({ agents: agentOverrides }),
-        )
-        this.hasAgentEdits = true
+        next = mergeSettings(next, validateSettingsPatch({ agents: agentOverrides }))
+        nextHasAgentEdits = true
       } catch {
         throw new PreviewError('host_start_failed')
       }
@@ -687,9 +695,9 @@ export class LiveSettings {
           ...(isAgentColor(item.color) ? { color: item.color } : {}),
           ...(item.sharedConfig === true ? { sharedConfig: true } : {}),
         }
-        this.current = withAddedAgent(this.current, entry)
+        next = withAddedAgent(next, entry)
       }
-      if (addedAgents.length > 0) this.hasAgentEdits = true
+      if (addedAgents.length > 0) nextHasAgentEdits = true
     }
     if (pluginMarketplace !== undefined) {
       if (!isPlainObject(pluginMarketplace)) throw new PreviewError('host_start_failed')
@@ -715,15 +723,17 @@ export class LiveSettings {
         marketplacePatch.mcp = pluginMarketplace.mcp
       }
       try {
-        this.current = mergeSettings(
-          this.current,
-          validateSettingsPatch({ marketplace: marketplacePatch }),
-          { plugins: true },
-        )
+        next = mergeSettings(next, validateSettingsPatch({ marketplace: marketplacePatch }), {
+          plugins: true,
+        })
       } catch {
         throw new PreviewError('host_start_failed')
       }
     }
+    this.current = next
+    this.detected = nextDetected
+    this.defaultAgentCustomized = nextDefaultAgentCustomized
+    this.hasAgentEdits = nextHasAgentEdits
     if (this.current.general.restoreLastSession) {
       this.lastSession = last ?? null
       this.lastSplit = parsedLastSplit
@@ -731,6 +741,7 @@ export class LiveSettings {
     this.lastProject = lastProject ?? null
     this.boardView = parsedBoardView
     this.terminalDock = parsedTerminalDock
+    this.loaded = true
   }
 
   locale(): Locale {
@@ -824,20 +835,32 @@ export class LiveSettings {
   // Persist only catalog ids, never paths, credentials, availability or permissions.
   // The next launch can register the same slots before detection and use the
   // inherited Windows environment like a normal post-setup host.
-  private register(found: unknown[]): void {
-    this.detected = HARNESS_IDS.filter((id) => id !== 'fake-agent' && found.includes(id))
-    const initial = withFirstStart(DEFAULT_SETTINGS, this.detected)
-    this.current.initialSetup = initial.initialSetup
-    if (!this.defaultAgentCustomized) {
-      this.current.general.defaultAgent = initial.general.defaultAgent
+  private computeRegistered(
+    base: SettingsFile,
+    found: unknown[],
+    defaultAgentCustomized = this.defaultAgentCustomized,
+    hasAgentEdits = this.hasAgentEdits,
+  ): { detected: HarnessId[]; next: SettingsFile } {
+    const detected = HARNESS_IDS.filter((id) => id !== 'fake-agent' && found.includes(id))
+    const initial = withFirstStart(DEFAULT_SETTINGS, detected)
+    const next: SettingsFile = {
+      ...base,
+      initialSetup: initial.initialSetup,
+      general: defaultAgentCustomized
+        ? base.general
+        : { ...base.general, defaultAgent: initial.general.defaultAgent },
+      agents: {
+        codex: { enabled: true },
+        antigravity: { enabled: true },
+        ...initial.agents,
+        ...(hasAgentEdits ? base.agents : {}),
+      },
     }
-    const existing = this.hasAgentEdits ? this.current.agents : {}
-    this.current.agents = {
-      codex: { enabled: true },
-      antigravity: { enabled: true },
-      ...initial.agents,
-      ...existing,
-    }
+    return { detected, next }
+  }
+
+  private canPersistWorkspaceMetadata(): boolean {
+    return !this.unavailable && (this.loaded || this.apply !== undefined)
   }
 
   host(settings = this.current): HostSettings {
@@ -849,14 +872,39 @@ export class LiveSettings {
 
   async bind(apply: (settings: HostSettings) => Promise<void>, found?: HarnessId[]): Promise<void> {
     await this.serializeWrite(async () => {
+      if (this.unavailable) throw new PreviewError('operation_restricted')
       let notify = false
       if (found !== undefined) {
         const before = this.detected
         const beforeProjected = JSON.stringify(project(this.current))
-        this.register(found)
-        if (JSON.stringify(before) !== JSON.stringify(this.detected)) {
-          await apply(this.host())
-          await this.save(this.current, this.lastSession)
+        const { detected, next } = this.computeRegistered(this.current, found)
+        if (JSON.stringify(before) !== JSON.stringify(detected)) {
+          const previousHost = this.host()
+          const candidateHost = this.host(next)
+          const hostChanged = JSON.stringify(previousHost) !== JSON.stringify(candidateHost)
+          try {
+            await apply(candidateHost)
+            await this.save(
+              next,
+              this.lastSession,
+              this.lastProject,
+              this.lastSplit,
+              this.boardView,
+              this.terminalDock,
+              detected,
+            )
+          } catch (error) {
+            if (hostChanged) {
+              try {
+                await apply(previousHost)
+              } catch {
+                this.unavailable = true
+              }
+            }
+            throw error
+          }
+          this.detected = detected
+          this.current = next
           this.revision += 1
           notify = beforeProjected !== JSON.stringify(project(this.current))
         }
@@ -873,6 +921,7 @@ export class LiveSettings {
     lastSplit = this.lastSplit,
     boardView = this.boardView,
     terminalDock = this.terminalDock,
+    detected = this.detected,
   ): Promise<void> {
     await checkFile(this.file)
     await checkFile(`${this.file}.tmp`)
@@ -902,7 +951,7 @@ export class LiveSettings {
         lastSplit,
         boardView,
         terminalDock,
-        detected: this.detected,
+        detected,
         ...extra,
         ...project(settings),
       }) + '\n',
@@ -998,7 +1047,7 @@ export class LiveSettings {
 
   async remember(session: string | null): Promise<void> {
     return this.serializeWrite(async () => {
-      if (!this.apply || this.unavailable || !this.current.general.restoreLastSession)
+      if (!this.canPersistWorkspaceMetadata() || !this.current.general.restoreLastSession)
         throw new PreviewError('operation_restricted')
       if (session !== this.lastSession) {
         await this.save(this.current, session)
@@ -1009,7 +1058,7 @@ export class LiveSettings {
 
   async rememberProject(projectPath: string | null): Promise<void> {
     return this.serializeWrite(async () => {
-      if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+      if (!this.canPersistWorkspaceMetadata()) throw new PreviewError('operation_restricted')
       if (projectPath !== this.lastProject) {
         await this.save(this.current, this.lastSession, projectPath)
         this.revision += 1
@@ -1019,7 +1068,7 @@ export class LiveSettings {
 
   async rememberSplit(split: SavedSplitLayout | null): Promise<void> {
     return this.serializeWrite(async () => {
-      if (!this.apply || this.unavailable || !this.current.general.restoreLastSession)
+      if (!this.canPersistWorkspaceMetadata() || !this.current.general.restoreLastSession)
         throw new PreviewError('operation_restricted')
       const normalized = split === null ? null : parseSavedSplit(split)
       if (split !== null && !normalized) throw new PreviewError('invalid_request')
@@ -1034,7 +1083,7 @@ export class LiveSettings {
     view: SavedBoardView,
   ): Promise<{ remembered: true; boardView: SavedBoardView; revision: number }> {
     return this.serializeWrite(async () => {
-      if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+      if (!this.canPersistWorkspaceMetadata()) throw new PreviewError('operation_restricted')
       const clean = parseSavedBoardView(view)
       if (!clean) throw new PreviewError('invalid_request')
       if (JSON.stringify(clean) !== JSON.stringify(this.boardView)) {
@@ -1049,7 +1098,7 @@ export class LiveSettings {
     dock: SavedTerminalDock,
   ): Promise<{ remembered: true; terminalDock: SavedTerminalDock; revision: number }> {
     return this.serializeWrite(async () => {
-      if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+      if (!this.canPersistWorkspaceMetadata()) throw new PreviewError('operation_restricted')
       const clean = parseSavedTerminalDock(dock)
       if (!clean) throw new PreviewError('invalid_request')
       if (JSON.stringify(clean) !== JSON.stringify(this.terminalDock)) {
@@ -1751,17 +1800,10 @@ export class SettingsService {
         action === 'agentSkipUpdate' ||
         action === 'agentUnskipUpdate' ||
         action === 'agentRemove')
-    // Registration installs settings.apply. Reads can restore the workspace while it runs.
-    if (
-      action === 'remember' ||
-      action === 'patch' ||
-      action === 'rememberProject' ||
-      action === 'rememberSplit' ||
-      action === 'rememberBoardView' ||
-      action === 'rememberTerminalDock' ||
-      isAgentAction
-    )
-      await this.agentsReady()
+    // Registration installs settings.apply. Reads and local workspace metadata
+    // writes can proceed once settings.load() succeeds; host-backed patches and
+    // agent actions still wait for registration.
+    if (action === 'patch' || isAgentAction) await this.agentsReady()
     if (isAgentAction) return this.handleAgentAction(action, data)
     if (action === 'remember') {
       const session = data.session

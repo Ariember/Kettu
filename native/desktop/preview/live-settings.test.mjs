@@ -333,13 +333,21 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       }
     },
   }
+  let agentsReadyCalls = 0
   const client = new LiveClient(
     port,
     (frame) => {
       assert(!JSON.stringify(frame).includes(canary))
       frames.push(frame)
     },
-    { profile, settings, agentsReady: () => registration.promise },
+    {
+      profile,
+      settings,
+      agentsReady: () => {
+        agentsReadyCalls += 1
+        return registration.promise
+      },
+    },
   )
   let token = 0
   const send = (data, extra) => {
@@ -368,6 +376,10 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     const updates = []
     await scan.bind(async (next) => updates.push(next), ['antigravity', 'codex'])
     assert.equal(updates.length, 1)
+    assert.deepEqual(
+      (await scan.rememberTerminalDock({ placement: 'side', height: 260 })).terminalDock,
+      { placement: 'side', height: 260 },
+    )
     const resume = new LiveSettings(profile, 'en')
     await resume.load()
     assert.equal(resume.host().initialSetupDone, true)
@@ -379,12 +391,41 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(updates.length, 2)
     assert.equal(resume.defaultAgent(), 'antigravity')
     await rm(file)
-    await settings.load()
-    await settings.bind(async (next) => {
-      if (gate) await gate
-      if (rejectHost && next.git.backgroundFetch) throw new Error(canary)
-      applied.push(next)
+    // Workspace metadata writes must reject before load() or after a failed load().
+    const preDock = { placement: 'bottom', height: 240 }
+    const preBoard = { placement: 'side', newSession: 'last', lastOpen: true }
+    const preSplit = {
+      root: {
+        kind: 'split',
+        direction: 'row',
+        share: 1,
+        children: [
+          { kind: 'pane', session: 'local-session', share: 0.5 },
+          { kind: 'pane', session: 'other-session', share: 0.5 },
+        ],
+      },
+      focus: 'local-session',
+    }
+    for (const write of [
+      () => settings.remember('local-session'),
+      () => settings.rememberProject(knownProject),
+      () => settings.rememberSplit(preSplit),
+      () => settings.rememberBoardView(preBoard),
+      () => settings.rememberTerminalDock(preDock),
+    ]) {
+      await assert.rejects(write, { code: 'operation_restricted' })
+    }
+    assert.throws(() => settings.trustedSnapshot(), { code: 'operation_restricted' })
+    await assert.rejects(() => readFile(file, 'utf8'), { code: 'ENOENT' })
+    await writeFile(file, '{"version":99}\n')
+    const failedLoad = new LiveSettings(profile, 'en')
+    await assert.rejects(() => failedLoad.load(), { code: 'host_start_failed' })
+    await assert.rejects(() => failedLoad.rememberTerminalDock(preDock), {
+      code: 'operation_restricted',
     })
+    assert.equal(await readFile(file, 'utf8'), '{"version":99}\n')
+    await rm(file)
+    await settings.load()
     await client.start()
     assert.equal(frames.shift().op, 'catalog')
     const get = { action: 'get' }
@@ -395,15 +436,98 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(initial.cloud.enabled, true)
     assert.equal(initial.lastSession, null)
     assert.equal(initial.lastProject, null)
+    // Pure workspace metadata persists after load() without waiting for agent registration,
+    // while invalid/unauthorized values, trustedSnapshot and ordinary writes remain gated.
+    assert.deepEqual(
+      (await invoke({ action: 'rememberTerminalDock', terminalDock: preDock })).data.terminalDock,
+      preDock,
+    )
+    assert.deepEqual(
+      (await invoke({ action: 'rememberBoardView', boardView: preBoard })).data.boardView,
+      preBoard,
+    )
+    assert.equal(
+      (await invoke({ action: 'rememberProject', project: knownProject })).data.remembered,
+      true,
+    )
+    assert.equal(
+      (await invoke({ action: 'remember', session: 'local-session' })).data.remembered,
+      true,
+    )
+    await settings.rememberSplit(preSplit)
+    assert.deepEqual(applied, [])
+    assert.equal(agentsReadyCalls, 0)
+    assert.equal(
+      (
+        await invoke({
+          action: 'rememberTerminalDock',
+          terminalDock: { placement: 'left', height: 240 },
+        })
+      ).error,
+      'invalid_request',
+    )
+    assert.equal(
+      (await invoke({ action: 'rememberProject', project: join(profile, 'untracked') })).error,
+      'project_unavailable',
+    )
+    assert.equal(
+      (await invoke({ action: 'remember', session: 'unknown' })).error,
+      'invalid_request',
+    )
+    await assert.rejects(
+      () =>
+        settings.rememberSplit({
+          root: { kind: 'pane', session: 'local-session', share: 1 },
+          focus: 'local-session',
+        }),
+      { code: 'invalid_request' },
+    )
+    assert.throws(() => settings.trustedSnapshot(), { code: 'operation_restricted' })
+    await assert.rejects(
+      () => settings.handle(0, 1, { action: 'patch', patch: { general: { language: 'en' } } }),
+      { code: 'operation_restricted' },
+    )
     // Restoring the workspace can read preferences during discovery, but writes
     // must wait until the host accepts updates for the registered agents.
     send({ action: 'patch', patch: { general: { language: 'en' } } })
+    send({ action: 'agentsOverview' })
     await setImmediate()
+    assert.equal(agentsReadyCalls, 1)
     assert.deepEqual(frames, [])
     assert.deepEqual(applied, [])
+    assert(!calls.some(([method]) => method.startsWith('agents.')))
+    await settings.bind(
+      async (next) => {
+        if (gate) await gate
+        if (rejectHost && next.git.backgroundFetch) throw new Error(canary)
+        applied.push(next)
+      },
+      ['antigravity', 'codex'],
+    )
+    assert.equal(frames.length, 1)
+    const bindUpdate = frames.shift()
+    assert.equal(bindUpdate.token, 0)
+    assert.equal(bindUpdate.data.event, 'updated')
+    assert.deepEqual(bindUpdate.data.settings.terminalDock, preDock)
+    assert.deepEqual(bindUpdate.data.settings.boardView, preBoard)
+    assert.equal(bindUpdate.data.settings.lastProject, knownProject)
+    assert.equal(bindUpdate.data.settings.lastSession, 'local-session')
+    assert.deepEqual(bindUpdate.data.settings.lastSplit, preSplit)
+    assert.equal(bindUpdate.data.settings.general.defaultAgent, 'codex')
     registration.resolve()
     await client.drain()
     assert.equal(frames.shift().data.general.language, 'en')
+    assert.deepEqual(frames.shift().data.agents, [])
+    const afterRegister = new LiveSettings(profile, 'en')
+    await afterRegister.load()
+    const reloaded = await afterRegister.handle(0, 1, get)
+    assert.deepEqual(reloaded.terminalDock, preDock)
+    assert.deepEqual(reloaded.boardView, preBoard)
+    assert.equal(reloaded.lastProject, knownProject)
+    assert.equal(reloaded.lastSession, 'local-session')
+    assert.deepEqual(reloaded.lastSplit, preSplit)
+    assert.equal(reloaded.general.language, 'en')
+    assert.equal(reloaded.general.defaultAgent, 'codex')
     await invoke({ action: 'patch', patch: { general: { language: 'system' } } })
     applied.length = 0
     assert.equal(
@@ -2347,7 +2471,80 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       await boardClient.close()
       await rm(boardProfile, { recursive: true, force: true, maxRetries: 3 })
     }
+
+    // Failed registration rolls back partial host updates, avoids persisting unapplied
+    // probes, keeps workspace metadata writable when rollback succeeds, and disables
+    // metadata writes if rollback also fails.
+    const failProfile = await mkdtemp(join(tmpdir(), 'gpui-bind-rollback-'))
+    try {
+      const failSettings = new LiveSettings(failProfile, 'en')
+      await failSettings.load()
+      const savedBoard = { placement: 'floating', newSession: 'wide', lastOpen: false }
+      const savedDock = { placement: 'bottom', height: 240 }
+      await failSettings.rememberBoardView(savedBoard)
+      await failSettings.rememberTerminalDock(savedDock)
+
+      const initialHost = failSettings.host()
+      let hostState = structuredClone(initialHost)
+      const bindApplyCalls = []
+      await assert.rejects(() =>
+        failSettings.bind(
+          async (next) => {
+            bindApplyCalls.push(next)
+            // Mirror AgentHost.updateSettings: mutate host state before failing on candidate.
+            hostState = next
+            if (next.initialSetupDone) throw new Error(canary)
+          },
+          ['codex'],
+        ),
+      )
+      assert.equal(bindApplyCalls.length, 2)
+      assert.equal(bindApplyCalls[0].initialSetupDone, true)
+      assert.equal(bindApplyCalls[1].initialSetupDone, false)
+      assert.deepEqual(hostState, initialHost)
+      assert.equal(failSettings.defaultAgent(), null)
+      assert.throws(() => failSettings.trustedSnapshot(), { code: 'operation_restricted' })
+
+      const updatedDock = { placement: 'side', height: 280 }
+      assert.deepEqual(
+        (await failSettings.rememberTerminalDock(updatedDock)).terminalDock,
+        updatedDock,
+      )
+      const failDiskText = await readFile(join(failProfile, 'settings.json'), 'utf8')
+      assert(!failDiskText.includes(canary))
+      const failDisk = JSON.parse(failDiskText)
+      assert.equal(failDisk.detected, undefined)
+      assert.equal(failDisk.general.defaultAgent, null)
+      assert.deepEqual(failDisk.boardView, savedBoard)
+      assert.deepEqual(failDisk.terminalDock, updatedDock)
+
+      let rollbackFailCalls = 0
+      await assert.rejects(() =>
+        failSettings.bind(async () => {
+          rollbackFailCalls += 1
+          throw new Error(canary)
+        }, ['codex']),
+      )
+      assert.equal(rollbackFailCalls, 2)
+      for (const write of [
+        () => failSettings.remember('local-session'),
+        () => failSettings.rememberProject(null),
+        () => failSettings.rememberSplit(null),
+        () => failSettings.rememberBoardView(savedBoard),
+        () => failSettings.rememberTerminalDock(savedDock),
+      ]) {
+        await assert.rejects(write, { code: 'operation_restricted' })
+      }
+      await assert.rejects(() => failSettings.handle(0, 1, get), { code: 'request_failed' })
+      assert.deepEqual(
+        JSON.parse(await readFile(join(failProfile, 'settings.json'), 'utf8')),
+        failDisk,
+      )
+    } finally {
+      await rm(failProfile, { recursive: true, force: true, maxRetries: 3 })
+    }
   } finally {
+    registration.resolve()
     await client.close()
     await rm(profile, { recursive: true, force: true, maxRetries: 3 })
   }
