@@ -1,6 +1,7 @@
 //! Narrow client for the optional Node hosts. The host owns session
 //! state. Rust keeps view state such as tool expansion and the scroll anchor.
 pub(crate) mod live;
+mod notifications;
 pub(crate) mod review;
 mod services;
 mod transport;
@@ -277,6 +278,7 @@ pub(crate) struct Host {
     connection: transport::Connection,
     sessions: HashMap<usize, RemoteSession>,
     pub(crate) ready: bool,
+    notifications: notifications::Tracker,
 }
 
 #[derive(Default)]
@@ -496,6 +498,7 @@ impl Host {
                 },
                 sessions: HashMap::new(),
                 ready: false,
+                notifications: notifications::Tracker::disabled(),
             },
             requests,
         )
@@ -570,18 +573,19 @@ impl Workbench {
             #[cfg(feature = "visual-tests")]
             if let Some(profile) = &live.isolated_profile {
                 let connection = transport::isolated(profile, self.theme.zh);
-                self.bind_host(connection, window, cx);
+                self.bind_host(connection, false, window, cx);
                 return;
             }
         } else {
             self.sessions[self.active].agent = crate::session::FAKE_AGENT;
         }
+        let allow_notifications = self.live.is_some() && !self.demo && cfg!(not(test));
         let target = if self.live.is_some() {
             transport::Target::Live { zh: self.theme.zh }
         } else {
             transport::Target::Test
         };
-        self.bind_host(transport::connect(target), window, cx);
+        self.bind_host(transport::connect(target), allow_notifications, window, cx);
     }
 
     #[cfg(feature = "visual-tests")]
@@ -606,6 +610,7 @@ impl Workbench {
     fn bind_host(
         &mut self,
         connection: transport::Connection,
+        allow_notifications: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -615,7 +620,24 @@ impl Workbench {
             connection,
             sessions: HashMap::new(),
             ready: false,
+            notifications: if allow_notifications {
+                notifications::Tracker::enabled()
+            } else {
+                notifications::Tracker::disabled()
+            },
         });
+        if allow_notifications {
+            let weak = cx.weak_entity();
+            let handle = window.window_handle();
+            cx.on_system_notification_response(move |response, cx| {
+                let tag = response.tag;
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.handle_system_notification_response(tag.as_ref(), window, cx);
+                    });
+                });
+            });
+        }
         cx.spawn_in(window, async move |weak, cx| {
             while let Ok(event) = events.recv().await {
                 let Some(view) = weak.upgrade() else { break };
@@ -727,7 +749,21 @@ impl Workbench {
             | Update::Agent { .. }
             | Update::Accepted { .. }
             | Update::Summary { .. }
-            | Update::Failure(_) => self.apply_live_update(update, window, cx)?,
+            | Update::Failure(_) => {
+                let notification_seed = match &update {
+                    Update::Catalog { .. } => Some(None),
+                    Update::Created { id, .. } => Some(Some(*id)),
+                    _ => None,
+                };
+                let check_summary = matches!(&update, Update::Summary { .. });
+                self.apply_live_update(update, window, cx)?;
+                match notification_seed {
+                    Some(None) => self.seed_live_notification_catalog(),
+                    Some(Some(id)) => self.seed_live_notification_session(id),
+                    None if check_summary => self.check_live_summary_notifications(window, cx),
+                    None => {}
+                }
+            }
             Update::WorkingDiff { id, token, result } => {
                 self.receive_working_diff(id, token, result);
             }
@@ -830,6 +866,7 @@ impl Workbench {
                     .sessions
                     .get_mut(id)
                     .ok_or("Unknown test host session")?;
+                let was_synced = self.live.is_some() && session.live.current();
                 if self.live.is_some() {
                     if !session.live.accept(epoch, from)? {
                         return Ok(());
@@ -845,6 +882,10 @@ impl Workbench {
                 let finished = session.running && !running;
                 let messages = state.map_rows(from, messages);
                 let change = state.replace(session, from, messages, running, more)?;
+                let pending = self
+                    .live
+                    .is_some()
+                    .then(|| notifications::pending_keys(state));
                 session.live.permissions = state.permissions.len();
                 if let Some(info) = info {
                     session.apply_host_info(*info);
@@ -858,6 +899,16 @@ impl Workbench {
                     self.finish_interruption(id, window, cx);
                 }
                 self.update_request_panel(id, cx);
+                if let Some(pending) = pending.as_deref() {
+                    self.handle_live_thread_notification(
+                        id,
+                        was_synced,
+                        change.prepended > 0,
+                        pending,
+                        window,
+                        cx,
+                    );
+                }
                 if self.live.is_some() {
                     self.search_thread_loaded(id, from, cx);
                 }
@@ -949,6 +1000,7 @@ impl Workbench {
         } else {
             None
         };
+        let cancelling = matches!(&request, Request::Cancel);
         let answering = match &request {
             Request::Choose { entry, request, .. } => Some((entry.clone(), request.clone())),
             _ => None,
@@ -984,6 +1036,9 @@ impl Workbench {
             self.sessions[id]
                 .list
                 .set_follow_mode(self.settings.follow_mode());
+        }
+        if cancelling && let Some(key) = self.sessions[id].live.session_key() {
+            host.notifications.mark_cancelled(key);
         }
         true
     }

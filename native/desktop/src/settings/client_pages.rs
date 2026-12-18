@@ -2194,7 +2194,9 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
         },
     );
 
+    let live_notify = this.system_notifications_available();
     let mock_banner = row()
+        .flex_wrap()
         .p(px(12.))
         .gap(px(12.))
         .justify_between()
@@ -2250,8 +2252,8 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                                 .text_size(px(t.ui - 1.))
                                 .text_color(t.c("shell-muted"))
                                 .child(t.tr(
-                                    "Turn finished in background",
-                                    "后台智能体会话已完成本轮回复",
+                                    "A background session finished its turn.",
+                                    "后台会话已完成本轮回复。",
                                 )),
                         ),
                 ),
@@ -2262,16 +2264,8 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
             t.tr("Send test", "发送测试"),
             Some("Notification01Icon"),
             cx,
-            |this, _, cx| {
-                this.settings.test_notifications_sent += 1;
-                let count = this.settings.test_notifications_sent;
-                let msg = if this.theme.zh {
-                    format!("测试通知 #{count}：后台智能体已完成本轮回复。")
-                } else {
-                    format!("Test notification #{count}: Background turn finished.")
-                };
-                this.notice(msg, cx);
-                cx.notify();
+            |this, window, cx| {
+                this.send_test_notification(window, cx);
             },
         ));
 
@@ -2289,12 +2283,41 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
             ("notify-preview", flashed, true),
             (
                 t.tr("Notification preview", "系统通知预览"),
-                Some(t.tr(
-                    "Send a live test notice inside the workbench.",
-                    "在当前工作台立即触发一条真实通知反馈。",
-                )),
+                Some(if live_notify {
+                    if cfg!(target_os = "macos") {
+                        t.tr(
+                            "Send a test system notification (macOS requires an app bundle and notification permission).",
+                            "发送一条系统测试通知（macOS 需打包应用并开启通知权限）。",
+                        )
+                    } else {
+                        t.tr(
+                            "Send a test system notification via your desktop notification center.",
+                            "通过当前桌面系统的通知中心发送一条测试通知。",
+                        )
+                    }
+                } else {
+                    t.tr(
+                        "Preview mode: real OS notifications stay isolated outside local service mode.",
+                        "预览/测试模式：真实系统通知已隔离，仅在连接本机服务后发送。",
+                    )
+                }),
             ),
-            None,
+            Some(
+                status_pill(
+                    t,
+                    if live_notify {
+                        PillTone::Success
+                    } else {
+                        PillTone::Neutral
+                    },
+                    if live_notify {
+                        t.tr("System alerts ready", "系统通知已接通")
+                    } else {
+                        t.tr("Preview only", "仅预览隔离")
+                    },
+                )
+                .into_any_element(),
+            ),
             mock_banner,
         )))
         .child(group_head(
@@ -2477,8 +2500,8 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                     true,
                     t.tr("Play notification sound", "播放提示音"),
                     Some(t.tr(
-                        "Subtle short chimes for approvals, turn completion, Bots, subtasks, and errors.",
-                        "为审批弹窗、回合完成、Bot、子任务与报错配置克制的短提示音。",
+                        "Uses the OS default alert sound on GPUI. Custom sound presets are not yet supported.",
+                        "当前 GPUI 使用系统默认提示音，暂不支持自定义音色播放。",
                     )),
                     switch_btn(
                         t,
@@ -2511,7 +2534,10 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         flashed,
                         false,
                         t.tr("Alert tone", "提示音色"),
-                        None,
+                        Some(t.tr(
+                            "Saved for compatibility. GPUI currently plays the OS default alert sound unless muted.",
+                            "偏好已保留；当前 GPUI 除静音外均播放系统默认提示音。",
+                        )),
                         row()
                             .gap(px(6.))
                             .child(ghost_btn(
@@ -2519,13 +2545,8 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                                 "btn-preview-tone",
                                 t.tr("Preview", "试听"),
                                 cx,
-                                move |this, _, cx| {
-                                    let note = if this.theme.zh {
-                                        format!("试听音色：{preset_name}（UI 占位）")
-                                    } else {
-                                        format!("Previewing \"{preset_name}\" (UI placeholder)")
-                                    };
-                                    this.notice(note, cx);
+                                |this, window, cx| {
+                                    this.preview_notification_sound(window, cx);
                                 },
                             ))
                             .child(select_trigger(
@@ -2586,8 +2607,8 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                             t.tr("Show badge on taskbar button", "在任务栏按钮上显示数字角标")
                         },
                         Some(t.tr(
-                            "Sessions waiting for your approval.",
-                            "等待你授权的会话。",
+                            "Sessions waiting for your approval. Numeric Dock/taskbar badges are not yet supported on GPUI; background alerts flash the window instead.",
+                            "等待你授权的会话。当前 GPUI 平台暂不支持数字角标，后台提醒将改为闪烁窗口/图标提示。",
                         )),
                         switch_btn(
                             t,

@@ -692,6 +692,7 @@ mod tests {
             },
             sessions: [(0, session)].into(),
             ready: true,
+            notifications: super::super::notifications::Tracker::disabled(),
         }
     }
 
