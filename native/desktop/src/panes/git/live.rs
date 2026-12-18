@@ -1,4 +1,5 @@
 mod pr;
+mod repositories;
 mod sections;
 
 use super::{
@@ -26,7 +27,7 @@ pub(super) fn render(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    this.ensure_git(window, cx);
+    this.ensure_git_pane(window, cx);
     let t = this.theme;
     let state = &this.live_git;
     let session = this.sessions.get(this.active);
@@ -86,14 +87,30 @@ pub(super) fn render(
                 cx,
             )
             .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
-            Some(Snapshot::Empty) => empty(
-                t.tr("Not a Git repository", "不是 Git 仓库"),
-                false,
-                true,
-                t,
-                cx,
-            )
-            .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
+            Some(Snapshot::Empty) => {
+                if let Some(sub) = &state.active_subrepo {
+                    repositories::subrepo_workspace(state, sub, has_worktree, width, height, t, cx)
+                } else if let Some(container) =
+                    repositories::container_root(state, has_worktree, width, t, cx)
+                {
+                    container
+                } else {
+                    empty(
+                        t.tr("Not a Git repository", "不是 Git 仓库"),
+                        false,
+                        true,
+                        t,
+                        cx,
+                    )
+                    .when(state.repositories_loading(), |d| {
+                        d.child(hint(
+                            t.tr("Checking nested repositories…", "正在查找子仓库…"),
+                            t,
+                        ))
+                    })
+                    .when(has_worktree, |d| d.child(worktree_info_btn(t, cx)))
+                }
+            }
             Some(Snapshot::Stale) => empty(
                 t.tr("Couldn’t refresh Git status.", "无法刷新 Git 状态。"),
                 true,
@@ -105,6 +122,8 @@ pub(super) fn render(
             Some(Snapshot::Repo(repo)) => {
                 if let Some(pending) = &state.confirmation {
                     confirmation(state, repo, pending, t, cx)
+                } else if let Some(sub) = &state.active_subrepo {
+                    repositories::subrepo_workspace(state, sub, has_worktree, width, height, t, cx)
                 } else {
                     workspace(state, repo, has_worktree, width, height, t, cx)
                 }
@@ -112,7 +131,7 @@ pub(super) fn render(
         }
     };
     // Keep a usable area for the file list when the pane is below a split.
-    if height < 320. && state.repo().is_some() {
+    if height < 320. && (state.repo().is_some() || state.active_subrepo.is_some()) {
         root.child(
             div()
                 .id("git-short-pane")
@@ -537,6 +556,9 @@ fn workspace(
             .px(px(10.))
             .py(px(8.))
             .gap(px(6.))
+            .when_some(repositories::switcher_bar(state, width, t, cx), |d, bar| {
+                d.child(bar)
+            })
             .child(header)
             .when(state.writing(), |d| {
                 d.child(

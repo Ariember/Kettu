@@ -32,11 +32,21 @@ import {
   verifyFreshCreatePrStatus,
   type PrViewState,
 } from './live-git-pr'
+import {
+  createRepoScope,
+  isSubrepoStillAuthorized,
+  isValidRepoHandle,
+  projectRepositoriesForPane,
+  sameRepoPath,
+  subrepoStatusForPane,
+  type RepoScope,
+} from './live-git-repositories'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import { workingPath } from './working'
 
 const watcher = 'gpui-git'
+const subrepoWatcher = 'gpui-git-subrepo'
 const workspaceWatcher = 'gpui-composer'
 const MAX_PATHS = 1_000
 // Leave room for UTF-8, escaped fields and the commit message in a 2 MiB pipe request.
@@ -312,7 +322,9 @@ function preview(diff: FileDiff, file: ChangedFile) {
 
 export class GitService {
   private view?: View
+  private repoScope?: RepoScope
   private watching?: string
+  private subrepoWatching?: string
   private workspaceWatching?: { id: number; project: string }
   private usedPrTokens = new Set<string>()
   private writing = false
@@ -345,6 +357,50 @@ export class GitService {
       if (req.action === 'status') {
         fields(req)
         return await this.status(id, token, project)
+      }
+      if (req.action === 'repositories') {
+        fields(req, 'version')
+        const scope = this.repoScope
+        requireValid(
+          scope && scope.id === id && scope.workspace === project && scope.version === req.version,
+        )
+        return await this.repositories(scope)
+      }
+      if (req.action === 'subrepoStatus') {
+        fields(req, 'version', 'handle')
+        const scope = this.repoScope
+        requireValid(
+          scope &&
+            scope.id === id &&
+            scope.workspace === project &&
+            scope.version === req.version &&
+            isValidRepoHandle(req.handle),
+        )
+        return await this.subrepoStatus(scope, req.handle)
+      }
+      if (req.action === 'subrepoDetails') {
+        fields(req, 'version', 'handle', 'oid')
+        const scope = this.repoScope
+        requireValid(
+          scope &&
+            scope.id === id &&
+            scope.workspace === project &&
+            scope.version === req.version &&
+            isValidRepoHandle(req.handle),
+        )
+        return await this.subrepoDetails(scope, req.handle, req.oid)
+      }
+      if (req.action === 'subrepoDiff') {
+        fields(req, 'version', 'handle', 'path', 'oid')
+        const scope = this.repoScope
+        requireValid(
+          scope &&
+            scope.id === id &&
+            scope.workspace === project &&
+            scope.version === req.version &&
+            isValidRepoHandle(req.handle),
+        )
+        return await this.subrepoDiff(scope, req.handle, req.path, req.oid)
       }
       const view = this.view
       requireValid(
@@ -700,12 +756,24 @@ export class GitService {
 
   private async status(id: number, version: number, project: string) {
     this.view = undefined
+    this.repoScope = undefined
+    if (this.subrepoWatching) await this.unwatchSubrepo()
     if (this.watching && this.watching !== project) await this.unwatch()
     requireValid(!this.closed)
     this.watching = project
     const status = await this.ctx.port.request('git.status', { projectPath: project, watcher })
     if (status.stale) return { kind: 'stale' }
-    if (!status.repo) return { kind: 'empty' }
+    if (!status.repo) {
+      let currentWorkspace: string
+      try {
+        currentWorkspace = this.ctx.workspace(id, project)
+      } catch {
+        return { kind: 'stale' }
+      }
+      if (this.closed || currentWorkspace !== project) return { kind: 'stale' }
+      this.repoScope = createRepoScope(id, project, version, false, null)
+      return { kind: 'empty' }
+    }
     // The host may announce a second edit while it is reading the file list.
     // Publish the version first so that the event can retire this in-flight response.
     const view: View = {
@@ -719,12 +787,15 @@ export class GitService {
       stashes: new Map(),
       pr: createPrViewState(),
     }
+    const scope = createRepoScope(id, project, version, true, status.repo.root)
     this.view = view
+    this.repoScope = scope
     let list: ReturnType<typeof filesForPane>
     try {
       list = filesForPane(await this.ctx.port.request('git.changes', { projectPath: project }))
     } catch (error) {
       if (this.view === view) this.view = undefined
+      if (this.repoScope === scope) this.repoScope = undefined
       throw error
     }
     let currentWorkspace: string
@@ -732,10 +803,12 @@ export class GitService {
       currentWorkspace = this.ctx.workspace(id, project)
     } catch {
       if (this.view === view) this.view = undefined
+      if (this.repoScope === scope) this.repoScope = undefined
       return { kind: 'stale' }
     }
-    if (this.view !== view || currentWorkspace !== project) {
+    if (this.view !== view || this.repoScope !== scope || currentWorkspace !== project) {
       if (this.view === view) this.view = undefined
+      if (this.repoScope === scope) this.repoScope = undefined
       return { kind: 'stale' }
     }
     view.files = list.files
@@ -767,6 +840,165 @@ export class GitService {
       })),
       ...list,
     }
+  }
+
+  private async repositories(scope: RepoScope) {
+    const summaries = await this.ctx.port.request('git.repositories', {
+      projectPath: scope.workspace,
+    })
+    let currentWorkspace: string
+    try {
+      currentWorkspace = this.ctx.workspace(scope.id, scope.workspace)
+    } catch {
+      throw new PreviewError('operation_restricted')
+    }
+    if (this.closed || this.repoScope !== scope || currentWorkspace !== scope.workspace) {
+      throw new PreviewError('operation_restricted')
+    }
+    const payload = projectRepositoriesForPane(scope, summaries, this.ctx.projectDirectory)
+    if (!scope.activeSubrepo && this.subrepoWatching) {
+      await this.unwatchSubrepo()
+    }
+    return payload
+  }
+
+  private async subrepoStatus(scope: RepoScope, handle: string) {
+    const entry = scope.handles.get(handle)
+    requireValid(entry)
+    if (!isSubrepoStillAuthorized(scope.workspace, entry, this.ctx.projectDirectory)) {
+      throw new PreviewError('operation_restricted')
+    }
+    scope.activeSubrepo = undefined
+    if (this.subrepoWatching && !sameRepoPath(this.subrepoWatching, entry.root)) {
+      await this.unwatchSubrepo()
+    }
+    requireValid(!this.closed && this.repoScope === scope)
+    this.subrepoWatching = entry.root
+    const status = await this.ctx.port.request('git.status', {
+      projectPath: entry.root,
+      watcher: subrepoWatcher,
+    })
+    if (status.stale) return { kind: 'stale' }
+    if (!status.repo) return { kind: 'empty' }
+    if (!sameRepoPath(status.repo.root, entry.root)) {
+      throw new PreviewError('operation_restricted')
+    }
+    const active = {
+      handle,
+      root: entry.root,
+      name: entry.name,
+      location: entry.location,
+      status,
+      files: [] as ChangedFile[],
+    }
+    scope.activeSubrepo = active
+    let list: ReturnType<typeof filesForPane>
+    try {
+      list = filesForPane(await this.ctx.port.request('git.changes', { projectPath: entry.root }))
+    } catch (error) {
+      if (scope.activeSubrepo === active) scope.activeSubrepo = undefined
+      throw error
+    }
+    let currentWorkspace: string
+    try {
+      currentWorkspace = this.ctx.workspace(scope.id, scope.workspace)
+    } catch {
+      if (scope.activeSubrepo === active) scope.activeSubrepo = undefined
+      return { kind: 'stale' }
+    }
+    if (
+      this.closed ||
+      this.repoScope !== scope ||
+      scope.activeSubrepo !== active ||
+      scope.handles.get(handle)?.root !== entry.root ||
+      currentWorkspace !== scope.workspace ||
+      !isSubrepoStillAuthorized(scope.workspace, entry, this.ctx.projectDirectory)
+    ) {
+      if (scope.activeSubrepo === active) scope.activeSubrepo = undefined
+      return { kind: 'stale' }
+    }
+    active.files = list.files
+    return subrepoStatusForPane(entry, status, list)
+  }
+
+  private async subrepoDetails(scope: RepoScope, handle: string, oid: unknown) {
+    const active = scope.activeSubrepo
+    const entry = scope.handles.get(handle)
+    requireValid(active && entry && active.handle === handle)
+    if (!isSubrepoStillAuthorized(scope.workspace, entry, this.ctx.projectDirectory)) {
+      throw new PreviewError('operation_restricted')
+    }
+    requireValid(
+      typeof oid === 'string' &&
+        OID_RE.test(oid) &&
+        active.status.commits.some((commit) => commit.oid === oid),
+    )
+    const details = await this.ctx.port.request('git.commit', {
+      projectPath: active.root,
+      oid,
+    })
+    requireValid(details.oid === oid)
+    let currentWorkspace: string
+    try {
+      currentWorkspace = this.ctx.workspace(scope.id, scope.workspace)
+    } catch {
+      throw new PreviewError('operation_restricted')
+    }
+    if (
+      this.closed ||
+      this.repoScope !== scope ||
+      scope.activeSubrepo !== active ||
+      currentWorkspace !== scope.workspace
+    ) {
+      throw new PreviewError('operation_restricted')
+    }
+    const list = filesForPane(details.files)
+    active.revision = { oid, files: list.files }
+    return {
+      ...list,
+      oid: details.oid,
+      author: redact(details.authorName),
+      subject: redact(details.subject),
+      body: typeof details.body === 'string' ? redact(details.body) : '',
+      authoredAt: typeof details.authoredAt === 'number' ? details.authoredAt : null,
+    }
+  }
+
+  private async subrepoDiff(scope: RepoScope, handle: string, path: unknown, oid: unknown) {
+    const active = scope.activeSubrepo
+    const entry = scope.handles.get(handle)
+    requireValid(active && entry && active.handle === handle)
+    if (!isSubrepoStillAuthorized(scope.workspace, entry, this.ctx.projectDirectory)) {
+      throw new PreviewError('operation_restricted')
+    }
+    requireValid(validPath(path))
+    requireValid(oid === null || (typeof oid === 'string' && active.revision?.oid === oid))
+    const file = (oid === null ? active.files : active.revision?.files)?.find(
+      (item) => item.path === path,
+    )
+    requireValid(file)
+    const diff = await this.ctx.port.request('git.fileDiff', {
+      projectPath: active.root,
+      path,
+      oldPath: file.oldPath,
+      ref: oid,
+    })
+    requireValid(diff.path === path)
+    let currentWorkspace: string
+    try {
+      currentWorkspace = this.ctx.workspace(scope.id, scope.workspace)
+    } catch {
+      throw new PreviewError('operation_restricted')
+    }
+    if (
+      this.closed ||
+      this.repoScope !== scope ||
+      scope.activeSubrepo !== active ||
+      currentWorkspace !== scope.workspace
+    ) {
+      throw new PreviewError('operation_restricted')
+    }
+    return preview(diff, file)
   }
 
   private async write(
@@ -827,11 +1059,15 @@ export class GitService {
       }
       // Consume this confirmation before awaiting Git. Never return a GitOperation's log.
       this.view = undefined
+      if (this.repoScope?.workspace === view.project) this.repoScope = undefined
       await run()
       return { kind: 'done' }
     } finally {
       // A failed preflight also needs a fresh review before another attempt.
-      if (this.view === view) this.view = undefined
+      if (this.view === view) {
+        this.view = undefined
+        if (this.repoScope?.workspace === view.project) this.repoScope = undefined
+      }
       this.writing = false
     }
   }
@@ -892,6 +1128,7 @@ export class GitService {
       }
       // Consume this view before dispatching the external publish call.
       this.view = undefined
+      if (this.repoScope?.workspace === view.project) this.repoScope = undefined
       const params = {
         projectPath: view.project,
         title: validated.title,
@@ -911,7 +1148,10 @@ export class GitService {
         return { kind: 'uncertain' }
       }
     } finally {
-      if (this.view === view) this.view = undefined
+      if (this.view === view) {
+        this.view = undefined
+        if (this.repoScope?.workspace === view.project) this.repoScope = undefined
+      }
       this.writing = false
     }
   }
@@ -1013,6 +1253,7 @@ export class GitService {
       if (this.view?.project === project) {
         const stale = this.view
         this.view = undefined
+        if (this.repoScope?.workspace === project) this.repoScope = undefined
         this.ctx.emit(stale.id, {
           action: 'changed',
           project: stale.project,
@@ -1057,7 +1298,36 @@ export class GitService {
     if (view && event.status.projectPath === view.project) {
       if (event.status.updatedAt !== view.status.updatedAt || event.status.stale) {
         this.view = undefined
+        if (this.repoScope?.workspace === view.project) this.repoScope = undefined
         this.ctx.emit(view.id, { action: 'changed', project: view.project, version: view.version })
+      }
+    } else if (
+      !view &&
+      this.repoScope &&
+      !this.repoScope.rootIsRepo &&
+      event.status.projectPath === this.repoScope.workspace &&
+      (event.status.repo !== null || event.status.stale)
+    ) {
+      const scope = this.repoScope
+      this.repoScope = undefined
+      this.ctx.emit(scope.id, {
+        action: 'changed',
+        project: scope.workspace,
+        version: scope.version,
+      })
+    }
+    const scope = this.repoScope
+    const activeSubrepo = scope?.activeSubrepo
+    if (scope && activeSubrepo && sameRepoPath(event.status.projectPath, activeSubrepo.root)) {
+      if (event.status.updatedAt !== activeSubrepo.status.updatedAt || event.status.stale) {
+        const handle = activeSubrepo.handle
+        scope.activeSubrepo = undefined
+        this.ctx.emit(scope.id, {
+          action: 'subrepoChanged',
+          project: scope.workspace,
+          version: scope.version,
+          handle,
+        })
       }
     }
     const workspace = this.workspaceWatching
@@ -1072,6 +1342,15 @@ export class GitService {
     this.watching = undefined
   }
 
+  private async unwatchSubrepo(): Promise<void> {
+    if (!this.subrepoWatching) return
+    await this.ctx.port.request('git.unwatch', {
+      projectPath: this.subrepoWatching,
+      watcher: subrepoWatcher,
+    })
+    this.subrepoWatching = undefined
+  }
+
   private async unwatchWorkspace(): Promise<void> {
     if (!this.workspaceWatching) return
     await this.ctx.port.request('git.unwatch', {
@@ -1084,8 +1363,10 @@ export class GitService {
   async close(): Promise<void> {
     this.closed = true
     this.view = undefined
+    this.repoScope = undefined
     try {
       await this.unwatch()
+      await this.unwatchSubrepo()
       await this.unwatchWorkspace()
     } catch {
       throw new PreviewError('cleanup_failed')

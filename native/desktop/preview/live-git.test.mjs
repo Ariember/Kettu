@@ -1293,11 +1293,599 @@ export async function verifyLiveGit(GitService) {
   )
 }
 
+export async function verifyMultiRepo(GitService) {
+  const container = '/container-workspace'
+  const childWeb = '/container-workspace/packages/web'
+  const childApi = '/container-workspace/packages/api'
+  const childUnauthorized = '/container-workspace/packages/secret'
+  const externalAdded = '/external/shared'
+  const externalMissing = '/external/missing'
+  const outsideRogue = '/outside/rogue'
+  const mainRepo = '/mono-root'
+  const mainChild = '/mono-root/services/worker'
+  const singleRepo = '/single-repo'
+  const worktreeDir = '/mono-root/.kettu/worktrees/wt-1'
+  const worktreeChild = '/mono-root/.kettu/worktrees/wt-1/services/worker'
+  const privateField = 'private-subrepo-field'
+  const webOid = '1'.repeat(40)
+  const rootOid = '2'.repeat(40)
+
+  const calls = []
+  const events = []
+  const projectMap = new Map([
+    [
+      container,
+      {
+        path: container,
+        name: 'container-workspace',
+        missing: false,
+        archivedAt: null,
+        repositories: [
+          { path: container, name: 'container-workspace', source: 'root', git: false },
+          { path: childWeb, name: 'web', source: 'discovered', git: true },
+          { path: childApi, name: 'api', source: 'discovered', git: true },
+          { path: externalAdded, name: 'shared', source: 'added', git: true },
+          { path: externalMissing, name: 'missing-ext', source: 'added', git: true, missing: true },
+        ],
+      },
+    ],
+    [
+      mainRepo,
+      {
+        path: mainRepo,
+        name: 'mono-root',
+        missing: false,
+        archivedAt: null,
+        repositories: [
+          { path: mainRepo, name: 'mono-root', source: 'root', git: true },
+          { path: mainChild, name: 'worker', source: 'discovered', git: true },
+        ],
+      },
+    ],
+    [
+      singleRepo,
+      {
+        path: singleRepo,
+        name: 'single-repo',
+        missing: false,
+        archivedAt: null,
+        repositories: [{ path: singleRepo, name: 'single-repo', source: 'root', git: true }],
+      },
+    ],
+  ])
+  const rowWorkspaces = new Map([
+    [1, new Set([container, mainRepo, singleRepo])],
+    [2, new Set([worktreeDir])],
+  ])
+
+  const makeStatus = (projectPath, repoRoot, branch, oid, updatedAt = 1) => ({
+    projectPath,
+    repo: repoRoot ? { root: repoRoot, gitDir: privateField } : null,
+    head: repoRoot
+      ? { branch, oid, detached: false }
+      : { branch: null, oid: null, detached: false },
+    defaultBranch: repoRoot ? 'main' : null,
+    upstream: repoRoot
+      ? { name: `origin/${branch}`, ahead: 1, behind: 0, extra: privateField }
+      : null,
+    changes: {
+      staged: 0,
+      unstaged: repoRoot ? 1 : 0,
+      untracked: 0,
+      conflicted: 0,
+      insertions: 2,
+      deletions: 1,
+    },
+    remote: repoRoot ? { name: 'origin', url: privateField } : null,
+    push: repoRoot ? { kind: 'remote', remote: 'origin', branch, setUpstream: false } : undefined,
+    commits: repoRoot
+      ? [{ oid, subject: `commit in ${branch}`, pushed: false, extra: privateField }]
+      : [],
+    operation: null,
+    stale: false,
+    updatedAt,
+  })
+
+  const service = new GitService({
+    port: {
+      async request(method, params) {
+        calls.push([method, params])
+        switch (method) {
+          case 'git.status':
+            if (params.projectPath === container) return makeStatus(container, null, null, null)
+            if (params.projectPath === childWeb)
+              return makeStatus(childWeb, childWeb, 'feat/web', webOid, 10)
+            if (params.projectPath === externalAdded)
+              return makeStatus(externalAdded, externalAdded, 'main', webOid, 11)
+            if (params.projectPath === mainRepo)
+              return makeStatus(mainRepo, mainRepo, 'main', rootOid, 20)
+            if (params.projectPath === mainChild)
+              return makeStatus(mainChild, mainChild, 'worker-dev', webOid, 21)
+            if (params.projectPath === singleRepo)
+              return makeStatus(singleRepo, singleRepo, 'main', rootOid, 30)
+            if (params.projectPath === worktreeDir)
+              return makeStatus(worktreeDir, worktreeDir, 'wt-1', rootOid, 40)
+            if (params.projectPath === worktreeChild)
+              return makeStatus(worktreeChild, worktreeChild, 'wt-child', webOid, 41)
+            return assert.fail(`Unexpected git.status path: ${params.projectPath}`)
+          case 'git.changes':
+            return [
+              {
+                path: params.projectPath === mainRepo ? 'root.ts' : 'src/app.ts',
+                oldPath: null,
+                status: 'modified',
+                insertions: 2,
+                deletions: 1,
+                extra: privateField,
+              },
+            ]
+          case 'git.repositories':
+            if (params.projectPath === container) {
+              return [
+                {
+                  root: childWeb,
+                  name: 'web',
+                  source: 'discovered',
+                  branch: 'feat/web',
+                  upstream: 'origin/feat/web',
+                  ahead: 1,
+                  behind: 0,
+                  changed: 2,
+                  github: { owner: 'octo', repo: 'web' },
+                },
+                {
+                  root: childApi,
+                  name: 'api',
+                  source: 'discovered',
+                  branch: 'main',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 0,
+                  github: null,
+                },
+                {
+                  root: childUnauthorized,
+                  name: 'secret',
+                  source: 'discovered',
+                  branch: 'main',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 0,
+                  github: null,
+                },
+                {
+                  root: `${container}/../escape`,
+                  name: 'escape',
+                  source: 'discovered',
+                  branch: 'main',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 0,
+                  github: null,
+                },
+                {
+                  root: outsideRogue,
+                  name: 'rogue',
+                  source: 'discovered',
+                  branch: 'main',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 0,
+                  github: null,
+                },
+                {
+                  root: externalAdded,
+                  name: 'shared',
+                  source: 'added',
+                  branch: 'main',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 1,
+                  github: null,
+                },
+                {
+                  root: externalMissing,
+                  name: 'missing-ext',
+                  source: 'added',
+                  branch: 'main',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 0,
+                  github: null,
+                },
+              ]
+            }
+            if (params.projectPath === mainRepo) {
+              return [
+                {
+                  root: mainRepo,
+                  name: 'mono-root',
+                  source: 'root',
+                  branch: 'main',
+                  upstream: 'origin/main',
+                  ahead: 0,
+                  behind: 0,
+                  changed: 1,
+                  github: null,
+                },
+                {
+                  root: mainChild,
+                  name: 'worker',
+                  source: 'discovered',
+                  branch: 'worker-dev',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 1,
+                  github: null,
+                },
+              ]
+            }
+            if (params.projectPath === singleRepo) {
+              return [
+                {
+                  root: singleRepo,
+                  name: 'single-repo',
+                  source: 'root',
+                  branch: 'main',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 0,
+                  github: null,
+                },
+              ]
+            }
+            if (params.projectPath === worktreeDir) {
+              return [
+                {
+                  root: worktreeDir,
+                  name: 'wt-1',
+                  source: 'root',
+                  branch: 'wt-1',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 1,
+                  github: null,
+                },
+                {
+                  root: worktreeChild,
+                  name: 'worker',
+                  source: 'discovered',
+                  branch: 'wt-child',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 1,
+                  github: null,
+                },
+                // Attempt to escape worktree into main repo or external added repo:
+                {
+                  root: mainRepo,
+                  name: 'mono-root',
+                  source: 'added',
+                  branch: 'main',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 0,
+                  github: null,
+                },
+                {
+                  root: externalAdded,
+                  name: 'shared',
+                  source: 'added',
+                  branch: 'main',
+                  upstream: null,
+                  ahead: 0,
+                  behind: 0,
+                  changed: 0,
+                  github: null,
+                },
+              ]
+            }
+            return assert.fail(`Unexpected git.repositories path: ${params.projectPath}`)
+          case 'git.commit':
+            return {
+              oid: params.oid,
+              subject: 'subrepo commit',
+              body: 'commit detail',
+              authorName: 'Sub Author',
+              authorEmail: privateField,
+              authoredAt: 1700000000000,
+              files: [
+                {
+                  path: 'src/history.ts',
+                  oldPath: null,
+                  status: 'modified',
+                  insertions: 1,
+                  deletions: 0,
+                  extra: privateField,
+                },
+              ],
+            }
+          case 'git.fileDiff':
+            return { path: params.path, oldText: 'old\n', newText: 'new\n' }
+          case 'git.unwatch':
+            return
+          default:
+            return assert.fail(`Unexpected host method in multi-repo test: ${method}`)
+        }
+      },
+    },
+    project: (p) => p,
+    workspace(id, p) {
+      const allowed = rowWorkspaces.get(id)
+      if (!allowed || typeof p !== 'string' || !allowed.has(p)) {
+        throw new Error(privateField)
+      }
+      return p
+    },
+    projectDirectory: {
+      get: (p) => projectMap.get(p),
+    },
+    emit: (id, data) => events.push([id, data]),
+  })
+
+  let token = 0
+  const send = async (data, id = 1) => {
+    const result = await service.handle(id, ++token, data)
+    const serialized = JSON.stringify(result)
+    assert(!serialized.includes(privateField), 'private host field leaked')
+    assert(!serialized.includes(childWeb), 'raw child repo path leaked')
+    assert(!serialized.includes(externalAdded), 'raw external repo path leaked')
+    assert(!serialized.includes(mainChild), 'raw mono child path leaked')
+    assert(!serialized.includes(worktreeChild), 'raw worktree child path leaked')
+    return result
+  }
+
+  // 1. Non-repo container root discovers authorized sub-repos and exposes opaque handles.
+  const emptySnap = await send({ action: 'status', project: container })
+  assert.deepEqual(emptySnap, { kind: 'empty' })
+  const containerVer = token
+  const repos = await send({ action: 'repositories', project: container, version: containerVer })
+  assert.equal(repos.rootIsRepo, false)
+  assert.equal(repos.showSwitcher, true)
+  assert.deepEqual(
+    repos.repositories.map((r) => [r.name, r.location, r.source, r.isRoot, r.upstream]),
+    [
+      ['web', 'packages/web', 'discovered', false, 'origin/feat/web'],
+      ['api', 'packages/api', 'discovered', false, null],
+      ['shared', null, 'added', false, null],
+    ],
+  )
+  const webHandle = repos.repositories[0].handle
+  assert.match(webHandle, /^[0-9a-f]{32}$/)
+
+  // Arbitrary paths or forged handles are strictly rejected.
+  await assert.rejects(
+    send({ action: 'subrepoStatus', project: container, version: containerVer, handle: childWeb }),
+    { code: 'invalid_request' },
+  )
+  await assert.rejects(
+    send({
+      action: 'subrepoStatus',
+      project: container,
+      version: containerVer,
+      handle: 'f'.repeat(32),
+    }),
+    { code: 'invalid_request' },
+  )
+
+  // Read-only sub-repo status, commit details, and file diff work through the opaque handle.
+  const subSnap = await send({
+    action: 'subrepoStatus',
+    project: container,
+    version: containerVer,
+    handle: webHandle,
+  })
+  assert.equal(subSnap.kind, 'repo')
+  assert.equal(subSnap.handle, webHandle)
+  assert.equal(subSnap.branch, 'feat/web')
+  assert.equal('push' in subSnap, false)
+  assert.equal(calls.at(-2)[0], 'git.status')
+  assert.deepEqual(calls.at(-2)[1], { projectPath: childWeb, watcher: 'gpui-git-subrepo' })
+
+  const subDiff = await send({
+    action: 'subrepoDiff',
+    project: container,
+    version: containerVer,
+    handle: webHandle,
+    path: 'src/app.ts',
+    oid: null,
+  })
+  assert.equal(subDiff.kind, 'text')
+  await assert.rejects(
+    send({
+      action: 'subrepoDiff',
+      project: container,
+      version: containerVer,
+      handle: webHandle,
+      path: '../escape.ts',
+      oid: null,
+    }),
+    { code: 'invalid_request' },
+  )
+
+  const subDetail = await send({
+    action: 'subrepoDetails',
+    project: container,
+    version: containerVer,
+    handle: webHandle,
+    oid: webOid,
+  })
+  assert.equal(subDetail.oid, webOid)
+  const subCommitDiff = await send({
+    action: 'subrepoDiff',
+    project: container,
+    version: containerVer,
+    handle: webHandle,
+    path: 'src/history.ts',
+    oid: webOid,
+  })
+  assert.equal(subCommitDiff.kind, 'text')
+
+  // Writes against non-repo container root or with a sub-repo handle are strictly rejected.
+  for (const blocked of [
+    {
+      action: 'commit',
+      project: container,
+      version: containerVer,
+      confirmed: true,
+      message: 'nope',
+      paths: ['src/app.ts'],
+    },
+    {
+      action: 'commit',
+      project: container,
+      version: containerVer,
+      handle: webHandle,
+      confirmed: true,
+      message: 'nope',
+      paths: ['src/app.ts'],
+    },
+    {
+      action: 'push',
+      project: container,
+      version: containerVer,
+      confirmed: true,
+      remote: 'origin',
+      branch: 'feat/web',
+    },
+  ]) {
+    await assert.rejects(send(blocked), { code: 'invalid_request' })
+  }
+
+  // Revoking project (archived/missing) blocks further sub-repo reads immediately.
+  projectMap.get(container).archivedAt = Date.now()
+  await assert.rejects(
+    send({
+      action: 'subrepoStatus',
+      project: container,
+      version: containerVer,
+      handle: webHandle,
+    }),
+    { code: 'operation_restricted' },
+  )
+  projectMap.get(container).archivedAt = null
+
+  // 2. Multi-repo with Git root isolates sub-repo changes from root view.
+  const mainSnap = await send({ action: 'status', project: mainRepo })
+  assert.equal(mainSnap.kind, 'repo')
+  const mainVer = token
+  // Previous sub-repo watcher was cleaned up when loading new root status.
+  assert.equal(
+    calls.some(
+      ([m, p]) =>
+        m === 'git.unwatch' && p.projectPath === childWeb && p.watcher === 'gpui-git-subrepo',
+    ),
+    true,
+  )
+  const mainRepos = await send({ action: 'repositories', project: mainRepo, version: mainVer })
+  assert.equal(mainRepos.rootIsRepo, true)
+  assert.equal(mainRepos.showSwitcher, true)
+  assert.equal(mainRepos.repositories[0].isRoot, true)
+  assert.equal(mainRepos.repositories[0].handle, null)
+  assert.equal(mainRepos.repositories[0].upstream, 'origin/main')
+  const childHandle = mainRepos.repositories[1].handle
+  assert.match(childHandle, /^[0-9a-f]{32}$/)
+  await send({
+    action: 'subrepoStatus',
+    project: mainRepo,
+    version: mainVer,
+    handle: childHandle,
+  })
+  events.length = 0
+  service.receive({
+    type: 'git.changed',
+    status: makeStatus(mainChild, mainChild, 'worker-dev', webOid, 99),
+  })
+  assert.deepEqual(events, [
+    [1, { action: 'subrepoChanged', project: mainRepo, version: mainVer, handle: childHandle }],
+  ])
+  // Root view stays intact after sub-repo change and still serves root diffs.
+  const rootDiff = await send({
+    action: 'diff',
+    project: mainRepo,
+    version: mainVer,
+    path: 'root.ts',
+    oid: null,
+  })
+  assert.equal(rootDiff.kind, 'text')
+  // Writes with an extra handle field are still rejected even on a Git root.
+  await assert.rejects(
+    send({
+      action: 'commit',
+      project: mainRepo,
+      version: mainVer,
+      handle: childHandle,
+      confirmed: true,
+      message: 'cross repo write',
+      paths: ['root.ts'],
+    }),
+    { code: 'invalid_request' },
+  )
+
+  // 3. Single-repo project hides the switcher.
+  await send({ action: 'status', project: singleRepo })
+  const singleVer = token
+  const singleRepos = await send({
+    action: 'repositories',
+    project: singleRepo,
+    version: singleVer,
+  })
+  assert.equal(singleRepos.rootIsRepo, true)
+  assert.equal(singleRepos.showSwitcher, false)
+  assert.equal(singleRepos.repositories.length, 1)
+
+  // 4. Worktree workspace strictly enforces worktree containment (no main repo / added escape).
+  await send({ action: 'status', project: worktreeDir }, 2)
+  const wtVer = token
+  const wtRepos = await send({ action: 'repositories', project: worktreeDir, version: wtVer }, 2)
+  assert.equal(wtRepos.rootIsRepo, true)
+  assert.equal(wtRepos.showSwitcher, true)
+  assert.deepEqual(
+    wtRepos.repositories.map((r) => [r.name, r.location, r.isRoot]),
+    [
+      ['wt-1', null, true],
+      ['worker', 'services/worker', false],
+    ],
+  )
+  const wtChildHandle = wtRepos.repositories[1].handle
+  await send(
+    { action: 'subrepoStatus', project: worktreeDir, version: wtVer, handle: wtChildHandle },
+    2,
+  )
+
+  // Stale handle from row 1 cannot be used on row 2.
+  await assert.rejects(
+    send({ action: 'subrepoStatus', project: worktreeDir, version: wtVer, handle: childHandle }, 2),
+    { code: 'invalid_request' },
+  )
+
+  await service.close()
+  assert.equal(
+    calls.some(
+      ([m, p]) =>
+        m === 'git.unwatch' && p.projectPath === worktreeChild && p.watcher === 'gpui-git-subrepo',
+    ),
+    true,
+  )
+}
+
 if (import.meta.main) {
   const { module } = await runnerImport(
     path.join(import.meta.dirname, 'live-git.ts'),
     runnerOptions,
   )
   await verifyLiveGit(module.GitService)
+  await verifyMultiRepo(module.GitService)
   log('Live git checks passed.')
 }

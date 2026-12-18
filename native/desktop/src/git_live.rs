@@ -2,12 +2,16 @@
 //! snapshot's token; changing project or session retires the entire view.
 pub(crate) mod graph;
 pub(crate) mod pr;
+pub(crate) mod repositories;
 
 pub(crate) use graph::{GraphPage, GraphRefKind, GraphState};
 pub(crate) use pr::{
     CheckOutcome, ChecksState, CreatePrConfirmation, HostingProvider, MAX_PR_BODY_CHARS,
     MAX_PR_TITLE_CHARS, PrBlockReason, PrDraft, PrMergeable, PrReview, PrState, PullRequestView,
     ToolState,
+};
+pub(crate) use repositories::{
+    RepoEntry, RepoSource, RepositoriesList, SubRepo, SubRepoPage, SubRepoSnapshot, SubRepoState,
 };
 
 use crate::Workbench;
@@ -284,6 +288,10 @@ pub(crate) enum Page {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
     Status,
+    Repositories,
+    SubrepoStatus,
+    SubrepoDetails,
+    SubrepoDiff,
     Branches,
     Graph,
     Stashes,
@@ -314,6 +322,13 @@ impl Operation {
                 | Self::Pull
                 | Self::Push
                 | Self::CreatePr
+        )
+    }
+
+    fn is_subrepo(self) -> bool {
+        matches!(
+            self,
+            Self::SubrepoStatus | Self::SubrepoDetails | Self::SubrepoDiff
         )
     }
 }
@@ -380,6 +395,11 @@ pub(crate) struct State {
     active_write: Option<InFlightWrite>,
     pub failure: Option<Request>,
     pub status: Option<Snapshot>,
+    want_repositories: bool,
+    pub repositories: Option<RepositoriesList>,
+    pub repositories_failed: bool,
+    pub repo_menu_open: bool,
+    pub active_subrepo: Option<SubRepoState>,
     pub page: Page,
     pub branches: Option<Branches>,
     pub graph: Option<GraphState>,
@@ -446,6 +466,8 @@ impl State {
         }
         if self.confirmation.is_some()
             || self.pending.is_some()
+            || self.active_subrepo.is_some()
+            || self.repo_menu_open
             || self.page != Page::Changes
             || self.expanded.is_some()
             || self.diff.is_some()
@@ -607,6 +629,135 @@ impl State {
         cleanup
     }
 
+    pub fn enable_repositories(&mut self) {
+        self.want_repositories = true;
+    }
+
+    pub fn repositories_loading(&self) -> bool {
+        self.want_repositories
+            && self.repositories.is_none()
+            && !self.repositories_failed
+            && matches!(self.status, Some(Snapshot::Repo(_) | Snapshot::Empty))
+    }
+
+    pub fn toggle_repo_menu(&mut self) {
+        if self.writing() || self.confirmation.is_some() {
+            return;
+        }
+        self.repo_menu_open = !self.repo_menu_open;
+    }
+
+    pub fn refresh_repositories(&mut self) {
+        if self.writing() || self.confirmation.is_some() {
+            return;
+        }
+        self.repositories = None;
+        self.repositories_failed = false;
+        if self
+            .pending
+            .is_some_and(|(_, r)| r == Request::Repositories)
+        {
+            self.pending = None;
+        }
+    }
+
+    pub fn select_subrepo(&mut self, handle: &str) {
+        if self.writing() || self.confirmation.is_some() {
+            return;
+        }
+        let Some((handle, name, location)) = self
+            .repositories
+            .as_ref()
+            .and_then(|list| list.find_subrepo(handle))
+            .and_then(|entry| {
+                Some((
+                    entry.handle.clone()?,
+                    entry.name.clone(),
+                    entry.location.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+        self.repo_menu_open = false;
+        if self
+            .active_subrepo
+            .as_ref()
+            .is_some_and(|sub| sub.handle == handle)
+        {
+            return;
+        }
+        if self.pending.is_some_and(|(_, r)| r != Request::Status) {
+            self.pending = None;
+        }
+        self.failure = None;
+        self.active_subrepo = Some(SubRepoState::new(handle, name, location));
+    }
+
+    pub fn return_to_root(&mut self) {
+        if self.writing() || self.confirmation.is_some() {
+            return;
+        }
+        self.repo_menu_open = false;
+        self.active_subrepo = None;
+        if self.pending.is_some_and(|(_, r)| r.is_subrepo()) {
+            self.pending = None;
+        }
+        if self.failure.is_some_and(Request::is_subrepo) {
+            self.failure = None;
+        }
+    }
+
+    pub fn refresh_subrepo(&mut self) {
+        if self.writing() || self.confirmation.is_some() {
+            return;
+        }
+        let Some(sub) = &mut self.active_subrepo else {
+            return;
+        };
+        sub.refresh();
+        if self.pending.is_some_and(|(_, r)| r.is_subrepo()) {
+            self.pending = None;
+        }
+        if self.failure.is_some_and(Request::is_subrepo) {
+            self.failure = None;
+        }
+    }
+
+    pub fn subrepo_navigate(&mut self, page: SubRepoPage) {
+        if self.writing() || self.confirmation.is_some() {
+            return;
+        }
+        let Some(sub) = &mut self.active_subrepo else {
+            return;
+        };
+        sub.navigate(page);
+        if self.pending.is_some_and(|(_, r)| r.is_subrepo()) {
+            self.pending = None;
+        }
+        if self.failure.is_some_and(Request::is_subrepo) {
+            self.failure = None;
+        }
+    }
+
+    pub fn subrepo_toggle_diff(&mut self, index: usize) {
+        if self.writing() || self.confirmation.is_some() {
+            return;
+        }
+        let Some(sub) = &mut self.active_subrepo else {
+            return;
+        };
+        if !sub.toggle_diff(index) {
+            return;
+        }
+        if self.pending.is_some_and(|(_, r)| r == Request::SubrepoDiff) {
+            self.pending = None;
+        }
+        if self.failure == Some(Request::SubrepoDiff) {
+            self.failure = None;
+        }
+    }
+
     pub fn retry_read(&mut self) {
         if self.writing() {
             return;
@@ -619,6 +770,7 @@ impl State {
             return;
         }
         if self.diff_target.is_none()
+            && self.active_subrepo.is_none()
             && self.page == Page::Changes
             && let Some(file) = self.expanded.and_then(|ix| self.files().get(ix))
         {
@@ -628,6 +780,10 @@ impl State {
         self.status = None;
         self.version = 0;
         self.failure = None;
+        self.repositories = None;
+        self.repositories_failed = false;
+        self.repo_menu_open = false;
+        self.active_subrepo = None;
         self.branches = None;
         self.graph = None;
         self.stashes = None;
@@ -646,7 +802,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
-        if self.writing() || self.status.is_none() {
+        if self.writing() || self.status.is_none() || self.active_subrepo.is_some() {
             return;
         }
         if self.page != page {
@@ -667,7 +823,7 @@ impl State {
     }
 
     pub fn toggle_stash_open(&mut self) {
-        if self.writing() {
+        if self.writing() || self.active_subrepo.is_some() {
             return;
         }
         self.draft.stash_open = !self.draft.stash_open;
@@ -677,7 +833,7 @@ impl State {
     }
 
     pub fn open_stash_composer(&mut self) {
-        if self.writing() {
+        if self.writing() || self.active_subrepo.is_some() {
             return;
         }
         let Some(repo) = self.repo() else { return };
@@ -696,7 +852,7 @@ impl State {
     }
 
     pub fn refresh_stashes(&mut self) {
-        if self.writing() {
+        if self.writing() || self.active_subrepo.is_some() {
             return;
         }
         self.stashes = None;
@@ -709,7 +865,7 @@ impl State {
     }
 
     pub fn refresh_pr(&mut self) {
-        if self.writing() {
+        if self.writing() || self.active_subrepo.is_some() {
             return;
         }
         if self.draft.pr.verify_pending {
@@ -750,7 +906,11 @@ impl State {
     }
 
     pub fn review_create_pr(&mut self, title: &str, body: &str) {
-        if self.page != Page::PullRequest || self.writing() || self.draft.pr.verify_pending {
+        if self.page != Page::PullRequest
+            || self.writing()
+            || self.active_subrepo.is_some()
+            || self.draft.pr.verify_pending
+        {
             return;
         }
         let Some(repo) = self.repo() else { return };
@@ -833,7 +993,7 @@ impl State {
     }
 
     pub fn toggle_diff(&mut self, index: usize) {
-        if self.writing() || self.files().get(index).is_none() {
+        if self.writing() || self.active_subrepo.is_some() || self.files().get(index).is_none() {
             return;
         }
         self.diff_target = None;
@@ -853,6 +1013,8 @@ impl State {
     }
 
     fn focus_working_diff(&mut self, target: &str) -> Option<usize> {
+        self.active_subrepo = None;
+        self.repo_menu_open = false;
         if self.page != Page::Changes {
             self.list = None;
         }
@@ -896,7 +1058,11 @@ impl State {
     }
 
     pub fn select(&mut self, index: Option<usize>) {
-        if self.writing() || self.confirmation.is_some() || self.page != Page::Changes {
+        if self.writing()
+            || self.active_subrepo.is_some()
+            || self.confirmation.is_some()
+            || self.page != Page::Changes
+        {
             return;
         }
         let Some(Snapshot::Repo(repo)) = &self.status else {
@@ -922,6 +1088,7 @@ impl State {
         let Some(repo) = self.repo() else { return };
         if self.page != Page::Changes
             || self.writing()
+            || self.active_subrepo.is_some()
             || repo.blocked()
             || message.is_empty()
             || message.contains('\0')
@@ -944,7 +1111,11 @@ impl State {
     }
 
     pub fn review_switch(&mut self, index: usize) {
-        if self.page != Page::Branches || self.writing() || self.repo().is_none_or(Repo::blocked) {
+        if self.page != Page::Branches
+            || self.writing()
+            || self.active_subrepo.is_some()
+            || self.repo().is_none_or(Repo::blocked)
+        {
             return;
         }
         if let Some(branch) = self.branches.as_ref().and_then(|b| b.branches.get(index))
@@ -960,6 +1131,7 @@ impl State {
         let Some(repo) = self.repo() else { return };
         if self.page != Page::Changes
             || self.writing()
+            || self.active_subrepo.is_some()
             || !repo.has_stashable_changes(include_untracked)
             || message.contains('\0')
             || message.contains('\r')
@@ -976,7 +1148,11 @@ impl State {
     }
 
     pub fn review_stash_apply(&mut self, index: usize) {
-        if self.page != Page::Changes || self.writing() || self.repo().is_none_or(Repo::blocked) {
+        if self.page != Page::Changes
+            || self.writing()
+            || self.active_subrepo.is_some()
+            || self.repo().is_none_or(Repo::blocked)
+        {
             return;
         }
         if let Some(entry) = self.stashes.as_ref().and_then(|s| s.entries.get(index)) {
@@ -989,7 +1165,7 @@ impl State {
     }
 
     pub fn review_fetch(&mut self) {
-        if self.writing() {
+        if self.writing() || self.active_subrepo.is_some() {
             return;
         }
         let Some(remote) = self.repo().and_then(Repo::fetch_remote) else {
@@ -999,7 +1175,7 @@ impl State {
     }
 
     pub fn review_pull(&mut self) {
-        if self.writing() {
+        if self.writing() || self.active_subrepo.is_some() {
             return;
         }
         let Some((upstream, behind)) = self.repo().and_then(Repo::can_pull) else {
@@ -1012,7 +1188,7 @@ impl State {
     }
 
     pub fn review_push(&mut self) {
-        if self.writing() {
+        if self.writing() || self.active_subrepo.is_some() {
             return;
         }
         let Some(repo) = self.repo() else { return };
@@ -1047,6 +1223,57 @@ impl State {
                 Request::Status,
                 json!({"action":"status","project":project}),
             ));
+        }
+        if self.want_repositories
+            && self.repositories.is_none()
+            && !self.repositories_failed
+            && version != 0
+            && matches!(self.status, Some(Snapshot::Repo(_) | Snapshot::Empty))
+        {
+            return Some((
+                Request::Repositories,
+                json!({"action":"repositories","project":project,"version":version}),
+            ));
+        }
+        if let Some(sub) = &self.active_subrepo {
+            if version == 0 {
+                return None;
+            }
+            if sub.status.is_none() {
+                return Some((
+                    Request::SubrepoStatus,
+                    json!({
+                        "action":"subrepoStatus","project":project,
+                        "version":version,"handle":sub.handle
+                    }),
+                ));
+            }
+            sub.repo()?;
+            return match &sub.page {
+                SubRepoPage::Commit { oid } if sub.details.is_none() => Some((
+                    Request::SubrepoDetails,
+                    json!({
+                        "action":"subrepoDetails","project":project,
+                        "version":version,"handle":sub.handle,"oid":oid
+                    }),
+                )),
+                _ if sub.diff.is_none() => {
+                    let file = sub.files().get(sub.expanded?)?;
+                    let oid = match &sub.page {
+                        SubRepoPage::Commit { oid } => Some(oid),
+                        _ => None,
+                    };
+                    Some((
+                        Request::SubrepoDiff,
+                        json!({
+                            "action":"subrepoDiff","project":project,
+                            "version":version,"handle":sub.handle,
+                            "path":file.path,"oid":oid
+                        }),
+                    ))
+                }
+                _ => None,
+            };
         }
         self.repo()?;
         match &self.page {
@@ -1105,7 +1332,12 @@ impl State {
     }
 
     fn write(&self, version: u32) -> Option<(Request, Value)> {
-        if self.workspace.is_empty() || version == 0 || version != self.version || self.writing() {
+        if self.workspace.is_empty()
+            || version == 0
+            || version != self.version
+            || self.writing()
+            || self.active_subrepo.is_some()
+        {
             return None;
         }
         let repo = self.repo()?;
@@ -1190,15 +1422,31 @@ impl State {
     }
 
     fn invalidate(&mut self, data: &Value) -> bool {
+        if self.writing() || data["project"] != self.workspace {
+            return false;
+        }
+        if data["action"] == "subrepoChanged" {
+            if self.version != 0
+                && data["version"] == self.version
+                && let Some(sub) = &mut self.active_subrepo
+                && data["handle"] == sub.handle
+            {
+                sub.refresh();
+                if self.pending.is_some_and(|(_, r)| r.is_subrepo()) {
+                    self.pending = None;
+                }
+                if self.failure.is_some_and(Request::is_subrepo) {
+                    self.failure = None;
+                }
+                return true;
+            }
+            return false;
+        }
         let current = self.version != 0 && data["version"] == self.version;
         let loading = self
             .pending
             .is_some_and(|(token, r)| r == Request::Status && data["version"] == token);
-        if self.writing()
-            || data["action"] != "changed"
-            || data["project"] != self.workspace
-            || (!current && !loading)
-        {
+        if data["action"] != "changed" || (!current && !loading) {
             return false;
         }
         self.refresh();
@@ -1262,6 +1510,40 @@ impl State {
                     list.scroll_to_reveal_item(index);
                 }
             }
+            ReadResult::Repositories(list) => {
+                if let Some(sub) = &self.active_subrepo
+                    && list.find_subrepo(&sub.handle).is_none()
+                {
+                    self.active_subrepo = None;
+                }
+                self.repositories = Some(list);
+                self.repositories_failed = false;
+            }
+            ReadResult::SubrepoStatus(snapshot) => {
+                if let Some(sub) = &mut self.active_subrepo {
+                    if let SubRepoSnapshot::Repo(repo) = &snapshot
+                        && repo.handle != sub.handle
+                    {
+                        return None;
+                    }
+                    sub.status = Some(snapshot);
+                    sub.reset_list();
+                }
+            }
+            ReadResult::SubrepoDetails(details) => {
+                if let Some(sub) = &mut self.active_subrepo {
+                    sub.details = Some(details);
+                    sub.reset_list();
+                }
+            }
+            ReadResult::SubrepoDiff(diff) => {
+                if let Some(sub) = &mut self.active_subrepo {
+                    sub.diff = Some(diff);
+                    if let (Some(index), Some(list)) = (sub.expanded, &sub.list) {
+                        list.remeasure_items(index..index + 1);
+                    }
+                }
+            }
             ReadResult::Branches(branches) => self.branches = Some(branches),
             ReadResult::Graph(page) => {
                 let state = self.graph.get_or_insert_with(GraphState::default);
@@ -1284,6 +1566,10 @@ impl State {
             }
             ReadResult::Diff(diff) => self.diff = Some(diff),
             ReadResult::Failed => {
+                if request == Request::Repositories {
+                    self.repositories_failed = true;
+                    return None;
+                }
                 if request == Request::Status {
                     self.diff_target = None;
                 }
@@ -1356,6 +1642,10 @@ fn find_working_file(repo: &Repo, target: &str) -> Option<usize> {
 
 enum ReadResult {
     Status(Snapshot),
+    Repositories(RepositoriesList),
+    SubrepoStatus(SubRepoSnapshot),
+    SubrepoDetails(Details),
+    SubrepoDiff(Diff),
     Branches(Branches),
     Graph(GraphPage),
     Stashes(Stashes),
@@ -1372,6 +1662,10 @@ impl ReadResult {
         };
         match request {
             Request::Status => serde_json::from_value(data).map(Self::Status),
+            Request::Repositories => serde_json::from_value(data).map(Self::Repositories),
+            Request::SubrepoStatus => serde_json::from_value(data).map(Self::SubrepoStatus),
+            Request::SubrepoDetails => serde_json::from_value(data).map(Self::SubrepoDetails),
+            Request::SubrepoDiff => serde_json::from_value(data).map(Self::SubrepoDiff),
             Request::Branches => serde_json::from_value(data).map(Self::Branches),
             Request::Graph => serde_json::from_value(data).map(Self::Graph),
             Request::Stashes => serde_json::from_value(data).map(Self::Stashes),
@@ -1464,6 +1758,17 @@ impl Workbench {
         self.ensure_git(window, cx);
         cx.notify();
         true
+    }
+
+    pub(crate) fn ensure_git_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self
+            .sessions
+            .get(self.active)
+            .and_then(|s| s.workspace_folder())
+            .unwrap_or("");
+        self.live_git.bind(self.active, workspace);
+        self.live_git.enable_repositories();
+        self.ensure_git(window, cx);
     }
 
     pub(crate) fn ensure_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1612,6 +1917,8 @@ impl Workbench {
                     ),
                     cx,
                 );
+            } else if request == Request::Repositories {
+                self.live_git.repositories_failed = true;
             } else {
                 self.live_git.failure = Some(request);
             }
@@ -2500,5 +2807,265 @@ mod tests {
         state.begin_write(9, Request::Commit);
         assert!(state.has_protected_other_state(1, "/other"));
         assert!(state.has_protected_other_state(0, "/work"));
+    }
+
+    #[test]
+    fn non_repo_container_discovers_subrepos_without_requerying_per_frame() {
+        let mut state = State::default();
+        state.bind(2, "/container");
+        state.enable_repositories();
+        assert_eq!(state.read().unwrap().0, Request::Status);
+        state.pending = Some((5, Request::Status));
+        state.apply(
+            5,
+            Request::Status,
+            ReadResult::decode(Request::Status, Ok(json!({"kind":"empty"}))),
+        );
+        assert!(matches!(state.status, Some(Snapshot::Empty)));
+        // Triggers repositories discovery once even when root is not a Git repository.
+        assert_eq!(
+            state.read().unwrap(),
+            (
+                Request::Repositories,
+                json!({"action":"repositories","project":"/container","version":5})
+            )
+        );
+        state.pending = Some((6, Request::Repositories));
+        let handle = "0123456789abcdef0123456789abcdef";
+        state.apply(
+            6,
+            Request::Repositories,
+            ReadResult::decode(
+                Request::Repositories,
+                Ok(json!({
+                    "rootIsRepo": false,
+                    "showSwitcher": true,
+                    "repositories": [{
+                        "handle": handle,
+                        "name": "web",
+                        "location": "packages/web",
+                        "source": "discovered",
+                        "isRoot": false,
+                        "branch": "main",
+                        "ahead": 0,
+                        "behind": 0,
+                        "changed": 1
+                    }],
+                    "omitted": 0
+                })),
+            ),
+        );
+        // Never re-queries repositories on subsequent renders.
+        assert!(state.read().is_none());
+
+        // Unknown handle is ignored; valid handle loads sub-repo read-only status.
+        state.select_subrepo("deadbeef");
+        assert!(state.active_subrepo.is_none());
+        state.select_subrepo(handle);
+        assert!(state.active_subrepo.is_some());
+        assert_eq!(
+            state.read().unwrap(),
+            (
+                Request::SubrepoStatus,
+                json!({"action":"subrepoStatus","project":"/container","version":5,"handle":handle})
+            )
+        );
+        let oid = "1".repeat(40);
+        state.pending = Some((7, Request::SubrepoStatus));
+        state.apply(
+            7,
+            Request::SubrepoStatus,
+            ReadResult::decode(
+                Request::SubrepoStatus,
+                Ok(json!({
+                    "kind": "repo",
+                    "handle": handle,
+                    "name": "web",
+                    "location": "packages/web",
+                    "branch": "main",
+                    "oid": oid,
+                    "detached": false,
+                    "upstream": null,
+                    "operation": null,
+                    "conflicts": 0,
+                    "insertions": 2,
+                    "deletions": 1,
+                    "files": [{"path": "src/a.ts", "status": "modified", "insertions": 2, "deletions": 1}],
+                    "omitted": 0,
+                    "commits": [{"subject": "init", "oid": oid, "pushed": false}]
+                })),
+            ),
+        );
+        // Root status remains Snapshot::Empty (sub-repo never masquerades as root).
+        assert!(matches!(state.status, Some(Snapshot::Empty)));
+        assert!(state.repo().is_none());
+        assert!(state.read().is_none());
+
+        // Sub-repo diff and commit details work strictly read-only.
+        state.subrepo_toggle_diff(0);
+        assert_eq!(
+            state.read().unwrap(),
+            (
+                Request::SubrepoDiff,
+                json!({
+                    "action":"subrepoDiff","project":"/container","version":5,
+                    "handle":handle,"path":"src/a.ts","oid":null
+                })
+            )
+        );
+        state.subrepo_navigate(SubRepoPage::Commit { oid: oid.clone() });
+        assert_eq!(
+            state.read().unwrap(),
+            (
+                Request::SubrepoDetails,
+                json!({
+                    "action":"subrepoDetails","project":"/container","version":5,
+                    "handle":handle,"oid":oid
+                })
+            )
+        );
+        // Returning to root drops sub-repo view cleanly.
+        state.return_to_root();
+        assert!(state.active_subrepo.is_none());
+        assert!(state.read().is_none());
+
+        // Failure on repositories does not loop per frame or block root Git.
+        state.refresh_repositories();
+        assert_eq!(state.read().unwrap().0, Request::Repositories);
+        state.pending = Some((8, Request::Repositories));
+        state.apply(8, Request::Repositories, ReadResult::Failed);
+        assert!(state.repositories_failed);
+        assert!(state.failure.is_none());
+        assert!(state.read().is_none());
+    }
+
+    #[test]
+    fn subrepo_blocks_writes_protects_drafts_board_and_cleans_up_on_row_switch() {
+        let mut state = State::default();
+        state.bind(1, "/mono");
+        // Without enable_repositories (Board path), repositories is never requested.
+        load(&mut state, 10, &["root.rs", "other.rs"]);
+        assert!(state.read().is_none());
+
+        // Enable repositories (Git pane path) and load root + child repo.
+        state.enable_repositories();
+        assert_eq!(state.read().unwrap().0, Request::Repositories);
+        let child_handle = "abcdef0123456789abcdef0123456789";
+        state.pending = Some((11, Request::Repositories));
+        state.apply(
+            11,
+            Request::Repositories,
+            ReadResult::decode(
+                Request::Repositories,
+                Ok(json!({
+                    "rootIsRepo": true,
+                    "showSwitcher": true,
+                    "repositories": [
+                        {
+                            "handle": null,
+                            "name": "mono",
+                            "location": null,
+                            "source": "root",
+                            "isRoot": true,
+                            "branch": "local",
+                            "ahead": 0,
+                            "behind": 0,
+                            "changed": 2
+                        },
+                        {
+                            "handle": child_handle,
+                            "name": "child",
+                            "location": "packages/child",
+                            "source": "discovered",
+                            "isRoot": false,
+                            "branch": "dev",
+                            "ahead": 0,
+                            "behind": 0,
+                            "changed": 1
+                        }
+                    ],
+                    "omitted": 0
+                })),
+            ),
+        );
+
+        // Customize root selection and open a confirmation: switching sub-repo is blocked.
+        state.select(Some(1));
+        assert_eq!(state.draft.selected.len(), 1);
+        state.review_commit("ship root");
+        assert!(state.confirmation.is_some());
+        state.select_subrepo(child_handle);
+        assert!(state.active_subrepo.is_none());
+        state.confirmation = None;
+
+        // Switching during an in-flight write is also blocked.
+        state.begin_write(12, Request::Commit);
+        state.select_subrepo(child_handle);
+        assert!(state.active_subrepo.is_none());
+        let _ = state.take_write(1, 12);
+
+        // Entering sub-repo preserves root status, root draft, and blocks all write/review paths.
+        state.select_subrepo(child_handle);
+        assert!(state.active_subrepo.is_some());
+        assert!(state.matches_target(1, "/mono"));
+        assert_eq!(
+            state.repo().and_then(|r| r.branch.as_deref()),
+            Some("local")
+        );
+        assert!(state.has_protected_other_state(2, "/other"));
+        state.review_commit("blocked in subrepo");
+        state.review_fetch();
+        state.review_pull();
+        state.review_push();
+        assert!(state.confirmation.is_none());
+        assert!(state.write(10).is_none());
+
+        // subrepoChanged refreshes only the active sub-repo without touching root status/draft.
+        state.pending = Some((13, Request::SubrepoStatus));
+        state.apply(
+            13,
+            Request::SubrepoStatus,
+            ReadResult::decode(
+                Request::SubrepoStatus,
+                Ok(json!({
+                    "kind": "repo",
+                    "handle": child_handle,
+                    "name": "child",
+                    "location": "packages/child",
+                    "branch": "dev",
+                    "oid": null,
+                    "detached": false,
+                    "upstream": null,
+                    "operation": null,
+                    "conflicts": 0,
+                    "insertions": 0,
+                    "deletions": 0,
+                    "files": [],
+                    "omitted": 0,
+                    "commits": []
+                })),
+            ),
+        );
+        assert!(state.invalidate(&json!({
+            "action": "subrepoChanged",
+            "project": "/mono",
+            "version": 10,
+            "handle": child_handle
+        })));
+        assert!(state.repo().is_some());
+        assert_eq!(state.draft.selected.len(), 1);
+        assert!(
+            state
+                .active_subrepo
+                .as_ref()
+                .is_some_and(|sub| sub.status.is_none())
+        );
+
+        // Switching to another session cleans up handles and rejects stale responses.
+        state.pending = Some((14, Request::SubrepoStatus));
+        state.bind(2, "/other");
+        assert!(state.repositories.is_none());
+        assert!(state.active_subrepo.is_none());
+        assert!(state.accepts(1, "/mono", 14).is_none());
     }
 }
