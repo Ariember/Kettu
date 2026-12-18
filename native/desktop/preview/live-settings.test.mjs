@@ -743,6 +743,134 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     })
     assert.equal(startModeRes.error, undefined)
     assert.equal(applied.at(-1).startModes.codex, 'read-only')
+
+    // Internal plugin marketplace persistence coexists with agent fields, reloads strictly,
+    // and never leaks commands/headers/env/URLs onto the GPUI wire.
+    const pluginId = 'p1234567890ab'
+    const pluginPkgDir = join(profile, 'marketplace', 'kettu-plugins', pluginId, 'v-1234567890ab')
+    const pluginDataDir = join(profile, 'marketplace', 'kettu-plugins', pluginId, 'data')
+    await settings.applyPluginMarketplaceEdit({
+      skillsEdit: {
+        put: [
+          {
+            id: `plugin:${pluginId}:review-helper`,
+            name: 'review-helper',
+            description: 'Plugin review skill',
+            source: 'plugin',
+            origin: 'review-pack',
+            version: '1.0.0',
+            agents: 'all',
+            on: true,
+          },
+        ],
+      },
+      mcpEdit: {
+        put: [
+          {
+            id: `plugin:${pluginId}:helper-srv`,
+            name: 'helper-srv',
+            title: 'Helper Server',
+            source: 'plugin',
+            version: '1.0.0',
+            spec: {
+              type: 'stdio',
+              command: join(pluginPkgDir, 'bin', 'helper.js'),
+              args: ['--dir', pluginDataDir],
+              env: [
+                { name: 'PLUGIN_ROOT', value: pluginPkgDir },
+                { name: 'PLUGIN_DATA', value: pluginDataDir },
+              ],
+            },
+            agents: 'all',
+            on: true,
+          },
+        ],
+      },
+    })
+    assert.equal(applied.at(-1).marketplace.skills.length, 1)
+    assert.equal(applied.at(-1).marketplace.mcp.length, 1)
+    const publicAfterPlugin = (await invoke(get)).data
+    assert.equal('marketplace' in publicAfterPlugin, false)
+    assert.equal('pluginMarketplace' in publicAfterPlugin, false)
+    assert.equal(JSON.stringify(publicAfterPlugin).includes('helper-srv'), false)
+    assert.equal(JSON.stringify(publicAfterPlugin).includes('PLUGIN_ROOT'), false)
+    assert.equal(
+      (await invoke({ action: 'patch', patch: { marketplace: { skillsEdit: { put: [] } } } }))
+        .error,
+      'unexpected_field',
+    )
+
+    // Reload preserves pluginMarketplace together with disabledAgents and startModes.
+    const reloadedAll = new LiveSettings(profile, 'en')
+    await reloadedAll.load()
+    assert.deepEqual(reloadedAll.snapshot().disabledAgents, ['codex'])
+    assert.equal(reloadedAll.snapshot().startModes.codex, 'read-only')
+    assert.equal(reloadedAll.snapshot().marketplace.skills.length, 1)
+    assert.equal(reloadedAll.snapshot().marketplace.mcp.length, 1)
+    // Unbound reloaded instance refuses trustedSnapshot() and applyPluginMarketplaceEdit().
+    assert.throws(() => reloadedAll.trustedSnapshot(), {
+      name: 'PreviewError',
+      code: 'operation_restricted',
+    })
+    await assert.rejects(
+      () => reloadedAll.applyPluginMarketplaceEdit({ skillsEdit: { remove: [] } }),
+      { name: 'PreviewError', code: 'operation_restricted' },
+    )
+
+    // Tampered pluginMarketplace on disk (non-plugin item / out-of-profile binary / secret header)
+    // is rejected strictly on load().
+    const savedObj = JSON.parse(await readFile(file, 'utf8'))
+    for (const tampered of [
+      { skills: [{ id: 'owner/repo:bad', name: 'bad', source: 'catalog' }] },
+      {
+        mcp: [
+          {
+            id: `plugin:${pluginId}:bad-cmd`,
+            name: 'bad-cmd',
+            title: 'Bad',
+            source: 'plugin',
+            version: '1.0.0',
+            spec: { type: 'stdio', command: join(profile, 'escape'), args: [], env: [] },
+            agents: 'all',
+            on: true,
+          },
+        ],
+      },
+      {
+        mcp: [
+          {
+            id: `plugin:${pluginId}:bad-hdr`,
+            name: 'bad-hdr',
+            title: 'Bad',
+            source: 'plugin',
+            version: '1.0.0',
+            spec: {
+              type: 'http',
+              transport: 'streamable-http',
+              url: 'https://mcp.example.com',
+              headers: [{ name: 'Authorization', value: `Bearer ${canary}` }],
+            },
+            agents: 'all',
+            on: true,
+          },
+        ],
+      },
+    ]) {
+      const badProfile = await mkdtemp(join(tmpdir(), 'gpui-bad-plugin-'))
+      try {
+        await writeFile(
+          join(badProfile, 'settings.json'),
+          JSON.stringify({ ...savedObj, pluginMarketplace: tampered }),
+        )
+        const badLoader = new LiveSettings(badProfile, 'en')
+        await assert.rejects(() => badLoader.load(), {
+          name: 'PreviewError',
+          code: 'host_start_failed',
+        })
+      } finally {
+        await rm(badProfile, { recursive: true, force: true })
+      }
+    }
   } finally {
     await client.close()
     await rm(profile, { recursive: true, force: true, maxRetries: 3 })

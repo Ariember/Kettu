@@ -2116,11 +2116,7 @@ impl Workbench {
             });
         }
         if plugin.servers_count > 0 {
-            meta_parts.push(if t.zh {
-                format!("{} MCP", plugin.servers_count)
-            } else {
-                format!("{} MCP", plugin.servers_count)
-            });
+            meta_parts.push(format!("{} MCP", plugin.servers_count));
         }
         if plugin.tools_count > 0 {
             meta_parts.push(if t.zh {

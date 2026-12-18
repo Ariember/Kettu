@@ -10,6 +10,8 @@ import type {
   SettingsSnapshot,
   ThemeCallAnswer,
 } from '@shared/host-control'
+import type { MarketServer, MarketSkill } from '@shared/marketplace'
+import { pluginItem } from '@shared/plugins'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import type { AgentHost } from '../../../src/agent-host/host'
@@ -22,7 +24,9 @@ export type DesktopCallHost = Pick<
 
 export interface LiveSettingsBridge {
   snapshot(): SettingsFile
+  trustedSnapshot?(): SettingsFile
   handle(id: number, token: number, data: unknown): Promise<unknown>
+  applyPluginMarketplaceEdit?(edit: unknown): Promise<void>
 }
 
 // Mirrors LiveSettings' owned sections so internal reads reflect the real GPUI
@@ -186,6 +190,36 @@ function safeSettingsSnapshot(raw: SettingsFile): SettingsSnapshot {
     }
     file.startModes = modes
   }
+  // Project only plugin-owned marketplace items for trusted internal AgentHost
+  // PluginsService reads; never project user/registry/manual/local entries.
+  if (isPlainObject(raw.marketplace)) {
+    const rawSkills: unknown = raw.marketplace.skills
+    const rawMcp: unknown = raw.marketplace.mcp
+    file.marketplace = {
+      skills: Array.isArray(rawSkills)
+        ? rawSkills
+            .filter(
+              (item): item is MarketSkill =>
+                isPlainObject(item) &&
+                item.source === 'plugin' &&
+                typeof item.id === 'string' &&
+                pluginItem(item.id) !== null,
+            )
+            .map((item) => structuredClone(item))
+        : [],
+      mcp: Array.isArray(rawMcp)
+        ? rawMcp
+            .filter(
+              (item): item is MarketServer =>
+                isPlainObject(item) &&
+                item.source === 'plugin' &&
+                typeof item.id === 'string' &&
+                pluginItem(item.id) !== null,
+            )
+            .map((item) => structuredClone(item))
+        : [],
+    }
+  }
   return { file, desktop: true, facts: {} }
 }
 
@@ -233,6 +267,78 @@ function sanitizeSettingsCallPatch(patch: unknown): SanitizedPatchResult {
     sanitized[section] = cleanGroup
   }
   return { ok: true, patch: sanitized }
+}
+
+type SanitizedPluginEditResult =
+  | { ok: true; edit: Record<string, unknown> }
+  | {
+      ok: false
+      error: 'invalid_settings_patch' | 'settings_change_unsupported' | 'settings_plugins_forbidden'
+    }
+
+function sanitizePluginListEdit(
+  raw: unknown,
+):
+  | { ok: true; edit: Record<string, unknown> }
+  | { ok: false; error: 'invalid_settings_patch' | 'settings_change_unsupported' } {
+  if (!isPlainObject(raw)) return { ok: false, error: 'invalid_settings_patch' }
+  const keys = Object.keys(raw)
+  if (keys.length === 0) return { ok: false, error: 'invalid_settings_patch' }
+  for (const key of keys) {
+    if (key !== 'put' && key !== 'remove') {
+      return { ok: false, error: 'settings_change_unsupported' }
+    }
+  }
+  const clean: Record<string, unknown> = {}
+  if (Object.hasOwn(raw, 'put')) {
+    if (!Array.isArray(raw.put)) return { ok: false, error: 'invalid_settings_patch' }
+    for (const item of raw.put) {
+      if (!isPlainObject(item)) return { ok: false, error: 'invalid_settings_patch' }
+      if (item.source !== 'plugin' || typeof item.id !== 'string' || pluginItem(item.id) === null) {
+        return { ok: false, error: 'settings_change_unsupported' }
+      }
+    }
+    try {
+      clean.put = structuredClone(raw.put)
+    } catch {
+      return { ok: false, error: 'invalid_settings_patch' }
+    }
+  }
+  if (Object.hasOwn(raw, 'remove')) {
+    if (!Array.isArray(raw.remove)) return { ok: false, error: 'invalid_settings_patch' }
+    for (const id of raw.remove) {
+      if (typeof id !== 'string') return { ok: false, error: 'invalid_settings_patch' }
+      if (pluginItem(id) === null) return { ok: false, error: 'settings_change_unsupported' }
+    }
+    clean.remove = [...(raw.remove as string[])]
+  }
+  return { ok: true, edit: clean }
+}
+
+// Accepts ONLY the narrow PluginsService.editSettings payload:
+// `{ marketplace: { skillsEdit?, mcpEdit? } }`. Rejects any other section,
+// whole-list replacement, disabledBuiltinSkills, or non-plugin items.
+function sanitizePluginSettingsCallPatch(patch: unknown): SanitizedPluginEditResult {
+  if (!isPlainObject(patch)) return { ok: false, error: 'invalid_settings_patch' }
+  const sections = Object.keys(patch)
+  if (sections.length === 0) return { ok: false, error: 'invalid_settings_patch' }
+  if (sections.length !== 1 || sections[0] !== 'marketplace') {
+    return { ok: false, error: 'settings_plugins_forbidden' }
+  }
+  const marketplace = patch.marketplace
+  if (!isPlainObject(marketplace)) return { ok: false, error: 'invalid_settings_patch' }
+  const keys = Object.keys(marketplace)
+  if (keys.length === 0) return { ok: false, error: 'invalid_settings_patch' }
+  const clean: Record<string, unknown> = {}
+  for (const key of keys) {
+    if (key !== 'skillsEdit' && key !== 'mcpEdit') {
+      return { ok: false, error: 'settings_change_unsupported' }
+    }
+    const checked = sanitizePluginListEdit(marketplace[key])
+    if (!checked.ok) return checked
+    clean[key] = checked.edit
+  }
+  return { ok: true, edit: clean }
 }
 
 function mapSettingsError(error: unknown): string {
@@ -373,6 +479,13 @@ export class LiveDesktopCalls {
     this.queue = task
   }
 
+  private readTrustedSnapshot(): SettingsSnapshot {
+    const raw = this.settings.trustedSnapshot
+      ? this.settings.trustedSnapshot()
+      : this.settings.snapshot()
+    return safeSettingsSnapshot(raw)
+  }
+
   private handleSettingsCall(host: DesktopCallHost, callId: number, call: unknown): void {
     const settle = this.createSettingsSettler(host, callId)
     if (this.closed) {
@@ -394,7 +507,7 @@ export class LiveDesktopCalls {
           return
         }
         try {
-          settle({ result: safeSettingsSnapshot(this.settings.snapshot()) })
+          settle({ result: this.readTrustedSnapshot() })
         } catch {
           settle({ error: 'settings_unavailable' })
         }
@@ -403,7 +516,41 @@ export class LiveDesktopCalls {
     }
     if (call.kind === 'change') {
       if (Object.hasOwn(call, 'plugins')) {
-        settle({ error: 'settings_plugins_forbidden' })
+        if (call.plugins !== true) {
+          settle({ error: 'settings_plugins_forbidden' })
+          return
+        }
+        if (Object.keys(call).length !== 3 || !Object.hasOwn(call, 'patch')) {
+          settle({ error: 'invalid_settings_call' })
+          return
+        }
+        const checked = sanitizePluginSettingsCallPatch(call.patch)
+        if (!checked.ok) {
+          settle({ error: checked.error })
+          return
+        }
+        const applyPluginEdit = this.settings.applyPluginMarketplaceEdit?.bind(this.settings)
+        if (!applyPluginEdit) {
+          settle({ error: 'settings_unavailable' })
+          return
+        }
+        const edit = checked.edit
+        this.enqueue(async () => {
+          if (this.closed) {
+            settle({ error: 'settings_unavailable' })
+            return
+          }
+          try {
+            await applyPluginEdit(edit)
+            if (this.closed) {
+              settle({ error: 'settings_unavailable' })
+              return
+            }
+            settle({ result: this.readTrustedSnapshot() })
+          } catch (error) {
+            settle({ error: mapSettingsError(error) })
+          }
+        })
         return
       }
       if (Object.keys(call).length !== 2 || !Object.hasOwn(call, 'patch')) {
@@ -427,7 +574,7 @@ export class LiveDesktopCalls {
             settle({ error: 'settings_unavailable' })
             return
           }
-          settle({ result: safeSettingsSnapshot(this.settings.snapshot()) })
+          settle({ result: this.readTrustedSnapshot() })
         } catch (error) {
           settle({ error: mapSettingsError(error) })
         }

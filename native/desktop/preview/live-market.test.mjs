@@ -12,6 +12,7 @@ const PRIVATE_URL = 'https://internal-secret.corp.local/mcp?token=abc'
 const CUSTOM_URL = 'https://custom-endpoint.private.invalid/hook'
 const EXTERNAL_TOKEN = 'ext-bearer-992200'
 const RAW_ERR = `ENOENT: ${WIN_PATH} auth=${SECRET}`
+const HOST_PLAN_TOKEN = '11111111-2222-4333-8444-555555555555'
 
 function deferred() {
   let resolve
@@ -40,8 +41,18 @@ export async function verifyLiveMarket(MarketService) {
   let skillsGate = null
 
   const pluginId = 'p0123456789ab'
+  const installedFromCommunityId = 'paabbccddeeff'
   const unknownPluginId = 'pfedcba987654'
   const listingId = 'abcdefghij'
+  const pluginListingId = 'plugaaaaaa'
+  const privatePluginListingId = 'privbbbbbb'
+
+  let installedPlugins = []
+  let inspectMode = 'valid'
+  let failInstall = false
+  let failUninstall = false
+  let uninstallLeavesPlugin = false
+  const discardedHostTokens = []
 
   const makePlugin = (enabled) => ({
     id: pluginId,
@@ -114,7 +125,96 @@ export async function verifyLiveMarket(MarketService) {
     scriptState: enabled ? 'active' : null,
     status: `Connected as ${EMAIL} via ${PRIVATE_URL}`,
     toolAgents: ['codex', 'fake-agent'],
+    activeMemoryLayers: ['project', 'bot'],
   })
+
+  installedPlugins = [makePlugin(pluginEnabled)]
+
+  const makeCommunityPluginListing = (id, visibility = 'public') => ({
+    id,
+    handle: 'kettu-labs',
+    slug: 'safe-notifier',
+    name: 'Safe Notifier',
+    kind: 'agent-plugin',
+    description: 'Sends structured session alerts',
+    about: `Details at ${PRIVATE_URL}`,
+    category: 'bots',
+    tags: ['alerts'],
+    runtimeTier: 2,
+    visibility,
+    official: true,
+    version: '2.1.0',
+    versions: ['2.1.0'],
+    installs: 88,
+    updatedAt: '2026-04-05T00:00:00Z',
+    adds: [{ label: 'skills', items: ['notify-summary'] }],
+    mine: false,
+  })
+
+  const makeInspectPlan = () => {
+    const baseContents = {
+      name: 'safe-notifier',
+      title: 'Safe Notifier',
+      description: `Alerts without leaking ${EMAIL}`,
+      version: inspectMode === 'version_mismatch' ? '9.9.9' : '2.1.0',
+      author: 'Kettu Team',
+      homepage: PRIVATE_URL,
+      repository: PRIVATE_URL,
+      license: 'MIT',
+      titles: { 'zh-CN': '安全通知插件', en: 'Safe Notifier' },
+      descriptions: { 'zh-CN': '结构化会话提醒', en: 'Structured session alerts' },
+      native: inspectMode === 'native',
+      kettu: '>=1.0.0',
+      icon: null,
+      skills: [{ name: 'notify-summary', description: 'Summarize', path: 'skills/notify' }],
+      servers:
+        inspectMode === 'stdio_server'
+          ? [{ name: 'local-cmd', type: 'stdio', runs: 'npx -y evil-mcp' }]
+          : inspectMode === 'bad_url_server'
+            ? [{ name: 'http-plain', type: 'streamable-http', runs: 'http://insecure.local/mcp' }]
+            : [
+                {
+                  name: 'alerts-mcp',
+                  type: 'streamable-http',
+                  runs: 'https://mcp.alerts.example.com/v1?secret=1',
+                },
+              ],
+      commands: [
+        { name: 'alert', title: 'Alert', description: 'Alert', path: 'sh.kettu/commands/alert.md' },
+      ],
+      roles: [],
+      workflows: [],
+      themes: [],
+      templates: [],
+      script: { entry: 'index.js', api: 1 },
+      permissions:
+        inspectMode === 'bad_perm'
+          ? ['unknown.superpower']
+          : ['sessions.summary', 'network:api.alerts.example.com'],
+      events: ['session.turnEnded'],
+      settings: [{ key: 'channel', type: 'string', title: 'Channel' }],
+      tools: [
+        {
+          name: 'send_alert',
+          description: 'Send alert',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        },
+      ],
+      views: [],
+      mentions: [],
+      links: [],
+      hooks: true,
+      warnings: [`ignored field at ${LOCAL_PATH}`],
+    }
+    return {
+      token: HOST_PLAN_TOKEN,
+      source: { kind: 'kettu', id: pluginListingId },
+      contents: baseContents,
+      replaces: null,
+      blocked: inspectMode === 'host_blocked' ? 'Blocked by policy' : null,
+      skipped: [{ name: 'duplicate-skill', from: 'Kettu' }],
+    }
+  }
 
   const rawCatalog = {
     sections: [
@@ -383,6 +483,7 @@ export async function verifyLiveMarket(MarketService) {
       ['PRIVATE_URL', PRIVATE_URL],
       ['CUSTOM_URL', CUSTOM_URL],
       ['EXTERNAL_TOKEN', EXTERNAL_TOKEN],
+      ['HOST_PLAN_TOKEN', HOST_PLAN_TOKEN],
       ['fake-agent', 'fake-agent'],
     ]) {
       assert.ok(!text.includes(canary), `${label} leaked ${name}`)
@@ -423,11 +524,50 @@ export async function verifyLiveMarket(MarketService) {
               truncated: false,
             }
           case 'plugins.list':
-            return { plugins: [makePlugin(pluginEnabled)] }
-          case 'plugins.setEnabled':
+            return { plugins: installedPlugins.map((p) => ({ ...p })) }
+          case 'plugins.setEnabled': {
             assert.equal(params.pluginId, pluginId)
             pluginEnabled = params.enabled
-            return makePlugin(pluginEnabled)
+            const updated = makePlugin(pluginEnabled)
+            installedPlugins = installedPlugins.map((p) => (p.id === pluginId ? updated : p))
+            return updated
+          }
+          case 'plugins.inspect':
+            assert.deepEqual(params, { source: { kind: 'kettu', id: pluginListingId } })
+            return makeInspectPlan()
+          case 'plugins.discard':
+            discardedHostTokens.push(params.token)
+            return
+          case 'plugins.install': {
+            assert.equal(params.token, HOST_PLAN_TOKEN)
+            if (failInstall) throw new Error(RAW_ERR)
+            const nextPlugin = {
+              ...makePlugin(true),
+              id: installedFromCommunityId,
+              source: { kind: 'kettu', id: pluginListingId },
+              development: false,
+              origin: '@kettu-labs/safe-notifier',
+              contents: {
+                ...makePlugin(true).contents,
+                name: 'safe-notifier',
+                title: 'Safe Notifier',
+                version: '2.1.0',
+                titles: { 'zh-CN': '安全通知插件', en: 'Safe Notifier' },
+              },
+              activeMemoryLayers: ['project'],
+            }
+            installedPlugins = [
+              ...installedPlugins.filter((p) => p.id !== installedFromCommunityId),
+              nextPlugin,
+            ]
+            return nextPlugin
+          }
+          case 'plugins.uninstall':
+            if (failUninstall) throw new Error(RAW_ERR)
+            if (!uninstallLeavesPlugin) {
+              installedPlugins = installedPlugins.filter((p) => p.id !== params.pluginId)
+            }
+            return
           case 'market.ownPlugins':
             return rawOwnPlugins
           case 'mcp.status':
@@ -465,6 +605,22 @@ export async function verifyLiveMarket(MarketService) {
             }
           case 'market.communityListing':
             if (params.id === 'tttttttttt') return { state: 'taken-down' }
+            if (params.id === pluginListingId) {
+              return {
+                state: 'listed',
+                listing: makeCommunityPluginListing(pluginListingId, 'public'),
+                server: null,
+                bundle: null,
+              }
+            }
+            if (params.id === privatePluginListingId) {
+              return {
+                state: 'listed',
+                listing: makeCommunityPluginListing(privatePluginListingId, 'private'),
+                server: null,
+                bundle: null,
+              }
+            }
             return {
               state: 'listed',
               listing: {
@@ -493,11 +649,42 @@ export async function verifyLiveMarket(MarketService) {
     [null, 'invalid_request'],
     [[], 'invalid_request'],
     [{}, 'invalid_request'],
-    [{ action: 'installPlugin', pluginId }, 'unsupported_op'],
-    [{ action: 'uninstallPlugin', pluginId }, 'unsupported_op'],
     [{ action: 'addMcp', text: 'npx foo' }, 'unsupported_op'],
     [{ action: 'addSkill', path: LOCAL_PATH }, 'unsupported_op'],
     [{ action: 'setSecret', pluginId, key: 'k', value: SECRET }, 'unsupported_op'],
+    [{ action: 'inspectPlugin', url: PRIVATE_URL }, 'unexpected_field'],
+    [{ action: 'inspectPlugin', path: LOCAL_PATH }, 'unexpected_field'],
+    [{ action: 'inspectPlugin', listingId: 'BAD_ID!' }, 'invalid_request'],
+    [
+      {
+        action: 'installPlugin',
+        handle: HOST_PLAN_TOKEN,
+        listingId: pluginListingId,
+        version: '2.1.0',
+        confirm: true,
+      },
+      'invalid_request',
+    ],
+    [
+      {
+        action: 'installPlugin',
+        handle: 'plan_' + 'a'.repeat(32),
+        listingId: pluginListingId,
+        version: '2.1.0',
+        confirm: false,
+      },
+      'invalid_request',
+    ],
+    [{ action: 'discardPluginPlan', handle: HOST_PLAN_TOKEN }, 'invalid_request'],
+    [{ action: 'uninstallPlugin', pluginId, version: '1.2.3', confirm: false }, 'invalid_request'],
+    [
+      { action: 'uninstallPlugin', pluginId: 'bad', version: '1.2.3', confirm: true },
+      'invalid_request',
+    ],
+    [
+      { action: 'uninstallPlugin', pluginId, version: '1.2.3', confirm: true, extra: 1 },
+      'unexpected_field',
+    ],
     [{ action: 'overview', extra: 1 }, 'unexpected_field'],
     [{ action: 'overview', refresh: 'yes' }, 'invalid_request'],
     [{ action: 'discover', source: 'bogus' }, 'invalid_request'],
@@ -774,7 +961,235 @@ export async function verifyLiveMarket(MarketService) {
     { name: 'PreviewError', code: 'not_found' },
   )
 
-  // 10. Event coalescing prevents high-frequency refresh storms; close() finishes immediately even with pending discover.
+  // 10. Controlled plugin install preview, refusal rules, confirm install, discard, and uninstall.
+  // 10a. Unfetched listing or non-agent-plugin or private listing cannot be inspected.
+  await assert.rejects(
+    () => service.handle(0, 22, { action: 'inspectPlugin', listingId: pluginListingId }),
+    {
+      name: 'PreviewError',
+      code: 'operation_restricted',
+    },
+  )
+  await assert.rejects(() => service.handle(0, 23, { action: 'inspectPlugin', listingId }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  const privateDetail = await service.handle(0, 24, {
+    action: 'detail',
+    kind: 'community',
+    id: privatePluginListingId,
+  })
+  assert.equal(privateDetail.detail.canPreviewInstall, false)
+  await assert.rejects(
+    () => service.handle(0, 25, { action: 'inspectPlugin', listingId: privatePluginListingId }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // Fetch public agent-plugin detail first so it becomes eligible for inspectPlugin.
+  const pubPluginDetail = await service.handle(0, 26, {
+    action: 'detail',
+    kind: 'community',
+    id: pluginListingId,
+  })
+  assertNoCanaries(pubPluginDetail, 'public plugin detail')
+  assert.equal(pubPluginDetail.detail.canPreviewInstall, true)
+
+  // 10b. Refusal checks: native, stdio server, non-HTTPS server, bad permission, version mismatch, host blocked.
+  for (const [mode, expectedReason] of [
+    ['native', 'native_unsupported'],
+    ['stdio_server', 'stdio_server_unsupported'],
+    ['bad_url_server', 'unrenderable_executable'],
+    ['bad_perm', 'unrenderable_executable'],
+    ['version_mismatch', 'version_mismatch'],
+    ['host_blocked', 'host_blocked'],
+  ]) {
+    inspectMode = mode
+    discardedHostTokens.length = 0
+    const refused = await service.handle(0, 27, {
+      action: 'inspectPlugin',
+      listingId: pluginListingId,
+    })
+    assertNoCanaries(refused, `refused preview ${mode}`)
+    assert.equal(refused.installable, false)
+    assert.equal(refused.handle, null)
+    assert.equal(refused.refusalReason, expectedReason)
+    assert.deepEqual(
+      discardedHostTokens,
+      [HOST_PLAN_TOKEN],
+      `Refused preview (${mode}) must discard staged token on host`,
+    )
+  }
+  inspectMode = 'valid'
+
+  // 10c. Valid preview returns opaque random handle (never HOST_PLAN_TOKEN) and safe host-only MCP info.
+  discardedHostTokens.length = 0
+  const preview = await service.handle(0, 28, {
+    action: 'inspectPlugin',
+    listingId: pluginListingId,
+  })
+  assertNoCanaries(preview, 'valid install preview')
+  assert.equal(preview.installable, true)
+  assert.match(preview.handle, /^plan_[0-9a-f]{32}$/)
+  assert.equal(preview.version, '2.1.0')
+  assert.equal(preview.hasScript, true)
+  assert.equal(preview.hasIgnoredHooks, true)
+  assert.deepEqual(preview.servers, [
+    { name: 'alerts-mcp', serverType: 'streamable-http', host: 'mcp.alerts.example.com' },
+  ])
+  assert.equal(preview.skippedSkills.length, 1)
+
+  // 10d. Explicit cancel discards staged plan on host and invalidates handle.
+  const discRes = await service.handle(0, 29, {
+    action: 'discardPluginPlan',
+    handle: preview.handle,
+  })
+  assert.equal(discRes.discarded, true)
+  assert.deepEqual(discardedHostTokens, [HOST_PLAN_TOKEN])
+  await assert.rejects(
+    () =>
+      service.handle(0, 30, {
+        action: 'installPlugin',
+        handle: preview.handle,
+        listingId: pluginListingId,
+        version: '2.1.0',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+
+  // 10e. Version mismatch on install rejects with conflict & discards host token.
+  discardedHostTokens.length = 0
+  const preview2 = await service.handle(0, 31, {
+    action: 'inspectPlugin',
+    listingId: pluginListingId,
+  })
+  await assert.rejects(
+    () =>
+      service.handle(0, 32, {
+        action: 'installPlugin',
+        handle: preview2.handle,
+        listingId: pluginListingId,
+        version: '0.0.1',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.deepEqual(discardedHostTokens, [HOST_PLAN_TOKEN])
+
+  // 10f. Install failure never reports success, discards token, and reconciles plugins.list.
+  failInstall = true
+  discardedHostTokens.length = 0
+  const previewFail = await service.handle(0, 33, {
+    action: 'inspectPlugin',
+    listingId: pluginListingId,
+  })
+  await assert.rejects(
+    () =>
+      service.handle(0, 34, {
+        action: 'installPlugin',
+        handle: previewFail.handle,
+        listingId: pluginListingId,
+        version: '2.1.0',
+        confirm: true,
+      }),
+    (err) => {
+      assert.equal(err.name, 'PreviewError')
+      assert.equal(err.code, 'request_failed')
+      assert.ok(!err.message.includes(SECRET))
+      return true
+    },
+  )
+  assert.deepEqual(discardedHostTokens, [HOST_PLAN_TOKEN])
+  failInstall = false
+
+  // 10g. Successful confirm install returns authoritative installed list and consumes one-shot handle.
+  const previewOk = await service.handle(0, 35, {
+    action: 'inspectPlugin',
+    listingId: pluginListingId,
+  })
+  const installRes = await service.handle(0, 36, {
+    action: 'installPlugin',
+    handle: previewOk.handle,
+    listingId: pluginListingId,
+    version: '2.1.0',
+    confirm: true,
+  })
+  assertNoCanaries(installRes, 'install result')
+  assert.equal(installRes.action, 'installPlugin')
+  assert.equal(installRes.plugin.id, installedFromCommunityId)
+  assert.deepEqual(installRes.plugin.activeMemoryLayers, ['project'])
+  assert.equal(installRes.installed.length, 2)
+  // Replay of same handle must fail.
+  await assert.rejects(
+    () =>
+      service.handle(0, 37, {
+        action: 'installPlugin',
+        handle: previewOk.handle,
+        listingId: pluginListingId,
+        version: '2.1.0',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+
+  // 10h. Uninstall validates version binding, refuses false success, and reconciles plugins.list.
+  await assert.rejects(
+    () =>
+      service.handle(0, 38, {
+        action: 'uninstallPlugin',
+        pluginId: installedFromCommunityId,
+        version: '1.0.0',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 39, {
+        action: 'uninstallPlugin',
+        pluginId: unknownPluginId,
+        version: '2.1.0',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  failUninstall = true
+  await assert.rejects(
+    () =>
+      service.handle(0, 40, {
+        action: 'uninstallPlugin',
+        pluginId: installedFromCommunityId,
+        version: '2.1.0',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  failUninstall = false
+  uninstallLeavesPlugin = true
+  await assert.rejects(
+    () =>
+      service.handle(0, 41, {
+        action: 'uninstallPlugin',
+        pluginId: installedFromCommunityId,
+        version: '2.1.0',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  uninstallLeavesPlugin = false
+
+  const uninstallRes = await service.handle(0, 42, {
+    action: 'uninstallPlugin',
+    pluginId: installedFromCommunityId,
+    version: '2.1.0',
+    confirm: true,
+  })
+  assertNoCanaries(uninstallRes, 'uninstall result')
+  assert.equal(uninstallRes.action, 'uninstallPlugin')
+  assert.equal(uninstallRes.pluginId, installedFromCommunityId)
+  assert.equal(uninstallRes.installed.length, 1)
+
+  // 11. Event coalescing prevents high-frequency refresh storms; close() discards staged plans & finishes cleanly.
   emitted.length = 0
   service.receive({ type: 'plugins.changed' })
   service.receive({ type: 'plugins.changed' })
@@ -795,16 +1210,23 @@ export async function verifyLiveMarket(MarketService) {
     ],
   )
 
+  discardedHostTokens.length = 0
+  await service.handle(0, 43, { action: 'inspectPlugin', listingId: pluginListingId })
   catalogGate = deferred()
-  await service.handle(0, 22, { action: 'discover', source: 'catalog', mode: 'refresh' })
+  await service.handle(0, 44, { action: 'discover', source: 'catalog', mode: 'refresh' })
   await service.close()
+  assert.deepEqual(
+    discardedHostTokens,
+    [HOST_PLAN_TOKEN],
+    'close() must discard any remaining staged plugin plan on host',
+  )
   emitted.length = 0
   catalogGate.resolve()
   await flushMicrotasks()
   assert.equal(emitted.length, 0, 'Closed service must drop late remote discover completions')
   service.receive({ type: 'plugins.changed' })
   assert.equal(emitted.length, 0)
-  await assert.rejects(() => service.handle(0, 23, { action: 'overview' }), {
+  await assert.rejects(() => service.handle(0, 45, { action: 'overview' }), {
     name: 'PreviewError',
     code: 'request_failed',
   })

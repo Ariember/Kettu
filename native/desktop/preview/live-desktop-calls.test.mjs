@@ -2,7 +2,7 @@
 // Uses only temporary profiles under os.tmpdir(); never touches a real user profile.
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { link, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -136,30 +136,46 @@ export async function verifyLiveDesktopCalls({
       return mock.wait(callId).then((answer) => ({ callId, answer }))
     }
 
-    // 2. Before settings.bind(), reads work on the loaded profile while changes are refused.
-    const initialRead = await invokeSettings({ kind: 'read' })
-    assert.equal(initialRead.answer.result.desktop, true)
-    assert.deepEqual(initialRead.answer.result.facts, {})
-    assert.equal(initialRead.answer.result.file.appearance.theme, 'system')
-    assert.equal(initialRead.answer.result.file.terminal.fontSize, 13)
-
-    // Mutating the returned snapshot must never mutate LiveSettings' internal state.
-    initialRead.answer.result.file.appearance.theme = 'dark'
-    const reread = await invokeSettings({ kind: 'read' })
-    assert.equal(reread.answer.result.file.appearance.theme, 'system')
+    // 2. Before settings.bind(), both reads and writes (ordinary and plugins) are refused.
+    const unboundRead = await invokeSettings({ kind: 'read' })
+    assert.deepEqual(unboundRead.answer, { error: 'settings_unavailable' })
 
     const unboundWrite = await invokeSettings({
       kind: 'change',
       patch: { appearance: { theme: 'dark' } },
     })
     assert.deepEqual(unboundWrite.answer, { error: 'settings_unavailable' })
+    const unboundPluginWrite = await invokeSettings({
+      kind: 'change',
+      plugins: true,
+      patch: { marketplace: { skillsEdit: { remove: [], put: [] } } },
+    })
+    assert.deepEqual(unboundPluginWrite.answer, { error: 'settings_unavailable' })
     await assert.rejects(() => stat(file), { code: 'ENOENT' })
 
-    // 3. Bind LiveSettings and verify approved/supported changes persist atomically.
+    // 3. Bind LiveSettings and verify reads, clone isolation, and approved changes persist atomically.
+    let failNextApply = false
     const applied = []
     await settings.bind(async (next) => {
+      if (failNextApply) {
+        failNextApply = false
+        throw new Error(`host apply failed ${CANARY}`)
+      }
       applied.push(next)
     })
+
+    const initialRead = await invokeSettings({ kind: 'read' })
+    assert.equal(initialRead.answer.result.desktop, true)
+    assert.deepEqual(initialRead.answer.result.facts, {})
+    assert.equal(initialRead.answer.result.file.appearance.theme, 'system')
+    assert.equal(initialRead.answer.result.file.terminal.fontSize, 13)
+    assert.deepEqual(initialRead.answer.result.file.marketplace.skills, [])
+    assert.deepEqual(initialRead.answer.result.file.marketplace.mcp, [])
+
+    // Mutating the returned snapshot must never mutate LiveSettings' internal state.
+    initialRead.answer.result.file.appearance.theme = 'dark'
+    const reread = await invokeSettings({ kind: 'read' })
+    assert.equal(reread.answer.result.file.appearance.theme, 'system')
 
     const updated = await invokeSettings({
       kind: 'change',
@@ -362,6 +378,592 @@ export async function verifyLiveDesktopCalls({
     }
     assert.equal(applied.length, appliedBefore)
     assert.equal(await readFile(file, 'utf8'), diskBefore)
+
+    // 5b. Narrow trusted PluginsService marketplace.skillsEdit / mcpEdit flow:
+    // install, readback, toggle off/on, ordinary patch preservation, rollback on failure,
+    // GPUI projection isolation, uninstall, and strict boundary rejections.
+    const pluginId = 'p1234567890ab'
+    const pluginRoot = path.join(profile, 'marketplace', 'kettu-plugins', pluginId)
+    const pluginPkgDir = path.join(pluginRoot, 'v-abcdef123456')
+    const pluginDataDir = path.join(pluginRoot, 'data')
+    const pluginSkill = {
+      id: `plugin:${pluginId}:lint-check`,
+      name: 'lint-check',
+      description: 'Run lint checklist',
+      source: 'plugin',
+      origin: 'demo-pack',
+      version: '1.0.0',
+      agents: 'all',
+      on: true,
+    }
+    const pluginHttpServer = {
+      id: `plugin:${pluginId}:docs-http`,
+      name: 'docs-http',
+      title: 'Docs HTTP',
+      source: 'plugin',
+      version: '1.0.0',
+      spec: {
+        type: 'http',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/docs',
+        headers: [
+          { name: 'X-Plugin-Client', value: 'demo-pack' },
+          { name: 'Authorization', input: true, secret: true, required: true, prefix: 'Bearer ' },
+        ],
+      },
+      agents: ['codex'],
+      on: true,
+    }
+    const pluginStdioServer = {
+      id: `plugin:${pluginId}:local-tool`,
+      name: 'local-tool',
+      title: 'Local Tool',
+      source: 'plugin',
+      version: '1.0.0',
+      spec: {
+        type: 'stdio',
+        command: path.join(pluginPkgDir, 'bin', 'server.js'),
+        args: ['--data', pluginDataDir],
+        env: [
+          { name: 'NODE_ENV', value: 'production' },
+          { name: 'PLUGIN_ROOT', value: pluginPkgDir },
+          { name: 'PLUGIN_DATA', value: pluginDataDir },
+          { name: 'API_TOKEN', input: true, secret: true, required: false },
+        ],
+      },
+      agents: 'all',
+      on: true,
+    }
+
+    // Empty no-op plugin edit (e.g. plugin with no skills/servers) is accepted cleanly.
+    const noopPluginEdit = await invokeSettings({
+      kind: 'change',
+      plugins: true,
+      patch: {
+        marketplace: {
+          skillsEdit: { remove: [], put: [] },
+          mcpEdit: { remove: [], put: [] },
+        },
+      },
+    })
+    assert.deepEqual(noopPluginEdit.answer.result.file.marketplace.skills, [])
+    assert.deepEqual(noopPluginEdit.answer.result.file.marketplace.mcp, [])
+
+    // Install plugin skills + servers via plugins:true editSettings call.
+    const pluginInstalled = await invokeSettings({
+      kind: 'change',
+      plugins: true,
+      patch: {
+        marketplace: {
+          skillsEdit: { remove: [], put: [pluginSkill] },
+          mcpEdit: { remove: [], put: [pluginHttpServer, pluginStdioServer] },
+        },
+      },
+    })
+    assert.equal(pluginInstalled.answer.result.file.marketplace.skills.length, 1)
+    assert.equal(pluginInstalled.answer.result.file.marketplace.skills[0].id, pluginSkill.id)
+    assert.equal(pluginInstalled.answer.result.file.marketplace.mcp.length, 2)
+    assert.equal(applied.at(-1).marketplace.skills.length, 1)
+    assert.equal(applied.at(-1).marketplace.mcp.length, 2)
+
+    // GPUI public settings projection must NEVER expose marketplace/commands/headers/env/URLs.
+    const gpuiWire = await settings.handle(0, 1, { action: 'get' })
+    const gpuiWireJson = JSON.stringify(gpuiWire)
+    assert.equal('marketplace' in gpuiWire, false)
+    assert.equal('pluginMarketplace' in gpuiWire, false)
+    assert.equal(gpuiWireJson.includes('docs-http'), false)
+    assert.equal(gpuiWireJson.includes('local-tool'), false)
+    assert.equal(gpuiWireJson.includes('mcp.example.com'), false)
+    assert.equal(gpuiWireJson.includes('X-Plugin-Client'), false)
+    assert.equal(gpuiWireJson.includes('PLUGIN_ROOT'), false)
+    assert.equal(gpuiWireJson.includes(pluginPkgDir), false)
+
+    // GPUI wire cannot patch marketplace or pluginMarketplace directly.
+    await assert.rejects(
+      () =>
+        settings.handle(0, 1, {
+          action: 'patch',
+          patch: { marketplace: { skillsEdit: { remove: [pluginSkill.id] } } },
+        }),
+      { name: 'PreviewError', code: 'unexpected_field' },
+    )
+    await assert.rejects(
+      () =>
+        settings.handle(0, 1, {
+          action: 'patch',
+          patch: { pluginMarketplace: { skills: [], mcp: [] } },
+        }),
+      { name: 'PreviewError', code: 'unexpected_field' },
+    )
+
+    // PluginsService toggle off & on flow: read -> flip `on` -> editSettings(plugins:true).
+    const beforeDisable = await invokeSettings({ kind: 'read' })
+    const disabled = await invokeSettings({
+      kind: 'change',
+      plugins: true,
+      patch: {
+        marketplace: {
+          skillsEdit: {
+            put: beforeDisable.answer.result.file.marketplace.skills.map((s) => ({
+              ...s,
+              on: false,
+            })),
+          },
+          mcpEdit: {
+            put: beforeDisable.answer.result.file.marketplace.mcp.map((m) => ({
+              ...m,
+              on: false,
+            })),
+          },
+        },
+      },
+    })
+    assert.equal(disabled.answer.result.file.marketplace.skills[0].on, false)
+    assert.equal(disabled.answer.result.file.marketplace.mcp[0].on, false)
+
+    // Subsequent ordinary preference patch must preserve persisted pluginMarketplace items.
+    const ordinaryAfterPlugin = await invokeSettings({
+      kind: 'change',
+      patch: { appearance: { theme: 'dark' } },
+    })
+    assert.equal(ordinaryAfterPlugin.answer.result.file.appearance.theme, 'dark')
+    assert.equal(ordinaryAfterPlugin.answer.result.file.marketplace.skills.length, 1)
+    assert.equal(ordinaryAfterPlugin.answer.result.file.marketplace.mcp.length, 2)
+
+    // Reload from disk into a fresh LiveSettings and verify strict load preserves everything.
+    const reloadedPlugin = new LiveSettings(profile, 'en')
+    await reloadedPlugin.load()
+    assert.equal(reloadedPlugin.snapshot().appearance.theme, 'dark')
+    assert.equal(reloadedPlugin.snapshot().marketplace.skills.length, 1)
+    assert.equal(reloadedPlugin.snapshot().marketplace.skills[0].on, false)
+    assert.equal(reloadedPlugin.snapshot().marketplace.mcp.length, 2)
+    assert.equal(reloadedPlugin.snapshot().marketplace.mcp[0].on, false)
+
+    // Failed apply or failed atomic write during plugins:true edit rolls back and never fakes success.
+    const diskBeforePluginFail = await readFile(file, 'utf8')
+    failNextApply = true
+    const failedApplyPlugin = await invokeSettings({
+      kind: 'change',
+      plugins: true,
+      patch: {
+        marketplace: {
+          skillsEdit: { put: [{ ...pluginSkill, on: true }] },
+        },
+      },
+    })
+    assert.deepEqual(failedApplyPlugin.answer, { error: 'settings_update_failed' })
+    assert.equal(settings.snapshot().marketplace.skills[0].on, false)
+    assert.equal(await readFile(file, 'utf8'), diskBeforePluginFail)
+
+    const guardFile = path.join(profile, 'guard-target')
+    await writeFile(guardFile, 'keep-me')
+    await link(guardFile, `${file}.tmp`)
+    const failedDiskPlugin = await invokeSettings({
+      kind: 'change',
+      plugins: true,
+      patch: {
+        marketplace: {
+          skillsEdit: { put: [{ ...pluginSkill, on: true }] },
+        },
+      },
+    })
+    assert.deepEqual(failedDiskPlugin.answer, { error: 'settings_update_failed' })
+    assert.equal(settings.snapshot().marketplace.skills[0].on, false)
+    assert.equal(applied.at(-1).marketplace.skills[0].on, false)
+    assert.equal(await readFile(guardFile, 'utf8'), 'keep-me')
+    await rm(`${file}.tmp`)
+    await rm(guardFile)
+
+    // Reject privileged escalation, non-plugin items, extra fields, out-of-profile paths,
+    // plaintext credentials, and schema conflicts on plugins:true calls.
+    const pluginDiskBeforeRejects = await readFile(file, 'utf8')
+    const pluginAppliedBeforeRejects = applied.length
+    const pluginRejectedCases = [
+      // Extra fields / bad plugins flag / mixing ordinary settings
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: { marketplace: { skillsEdit: { put: [] } } },
+          extra: true,
+        },
+        'invalid_settings_call',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: 1,
+          patch: { marketplace: { skillsEdit: { put: [] } } },
+        },
+        'settings_plugins_forbidden',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: { skillsEdit: { put: [] } },
+            general: { language: 'zh-CN' },
+          },
+        },
+        'settings_plugins_forbidden',
+      ],
+      // Whole-list replace or disabledBuiltinSkills forbidden even with plugins:true
+      [
+        { kind: 'change', plugins: true, patch: { marketplace: { skills: [] } } },
+        'settings_change_unsupported',
+      ],
+      [
+        { kind: 'change', plugins: true, patch: { marketplace: { mcp: [] } } },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: { marketplace: { disabledBuiltinSkills: ['foo'] } },
+        },
+        'settings_change_unsupported',
+      ],
+      [{ kind: 'change', plugins: true, patch: { marketplace: {} } }, 'invalid_settings_patch'],
+      [
+        { kind: 'change', plugins: true, patch: { marketplace: { skillsEdit: {} } } },
+        'invalid_settings_patch',
+      ],
+      // Non-plugin put/remove rejected
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              skillsEdit: {
+                put: [
+                  {
+                    ...pluginSkill,
+                    id: 'local:00000000-0000-4000-8000-000000000000',
+                    source: 'local',
+                    origin: profile,
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              skillsEdit: { remove: ['owner/repo:some-user-skill'] },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: { remove: ['io.github.example/user-server'] },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      // fake-agent or disallowed server fields (`importedFrom`, `projects`, `oauth`)
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              skillsEdit: { put: [{ ...pluginSkill, agents: ['fake-agent'] }] },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [{ ...pluginHttpServer, importedFrom: [{ path: path.join(profile, 'x') }] }],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [{ ...pluginHttpServer, projects: { mode: 'only', paths: [profile] } }],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [
+                  {
+                    ...pluginHttpServer,
+                    spec: { ...pluginHttpServer.spec, oauth: { flow: 'browser' } },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      // Credentials in HTTP URL / headers / secret default / env
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [
+                  {
+                    ...pluginHttpServer,
+                    spec: {
+                      ...pluginHttpServer.spec,
+                      url: `https://user:${CANARY}@mcp.example.com/docs`,
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [
+                  {
+                    ...pluginHttpServer,
+                    spec: { ...pluginHttpServer.spec, url: 'http://mcp.example.com/insecure' },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [
+                  {
+                    ...pluginHttpServer,
+                    spec: {
+                      ...pluginHttpServer.spec,
+                      headers: [{ name: 'Authorization', value: `Bearer ${CANARY}` }],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [
+                  {
+                    ...pluginHttpServer,
+                    spec: {
+                      ...pluginHttpServer.spec,
+                      headers: [
+                        {
+                          name: 'Authorization',
+                          input: true,
+                          secret: true,
+                          required: true,
+                          default: CANARY,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [
+                  {
+                    ...pluginStdioServer,
+                    spec: {
+                      ...pluginStdioServer.spec,
+                      env: [{ name: 'OPENAI_API_KEY', value: CANARY }],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      // Stdio command or PLUGIN_ROOT/PLUGIN_DATA escaping the plugin folder
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [
+                  {
+                    ...pluginStdioServer,
+                    spec: {
+                      ...pluginStdioServer.spec,
+                      command: path.join(profile, 'outside-bin'),
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [
+                  {
+                    ...pluginStdioServer,
+                    spec: {
+                      ...pluginStdioServer.spec,
+                      command: path.join(pluginPkgDir, '..', '..', 'escape'),
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              mcpEdit: {
+                put: [
+                  {
+                    ...pluginStdioServer,
+                    spec: {
+                      ...pluginStdioServer.spec,
+                      env: [{ name: 'PLUGIN_ROOT', value: profile }],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        'settings_change_unsupported',
+      ],
+      // Duplicate skill name rejected by real mergeSettings rule (no raw error leaked)
+      [
+        {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              skillsEdit: {
+                put: [{ ...pluginSkill, id: `plugin:p9999999999cd:lint-check` }],
+              },
+            },
+          },
+        },
+        'invalid_settings_patch',
+      ],
+    ]
+    for (const [badCall, expectedError] of pluginRejectedCases) {
+      const { answer } = await invokeSettings(badCall)
+      assert.deepEqual(
+        answer,
+        { error: expectedError },
+        `Expected ${expectedError} for ${JSON.stringify(badCall)}`,
+      )
+    }
+    assert.equal(applied.length, pluginAppliedBeforeRejects)
+    assert.equal(await readFile(file, 'utf8'), pluginDiskBeforeRejects)
+
+    // Uninstall plugin removes all items cleanly and persists empty lists across reload.
+    const uninstalled = await invokeSettings({
+      kind: 'change',
+      plugins: true,
+      patch: {
+        marketplace: {
+          skillsEdit: { remove: [pluginSkill.id] },
+          mcpEdit: { remove: [pluginHttpServer.id, pluginStdioServer.id] },
+        },
+      },
+    })
+    assert.deepEqual(uninstalled.answer.result.file.marketplace.skills, [])
+    assert.deepEqual(uninstalled.answer.result.file.marketplace.mcp, [])
+    assert.equal((await readFile(file, 'utf8')).includes('pluginMarketplace'), false)
+    const afterUninstall = new LiveSettings(profile, 'en')
+    await afterUninstall.load()
+    assert.deepEqual(afterUninstall.snapshot().marketplace.skills, [])
+    assert.deepEqual(afterUninstall.snapshot().marketplace.mcp, [])
 
     // 6. Read-only theme list works in live mode; theme mutations/path lookups & browser stay refused.
     const themeList = await invokeTheme({ kind: 'list' })

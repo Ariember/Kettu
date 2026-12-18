@@ -52,8 +52,16 @@ import {
   type InstalledKettuPlugin,
   type PluginSetting,
 } from '@shared/plugins'
+import {
+  isPlanHandle,
+  isSafeOptionalVersion,
+  MarketPluginLifecycle,
+  type WirePluginInstallPreview,
+} from './live-market-plugins'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
+
+export type { WirePluginInstallPreview }
 
 const MAX_QUERY_CHARS = 120
 const MAX_ID_CHARS = 160
@@ -91,6 +99,10 @@ const DISCOVER_KEYS = new Set(['action', 'source', 'mode'])
 const SEARCH_KEYS = new Set(['action', 'query', 'kind'])
 const DETAIL_KEYS = new Set(['action', 'kind', 'id'])
 const SET_PLUGIN_ENABLED_KEYS = new Set(['action', 'pluginId', 'enabled'])
+const INSPECT_PLUGIN_KEYS = new Set(['action', 'listingId'])
+const INSTALL_PLUGIN_KEYS = new Set(['action', 'handle', 'listingId', 'version', 'confirm'])
+const DISCARD_PLAN_KEYS = new Set(['action', 'handle'])
+const UNINSTALL_PLUGIN_KEYS = new Set(['action', 'pluginId', 'version', 'confirm'])
 
 const SAFE_KETTU_ORIGIN = /^@[a-z0-9][a-z0-9-]{0,31}\/[a-z0-9][a-z0-9._-]{0,63}$/
 const SAFE_MCP_ID = /^[A-Za-z0-9._:/@-]{1,160}$/
@@ -101,6 +113,10 @@ type ParsedRequest =
   | { action: 'search'; query: string; kind: MarketKindFilter }
   | { action: 'detail'; kind: MarketDetailKind; id: string }
   | { action: 'setPluginEnabled'; pluginId: string; enabled: boolean }
+  | { action: 'inspectPlugin'; listingId: string }
+  | { action: 'installPlugin'; handle: string; listingId: string; version: string }
+  | { action: 'discardPluginPlan'; handle?: string }
+  | { action: 'uninstallPlugin'; pluginId: string; version: string | null }
 
 export interface WireCatalogServer {
   id: string
@@ -225,6 +241,7 @@ export interface WireInstalledPlugin {
   keptSkillIds: string[]
   keptServerIds: string[]
   keptWorkflowIds: string[]
+  activeMemoryLayers: string[]
 }
 
 export interface WireAgentOwnPlugin {
@@ -429,6 +446,7 @@ export type WireMarketDetailPayload =
       adds: { label: string; items: string[] }[]
       hasServer: boolean
       hasBundle: boolean
+      canPreviewInstall: boolean
     }
   | {
       kind: 'builtin-kettu'
@@ -799,6 +817,14 @@ function projectInstalledPlugin(
           .map((id) => safeTokenLabel(id, MAX_ID_CHARS))
           .filter((id): id is string => id !== null)
       : [],
+    activeMemoryLayers: Array.isArray(plugin.activeMemoryLayers)
+      ? plugin.activeMemoryLayers
+          .slice(0, 4)
+          .filter(
+            (layer): layer is 'global' | 'project' | 'bot' =>
+              layer === 'global' || layer === 'project' || layer === 'bot',
+          )
+      : [],
   }
 }
 
@@ -1056,8 +1082,19 @@ export class MarketService {
     community: 0,
   }
   private readonly sourceMode = new Map<RemoteSource, DiscoverMode>()
+  private readonly pluginLifecycle: MarketPluginLifecycle<WireInstalledPlugin>
 
-  constructor(private readonly ctx: ServiceContext) {}
+  constructor(private readonly ctx: ServiceContext) {
+    this.pluginLifecycle = new MarketPluginLifecycle(ctx, {
+      sanitizeText,
+      safeTokenLabel,
+      projectInstalledPlugin,
+      setKnownPlugins: (ids) => {
+        this.knownPlugins.clear()
+        for (const id of ids) this.knownPlugins.add(id)
+      },
+    })
+  }
 
   private remoteStates(): WireRemoteStates {
     return {
@@ -1170,6 +1207,65 @@ export class MarketService {
       return { action: 'setPluginEnabled', pluginId: data.pluginId, enabled: data.enabled }
     }
 
+    if (action === 'inspectPlugin') {
+      for (const key of Object.keys(data)) {
+        if (!INSPECT_PLUGIN_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (typeof data.listingId !== 'string' || !LISTING_ID.test(data.listingId)) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'inspectPlugin', listingId: data.listingId }
+    }
+
+    if (action === 'installPlugin') {
+      for (const key of Object.keys(data)) {
+        if (!INSTALL_PLUGIN_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (
+        data.confirm !== true ||
+        !isPlanHandle(data.handle) ||
+        typeof data.listingId !== 'string' ||
+        !LISTING_ID.test(data.listingId) ||
+        typeof data.version !== 'string' ||
+        !data.version ||
+        data.version.length > 48 ||
+        hasForbiddenChars(data.version)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'installPlugin',
+        handle: data.handle,
+        listingId: data.listingId,
+        version: data.version,
+      }
+    }
+
+    if (action === 'discardPluginPlan') {
+      for (const key of Object.keys(data)) {
+        if (!DISCARD_PLAN_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (data.handle !== undefined && !isPlanHandle(data.handle)) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'discardPluginPlan', handle: data.handle }
+    }
+
+    if (action === 'uninstallPlugin') {
+      for (const key of Object.keys(data)) {
+        if (!UNINSTALL_PLUGIN_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (
+        data.confirm !== true ||
+        typeof data.pluginId !== 'string' ||
+        !PLUGIN_ID.test(data.pluginId) ||
+        !isSafeOptionalVersion(data.version)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'uninstallPlugin', pluginId: data.pluginId, version: data.version }
+    }
+
     throw new PreviewError('unsupported_op')
   }
 
@@ -1244,6 +1340,7 @@ export class MarketService {
 
     if (!cloudEnabled) {
       this.communityData = emptyCommunity()
+      this.pluginLifecycle.clearVerifiedListings()
     }
 
     return {
@@ -1658,6 +1755,7 @@ export class MarketService {
     }
     const listing = await this.ctx.port.request('market.communityListing', { id })
     if (!listing || listing.state === 'gone' || listing.state === 'taken-down') {
+      this.pluginLifecycle.recordCommunityListing(null, id)
       const state = listing?.state === 'taken-down' ? 'taken-down' : 'gone'
       return {
         action: 'detail',
@@ -1672,10 +1770,12 @@ export class MarketService {
           adds: [],
           hasServer: false,
           hasBundle: false,
+          canPreviewInstall: false,
         },
       }
     }
     const raw = listing.listing
+    const canPreviewInstall = this.pluginLifecycle.recordCommunityListing(raw, id)
     const item = projectCommunityItem(
       {
         id: raw.id,
@@ -1724,6 +1824,7 @@ export class MarketService {
         adds,
         hasServer: Boolean(listing.server),
         hasBundle: Boolean(listing.bundle),
+        canPreviewInstall,
       },
     }
   }
@@ -1769,6 +1870,17 @@ export class MarketService {
           return await this.loadDetail(req.kind, req.id)
         case 'setPluginEnabled':
           return await this.setPluginEnabled(req.pluginId, req.enabled)
+        case 'inspectPlugin':
+          return await this.pluginLifecycle.inspectPlugin(req.listingId)
+        case 'installPlugin':
+          return await this.pluginLifecycle.installPlugin(req.handle, req.listingId, req.version)
+        case 'discardPluginPlan':
+          return {
+            action: 'discardPluginPlan',
+            discarded: await this.pluginLifecycle.discardHandle(req.handle),
+          }
+        case 'uninstallPlugin':
+          return await this.pluginLifecycle.uninstallPlugin(req.pluginId, req.version)
       }
     } catch (error) {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
@@ -1814,5 +1926,6 @@ export class MarketService {
     this.sourceMode.clear()
     this.knownPlugins.clear()
     this.lastEmitAt.clear()
+    await this.pluginLifecycle.close()
   }
 }

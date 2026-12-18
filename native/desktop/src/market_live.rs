@@ -2,6 +2,7 @@
 //! Keeps local snapshot reads separate from asynchronous remote discovery so
 //! network errors or slow registries never block local plugin/MCP management.
 use std::collections::HashMap;
+use std::ops::Deref;
 
 use gpui::{Context, Window};
 use serde::Deserialize;
@@ -237,8 +238,20 @@ impl Default for LiveToolAgents {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct LiveInstalledPlugin(Box<LiveInstalledPluginData>);
+
+impl Deref for LiveInstalledPlugin {
+    type Target = LiveInstalledPluginData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LiveInstalledPlugin {
+pub(crate) struct LiveInstalledPluginData {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) title: String,
@@ -298,6 +311,8 @@ pub(crate) struct LiveInstalledPlugin {
     pub(crate) secrets_set_count: usize,
     #[serde(default)]
     pub(crate) permissions: Vec<LivePluginPermission>,
+    #[serde(default)]
+    pub(crate) active_memory_layers: Vec<String>,
     #[serde(default)]
     pub(crate) tool_agents: LiveToolAgents,
 }
@@ -599,6 +614,8 @@ pub(crate) enum LiveDetailPayload {
         has_server: bool,
         #[serde(default)]
         has_bundle: bool,
+        #[serde(default)]
+        can_preview_install: bool,
     },
     #[serde(rename = "builtin-kettu", rename_all = "camelCase")]
     BuiltinKettu { builtin: LiveBuiltinMcp },
@@ -617,6 +634,88 @@ pub(crate) struct MarketDetailResponse {
 #[serde(rename_all = "camelCase")]
 struct PluginToggleResponse {
     plugin: LiveInstalledPlugin,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LivePluginPreviewServer {
+    pub(crate) name: String,
+    pub(crate) server_type: String,
+    pub(crate) host: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LivePluginPreviewGroup {
+    pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) items: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LivePluginSkippedSkill {
+    pub(crate) name: String,
+    pub(crate) from: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LivePluginInstallPreview {
+    #[serde(default)]
+    pub(crate) installable: bool,
+    #[serde(default)]
+    pub(crate) handle: Option<String>,
+    #[serde(default)]
+    pub(crate) refusal_reason: Option<String>,
+    pub(crate) listing_id: String,
+    pub(crate) name: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) publisher: String,
+    #[serde(default)]
+    pub(crate) official: bool,
+    pub(crate) version: String,
+    #[serde(default)]
+    pub(crate) license: Option<String>,
+    #[serde(default)]
+    pub(crate) replaces: bool,
+    #[serde(default)]
+    pub(crate) has_script: bool,
+    #[serde(default)]
+    pub(crate) script_api: Option<u32>,
+    #[serde(default)]
+    pub(crate) permissions: Vec<LivePluginPermission>,
+    #[serde(default)]
+    pub(crate) events: Vec<String>,
+    #[serde(default)]
+    pub(crate) servers: Vec<LivePluginPreviewServer>,
+    #[serde(default)]
+    pub(crate) adds: Vec<LivePluginPreviewGroup>,
+    #[serde(default)]
+    pub(crate) skipped_skills: Vec<LivePluginSkippedSkill>,
+    #[serde(default)]
+    pub(crate) has_ignored_hooks: bool,
+    #[serde(default)]
+    pub(crate) warnings_count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginInstallResponse {
+    plugin: LiveInstalledPlugin,
+    #[serde(default)]
+    installed: Vec<LiveInstalledPlugin>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginUninstallResponse {
+    plugin_id: String,
+    #[serde(default)]
+    installed: Vec<LiveInstalledPlugin>,
 }
 
 #[derive(Deserialize)]
@@ -685,6 +784,27 @@ struct PendingDetail {
     target: LiveDetailTarget,
 }
 
+#[derive(Clone, Debug)]
+struct PendingInspect {
+    id: usize,
+    token: u32,
+    listing_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingInstall {
+    id: usize,
+    token: u32,
+    listing_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingUninstall {
+    id: usize,
+    token: u32,
+    plugin_id: String,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) bound_row: Option<usize>,
@@ -711,6 +831,16 @@ pub(crate) struct State {
     pub(crate) detail_error: Option<String>,
     detail_pending: Option<PendingDetail>,
 
+    pub(crate) install_preview: Option<LivePluginInstallPreview>,
+    pub(crate) install_preview_error: Option<String>,
+    pub(crate) install_error: Option<String>,
+    inspect_pending: Option<PendingInspect>,
+    install_pending: Option<PendingInstall>,
+
+    pub(crate) uninstall_confirm: Option<(String, Option<String>)>,
+    pub(crate) uninstall_error: Option<String>,
+    uninstall_pending: Option<PendingUninstall>,
+
     toggle_pending: HashMap<String, PendingSlot>,
 }
 
@@ -720,6 +850,11 @@ enum ReceiveOutcome {
     LocalDirty,
     Updated,
     ToggleFailed { code: String },
+    DiscardStalePlan { row: usize, handle: String },
+    PluginInstalled { plugin_id: String, title: String },
+    PluginInstallFailed { code: String },
+    PluginUninstalled { plugin_id: String },
+    PluginUninstallFailed { code: String },
 }
 
 impl State {
@@ -751,6 +886,52 @@ impl State {
         self.toggle_pending.contains_key(plugin_id)
     }
 
+    pub(crate) fn is_inspect_loading(&self, listing_id: &str) -> bool {
+        self.inspect_pending
+            .as_ref()
+            .is_some_and(|p| p.listing_id == listing_id)
+    }
+
+    pub(crate) fn is_install_pending(&self, listing_id: &str) -> bool {
+        self.install_pending
+            .as_ref()
+            .is_some_and(|p| p.listing_id == listing_id)
+    }
+
+    pub(crate) fn has_install_pending(&self) -> bool {
+        self.install_pending.is_some()
+    }
+
+    pub(crate) fn is_uninstall_pending(&self, plugin_id: &str) -> bool {
+        self.uninstall_pending
+            .as_ref()
+            .is_some_and(|p| p.plugin_id == plugin_id)
+    }
+
+    pub(crate) fn has_uninstall_pending(&self) -> bool {
+        self.uninstall_pending.is_some()
+    }
+
+    fn take_preview_handle(&mut self) -> Option<String> {
+        self.install_preview
+            .as_mut()
+            .and_then(|preview| preview.handle.take())
+    }
+
+    fn clear_install_preview(&mut self) {
+        self.install_preview = None;
+        self.install_preview_error = None;
+        self.install_error = None;
+        self.inspect_pending = None;
+        self.install_pending = None;
+    }
+
+    fn clear_uninstall_state(&mut self) {
+        self.uninstall_confirm = None;
+        self.uninstall_error = None;
+        self.uninstall_pending = None;
+    }
+
     pub(crate) fn any_remote_loading(&self) -> bool {
         self.discover_pending.is_some()
             || self.overview.as_ref().is_some_and(|ov| {
@@ -780,6 +961,8 @@ impl State {
         self.detail_data = None;
         self.detail_error = None;
         self.detail_pending = None;
+        self.clear_install_preview();
+        self.clear_uninstall_state();
         self.toggle_pending.clear();
     }
 
@@ -790,7 +973,9 @@ impl State {
                 && self.overview_pending.is_none())
             || (self.local_dirty
                 && self.overview_pending.is_none()
-                && self.toggle_pending.is_empty())
+                && self.toggle_pending.is_empty()
+                && self.install_pending.is_none()
+                && self.uninstall_pending.is_none())
     }
 
     fn apply_response(
@@ -973,6 +1158,135 @@ impl State {
             };
         }
 
+        if let Some(pending) = self
+            .inspect_pending
+            .take_if(|p| p.id == id && p.token == token)
+        {
+            let detail_matches = self.active_detail.as_ref()
+                == Some(&LiveDetailTarget::Community(pending.listing_id.clone()));
+            if !row_matches_active || !detail_matches {
+                if let Ok(val) = result
+                    && let Ok(preview) = serde_json::from_value::<LivePluginInstallPreview>(val)
+                    && let Some(handle) = preview.handle
+                {
+                    return ReceiveOutcome::DiscardStalePlan { row: id, handle };
+                }
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<LivePluginInstallPreview>(val) {
+                    Ok(preview) => {
+                        if preview.listing_id != pending.listing_id {
+                            self.install_preview = None;
+                            self.install_preview_error = Some("conflict".to_owned());
+                            if let Some(handle) = preview.handle {
+                                return ReceiveOutcome::DiscardStalePlan { row: id, handle };
+                            }
+                            return ReceiveOutcome::Updated;
+                        }
+                        self.install_preview = Some(preview);
+                        self.install_preview_error = None;
+                        self.install_error = None;
+                        ReceiveOutcome::Updated
+                    }
+                    Err(_) => {
+                        self.install_preview = None;
+                        self.install_preview_error = Some("request_failed".to_owned());
+                        ReceiveOutcome::Updated
+                    }
+                },
+                Err(code) => {
+                    self.install_preview = None;
+                    self.install_preview_error = Some(code);
+                    ReceiveOutcome::Updated
+                }
+            };
+        }
+
+        if let Some(pending) = self
+            .install_pending
+            .take_if(|p| p.id == id && p.token == token)
+        {
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<PluginInstallResponse>(val) {
+                    Ok(resp) if resp.installed.iter().any(|p| p.id == resp.plugin.id) => {
+                        if let Some(ov) = self.overview.as_mut() {
+                            ov.plugins.installed = resp.installed;
+                        }
+                        self.ignore_next_plugin_event = true;
+                        self.install_preview = None;
+                        self.install_preview_error = None;
+                        self.install_error = None;
+                        let plugin = *resp.plugin.0;
+                        ReceiveOutcome::PluginInstalled {
+                            plugin_id: plugin.id,
+                            title: plugin.title,
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        if let Some(preview) = self.install_preview.as_mut()
+                            && preview.listing_id == pending.listing_id
+                        {
+                            preview.handle = None;
+                            preview.installable = false;
+                        }
+                        let code = "request_failed".to_owned();
+                        self.install_error = Some(code.clone());
+                        ReceiveOutcome::PluginInstallFailed { code }
+                    }
+                },
+                Err(code) => {
+                    if let Some(preview) = self.install_preview.as_mut()
+                        && preview.listing_id == pending.listing_id
+                    {
+                        preview.handle = None;
+                        preview.installable = false;
+                    }
+                    self.install_error = Some(code.clone());
+                    ReceiveOutcome::PluginInstallFailed { code }
+                }
+            };
+        }
+
+        if let Some(pending) = self
+            .uninstall_pending
+            .take_if(|p| p.id == id && p.token == token)
+        {
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<PluginUninstallResponse>(val) {
+                    Ok(resp)
+                        if resp.plugin_id == pending.plugin_id
+                            && !resp.installed.iter().any(|p| p.id == pending.plugin_id) =>
+                    {
+                        if let Some(ov) = self.overview.as_mut() {
+                            ov.plugins.installed = resp.installed;
+                        }
+                        self.ignore_next_plugin_event = true;
+                        self.uninstall_confirm = None;
+                        self.uninstall_error = None;
+                        ReceiveOutcome::PluginUninstalled {
+                            plugin_id: resp.plugin_id,
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        let code = "request_failed".to_owned();
+                        self.uninstall_error = Some(code.clone());
+                        ReceiveOutcome::PluginUninstallFailed { code }
+                    }
+                },
+                Err(code) => {
+                    self.uninstall_error = Some(code.clone());
+                    ReceiveOutcome::PluginUninstallFailed { code }
+                }
+            };
+        }
+
         let matched_plugin = self
             .toggle_pending
             .iter()
@@ -1046,6 +1360,10 @@ pub(crate) fn market_error_label(code: &str, t: Theme) -> &'static str {
             "Invalid Marketplace query or identifier.",
             "市场查询参数或标识符无效。",
         ),
+        "conflict" => t.tr(
+            "The plugin version changed or the staged preview is no longer current. Re-inspect before continuing.",
+            "插件版本已变化或预检计划已失效，请重新检查后再继续。",
+        ),
         _ => t.tr(
             "Could not reach local Marketplace services. Retry to try again.",
             "无法获取本机市场服务数据，请点击重试。",
@@ -1053,7 +1371,72 @@ pub(crate) fn market_error_label(code: &str, t: Theme) -> &'static str {
     }
 }
 
+pub(crate) fn plugin_refusal_label(reason: &str, t: Theme) -> &'static str {
+    match reason {
+        "native_unsupported" => t.tr(
+            "Native extensions are refused here by default and will not be installed automatically.",
+            "当前入口默认拒绝原生扩展（native），不会自动安装执行原生代码。",
+        ),
+        "stdio_server_unsupported" => t.tr(
+            "Refused: this plugin bundles a local stdio MCP command, which is not permitted in this install flow.",
+            "已拒绝：该插件包含本地命令行（stdio）MCP 服务，当前受控流程不允许执行本机命令。",
+        ),
+        "unrenderable_executable" => t.tr(
+            "Refused: this plugin declares permissions, hooks, script runtime, or server endpoints that cannot be safely verified and displayed here.",
+            "已拒绝：该插件包含无法在此安全校验并完整展示的权限、钩子、脚本接口或服务器地址。",
+        ),
+        "version_mismatch" => t.tr(
+            "Refused: the inspected package version or identity no longer matches the public listing.",
+            "已拒绝：宿主机预检到的插件版本或标识与公开市场详情不一致。",
+        ),
+        "incomplete_plan" => t.tr(
+            "Refused: the host inspect plan is missing required package metadata or a valid plan token.",
+            "已拒绝：宿主机预检计划缺少必要的清单元数据或有效令牌。",
+        ),
+        "host_blocked" => t.tr(
+            "Blocked by host policy: this plugin cannot be installed on the current host.",
+            "已被宿主机策略阻止，当前无法安装此插件。",
+        ),
+        _ => t.tr(
+            "Refused: this plugin cannot be installed through the controlled preview flow.",
+            "已拒绝：该插件不符合受控安装预览条件。",
+        ),
+    }
+}
+
 impl Workbench {
+    fn discard_staged_plan_on_row(&mut self, row: usize, handle: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let _ = self.send_service(
+            "market",
+            row,
+            json!({
+                "action": "discardPluginPlan",
+                "handle": handle,
+            }),
+            cx,
+        );
+    }
+
+    fn discard_live_plugin_preview_quiet(&mut self, cx: &mut Context<Self>) {
+        let old_row = self.live_market.bound_row;
+        let handle = self.live_market.take_preview_handle();
+        self.live_market.clear_install_preview();
+        if let (Some(row), Some(handle)) = (old_row, handle) {
+            self.discard_staged_plan_on_row(row, handle, cx);
+        }
+    }
+
+    fn rebind_live_market_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        if self.live_market.bound_row == Some(row) {
+            return;
+        }
+        self.discard_live_plugin_preview_quiet(cx);
+        self.live_market.rebind_row(row);
+    }
+
     /// Idempotent initial loader called from the live Marketplace render path.
     /// Fetches ONLY the fast local snapshot first; remote discovery kicks off
     /// asynchronously once local data lands.
@@ -1063,7 +1446,7 @@ impl Workbench {
         }
         let active = self.active;
         if self.live_market.bound_row != Some(active) {
-            self.live_market.rebind_row(active);
+            self.rebind_live_market_row(active, cx);
         }
         if self.live_market.needs_initial_overview(active) {
             self.request_live_market_overview(cx);
@@ -1075,7 +1458,7 @@ impl Workbench {
             return;
         }
         let id = self.active;
-        self.live_market.rebind_row(id);
+        self.rebind_live_market_row(id, cx);
         if self.live_market.overview_pending.is_some() {
             return;
         }
@@ -1165,7 +1548,7 @@ impl Workbench {
             return;
         }
         let id = self.active;
-        self.live_market.rebind_row(id);
+        self.rebind_live_market_row(id, cx);
         let payload = json!({
             "action": "search",
             "query": trimmed,
@@ -1190,6 +1573,8 @@ impl Workbench {
         target: LiveDetailTarget,
         cx: &mut Context<Self>,
     ) {
+        self.discard_live_plugin_preview_quiet(cx);
+        self.live_market.clear_uninstall_state();
         self.live_market.active_detail = Some(target.clone());
         self.live_market.detail_data = None;
         self.live_market.detail_error = None;
@@ -1199,6 +1584,8 @@ impl Workbench {
     }
 
     pub(crate) fn close_live_market_detail(&mut self, cx: &mut Context<Self>) {
+        self.discard_live_plugin_preview_quiet(cx);
+        self.live_market.clear_uninstall_state();
         self.live_market.active_detail = None;
         self.live_market.detail_data = None;
         self.live_market.detail_error = None;
@@ -1211,6 +1598,9 @@ impl Workbench {
         target: LiveDetailTarget,
         cx: &mut Context<Self>,
     ) {
+        if matches!(target, LiveDetailTarget::Community(_)) {
+            self.discard_live_plugin_preview_quiet(cx);
+        }
         let Some((kind, item_id)) = target.rpc_args() else {
             return;
         };
@@ -1265,6 +1655,150 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn request_live_plugin_inspect(
+        &mut self,
+        listing_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if self.live_market.is_inspect_loading(&listing_id)
+            || self.live_market.is_install_pending(&listing_id)
+        {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        self.discard_live_plugin_preview_quiet(cx);
+        let payload = json!({
+            "action": "inspectPlugin",
+            "listingId": listing_id,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market.inspect_pending = Some(PendingInspect {
+                id,
+                token,
+                listing_id,
+            });
+            self.live_market.install_preview_error = None;
+            self.live_market.install_error = None;
+            cx.notify();
+        } else {
+            self.live_market.install_preview_error = Some("request_failed".to_owned());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn discard_live_plugin_preview(&mut self, cx: &mut Context<Self>) {
+        self.discard_live_plugin_preview_quiet(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_live_plugin_install(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if self.live_market.install_pending.is_some() {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        let Some((handle, listing_id, version)) = self
+            .live_market
+            .install_preview
+            .as_mut()
+            .and_then(|preview| {
+                if !preview.installable {
+                    return None;
+                }
+                let handle = preview.handle.take()?;
+                Some((handle, preview.listing_id.clone(), preview.version.clone()))
+            })
+        else {
+            return;
+        };
+        let payload = json!({
+            "action": "installPlugin",
+            "handle": handle,
+            "listingId": listing_id,
+            "version": version,
+            "confirm": true,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market.install_pending = Some(PendingInstall {
+                id,
+                token,
+                listing_id,
+            });
+            self.live_market.install_error = None;
+            cx.notify();
+        } else {
+            self.live_market.install_error = Some("request_failed".to_owned());
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_live_plugin_uninstall_confirm(
+        &mut self,
+        plugin_id: String,
+        version: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_market.is_uninstall_pending(&plugin_id) {
+            return;
+        }
+        self.live_market.uninstall_confirm = Some((plugin_id, version));
+        self.live_market.uninstall_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_live_plugin_uninstall(&mut self, cx: &mut Context<Self>) {
+        self.live_market.uninstall_confirm = None;
+        self.live_market.uninstall_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_live_plugin_uninstall(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if self.live_market.uninstall_pending.is_some() {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        let Some((plugin_id, version)) = self.live_market.uninstall_confirm.clone() else {
+            return;
+        };
+        let payload = json!({
+            "action": "uninstallPlugin",
+            "pluginId": plugin_id,
+            "version": version,
+            "confirm": true,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market.uninstall_pending = Some(PendingUninstall {
+                id,
+                token,
+                plugin_id,
+            });
+            self.live_market.uninstall_error = None;
+            cx.notify();
+        } else {
+            self.live_market.uninstall_error = Some("request_failed".to_owned());
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn receive_market(
         &mut self,
         id: usize,
@@ -1288,6 +1822,8 @@ impl Workbench {
                 if self.page == Page::Marketplace
                     && self.live_market.overview_pending.is_none()
                     && self.live_market.toggle_pending.is_empty()
+                    && self.live_market.install_pending.is_none()
+                    && self.live_market.uninstall_pending.is_none()
                 {
                     self.request_live_market_overview(cx);
                 }
@@ -1298,6 +1834,46 @@ impl Workbench {
             }
             ReceiveOutcome::ToggleFailed { code } => {
                 self.notice(market_error_label(&code, self.theme), cx);
+                cx.notify();
+            }
+            ReceiveOutcome::DiscardStalePlan { row, handle } => {
+                self.discard_staged_plan_on_row(row, handle, cx);
+                cx.notify();
+            }
+            ReceiveOutcome::PluginInstalled { plugin_id, title } => {
+                self.live_market.space = Some(MarketSpace::Installed);
+                self.live_market.installed_filter = Some(InstalledFilter::Plugins);
+                self.open_live_market_detail(LiveDetailTarget::InstalledPlugin(plugin_id), cx);
+                self.notice(
+                    if self.theme.zh {
+                        format!("已安装插件：{title}")
+                    } else {
+                        format!("Installed plugin: {title}")
+                    },
+                    cx,
+                );
+            }
+            ReceiveOutcome::PluginInstallFailed { code } => {
+                self.live_market.local_dirty = true;
+                self.notice(market_error_label(&code, self.theme), cx);
+                self.request_live_market_overview(cx);
+                cx.notify();
+            }
+            ReceiveOutcome::PluginUninstalled { plugin_id } => {
+                if self.live_market.active_detail
+                    == Some(LiveDetailTarget::InstalledPlugin(plugin_id))
+                {
+                    self.close_live_market_detail(cx);
+                    self.live_market.space = Some(MarketSpace::Installed);
+                    self.live_market.installed_filter = Some(InstalledFilter::Plugins);
+                }
+                self.notice(self.theme.tr("Plugin uninstalled.", "插件已卸载。"), cx);
+                cx.notify();
+            }
+            ReceiveOutcome::PluginUninstallFailed { code } => {
+                self.live_market.local_dirty = true;
+                self.notice(market_error_label(&code, self.theme), cx);
+                self.request_live_market_overview(cx);
                 cx.notify();
             }
         }
@@ -1582,5 +2158,222 @@ mod tests {
             ),
             ReceiveOutcome::LocalDirty
         ));
+    }
+
+    fn sample_preview_json(installable: bool, handle: &str) -> Value {
+        let handle_json = if handle.is_empty() {
+            "null".to_owned()
+        } else {
+            format!(r#""{handle}""#)
+        };
+        let refusal_json = if installable {
+            "null"
+        } else {
+            r#""native_unsupported""#
+        };
+        parse_fixture(&format!(
+            r#"{{
+                "action": "inspectPlugin",
+                "installable": {installable},
+                "handle": {handle_json},
+                "refusalReason": {refusal_json},
+                "listingId": "01JABCDEF1234567890ABCDEF",
+                "name": "review-helper",
+                "title": "Review Helper",
+                "description": "Helps review pull requests",
+                "publisher": "@kettu",
+                "official": true,
+                "version": "1.2.0",
+                "license": "MIT",
+                "replaces": false,
+                "hasScript": true,
+                "scriptApi": 1,
+                "permissions": [
+                    {{ "permission": "sessions.read", "risk": "normal", "isNetwork": false }}
+                ],
+                "events": ["session.ready"],
+                "servers": [
+                    {{ "name": "review-api", "serverType": "streamable-http", "host": "api.example.com" }}
+                ],
+                "adds": [
+                    {{ "label": "Skills", "items": ["review-pr"] }}
+                ],
+                "skippedSkills": [],
+                "hasIgnoredHooks": false,
+                "warningsCount": 0
+            }}"#
+        ))
+    }
+
+    #[test]
+    fn inspect_preview_validates_active_detail_and_discards_stale_handle() {
+        let mut state = State::default();
+        state.rebind_row(0);
+        state.active_detail = Some(LiveDetailTarget::Community(
+            "01JABCDEF1234567890ABCDEF".to_owned(),
+        ));
+        state.inspect_pending = Some(PendingInspect {
+            id: 0,
+            token: 11,
+            listing_id: "01JABCDEF1234567890ABCDEF".to_owned(),
+        });
+
+        // User left the detail page before inspect resolved -> must request discard!
+        state.active_detail = None;
+        let outcome = state.apply_response(
+            0,
+            11,
+            0,
+            Ok(sample_preview_json(
+                true,
+                "plan_0123456789abcdef0123456789abcdef",
+            )),
+        );
+        assert!(matches!(
+            outcome,
+            ReceiveOutcome::DiscardStalePlan { row: 0, ref handle }
+                if handle == "plan_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(state.install_preview.is_none());
+
+        // Matching detail loads preview cleanly.
+        state.active_detail = Some(LiveDetailTarget::Community(
+            "01JABCDEF1234567890ABCDEF".to_owned(),
+        ));
+        state.inspect_pending = Some(PendingInspect {
+            id: 0,
+            token: 12,
+            listing_id: "01JABCDEF1234567890ABCDEF".to_owned(),
+        });
+        assert!(matches!(
+            state.apply_response(
+                0,
+                12,
+                0,
+                Ok(sample_preview_json(
+                    true,
+                    "plan_fedcba9876543210fedcba9876543210",
+                ))
+            ),
+            ReceiveOutcome::Updated
+        ));
+        let preview = state.install_preview.as_ref().expect("preview loaded");
+        assert!(preview.installable);
+        assert_eq!(preview.version, "1.2.0");
+
+        // Refused preview also deserializes cleanly with no handle.
+        state.inspect_pending = Some(PendingInspect {
+            id: 0,
+            token: 13,
+            listing_id: "01JABCDEF1234567890ABCDEF".to_owned(),
+        });
+        assert!(matches!(
+            state.apply_response(0, 13, 0, Ok(sample_preview_json(false, ""))),
+            ReceiveOutcome::Updated
+        ));
+        let refused = state.install_preview.as_ref().expect("refusal loaded");
+        assert!(!refused.installable);
+        assert!(refused.handle.is_none());
+        assert_eq!(
+            refused.refusal_reason.as_deref(),
+            Some("native_unsupported")
+        );
+    }
+
+    #[test]
+    fn install_and_uninstall_update_state_and_never_falsely_report_success() {
+        let mut state = State::default();
+        state.rebind_row(0);
+        state.overview_pending = Some(PendingSlot { id: 0, token: 1 });
+        let _ = state.apply_response(0, 1, 0, Ok(sample_overview_json()));
+
+        // Install failure clears handle and reports PluginInstallFailed without mutating installed list.
+        state.active_detail = Some(LiveDetailTarget::Community(
+            "01JABCDEF1234567890ABCDEF".to_owned(),
+        ));
+        state.inspect_pending = Some(PendingInspect {
+            id: 0,
+            token: 2,
+            listing_id: "01JABCDEF1234567890ABCDEF".to_owned(),
+        });
+        let _ = state.apply_response(
+            0,
+            2,
+            0,
+            Ok(sample_preview_json(
+                true,
+                "plan_0123456789abcdef0123456789abcdef",
+            )),
+        );
+        state.install_pending = Some(PendingInstall {
+            id: 0,
+            token: 3,
+            listing_id: "01JABCDEF1234567890ABCDEF".to_owned(),
+        });
+        assert!(matches!(
+            state.apply_response(0, 3, 0, Err("conflict".to_owned())),
+            ReceiveOutcome::PluginInstallFailed { ref code } if code == "conflict"
+        ));
+        assert!(state.install_preview.as_ref().unwrap().handle.is_none());
+        assert!(!state.install_preview.as_ref().unwrap().installable);
+        assert_eq!(state.overview.as_ref().unwrap().plugins.installed.len(), 1);
+
+        // Install success replaces installed list and returns PluginInstalled.
+        state.install_pending = Some(PendingInstall {
+            id: 0,
+            token: 4,
+            listing_id: "01JABCDEF1234567890ABCDEF".to_owned(),
+        });
+        let existing = sample_overview_json()["plugins"]["installed"][0].clone();
+        let mut added = existing.clone();
+        added["id"] = Value::String("p999999999999".to_owned());
+        added["title"] = Value::String("Review Helper".to_owned());
+        let mut install_resp = serde_json::Map::new();
+        install_resp.insert("plugin".to_owned(), added.clone());
+        install_resp.insert(
+            "installed".to_owned(),
+            Value::Array(vec![existing.clone(), added]),
+        );
+        assert!(matches!(
+            state.apply_response(0, 4, 0, Ok(Value::Object(install_resp))),
+            ReceiveOutcome::PluginInstalled { ref plugin_id, .. } if plugin_id == "p999999999999"
+        ));
+        assert_eq!(state.overview.as_ref().unwrap().plugins.installed.len(), 2);
+        assert!(state.install_preview.is_none());
+
+        // Uninstall response that still contains the plugin is rejected (never false success).
+        state.uninstall_confirm = Some(("p999999999999".to_owned(), Some("1.2.0".to_owned())));
+        state.uninstall_pending = Some(PendingUninstall {
+            id: 0,
+            token: 5,
+            plugin_id: "p999999999999".to_owned(),
+        });
+        let bad_uninstall = parse_fixture(
+            r#"{ "pluginId": "p999999999999", "installed": [{ "id": "p999999999999", "name": "review-helper", "title": "Review Helper" }] }"#,
+        );
+        assert!(matches!(
+            state.apply_response(0, 5, 0, Ok(bad_uninstall)),
+            ReceiveOutcome::PluginUninstallFailed { .. }
+        ));
+        assert_eq!(state.overview.as_ref().unwrap().plugins.installed.len(), 2);
+
+        // Uninstall success removes plugin from installed list.
+        state.uninstall_pending = Some(PendingUninstall {
+            id: 0,
+            token: 6,
+            plugin_id: "p999999999999".to_owned(),
+        });
+        let mut ok_uninstall = serde_json::Map::new();
+        ok_uninstall.insert(
+            "pluginId".to_owned(),
+            Value::String("p999999999999".to_owned()),
+        );
+        ok_uninstall.insert("installed".to_owned(), Value::Array(vec![existing]));
+        assert!(matches!(
+            state.apply_response(0, 6, 0, Ok(Value::Object(ok_uninstall))),
+            ReceiveOutcome::PluginUninstalled { ref plugin_id } if plugin_id == "p999999999999"
+        ));
+        assert_eq!(state.overview.as_ref().unwrap().plugins.installed.len(), 1);
+        assert!(state.uninstall_confirm.is_none());
     }
 }
