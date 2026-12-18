@@ -565,8 +565,8 @@ pub(super) fn render_unavailable(this: &Workbench, cx: &mut Context<Workbench>) 
         "Settings01Icon",
         t.tr("Local service unavailable", "本机服务不可用"),
         t.tr(
-            "These settings require an active local Kettu host connection.",
-            "这些设置需要连接到本机 Kettu 服务后才能读取。",
+            "Connect to the local Kettu service to view these settings.",
+            "连接本机 Kettu 服务后即可查看这些设置。",
         ),
         action,
     )
@@ -659,8 +659,8 @@ fn render_harnesses(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             "PackageIcon",
             t.tr("No user CLI programs detected", "未检测到本机 CLI 程序"),
             t.tr(
-                "Open Agents settings to check configured adapters, sign-in status, or reload PATH.",
-                "可前往「智能体」设置查看适配器、登录状态或重新加载环境变量。",
+                "Open Agents to check installed CLIs, sign-in status, or reload PATH.",
+                "可前往「智能体」查看已安装程序、登录状态或重新加载环境变量。",
             ),
             Some(
                 secondary_btn(
@@ -884,8 +884,8 @@ fn render_harnesses(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .child(host_capability_note(
             t,
             t.tr(
-                "Installing, uninstalling, or overriding harness binaries is not performed on this page. Use Settings > Agents to reload PATH or re-check CLIs.",
-                "本页不执行 CLI 安装、卸载或路径覆盖；如需重载环境变量或重新探测，请前往「设置 > 智能体」。",
+                "Installing, uninstalling, or overriding CLI paths is not supported here. Reload PATH or re-check CLIs in Agents.",
+                "本页不安装、卸载或覆盖 CLI 路径；如需重载环境变量或重新检测，请前往「智能体」。",
             ),
         ))
 }
@@ -929,7 +929,7 @@ fn render_permissions(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .child(group_head(
             t,
             false,
-            t.tr("Other host permissions", "其他宿主机权限"),
+            t.tr("Other permissions", "其他权限"),
             None,
             None,
         ))
@@ -958,8 +958,8 @@ fn render_permissions(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .child(host_capability_note(
             t,
             t.tr(
-                "OS system permissions, Computer use app allowlists, and always-allowed browser sites are not exposed in the live desktop adapter yet. New project or artifact authorizations can only be granted from active session prompts.",
-                "系统级权限、Computer use 应用白名单及浏览器常驻站点尚未接入桌面端实时适配器。本页仅支持查看与撤销/重置，不会新增授权。",
+                "System permissions, Computer use app lists, and allowed browser sites cannot be managed here yet. This page only revokes or resets grants; new permissions are requested in sessions.",
+                "暂不支持在此管理系统权限、Computer use 应用白名单与浏览器常驻站点。本页仅用于查看、撤销或重置，新增授权请在会话提示中确认。",
             ),
         ))
 }
@@ -998,9 +998,7 @@ fn render_project_consents_section(this: &Workbench, cx: &mut Context<Workbench>
         let msg = if t.zh {
             format!("已重置「{name}」的项目配置授权，下次进入会话时将重新询问。")
         } else {
-            format!(
-                "Reset project config permissions for {name}. The host will ask again next time."
-            )
+            format!("Reset project config permissions for {name}. Kettu will ask again next time.")
         };
         section = section.child(banner(
             t,
@@ -1665,8 +1663,8 @@ fn render_artifacts(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .child(host_capability_note(
             t,
             t.tr(
-                "Built-in artifact MCP group toggles, project docs mirroring, automatic private publishing, and Cloudflare account publishing are not exposed in the live desktop settings adapter yet.",
-                "内置产物 MCP 能力组开关、文档同步到项目目录、默认私有发布与 Cloudflare 账号连接暂未接入桌面端实时设置适配器。",
+                "Artifact MCP toggles, workspace mirroring, automatic private publishing, and Cloudflare publishing are not available here yet.",
+                "暂不支持在此配置内置产物 MCP 开关、文档同步、自动私有发布与 Cloudflare 发布。",
             ),
         ))
 }
@@ -1710,8 +1708,8 @@ fn render_storage(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             "HardDriveIcon",
             t.tr("Loading storage overview…", "正在读取存储概览…"),
             t.tr(
-                "Reading archived session counts from the local host.",
-                "正在从本机服务读取已归档会话统计信息。",
+                "Reading archived session counts on this computer.",
+                "正在读取此电脑的已归档会话统计。",
             ),
             None,
         )
@@ -1795,8 +1793,8 @@ fn render_storage(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     false,
                     t.tr("By project", "按项目分布"),
                     Some(t.tr(
-                        "No archived project sessions recorded on this host.",
-                        "本机暂无按项目归类的已归档会话。",
+                        "No archived project sessions on this computer.",
+                        "这台电脑暂无按项目归类的已归档会话。",
                     )),
                     status_pill(t, PillTone::Neutral, "0"),
                 ));
@@ -2019,8 +2017,8 @@ fn render_archived_subpage(this: &Workbench, cx: &mut Context<Workbench>) -> Div
             "Archive01Icon",
             t.tr("Loading archived sessions…", "正在载入已归档会话…"),
             t.tr(
-                "Fetching restorable archived sessions from the local host.",
-                "正在从本机服务加载可恢复的已归档会话。",
+                "Loading restorable archived sessions on this computer.",
+                "正在加载可恢复的已归档会话。",
             ),
             None,
         )
@@ -2031,8 +2029,8 @@ fn render_archived_subpage(this: &Workbench, cx: &mut Context<Workbench>) -> Div
             "AlertCircleIcon",
             t.tr("Could not load archived sessions", "未能载入已归档会话"),
             t.tr(
-                "The host did not return this page of archived sessions.",
-                "本机服务未能返回当前页的已归档会话列表。",
+                "Could not read this page of archived sessions.",
+                "未能读取当前页的已归档会话。",
             ),
             Some(
                 secondary_btn(
@@ -2165,8 +2163,8 @@ fn render_archived_subpage(this: &Workbench, cx: &mut Context<Workbench>) -> Div
             t,
             t.tr("Archived sessions", "已归档会话"),
             t.tr(
-                "Restore archived sessions using the workbench's live session manager. Deletion is disabled.",
-                "通过工作台既有会话管理安全恢复已归档会话；此视图不提供删除操作。",
+                "Restore archived sessions back to the sidebar. Sessions cannot be deleted from here.",
+                "将已归档会话恢复到侧边栏；此页不提供删除操作。",
             ),
         ))
         .child(group_head(

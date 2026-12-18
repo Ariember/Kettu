@@ -528,29 +528,25 @@ impl State {
 pub(super) fn safe_error_message(code: &str, t: Theme) -> &'static str {
     match code {
         "conflict" => t.tr(
-            "The permissions list changed before confirmation. Refreshed data is needed; please review and try again.",
-            "确认前权限记录已发生变化，请刷新核对后再试。",
+            "Permissions changed before confirmation. Refresh and try again.",
+            "确认前权限记录已变化，请刷新核对后再试。",
         ),
         "not_found" => t.tr(
-            "That authorization record no longer exists on the host.",
-            "该授权记录在宿主机上已不存在。",
+            "That authorization record no longer exists.",
+            "该授权记录已不存在。",
         ),
-        "operation_restricted" | "unsupported_op" => t.tr(
-            "This operation is unavailable on the current host connection.",
-            "当前宿主机连接不支持此操作。",
-        ),
+        "operation_restricted" | "unsupported_op" => {
+            t.tr("This action is not available here.", "当前不支持此操作。")
+        }
         "agent_unavailable" => t.tr(
-            "The local host service is temporarily unavailable.",
+            "Local service is temporarily unavailable.",
             "本机服务暂不可用。",
         ),
         "invalid_request" | "unexpected_field" => t.tr(
             "The request could not be validated. Refresh and try again.",
             "请求参数校验未通过，请刷新后重试。",
         ),
-        _ => t.tr(
-            "Could not complete the request with the local host.",
-            "未能从本机服务完成该请求。",
-        ),
+        _ => t.tr("Could not complete the request.", "未能完成该请求。"),
     }
 }
 

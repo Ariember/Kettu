@@ -35,7 +35,7 @@ pub(super) fn advanced(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div
             "btn-live-adv-copy-diag",
             t.tr("Copy summary", "复制摘要"),
             "Copied diagnostic summary to clipboard.",
-            "已将运行环境诊断摘要复制到剪贴板。",
+            "已复制诊断摘要。",
             cx,
         ));
 
@@ -43,7 +43,7 @@ pub(super) fn advanced(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div
         .child(page_header(
             t,
             t.tr("Advanced", "高级"),
-            t.tr("Network environment and offline diagnostics.", "网络环境与离线诊断。"),
+            t.tr("Proxy status and diagnostics.", "网络代理与诊断。"),
         ))
         .child(first_group_head(
             t,
@@ -58,8 +58,8 @@ pub(super) fn advanced(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div
             true,
             t.tr("Proxy", "代理"),
             t.tr(
-                "Uses the system environment proxy. Custom proxy overrides are not editable from GPUI yet.",
-                "当前沿用系统环境代理；GPUI 暂未接入自定义代理配置。",
+                "Uses your system environment proxy. Custom proxy settings cannot be changed here yet.",
+                "沿用系统环境代理，暂不支持在此自定义代理。",
             ),
             PillTone::Neutral,
             t.tr("Environment", "系统环境"),
@@ -78,13 +78,13 @@ pub(super) fn advanced(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div
                     "advanced-diagnostics",
                     state,
                     true,
-                    t.tr("Diagnostic environment summary", "运行环境诊断摘要"),
+                    t.tr("Diagnostic summary", "诊断摘要"),
                     Some(&format!(
                         "{} · {os}/{arch} · {}",
                         status.label(t),
                         t.tr(
-                            "Public runtime fields only; no credentials or paths.",
-                            "仅含公开运行字段，不含凭据或本机路径。"
+                            "Version, platform, theme, and service status only—no credentials or paths.",
+                            "仅含版本、平台、主题与服务状态，不含凭据或路径。"
                         )
                     )),
                     diag_actions,
@@ -93,16 +93,13 @@ pub(super) fn advanced(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div
                     this,
                     "advanced-host-diagnostics",
                     false,
+                    t.tr("Reports, logs & debug mode", "问题报告、日志与调试模式"),
                     t.tr(
-                        "Problem reports, logs & debug mode",
-                        "问题报告、日志目录与调试模式",
-                    ),
-                    t.tr(
-                        "Report zip packaging, log folder actions, reproduction recording, detailed records, and debug ports are not wired in GPUI yet.",
-                        "问题打包、打开日志目录、复现录制、详细记录与调试端口暂未接入 GPUI。",
+                        "Packaging reports, opening the logs folder, recording steps, detailed logs, and debug ports are not available here yet.",
+                        "暂不支持在此打包问题报告、打开日志目录、录制步骤、开启详细记录或调试端口。",
                     ),
                     PillTone::Neutral,
-                    t.tr("Not wired", "暂未接入"),
+                    t.tr("Unavailable", "暂不可用"),
                 )),
         )
 }
@@ -129,8 +126,8 @@ pub(super) fn updates(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div 
             t,
             t.tr("Updates", "更新"),
             t.tr(
-                "Current native desktop version and agent CLI update checks.",
-                "当前原生桌面版本与智能体 CLI 更新检查入口。",
+                "Current Kettu version and agent CLI update checks.",
+                "当前版本与智能体 CLI 更新检查。",
             ),
         ))
         .child(app_hero_card(
@@ -138,7 +135,7 @@ pub(super) fn updates(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div 
             this.settings.narrow_page,
             format!("Kettu {KETTU_APP_VERSION}"),
             Some((PillTone::Neutral, t.tr("Manual updates", "手动更新"))),
-            format!("Rust + GPUI · {os}/{arch}"),
+            format!("{os}/{arch}"),
             vec![
                 secondary_btn(
                     t,
@@ -162,13 +159,13 @@ pub(super) fn updates(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div 
             this,
             "updates-channel",
             true,
-            t.tr("Automatic updates & release channel", "自动更新与发布通道"),
+            t.tr("Automatic updates & channel", "自动更新与通道"),
             t.tr(
-                "No built-in updater is wired for the native GPUI build yet. Release channel, mirror, and background download toggles are inactive here.",
-                "原生 GPUI 构建暂未接入内置更新器，发布通道、镜像源与自动下载偏好尚未生效。",
+                "In-app updates are not available here yet. Download new releases from GitHub.",
+                "暂不支持应用内自动更新与通道切换，请前往 GitHub 发布页下载新版本。",
             ),
             PillTone::Neutral,
-            t.tr("Not wired", "暂未接入"),
+            t.tr("Unavailable", "暂不可用"),
         )))
         .child(group_head(
             t,
@@ -182,10 +179,10 @@ pub(super) fn updates(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div 
             ("updates-jump-agents", true),
             Some(icon("AiBrain01Icon", 16., t.c("shell-muted")).into_any_element()),
             (
-                t.tr("Check installed agent CLI updates", "检查已安装智能体 CLI 更新"),
+                t.tr("Agent CLI updates", "智能体 CLI 更新"),
                 Some(t.tr(
-                    "Open Agents settings to inspect detected versions and run a read-only check.",
-                    "前往「智能体」设置查看已检测版本并执行只读更新检查。",
+                    "Open Agents to view installed versions and check for updates without installing.",
+                    "前往「智能体」查看已安装版本并检查更新（不会自动安装）。",
                 )),
             ),
             Some(&agent_meta),
@@ -223,8 +220,8 @@ pub(super) fn about(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
             t,
             t.tr("About", "关于"),
             t.tr(
-                "Version details, offline diagnostics, open-source license, and public links.",
-                "版本构建信息、离线诊断、开源许可证与公开链接。",
+                "Kettu’s version, diagnostics, license, and links.",
+                "Kettu 的版本、诊断信息、许可证和联系方式。",
             ),
         ))
         .child(app_hero_card(
@@ -233,7 +230,7 @@ pub(super) fn about(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
             "Kettu".to_owned(),
             None,
             format!(
-                "{} {KETTU_APP_VERSION} · Rust + GPUI",
+                "{} {KETTU_APP_VERSION} · {os}/{arch}",
                 t.tr("Version", "版本")
             ),
             vec![
@@ -283,7 +280,7 @@ pub(super) fn about(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
                     state,
                     true,
                     t.tr("Local service", "本机服务"),
-                    Some(&format!("{} · {os}/{arch} · Rust + GPUI", status.label(t))),
+                    Some(&format!("{} · {os}/{arch}", status.label(t))),
                     diag_actions,
                 ))
                 .child(nav_row(

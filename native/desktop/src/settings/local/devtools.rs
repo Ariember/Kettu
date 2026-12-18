@@ -110,8 +110,8 @@ pub(super) fn render(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
             t,
             t.tr("Developer tools", "开发工具"),
             t.tr(
-                "Persisted Git, worktree, and terminal preferences on this computer.",
-                "这台电脑上已接入持久化的 Git、工作树与终端偏好。",
+                "Git, worktrees, and terminal preferences on this computer.",
+                "设置此电脑的 Git、工作树和终端。",
             ),
         ))
         .child(first_group_head(t, "Git", None, open_git_btn, None))
@@ -225,10 +225,10 @@ pub(super) fn render(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
             true,
             t.tr("Managed SSH servers", "托管 SSH 服务器"),
             t.tr(
-                "Managed SSH servers, credentials, and audit logs are not wired in GPUI yet.",
-                "GPUI 暂未接入托管 SSH 服务器、凭据与审计日志服务。",
+                "Adding SSH servers, storing credentials, and viewing audit logs are not available here yet.",
+                "暂不支持在此管理 SSH 服务器、凭据与审计日志。",
             ),
             PillTone::Neutral,
-            t.tr("Not wired", "暂未接入"),
+            t.tr("Unavailable", "暂不可用"),
         )))
 }

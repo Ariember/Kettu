@@ -19,10 +19,7 @@ pub(super) fn browser(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div 
         .child(page_header(
             t,
             t.tr("Browser", "浏览器"),
-            t.tr(
-                "External link confirmation and native desktop browser scope.",
-                "外链打开确认与原生桌面端浏览器支持说明。",
-            ),
+            t.tr("How web links open from Kettu.", "链接打开方式与确认提示。"),
         ))
         .child(first_group_head(
             t,
@@ -35,13 +32,13 @@ pub(super) fn browser(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div 
             this,
             "browser-engine",
             true,
-            t.tr("Built-in & desktop browser bridge", "内置浏览器与桌面浏览器连接"),
+            t.tr("Built-in & desktop browser", "内置与桌面浏览器"),
             t.tr(
-                "The side browser is handled separately outside the native GPUI desktop; web links open in your system browser.",
-                "按原生桌面端约定，侧边浏览器另行处理；网页链接将使用系统默认浏览器打开。",
+                "The side browser is not included here; web links open in your default system browser.",
+                "此处不提供侧边浏览器；网页链接将使用系统默认浏览器打开。",
             ),
             PillTone::Neutral,
-            t.tr("Handled separately", "另行处理"),
+            t.tr("Unavailable", "暂不提供"),
         )))
         .child(group_head(
             t,
@@ -87,18 +84,18 @@ pub(super) fn cloud_sync(this: &mut Workbench, cx: &mut Context<Workbench>) -> D
     let (sync_desc, sync_badge) = if !cloud_on {
         (
             t.tr(
-                "Kettu cloud is turned off in Account. Settings and sessions stay on this computer.",
-                "已在「账号」中关闭 Kettu 云服务，设置与会话仅保留在本机。",
+                "Kettu cloud is off in Account. Settings and sessions stay on this computer.",
+                "已在「账号」中关闭 Kettu 云服务，设置和会话仅保存在此电脑。",
             ),
-            t.tr("Cloud off", "云服务已关"),
+            t.tr("Off", "已关闭"),
         )
     } else {
         (
             t.tr(
-                "End-to-end encrypted cloud sync is not wired in GPUI yet. Nothing is uploaded or synced here.",
-                "GPUI 暂未接入端到端云同步服务，此处不会上传或同步任何数据。",
+                "Cloud sync is not available here yet. Nothing is uploaded or synced from this page.",
+                "暂不支持在此使用云同步，此处不会上传或同步数据。",
             ),
-            t.tr("Not wired", "暂未接入"),
+            t.tr("Unavailable", "暂不可用"),
         )
     };
 
@@ -109,8 +106,8 @@ pub(super) fn cloud_sync(this: &mut Workbench, cx: &mut Context<Workbench>) -> D
             t.tr("Account", "账号"),
             t.tr("Cloud sync", "云同步"),
             t.tr(
-                "End-to-end encrypted workspace sync status on this computer.",
-                "本机端到端加密云同步状态。",
+                "Cloud sync status on this computer.",
+                "此电脑上的云同步状态。",
             ),
             cx,
             |this, _, cx| {
@@ -156,8 +153,8 @@ pub(super) fn cloud_sync(this: &mut Workbench, cx: &mut Context<Workbench>) -> D
                     false,
                     t.tr("Account status", "账号状态"),
                     t.tr(
-                        "Reported by the local host account service.",
-                        "由本机账号服务实时提供。",
+                        "Current Kettu account sign-in status on this computer.",
+                        "此电脑当前的 Kettu 账号登录状态。",
                     ),
                     if signed_in {
                         PillTone::Success

@@ -425,36 +425,36 @@ pub(crate) fn format_expiry(t: Theme, expires_at_ms: Option<i64>, now_ms: i64) -
 pub(crate) fn safe_error_message(t: Theme, code: &str) -> &'static str {
     match code {
         "conflict" => t.tr(
-            "Access state changed on this host before your confirmation completed. Refresh and review the latest list.",
-            "在你确认前，本机宿主的访问状态已发生变化，请刷新后核对最新列表。",
+            "Access state changed before your confirmation completed. Refresh and try again.",
+            "确认前访问状态已变化，请刷新核对后再试。",
         ),
         "not_found" => t.tr(
-            "That device grant, SSH lease, or port forward is no longer present on this host. Refresh to update.",
-            "该设备授权、SSH 租约或端口转发在本机宿主中已不存在，请刷新查看最新状态。",
+            "That device grant, SSH lease, or port forward no longer exists. Refresh to update.",
+            "该设备授权、SSH 租约或端口转发已不存在，请刷新查看最新状态。",
         ),
         "session_not_started" => t.tr(
-            "No live session is active in the current tab. Switch to a started session to revoke session device access.",
-            "当前标签页尚无已启动会话。请切换到已启动会话后再撤回该会话的设备权限。",
+            "No active session in this tab. Switch to a started session to revoke its device access.",
+            "当前标签页没有已启动的会话。请切换到已启动会话后再撤回设备权限。",
         ),
         "operation_restricted" => t.tr(
-            "This access item is outside your visible session scope or restricted by host policy.",
-            "该访问项不在当前可见会话范围内，或受宿主策略限制。",
+            "This item is outside your visible sessions or restricted on this computer.",
+            "该项不在当前可见会话范围内，或受本机权限限制。",
         ),
         "agent_unavailable" | "unsupported_op" => t.tr(
-            "This access capability is currently unavailable on the local host.",
-            "当前本机宿主暂不可用此访问管理能力。",
+            "Access management is currently unavailable on this computer.",
+            "此电脑暂不可用该访问管理功能。",
         ),
         "invalid_request" | "unexpected_field" => t.tr(
-            "The access request was rejected by host validation.",
-            "访问管理请求未通过宿主参数校验。",
+            "The request could not be verified. Refresh and try again.",
+            "请求校验未通过，请刷新后重试。",
         ),
         "session_busy" => t.tr(
             "Another access operation is still running. Please wait a moment.",
             "另一项访问操作仍在执行中，请稍候。",
         ),
         _ => t.tr(
-            "Could not complete the access request on this host.",
-            "无法在本机宿主上完成此访问管理请求。",
+            "Could not complete the access request.",
+            "无法完成该访问管理请求。",
         ),
     }
 }

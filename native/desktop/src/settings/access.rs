@@ -143,8 +143,8 @@ fn render_notice_banner(
                 format!("Revoked current session access for {label}")
             },
             Some(t.tr(
-                "The agent in this session will ask again before using this device. Host always-allowed entries remain listed separately.",
-                "当前会话中的智能体下次使用该设备时会重新请求确认。宿主长期允许列表不受此操作删除。",
+                "The agent in this session will ask again before using this device. Always-allowed devices on this computer are kept separately.",
+                "当前会话中的智能体下次使用该设备时会重新询问；此电脑的长期允许列表不受影响。",
             )),
         ),
         ActionNotice::LeaseRevoked(label) => (
@@ -353,7 +353,7 @@ fn render_section_problem(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let title = if unavailable {
-        t.tr("Unavailable on this host", "本机宿主暂不可用")
+        t.tr("Unavailable on this computer", "此电脑暂不可用")
     } else {
         t.tr("Failed to load this section", "读取此项失败")
     };
@@ -395,8 +395,8 @@ fn render_devices_section(
         snapshot.devices.count(),
         None,
         Some(t.tr(
-            "Mobile devices agents may use on this host. Revoking takes back access for the currently active session only.",
-            "本机宿主允许智能体使用的移动设备清单。撤回操作仅收回当前活跃会话的设备访问权限。",
+            "Mobile devices agents may use on this computer. Revoking removes access for the current session only.",
+            "允许智能体在这台电脑上使用的移动设备。撤回仅对当前活跃会话生效。",
         )),
     ));
 
@@ -427,8 +427,8 @@ fn render_devices_section(
                 "SmartPhone01Icon",
                 t.tr("No allowed mobile devices", "暂无已允许的移动设备"),
                 t.tr(
-                    "No mobile simulators or USB devices have host-level allow grants right now.",
-                    "当前本机宿主中没有处于允许列表中的模拟器或移动设备。",
+                    "No simulators or USB devices are allowed on this computer right now.",
+                    "这台电脑目前没有处于允许列表中的模拟器或移动设备。",
                 ),
                 None,
             ));
@@ -548,8 +548,8 @@ fn render_leases_section(
         snapshot.leases.count(),
         None,
         Some(t.tr(
-            "Session-scoped SSH access grants within your visible sessions. Only lease metadata is shown—keys and server configs stay on the host.",
-            "当前可见会话范围内的 SSH 访问授权。此处仅展示租约摘要，私钥与服务器配置始终保留在本机宿主。",
+            "SSH access granted in your visible sessions. Only summaries are shown; keys and server configs stay on this computer.",
+            "当前可见会话中的 SSH 授权。此处仅显示摘要，私钥和服务器配置始终保留在这台电脑上。",
         )),
     ));
 
@@ -880,8 +880,8 @@ impl Workbench {
             t,
             t.tr("Remote & access", "远程与访问权限"),
             t.tr(
-                "Inspect and revoke host-allowed mobile devices, active SSH leases, and local SSH port forwards in your visible sessions.",
-                "查看并精确撤回当前可见会话范围内的宿主授权移动设备、活跃 SSH 租约与本地端口转发。",
+                "View and revoke allowed mobile devices, active SSH leases, and local port forwards in your visible sessions.",
+                "查看并撤回可见会话中的移动设备授权、活跃 SSH 租约与本地端口转发。",
             ),
         ));
 
@@ -889,10 +889,10 @@ impl Workbench {
             return page.child(empty_state_card(
                 t,
                 "ComputerPhoneSyncIcon",
-                t.tr("Local host disconnected", "未连接到本机宿主"),
+                t.tr("Local service disconnected", "本机服务未连接"),
                 t.tr(
-                    "Reconnect to the local host to inspect device grants, SSH leases, and active port forwards.",
-                    "重新连接本机宿主后即可读取设备授权、SSH 租约与活跃端口转发。",
+                    "Reconnect to view device access, SSH leases, and active port forwards.",
+                    "重新连接后可查看设备授权、SSH 租约与活跃端口转发。",
                 ),
                 Some(
                     secondary_btn(
@@ -919,8 +919,8 @@ impl Workbench {
                 let reason = last_error.as_deref().map_or_else(
                     || {
                         t.tr(
-                            "Could not load access grants from the local host.",
-                            "无法从本机宿主读取访问权限信息。",
+                            "Could not load access details from this computer.",
+                            "无法从这台电脑读取访问权限。",
                         )
                     },
                     |code| safe_error_message(t, code),
@@ -948,8 +948,8 @@ impl Workbench {
                 "Shield01Icon",
                 t.tr("Loading access state…", "正在读取访问权限…"),
                 t.tr(
-                    "Reading allowed devices, active SSH leases, and local port forwards from the local host.",
-                    "正在从本机宿主读取已允许设备、活跃 SSH 租约与本地端口转发。",
+                    "Reading allowed devices, active SSH leases, and local port forwards.",
+                    "正在读取已允许设备、活跃 SSH 租约与本地端口转发。",
                 ),
                 None,
             ));
@@ -1010,13 +1010,13 @@ impl Workbench {
                         .child(SharedString::from(
                             if snapshot.remote_pairing_supported {
                                 t.tr(
-                                    "Remote pairing is managed by the local host.",
-                                    "远程配对由本机宿主管理。",
+                                    "Remote pairing is managed on this computer.",
+                                    "远程配对在这台电脑上管理。",
                                 )
                             } else {
                                 t.tr(
-                                    "External remote control, relay, and QR/link device pairing are not supported in this native client yet. No remote pairing or remote command is enabled here.",
-                                    "当前原生桌面端暂不支持开启外部远程控制、中继及扫码/链接配对；此页不会启用远控或发送远程命令。",
+                                    "Remote control, relay, and QR/link device pairing are not available here yet. No remote access is enabled on this page.",
+                                    "暂不支持在此开启远程控制、中继与扫码/链接配对；此页不会启用外部远控。",
                                 )
                             }
                             .to_owned(),

@@ -2286,19 +2286,19 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                 Some(if live_notify {
                     if cfg!(target_os = "macos") {
                         t.tr(
-                            "Send a test system notification (macOS requires an app bundle and notification permission).",
-                            "发送一条系统测试通知（macOS 需打包应用并开启通知权限）。",
+                            "Send a test system notification (requires the installed app and notification permission on macOS).",
+                            "发送一条系统测试通知（macOS 需已安装应用并开启通知权限）。",
                         )
                     } else {
                         t.tr(
-                            "Send a test system notification via your desktop notification center.",
-                            "通过当前桌面系统的通知中心发送一条测试通知。",
+                            "Send a test system notification via your system notification center.",
+                            "通过系统通知中心发送一条测试通知。",
                         )
                     }
                 } else {
                     t.tr(
-                        "Preview mode: real OS notifications stay isolated outside local service mode.",
-                        "预览/测试模式：真实系统通知已隔离，仅在连接本机服务后发送。",
+                        "System notifications are disabled in preview; connect to the local service to test.",
+                        "预览状态下不发送系统通知，连接本机服务后可测试。",
                     )
                 }),
             ),
@@ -2311,9 +2311,9 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         PillTone::Neutral
                     },
                     if live_notify {
-                        t.tr("System alerts ready", "系统通知已接通")
+                        t.tr("Ready", "可用")
                     } else {
-                        t.tr("Preview only", "仅预览隔离")
+                        t.tr("Preview", "仅预览")
                     },
                 )
                 .into_any_element(),
@@ -2500,8 +2500,8 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                     true,
                     t.tr("Play notification sound", "播放提示音"),
                     Some(t.tr(
-                        "Uses the OS default alert sound on GPUI. Custom sound presets are not yet supported.",
-                        "当前 GPUI 使用系统默认提示音，暂不支持自定义音色播放。",
+                        "Plays your system default alert sound. Custom tones are not supported yet.",
+                        "播放系统默认提示音，暂不支持自定义音色。",
                     )),
                     switch_btn(
                         t,
@@ -2535,8 +2535,8 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         false,
                         t.tr("Alert tone", "提示音色"),
                         Some(t.tr(
-                            "Saved for compatibility. GPUI currently plays the OS default alert sound unless muted.",
-                            "偏好已保留；当前 GPUI 除静音外均播放系统默认提示音。",
+                            "Choice is kept; non-muted options play your system default alert sound.",
+                            "会保留你的选择；除静音外均播放系统默认提示音。",
                         )),
                         row()
                             .gap(px(6.))
@@ -2607,8 +2607,8 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                             t.tr("Show badge on taskbar button", "在任务栏按钮上显示数字角标")
                         },
                         Some(t.tr(
-                            "Sessions waiting for your approval. Numeric Dock/taskbar badges are not yet supported on GPUI; background alerts flash the window instead.",
-                            "等待你授权的会话。当前 GPUI 平台暂不支持数字角标，后台提醒将改为闪烁窗口/图标提示。",
+                            "Sessions waiting for your approval. Numeric badges are not supported yet; background alerts flash the window instead.",
+                            "等待你授权的会话。暂不支持数字角标，后台提醒会改为闪烁窗口图标。",
                         )),
                         switch_btn(
                             t,
