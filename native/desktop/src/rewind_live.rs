@@ -31,6 +31,7 @@ pub(crate) enum RewindReason {
     WorktreeUnavailable,
     OlderThread,
     AgentUnsupported,
+    AuthRequired,
     SessionBusy,
     QueuePending,
     Interrupted,
@@ -130,6 +131,7 @@ struct SyncKey {
     running: bool,
     waiting: bool,
     queued: bool,
+    status: Option<LiveStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +265,16 @@ impl State {
             .is_some_and(RowState::is_mutating)
     }
 
+    fn can_confirm_put_back(&self, id: usize, session_key: &str, expected_turns: usize) -> bool {
+        expected_turns > 0
+            && !self.is_mutating(id, session_key)
+            && self.row_for(id, session_key).is_some_and(|row| {
+                row.rewound
+                    .as_ref()
+                    .is_some_and(|info| info.can_put_back && info.turns == expected_turns)
+            })
+    }
+
     fn take_matching_pending(
         &mut self,
         id: usize,
@@ -311,7 +323,60 @@ fn sync_key_for(session: &Session) -> SyncKey {
         running: session.running,
         waiting: session.waiting,
         queued: session.queue.has_messages(),
+        status: session.host_info.status,
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SessionOperability {
+    archived: bool,
+    available: bool,
+    live_ready: bool,
+    worktree_unavailable: bool,
+    interrupted: bool,
+    sending: bool,
+    queued: bool,
+    running: bool,
+    waiting: bool,
+    pending_permission: bool,
+    status: Option<LiveStatus>,
+}
+
+fn status_block_reason(status: Option<LiveStatus>) -> Option<RewindReason> {
+    match status {
+        Some(LiveStatus::Starting | LiveStatus::Running | LiveStatus::AwaitingPermission) => {
+            Some(RewindReason::SessionBusy)
+        }
+        Some(LiveStatus::AuthRequired) => Some(RewindReason::AuthRequired),
+        // `Closed` is a normal detached/cold idle session (including immediately after
+        // `sessions.rewind`), which the host revives on demand for edit and put-back.
+        Some(LiveStatus::Ready | LiveStatus::Closed | LiveStatus::Failed) | None => None,
+    }
+}
+
+fn operability_block(op: SessionOperability) -> Option<RewindReason> {
+    if op.archived {
+        return Some(RewindReason::Archived);
+    }
+    if !op.available || !op.live_ready {
+        return Some(RewindReason::TargetUnavailable);
+    }
+    if op.worktree_unavailable {
+        return Some(RewindReason::WorktreeUnavailable);
+    }
+    if op.interrupted {
+        return Some(RewindReason::Interrupted);
+    }
+    if op.sending {
+        return Some(RewindReason::SendingInProgress);
+    }
+    if op.queued {
+        return Some(RewindReason::QueuePending);
+    }
+    if op.running || op.waiting || op.pending_permission {
+        return Some(RewindReason::SessionBusy);
+    }
+    status_block_reason(op.status)
 }
 
 fn visible_turns_from(session: &Session, msg_ix: usize) -> usize {
@@ -393,6 +458,10 @@ fn reason_label(reason: RewindReason, t: Theme) -> &'static str {
         RewindReason::AgentUnsupported => t.tr(
             "This agent does not support rewinding conversation history.",
             "当前智能体不支持历史对话回退。",
+        ),
+        RewindReason::AuthRequired => t.tr(
+            "Sign in using the agent’s CLI before rewinding or putting back.",
+            "请先在智能体命令行中完成登录，再执行回退或放回。",
         ),
         RewindReason::SessionBusy => t.tr(
             "Wait until the active turn, permission prompt, or background work settles.",
@@ -1088,36 +1157,23 @@ impl Workbench {
 
     fn local_rewind_block(&self, id: usize, cx: &Context<Self>) -> Option<RewindReason> {
         let session = self.sessions.get(id)?;
-        if session.archived {
-            return Some(RewindReason::Archived);
-        }
-        if session_worktree_unavailable(session) {
-            return Some(RewindReason::WorktreeUnavailable);
-        }
-        if session.host_info.interruption.is_some() {
-            return Some(RewindReason::Interrupted);
-        }
-        if self.host.as_ref().is_some_and(|host| host.sending(id)) {
-            return Some(RewindReason::SendingInProgress);
-        }
-        if session.queue.has_messages() {
-            return Some(RewindReason::QueuePending);
-        }
-        if session.running
-            || session.waiting
-            || session.messages.iter().any(Message::pending)
-            || matches!(
-                session.host_info.status,
-                Some(
-                    LiveStatus::Starting
-                        | LiveStatus::Running
-                        | LiveStatus::AwaitingPermission
-                        | LiveStatus::AuthRequired
-                        | LiveStatus::Closed
-                )
-            )
-        {
-            return Some(RewindReason::SessionBusy);
+        let op = SessionOperability {
+            archived: session.archived,
+            available: session.session_available(),
+            live_ready: session.live.current()
+                && !session.live.changing()
+                && session.live.session_key().is_some(),
+            worktree_unavailable: session_worktree_unavailable(session),
+            interrupted: session.host_info.interruption.is_some(),
+            sending: self.host.as_ref().is_some_and(|host| host.sending(id)),
+            queued: session.queue.has_messages(),
+            running: session.running,
+            waiting: session.waiting,
+            pending_permission: session.messages.iter().any(Message::pending),
+            status: session.host_info.status,
+        };
+        if let Some(reason) = operability_block(op) {
+            return Some(reason);
         }
         if self.composer.has_session_draft(self.active, id) {
             return Some(RewindReason::ComposerHasAttachments);
@@ -1609,7 +1665,10 @@ impl Workbench {
         if session.live.session_key() != Some(expected_session_key.as_str()) {
             return;
         }
-        if self.live_rewind.is_mutating(index, &expected_session_key) {
+        if !self
+            .live_rewind
+            .can_confirm_put_back(index, &expected_session_key, expected_turns)
+        {
             return;
         }
         if let Some(reason) = self.local_rewind_block(index, cx) {
@@ -2596,5 +2655,135 @@ mod tests {
         assert!(!draft_has_unsaved_edits("placed", Some("placed")));
         assert!(draft_has_unsaved_edits("placed + edits", Some("placed")));
         assert!(draft_has_unsaved_edits("draft after reopen", None));
+    }
+
+    #[test]
+    fn closed_idle_session_allows_rewind_and_put_back_while_active_or_invalid_states_block() {
+        let base = SessionOperability {
+            archived: false,
+            available: true,
+            live_ready: true,
+            worktree_unavailable: false,
+            interrupted: false,
+            sending: false,
+            queued: false,
+            running: false,
+            waiting: false,
+            pending_permission: false,
+            status: Some(LiveStatus::Closed),
+        };
+        // Cold / post-rewind `Closed`, `Ready`, and `Failed` are operable idle states.
+        assert_eq!(operability_block(base), None);
+        assert_eq!(
+            operability_block(SessionOperability {
+                status: Some(LiveStatus::Ready),
+                ..base
+            }),
+            None
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                status: Some(LiveStatus::Failed),
+                ..base
+            }),
+            None
+        );
+
+        // Active / pending / auth / archived / missing states must stay blocked.
+        assert_eq!(
+            operability_block(SessionOperability {
+                status: Some(LiveStatus::Running),
+                ..base
+            }),
+            Some(RewindReason::SessionBusy)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                running: true,
+                ..base
+            }),
+            Some(RewindReason::SessionBusy)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                status: Some(LiveStatus::Starting),
+                ..base
+            }),
+            Some(RewindReason::SessionBusy)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                status: Some(LiveStatus::AwaitingPermission),
+                ..base
+            }),
+            Some(RewindReason::SessionBusy)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                pending_permission: true,
+                ..base
+            }),
+            Some(RewindReason::SessionBusy)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                status: Some(LiveStatus::AuthRequired),
+                ..base
+            }),
+            Some(RewindReason::AuthRequired)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                archived: true,
+                ..base
+            }),
+            Some(RewindReason::Archived)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                available: false,
+                ..base
+            }),
+            Some(RewindReason::TargetUnavailable)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                live_ready: false,
+                ..base
+            }),
+            Some(RewindReason::TargetUnavailable)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                sending: true,
+                ..base
+            }),
+            Some(RewindReason::SendingInProgress)
+        );
+        assert_eq!(
+            operability_block(SessionOperability {
+                queued: true,
+                ..base
+            }),
+            Some(RewindReason::QueuePending)
+        );
+
+        // Simulate post-rewind `closed` state -> `putBack` confirmation allowed,
+        // while missing rewound state, wrong turn count, or drifted session key refuses.
+        let mut state = State::default();
+        assert!(!state.can_confirm_put_back(0, "sess-1", 1));
+        {
+            let row = state.row_for_mut(0, "sess-1");
+            row.rewound = Some(RewoundInfo {
+                turns: 2,
+                can_put_back: true,
+                put_back_reason: None,
+                turns_authoritative: true,
+            });
+        }
+        assert!(state.can_confirm_put_back(0, "sess-1", 2));
+        assert!(!state.can_confirm_put_back(0, "sess-1", 1));
+        assert!(!state.can_confirm_put_back(0, "sess-1", 0));
+        assert!(!state.can_confirm_put_back(0, "sess-drifted", 2));
     }
 }

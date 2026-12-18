@@ -125,15 +125,19 @@ export async function verifyLiveRewind(RewindService, PortRequestError) {
         }
         if (method === 'sessions.rewind') {
           if (rewindHandler) return await rewindHandler(params)
+          // Host `stopForRewind` detaches the agent connection and sets status to `closed`.
           currentView = {
             ...currentView,
+            status: 'closed',
             rewound: { turns: (currentView.rewound?.turns ?? 0) + 2 },
           }
+          currentSummary = { ...currentSummary, status: 'closed' }
           return { content: [{ type: 'text', text: 'Fix the parser edge case' }] }
         }
         if (method === 'sessions.putBack') {
           if (putBackHandler) return await putBackHandler(params)
-          currentView = { ...currentView, rewound: null }
+          currentView = { ...currentView, status: 'closed', rewound: null }
+          currentSummary = { ...currentSummary, status: 'closed' }
           return { draft: [{ type: 'text', text: '  keep my previous draft  ' }] }
         }
         throw new Error(`unexpected host method: ${method}`)
@@ -341,7 +345,9 @@ export async function verifyLiveRewind(RewindService, PortRequestError) {
   assert.ok(!JSON.stringify(rewoundRes).includes(sessionId))
   assert.ok(!JSON.stringify(rewoundRes).includes('entry-user-1'))
 
-  // 6. Status read-back reflects persisted rewound turns (e.g. after reopen).
+  // 6. Status read-back reflects persisted rewound turns even in cold `closed` state (post-rewind/reopen),
+  //    and cold `closed` sessions allow further inspect/edit as well as putBack.
+  assert.equal(currentView.status, 'closed')
   const statusRewound = await service.handle(0, 20, { action: 'status' })
   assert.deepEqual(statusRewound, {
     kind: 'status',
@@ -349,6 +355,62 @@ export async function verifyLiveRewind(RewindService, PortRequestError) {
     canPutBack: true,
     putBackReason: null,
   })
+  const inspectWhileClosed = await service.handle(0, 200, { action: 'inspect', anchor: anchorA })
+  assert.equal(inspectWhileClosed.eligible, true)
+  assert.equal(inspectWhileClosed.alreadyRewoundTurns, 2)
+
+  // Distinguish running / auth_required / archived / missing directory entry from idle `closed`.
+  currentView = { ...currentView, status: 'running' }
+  const statusRunning = await service.handle(0, 201, { action: 'status' })
+  assert.deepEqual(statusRunning, {
+    kind: 'status',
+    rewound: { turns: 2 },
+    canPutBack: false,
+    putBackReason: 'session_busy',
+  })
+  await assert.rejects(() => service.handle(0, 202, { action: 'putBack', confirmed: true }), {
+    name: 'PreviewError',
+    code: 'session_busy',
+  })
+
+  currentView = { ...currentView, status: 'auth_required' }
+  const statusAuth = await service.handle(0, 203, { action: 'status' })
+  assert.deepEqual(statusAuth, {
+    kind: 'status',
+    rewound: { turns: 2 },
+    canPutBack: false,
+    putBackReason: 'auth_required',
+  })
+  await assert.rejects(() => service.handle(0, 204, { action: 'putBack', confirmed: true }), {
+    name: 'PreviewError',
+    code: 'auth_required',
+  })
+
+  currentView = { ...currentView, status: 'closed' }
+  currentSummary = { ...currentSummary, archivedAt: 1_700_000_009_000 }
+  await assert.rejects(() => service.handle(0, 205, { action: 'putBack', confirmed: true }), {
+    name: 'PreviewError',
+    code: 'session_closed',
+  })
+
+  currentSummary = undefined
+  await assert.rejects(() => service.handle(0, 206, { action: 'status' }), {
+    name: 'PreviewError',
+    code: 'session_not_started',
+  })
+
+  currentSummary = { id: 'drifted-session', archivedAt: null, child: false, worktree: null }
+  await assert.rejects(() => service.handle(0, 207, { action: 'status' }), {
+    name: 'PreviewError',
+    code: 'conflict',
+  })
+  currentSummary = {
+    id: sessionId,
+    archivedAt: null,
+    child: false,
+    worktree: null,
+    status: 'closed',
+  }
 
   // 7. Put back rejects stale expectedTurns, then restores previous draft on match.
   await assert.rejects(

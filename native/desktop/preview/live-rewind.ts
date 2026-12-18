@@ -38,6 +38,7 @@ export type RewindReason =
   | 'worktree_unavailable'
   | 'older_thread'
   | 'agent_unsupported'
+  | 'auth_required'
   | 'session_busy'
   | 'queue_pending'
   | 'interrupted'
@@ -245,6 +246,24 @@ function projectRewound(session: SessionView): WireRewoundState | null {
   return { turns: rewound.turns }
 }
 
+function statusBlockReason(status: SessionView['status'] | undefined): RewindReason | null {
+  switch (status) {
+    // `closed` is a cold/detached idle session (including right after `sessions.rewind`),
+    // which the host revives on demand for both further rewinds and `putBack`.
+    case 'ready':
+    case 'closed':
+    case 'failed':
+      return null
+    case 'auth_required':
+      return 'auth_required'
+    case 'starting':
+    case 'running':
+    case 'awaiting_permission':
+    default:
+      return 'session_busy'
+  }
+}
+
 function sessionBlockReason(
   summary: ReturnType<ServiceContext['sessionDirectory']['get']>,
   view: SessionView,
@@ -259,8 +278,11 @@ function sessionBlockReason(
   if ((view.queue?.length ?? 0) > 0 || (view.pendingInterSession?.length ?? 0) > 0) {
     return 'queue_pending'
   }
-  if (view.status !== 'ready' && view.status !== 'failed') {
-    return 'session_busy'
+  const viewStatusBlock = statusBlockReason(view.status)
+  if (viewStatusBlock !== null) return viewStatusBlock
+  if (summary?.status !== undefined) {
+    const summaryStatusBlock = statusBlockReason(summary.status)
+    if (summaryStatusBlock !== null) return summaryStatusBlock
   }
   if (
     view.waitingBackground === true ||
@@ -276,6 +298,8 @@ function mapBlockToError(reason: RewindReason): SafeErrorCode {
   switch (reason) {
     case 'archived':
       return 'session_closed'
+    case 'auth_required':
+      return 'auth_required'
     case 'session_busy':
     case 'queue_pending':
     case 'interrupted':
@@ -390,6 +414,12 @@ export class RewindService {
       throw new PreviewError('conflict')
     }
     const summary = this.context.sessionDirectory.get(sessionId)
+    if (!summary) {
+      throw new PreviewError('session_not_started')
+    }
+    if (summary.id !== sessionId) {
+      throw new PreviewError('conflict')
+    }
     return { sessionId, view, summary }
   }
 
@@ -623,6 +653,10 @@ export class RewindService {
           entryId: latestTarget.entry.id,
           draft,
         })
+        if (this.closed) throw new PreviewError('request_failed')
+        if (this.context.session(rowId) !== sessionId || !this.context.listed(sessionId)) {
+          throw new PreviewError('conflict')
+        }
         const extracted = extractLosslessPlainText(
           isRecord(response) ? response.content : undefined,
           false,
@@ -679,6 +713,10 @@ export class RewindService {
         sessionId,
         textDraftOnly: true,
       })
+      if (this.closed) throw new PreviewError('request_failed')
+      if (this.context.session(rowId) !== sessionId || !this.context.listed(sessionId)) {
+        throw new PreviewError('conflict')
+      }
       const extracted = extractLosslessPlainText(
         isRecord(response) ? response.draft : undefined,
         true,
