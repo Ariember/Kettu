@@ -1,9 +1,10 @@
 //! Unified GPUI agent + model picker popover matching upstream Kettu's visual layout.
 use super::model::{
-    BodyView, DotTone, HeaderTagTone, HeaderView, ModelRating, OptionsView, PickerLayout, RailItem,
-    SessionSnapshot, SpeedTone, StateCard, StateCardAction, build_header, build_rail,
-    classify_body, is_fast_mode_toggle, is_intense_effort, model_mark, model_rating,
-    partition_models, plan_header_meta, show_model_filter, speed_badge_tone, split_qualifier,
+    BodyView, DotTone, FlyoutLayout, FlyoutSide, HeaderTagTone, HeaderView, ModelRating,
+    OptionsView, PickerContext, PickerLayout, RailItem, RectF, SessionSnapshot, SpeedTone,
+    StateCard, StateCardAction, build_header, build_rail, classify_body, is_fast_mode_toggle,
+    is_intense_effort, model_mark, model_rating, partition_models, plan_header_meta,
+    show_model_filter, speed_badge_tone, split_qualifier,
 };
 use crate::{
     Page, Workbench,
@@ -17,10 +18,70 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 use gpui::{
-    Anchor, AnyElement, Context, CursorStyle, Div, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    Pixels, SharedString, Size, Stateful, anchored, deferred, div, point, prelude::*, px,
+    Anchor, AnyElement, Bounds, Context, CursorStyle, Div, FontWeight, Hsla, MouseButton,
+    MouseDownEvent, Pixels, SharedString, Size, Stateful, anchored, deferred, div, point,
+    prelude::*, px,
 };
 use gpui_component::tooltip::Tooltip;
+use std::cell::Cell;
+
+#[derive(Clone, Copy)]
+struct TriggerSnapshot {
+    session_ix: usize,
+    is_draft: bool,
+    viewport_w: f32,
+    viewport_h: f32,
+    canvas_left: f32,
+    canvas_right: f32,
+    rect: RectF,
+}
+
+thread_local! {
+    static TRIGGER_BOUNDS: Cell<Option<TriggerSnapshot>> = const { Cell::new(None) };
+}
+
+pub(super) fn record_trigger_bounds(
+    session_ix: usize,
+    is_draft: bool,
+    viewport: Size<Pixels>,
+    canvas: RectF,
+    rect: Bounds<Pixels>,
+) {
+    if rect.size.width <= px(0.) || rect.size.height <= px(0.) {
+        return;
+    }
+    TRIGGER_BOUNDS.set(Some(TriggerSnapshot {
+        session_ix,
+        is_draft,
+        viewport_w: viewport.width.as_f32(),
+        viewport_h: viewport.height.as_f32(),
+        canvas_left: canvas.left,
+        canvas_right: canvas.right,
+        rect: RectF::new(
+            rect.left().as_f32(),
+            rect.top().as_f32(),
+            rect.right().as_f32(),
+            rect.bottom().as_f32(),
+        ),
+    }));
+}
+
+fn current_trigger_bounds(
+    session_ix: usize,
+    is_draft: bool,
+    viewport: Size<Pixels>,
+    canvas: RectF,
+) -> Option<RectF> {
+    let snap = TRIGGER_BOUNDS.get()?;
+    let approx = |a: f32, b: f32| (a - b).abs() <= 1.0;
+    (snap.session_ix == session_ix
+        && snap.is_draft == is_draft
+        && approx(snap.viewport_w, viewport.width.as_f32())
+        && approx(snap.viewport_h, viewport.height.as_f32())
+        && approx(snap.canvas_left, canvas.left)
+        && approx(snap.canvas_right, canvas.right))
+    .then_some(snap.rect)
+}
 
 pub(super) fn dot_color(tone: DotTone, t: Theme) -> Hsla {
     match tone {
@@ -102,8 +163,33 @@ struct RowStyle<'a> {
     disabled: bool,
 }
 
+fn model_tooltip(
+    title: &str,
+    subtitle: Option<&str>,
+    rating: Option<ModelRating>,
+    t: Theme,
+) -> SharedString {
+    let mut text = match subtitle {
+        Some(sub) => format!("{title} ({sub})"),
+        None => title.to_owned(),
+    };
+    if let Some(r) = rating {
+        text.push_str(&format!(
+            " · {} {}/5 · {} {}/5 · {} {}/5",
+            t.tr("Speed", "速度"),
+            r.speed,
+            t.tr("Quality", "质量"),
+            r.quality,
+            t.tr("Cost", "费用"),
+            r.cost,
+        ));
+    }
+    SharedString::from(text)
+}
+
 fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
     let active_bg = (style.highlighted || style.hovered) && !style.disabled;
+    let tip = model_tooltip(style.title, style.subtitle, style.rating, t);
     row()
         .id((style.key, style.index))
         .min_h(px(style.min_height))
@@ -115,6 +201,7 @@ fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
         .rounded(px(6.))
         .aria_label(SharedString::new(style.title))
         .aria_selected(style.selected)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .when(active_bg, |d| d.bg(t.c("bg-selected")))
         .when(style.highlighted && !style.disabled, |d| {
             d.shadow(inset_ring(t.c("focus-ring-color")))
@@ -290,13 +377,24 @@ impl Workbench {
         live: &Live,
         composer_width: f32,
         viewport: Size<Pixels>,
+        canvas: RectF,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
         let id = self.active;
         let session = &self.sessions[id];
+        let is_draft = session.is_draft();
         let (vp_w, vp_h) = (viewport.width.as_f32(), viewport.height.as_f32());
-        let layout = PickerLayout::compute(composer_width, vp_w, vp_h);
+        let trigger = current_trigger_bounds(id, is_draft, viewport, canvas);
+        let placement = PickerLayout::place(PickerContext {
+            viewport_w: vp_w,
+            viewport_h: vp_h,
+            canvas,
+            composer_width,
+            is_draft,
+            trigger,
+        });
+        let layout = placement.layout;
         let mut snap = SessionSnapshot::from_live(session, live, self.live_reason(id));
         if let Some(preview) = &session.live.preview {
             snap.agent_id = &preview.id;
@@ -330,8 +428,16 @@ impl Workbench {
 
         let body = classify_body(&snap, t);
         let settings_rows = self.count_settings_rows(&snap, &body);
-        let (right, flyout_items) =
-            self.render_picker_right_column(id, &snap, &body, settings_rows, token, layout, cx);
+        let (right, flyout_items) = self.render_picker_right_column(
+            id,
+            &snap,
+            &body,
+            settings_rows,
+            token,
+            layout,
+            placement.flyout.side,
+            cx,
+        );
         let rail = self.render_picker_rail(id, &rail_items, rail_loading, layout, cx);
 
         let surface = row()
@@ -365,7 +471,7 @@ impl Workbench {
 
         let container = div().relative().child(surface).when(show_flyout, |d| {
             if let Some(items) = flyout_items {
-                d.child(self.render_more_flyout(id, items, layout, vp_w, cx))
+                d.child(self.render_more_flyout(id, items, layout, placement.flyout, cx))
             } else {
                 d
             }
@@ -373,8 +479,8 @@ impl Workbench {
 
         deferred(
             anchored()
-                .anchor(Anchor::BottomRight)
-                .offset(point(px(0.), px(-6.)))
+                .position(point(px(placement.left), px(placement.top)))
+                .anchor(Anchor::TopLeft)
                 .snap_to_window_with_margin(px(8.))
                 .child(container),
         )
@@ -571,6 +677,7 @@ impl Workbench {
         settings_rows: usize,
         token: u32,
         layout: PickerLayout,
+        flyout_side: FlyoutSide,
         cx: &mut Context<Self>,
     ) -> (Div, Option<FlyoutItems<'a>>) {
         let t = self.theme;
@@ -589,12 +696,10 @@ impl Workbench {
         let header = build_header(snap, plan_tier, quota_tag, t);
 
         let (any_rated, lit_name) = self.inspect_body_models(snap, body);
-        let pointing_rated = layout.show_bars()
-            && any_rated
-            && (self.composer.model_picker.hovered_model.is_some()
-                || self.composer.model_picker.highlighted.is_some());
+        let show_strength_cols = layout.show_bars() && any_rated;
 
-        let head = self.render_picker_head(id, snap.agent_id, &header, pointing_rated, layout, cx);
+        let head =
+            self.render_picker_head(id, snap.agent_id, &header, show_strength_cols, layout, cx);
 
         let mut flyout: Option<FlyoutItems<'a>> = None;
         let body_el = match body {
@@ -612,6 +717,7 @@ impl Workbench {
                     *selected,
                     settings_rows,
                     layout,
+                    flyout_side,
                     cx,
                 );
                 if !more.is_empty() {
@@ -634,6 +740,7 @@ impl Workbench {
                         token,
                         settings_rows,
                         layout,
+                        flyout_side,
                         cx,
                     );
                     if !more.is_empty() {
@@ -742,6 +849,10 @@ impl Workbench {
             HeaderTagTone::Attention => t.c("attention"),
             HeaderTagTone::Danger => t.c("danger"),
         };
+        let lock_tip = t.tr(
+            "Agent is fixed for this conversation",
+            "当前会话无法更换智能体",
+        );
         let left = row()
             .min_w_0()
             .flex_1()
@@ -756,10 +867,22 @@ impl Workbench {
                     .text_color(t.c("text-primary"))
                     .child(header.title.clone()),
             )
+            .when(header.locked_session && show_strength_cols, |d| {
+                d.child(
+                    row()
+                        .id("live-session-lock")
+                        .flex_shrink_0()
+                        .p(px(2.))
+                        .rounded(px(4.))
+                        .tooltip(move |window, cx| Tooltip::new(lock_tip).build(window, cx))
+                        .child(icon("SquareLock02Icon", 11.5, t.c("text-tertiary"))),
+                )
+            })
             .when_some(header.subtitle.as_ref(), |d, sub| {
                 d.child(
                     div()
-                        .flex_shrink_0()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(12.))
                         .text_color(sub_color)
                         .child(format!("· {sub}")),
@@ -813,10 +936,6 @@ impl Workbench {
                     })),
             );
         } else if header.locked_session {
-            let lock_tip = t.tr(
-                "Agent is fixed for this conversation",
-                "当前会话无法更换智能体",
-            );
             head = head.child(
                 row()
                     .id("live-session-lock")
@@ -876,6 +995,7 @@ impl Workbench {
         selected: Option<&str>,
         settings_rows: usize,
         layout: PickerLayout,
+        flyout_side: FlyoutSide,
         cx: &mut Context<Self>,
     ) -> (Div, Vec<usize>) {
         let t = self.theme;
@@ -1055,7 +1175,7 @@ impl Workbench {
             })
             .child(list)
             .when(more_count > 0, |d| {
-                d.child(self.render_more_models_row(more_count, cx))
+                d.child(self.render_more_models_row(more_count, flyout_side, cx))
             })
             .child(div().flex_1().min_h_0());
 
@@ -1072,6 +1192,7 @@ impl Workbench {
         token: u32,
         settings_rows: usize,
         layout: PickerLayout,
+        flyout_side: FlyoutSide,
         cx: &mut Context<Self>,
     ) -> (Div, Vec<usize>) {
         let t = self.theme;
@@ -1207,17 +1328,27 @@ impl Workbench {
             .when_some(hint, |d, text| d.child(hint_banner(t, text)))
             .child(list)
             .when(more_count > 0, |d| {
-                d.child(self.render_more_models_row(more_count, cx))
+                d.child(self.render_more_models_row(more_count, flyout_side, cx))
             })
             .child(div().flex_1().min_h_0());
 
         (body, more_indices)
     }
 
-    fn render_more_models_row(&self, count: usize, cx: &mut Context<Self>) -> Div {
+    fn render_more_models_row(
+        &self,
+        count: usize,
+        flyout_side: FlyoutSide,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.theme;
         let open = self.composer.model_picker.more_open;
         let label = t.tr("More models", "更多模型");
+        let chevron = if flyout_side == FlyoutSide::Left {
+            "ArrowLeft01Icon"
+        } else {
+            "ArrowRight01Icon"
+        };
         div()
             .w_full()
             .flex_shrink_0()
@@ -1263,7 +1394,7 @@ impl Workbench {
                             .text_color(t.c("text-tertiary"))
                             .child(count.to_string()),
                     )
-                    .child(icon("ArrowRight01Icon", 13., t.c("text-tertiary"))),
+                    .child(icon(chevron, 13., t.c("text-tertiary"))),
             )
     }
 
@@ -1272,16 +1403,14 @@ impl Workbench {
         id: usize,
         items: FlyoutItems<'_>,
         layout: PickerLayout,
-        viewport_w: f32,
+        flyout: FlyoutLayout,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
-        let fly_w = 260.;
-        let fits_left = viewport_w <= 0. || viewport_w >= layout.width + fly_w + 24.;
 
         let mut list = col()
             .id("live-more-list")
-            .max_h(px(240.))
+            .max_h(px(flyout.max_list_height))
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.composer.model_picker.more_scroll);
@@ -1303,63 +1432,71 @@ impl Workbench {
                     let active = self.sessions[id].live.preview.is_none()
                         && selected == Some(choice.id.as_str());
                     let mark_name = model_mark(&choice.id, &choice.name, agent_id);
+                    let tip = model_tooltip(
+                        &choice.name,
+                        None,
+                        model_rating(&choice.id, &choice.name),
+                        t,
+                    );
                     let key = choice.id.clone();
                     let agent = agent_id.to_owned();
-                    list =
-                        list.child(
-                            row()
-                                .id(("live-more-choice", index))
-                                .w_full()
-                                .min_h(px(32.))
-                                .flex_shrink_0()
-                                .px(px(8.))
-                                .gap(px(10.))
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .role(gpui::Role::Button)
-                                .aria_label(SharedString::new(choice.name.clone()))
-                                .aria_selected(active)
-                                .hover(|s| s.bg(t.c("bg-selected")))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.active != id
-                                        || !this.sessions[id].is_draft()
-                                        || this.composer.open_menu != Some(ComposerMenu::Model)
-                                    {
-                                        return;
-                                    }
-                                    if active {
-                                        this.composer.open_menu = None;
-                                        this.composer.focus(window, cx);
-                                        cx.notify();
-                                    } else {
-                                        this.pick_draft_option(
-                                            ComposerMenu::Model,
-                                            &agent,
-                                            key.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(
-                                    row().size(px(20.)).flex_shrink_0().justify_center().child(
-                                        icon(mark_name, 16., agent_mark_color(mark_name, t)),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(t.ui))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.c("text-primary"))
-                                        .child(choice.name.clone()),
-                                )
-                                .when(active, |d| {
-                                    d.child(icon("Tick02Icon", 14., t.c("control-on")))
-                                }),
-                        );
+                    list = list.child(
+                        row()
+                            .id(("live-more-choice", index))
+                            .w_full()
+                            .min_h(px(32.))
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .gap(px(10.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .role(gpui::Role::Button)
+                            .aria_label(SharedString::new(choice.name.clone()))
+                            .aria_selected(active)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .hover(|s| s.bg(t.c("bg-selected")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.active != id
+                                    || !this.sessions[id].is_draft()
+                                    || this.composer.open_menu != Some(ComposerMenu::Model)
+                                {
+                                    return;
+                                }
+                                if active {
+                                    this.composer.open_menu = None;
+                                    this.composer.focus(window, cx);
+                                    cx.notify();
+                                } else {
+                                    this.pick_draft_option(
+                                        ComposerMenu::Model,
+                                        &agent,
+                                        key.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(
+                                row()
+                                    .size(px(20.))
+                                    .flex_shrink_0()
+                                    .justify_center()
+                                    .child(icon(mark_name, 16., agent_mark_color(mark_name, t))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(t.ui))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .child(choice.name.clone()),
+                            )
+                            .when(active, |d| {
+                                d.child(icon("Tick02Icon", 14., t.c("control-on")))
+                            }),
+                    );
                 }
             }
             FlyoutItems::Session {
@@ -1382,6 +1519,7 @@ impl Workbench {
                     };
                     let unchanged = choice.pending || (choice.selected && !queued);
                     let mark_name = model_mark("", &choice.name, agent_id);
+                    let tip = model_tooltip(&choice.name, None, model_rating("", &choice.name), t);
                     list = list.child(
                         row()
                             .id(("live-more-model", index))
@@ -1393,6 +1531,7 @@ impl Workbench {
                             .rounded(px(6.))
                             .aria_label(SharedString::new(choice.name.clone()))
                             .aria_selected(choice.selected)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .when(group.disabled, |d| d.opacity(0.55))
                             .when(!group.disabled, |d| {
                                 d.cursor_pointer()
@@ -1446,9 +1585,14 @@ impl Workbench {
             .id("live-more-flyout")
             .absolute()
             .bottom(px(34.))
-            .when(fits_left, |d| d.right(px(layout.width + 6.)))
-            .when(!fits_left, |d| d.right(px(6.)))
-            .w(px(fly_w))
+            .when(flyout.side == FlyoutSide::Right, |d| {
+                d.left(px(layout.width + 6.))
+            })
+            .when(flyout.side == FlyoutSide::Left, |d| {
+                d.right(px(layout.width + 6.))
+            })
+            .when(flyout.side == FlyoutSide::Inside, |d| d.right(px(6.)))
+            .w(px(flyout.width))
             .p(px(4.))
             .rounded(px(10.))
             .border_1()

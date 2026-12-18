@@ -177,6 +177,25 @@ impl Workbench {
         (row.agent, name.to_owned(), model.to_owned())
     }
 
+    fn live_model_canvas(&self, viewport: Size<Pixels>) -> model::RectF {
+        let vp_w = viewport.width.as_f32();
+        let vp_h = viewport.height.as_f32();
+        let frame = self.layout.geometry(vp_w, vp_h, self.pane);
+        let left = if frame.content > 0. {
+            frame.left
+        } else {
+            crate::layout::GAP
+        };
+        let right = if frame.content > 0. {
+            (frame.left + frame.content).min((vp_w - crate::layout::GAP).max(left))
+        } else {
+            (vp_w - crate::layout::GAP).max(left)
+        };
+        let top = crate::layout::BAND + crate::layout::GAP;
+        let bottom = (vp_h - crate::layout::GAP).max(top);
+        model::RectF::new(left, top, right, bottom)
+    }
+
     pub(super) fn render_live_model_trigger(
         &self,
         live: &Live,
@@ -328,19 +347,25 @@ impl Workbench {
                 icon("ArrowDown01Icon", 14., t.c("composer-muted"))
             }));
 
-        div()
-            .relative()
-            .min_w_0()
-            .child(button)
-            .when(model_open, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .child(self.render_live_model_popover(live, width, viewport, cx)),
-                )
-            })
+        let is_draft = session.is_draft();
+        let canvas = self.live_model_canvas(viewport);
+        let mut wrap = div().relative().min_w_0();
+        if focused {
+            wrap = wrap.on_children_prepainted(move |bounds, _, _| {
+                if let Some(rect) = bounds.first().copied() {
+                    picker::record_trigger_bounds(index, is_draft, viewport, canvas, rect);
+                }
+            });
+        }
+        wrap.child(button).when(model_open, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .child(self.render_live_model_popover(live, width, viewport, canvas, cx)),
+            )
+        })
     }
 
     fn render_permission_group(&self, group: &Group, token: u32, cx: &mut Context<Self>) -> Div {

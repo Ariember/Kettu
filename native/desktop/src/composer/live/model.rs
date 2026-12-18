@@ -253,6 +253,73 @@ pub(super) fn is_fast_mode_toggle(group: &Group) -> Option<(usize, usize, bool)>
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl RectF {
+    pub(super) const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub(super) fn width(self) -> f32 {
+        (self.right - self.left).max(0.)
+    }
+
+    pub(super) fn height(self) -> f32 {
+        (self.bottom - self.top).max(0.)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PickerSide {
+    Above,
+    Below,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FlyoutSide {
+    Right,
+    Left,
+    Inside,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FlyoutLayout {
+    pub side: FlyoutSide,
+    pub width: f32,
+    pub max_list_height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PickerContext {
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+    pub canvas: RectF,
+    pub composer_width: f32,
+    pub is_draft: bool,
+    pub trigger: Option<RectF>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PickerPlacement {
+    pub layout: PickerLayout,
+    pub left: f32,
+    pub top: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub side: PickerSide,
+    pub flyout: FlyoutLayout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct PickerLayout {
     pub width: f32,
     pub height: f32,
@@ -264,6 +331,7 @@ pub(super) struct PickerLayout {
 }
 
 impl PickerLayout {
+    #[cfg(test)]
     pub(super) fn compute(composer_width: f32, viewport_w: f32, viewport_h: f32) -> Self {
         let width_budget = if viewport_w > 0. {
             viewport_w - 16.
@@ -289,8 +357,144 @@ impl PickerLayout {
         }
     }
 
+    pub(super) fn place(ctx: PickerContext) -> PickerPlacement {
+        const H_MARGIN: f32 = 8.;
+        const V_MARGIN: f32 = 4.;
+        const TRIGGER_GAP: f32 = 6.;
+        const PREFERRED_W: f32 = 420.;
+        const MIN_W: f32 = 248.;
+        const PREFERRED_H: f32 = 386.;
+        const MIN_H: f32 = 220.;
+        const MIN_NO_OVERLAP_H: f32 = 180.;
+        const FLYOUT_PREF_W: f32 = 260.;
+        const FLYOUT_MIN_OUTSIDE_W: f32 = 220.;
+        const FLYOUT_GAP: f32 = 6.;
+
+        let canvas_left = ctx.canvas.left.max(0.);
+        let canvas_right = if ctx.canvas.right > canvas_left {
+            ctx.canvas.right
+        } else if ctx.viewport_w > 0. {
+            (ctx.viewport_w - H_MARGIN).max(canvas_left)
+        } else {
+            canvas_left + ctx.composer_width.max(PREFERRED_W)
+        };
+        let canvas_top = ctx.canvas.top.max(0.);
+        let canvas_bottom = if ctx.canvas.bottom > canvas_top {
+            ctx.canvas.bottom
+        } else if ctx.viewport_h > 0. {
+            (ctx.viewport_h - H_MARGIN).max(canvas_top)
+        } else {
+            canvas_top + 600.
+        };
+        let canvas = RectF::new(canvas_left, canvas_top, canvas_right, canvas_bottom);
+
+        let safe_left = canvas_left + H_MARGIN;
+        let safe_right = (canvas_right - H_MARGIN).max(safe_left);
+        let safe_top = canvas_top + V_MARGIN;
+        let safe_bottom = (canvas_bottom - V_MARGIN).max(safe_top);
+        let safe_w = safe_right - safe_left;
+        let safe_h = safe_bottom - safe_top;
+
+        let trigger = ctx
+            .trigger
+            .filter(|r| {
+                r.width() > 0.
+                    && r.height() > 0.
+                    && r.left >= canvas_left - 24.
+                    && r.right <= canvas_right + 24.
+                    && r.top >= canvas_top - 8.
+                    && r.bottom <= canvas_bottom + 8.
+            })
+            .unwrap_or_else(|| estimate_trigger(&ctx, canvas));
+
+        let width = if safe_w >= MIN_W {
+            safe_w.min(PREFERRED_W).floor()
+        } else if safe_w > 0. {
+            let max_vp = if ctx.viewport_w > 0. {
+                (ctx.viewport_w - H_MARGIN * 2.).max(180.)
+            } else {
+                MIN_W
+            };
+            safe_w.max(180.0_f32.min(safe_w)).min(max_vp).floor()
+        } else {
+            MIN_W
+        };
+        let max_left = (safe_right - width).max(safe_left);
+        let left = (trigger.right - width).clamp(safe_left, max_left).floor();
+
+        let room_above = (trigger.top - TRIGGER_GAP - safe_top).max(0.);
+        let room_below = (safe_bottom - (trigger.bottom + TRIGGER_GAP)).max(0.);
+        let side = if room_above >= PREFERRED_H || room_above >= room_below {
+            PickerSide::Above
+        } else {
+            PickerSide::Below
+        };
+        let chosen_room = match side {
+            PickerSide::Above => room_above,
+            PickerSide::Below => room_below,
+        };
+
+        let (height, top) = if chosen_room >= MIN_NO_OVERLAP_H {
+            let h = chosen_room.min(PREFERRED_H).floor();
+            let y = match side {
+                PickerSide::Above => trigger.top - TRIGGER_GAP - h,
+                PickerSide::Below => trigger.bottom + TRIGGER_GAP,
+            };
+            (
+                h,
+                y.clamp(safe_top, (safe_bottom - h).max(safe_top)).floor(),
+            )
+        } else {
+            let floor_h = 140.0_f32.min(safe_h);
+            let h = safe_h.min(MIN_H).max(floor_h).floor();
+            let y = match side {
+                PickerSide::Above => safe_top,
+                PickerSide::Below => (safe_bottom - h).max(safe_top),
+            };
+            (h, y.floor())
+        };
+
+        let narrow_rail = width < 300.;
+        let compact = width < 330. || height < 290.;
+        let layout = Self {
+            width,
+            height,
+            rail_width: if narrow_rail { 42. } else { 48. },
+            slot_size: if narrow_rail { 32. } else { 36. },
+            mark_size: if narrow_rail { 16. } else { 18. },
+            row_height: if compact || height < 350. { 36. } else { 40. },
+            compact,
+        };
+
+        let right_room = safe_right - (left + width + FLYOUT_GAP);
+        let left_room = (left - FLYOUT_GAP) - safe_left;
+        let (fly_side, fly_w) = if right_room >= FLYOUT_MIN_OUTSIDE_W {
+            (FlyoutSide::Right, right_room.min(FLYOUT_PREF_W).floor())
+        } else if left_room >= FLYOUT_MIN_OUTSIDE_W {
+            (FlyoutSide::Left, left_room.min(FLYOUT_PREF_W).floor())
+        } else {
+            let inside_w = (width - layout.rail_width - 12.)
+                .clamp(168., FLYOUT_PREF_W)
+                .floor();
+            (FlyoutSide::Inside, inside_w)
+        };
+        let flyout = FlyoutLayout {
+            side: fly_side,
+            width: fly_w,
+            max_list_height: (height - 84.).clamp(96., 240.).floor(),
+        };
+
+        PickerPlacement {
+            layout,
+            left,
+            top,
+            side,
+            flyout,
+        }
+    }
+
     pub(super) fn show_bars(self) -> bool {
-        !self.compact && self.width >= 340.
+        !self.compact && self.width >= 364.
     }
 
     pub(super) fn main_model_cap(self, settings_rows: usize) -> usize {
@@ -302,6 +506,33 @@ impl PickerLayout {
             _ => 5,
         }
     }
+}
+
+fn estimate_trigger(ctx: &PickerContext, canvas: RectF) -> RectF {
+    let cw = ctx.composer_width.clamp(220., canvas.width().max(220.));
+    let inner_w = (canvas.width() - 14.).max(cw);
+    let composer_right = canvas.left + ((inner_w - cw) * 0.5).max(0.) + cw;
+    let right = (composer_right - 42.).clamp(
+        canvas.left + 80.,
+        (canvas.right - 8.).max(canvas.left + 80.),
+    );
+    let left = (right - 140.).max(canvas.left + 8.);
+    let (top, bottom) = if ctx.is_draft {
+        let stage_top = canvas.top + 52.;
+        let stage_h = (canvas.height() - 52.).max(1.);
+        let top_pad = (ctx.viewport_h * 0.22 - 8.)
+            .max(56.)
+            .min((stage_h - 238.).max(0.));
+        let est_top = (stage_top + top_pad + 136.).clamp(
+            canvas.top + 72.,
+            (canvas.bottom - 90.).max(canvas.top + 72.),
+        );
+        (est_top, (est_top + 28.).min(canvas.bottom - 8.))
+    } else {
+        let est_bottom = (canvas.bottom - 62.).max(canvas.top + 100.);
+        ((est_bottom - 28.).max(canvas.top + 72.), est_bottom)
+    };
+    RectF::new(left, top, right, bottom)
 }
 
 #[derive(Clone, Copy)]
@@ -1643,5 +1874,144 @@ mod tests {
             ],
         };
         assert_eq!(is_fast_mode_toggle(&toggle_group), Some((0, 1, true)));
+    }
+
+    #[test]
+    fn placement_stays_below_title_bar_and_clear_of_centered_draft_trigger() {
+        // Windows 860x710 with BAND=40, GAP=8, 272px sidebar open.
+        let canvas = RectF::new(272., 48., 852., 702.);
+        let trigger = RectF::new(620., 386., 760., 414.);
+        let placed = PickerLayout::place(PickerContext {
+            viewport_w: 860.,
+            viewport_h: 710.,
+            canvas,
+            composer_width: 518.,
+            is_draft: true,
+            trigger: Some(trigger),
+        });
+        assert_eq!(placed.side, PickerSide::Above);
+        assert!(placed.top >= canvas.top + 4., "must stay below title bar");
+        assert!(
+            placed.top + placed.layout.height <= trigger.top - 6.,
+            "must not cover composer trigger"
+        );
+        assert!(placed.left >= canvas.left + 8., "must not cross sidebar");
+        assert!(placed.left + placed.layout.width <= canvas.right - 8.);
+        assert_eq!(placed.layout.width, 420.);
+        assert!(placed.layout.show_bars());
+
+        // Deterministic fallback without measured trigger bounds stays safe too.
+        let fallback = PickerLayout::place(PickerContext {
+            viewport_w: 860.,
+            viewport_h: 710.,
+            canvas,
+            composer_width: 518.,
+            is_draft: true,
+            trigger: None,
+        });
+        assert!(fallback.top >= canvas.top + 4.);
+        assert!(fallback.left >= canvas.left + 8.);
+        assert!(fallback.left + fallback.layout.width <= canvas.right - 8.);
+    }
+
+    #[test]
+    fn placement_flips_below_on_short_window_when_bottom_has_more_room() {
+        let canvas = RectF::new(272., 48., 852., 512.);
+        let trigger = RectF::new(620., 224., 760., 252.);
+        let placed = PickerLayout::place(PickerContext {
+            viewport_w: 860.,
+            viewport_h: 520.,
+            canvas,
+            composer_width: 518.,
+            is_draft: true,
+            trigger: Some(trigger),
+        });
+        assert_eq!(placed.side, PickerSide::Below);
+        assert_eq!(placed.top, trigger.bottom + 6.);
+        assert!(placed.top + placed.layout.height <= canvas.bottom - 4.);
+        assert!(placed.top >= canvas.top + 4.);
+    }
+
+    #[test]
+    fn placement_clamps_inside_narrow_canvas_without_crossing_sidebar() {
+        // Narrow canvas beside an open 272px sidebar where right-aligning to trigger would spill left.
+        let narrow_sheet = RectF::new(272., 48., 752., 672.);
+        let trigger = RectF::new(530., 590., 660., 618.);
+        let placed = PickerLayout::place(PickerContext {
+            viewport_w: 760.,
+            viewport_h: 680.,
+            canvas: narrow_sheet,
+            composer_width: 400.,
+            is_draft: false,
+            trigger: Some(trigger),
+        });
+        assert_eq!(placed.side, PickerSide::Above);
+        assert_eq!(placed.left, narrow_sheet.left + 8.);
+        assert!(placed.left + placed.layout.width <= narrow_sheet.right - 8.);
+        assert_eq!(placed.flyout.side, FlyoutSide::Inside);
+        assert!(placed.flyout.width <= placed.layout.width - placed.layout.rail_width);
+
+        // Tight split pane (<364px popover width) folds rating bars to preserve model title room.
+        let split_sheet = RectF::new(272., 48., 632., 672.);
+        let split_placed = PickerLayout::place(PickerContext {
+            viewport_w: 1120.,
+            viewport_h: 680.,
+            canvas: split_sheet,
+            composer_width: 310.,
+            is_draft: false,
+            trigger: Some(RectF::new(450., 590., 580., 618.)),
+        });
+        assert_eq!(split_placed.layout.width, 344.);
+        assert!(!split_placed.layout.show_bars());
+        assert!(split_placed.left >= split_sheet.left + 8.);
+        assert!(split_placed.left + split_placed.layout.width <= split_sheet.right - 8.);
+    }
+
+    #[test]
+    fn placement_handles_more_flyout_sides_and_extreme_short_windows() {
+        // Wide canvas puts More flyout beside the popover without crossing canvas edges.
+        let wide = RectF::new(272., 48., 1272., 792.);
+        let wide_placed = PickerLayout::place(PickerContext {
+            viewport_w: 1280.,
+            viewport_h: 800.,
+            canvas: wide,
+            composer_width: 672.,
+            is_draft: false,
+            trigger: Some(RectF::new(820., 700., 960., 728.)),
+        });
+        assert_eq!(wide_placed.layout.height, 386.);
+        assert_eq!(wide_placed.flyout.side, FlyoutSide::Right);
+        assert!(
+            wide_placed.left + wide_placed.layout.width + 6. + wide_placed.flyout.width
+                <= wide.right - 8.
+        );
+
+        // When trigger sits near the right canvas edge, More flyout switches to Left without crossing sidebar.
+        let right_edge_placed = PickerLayout::place(PickerContext {
+            viewport_w: 1280.,
+            viewport_h: 800.,
+            canvas: wide,
+            composer_width: 672.,
+            is_draft: false,
+            trigger: Some(RectF::new(1060., 700., 1200., 728.)),
+        });
+        assert_eq!(right_edge_placed.flyout.side, FlyoutSide::Left);
+        assert!(right_edge_placed.left - 6. - right_edge_placed.flyout.width >= wide.left + 8.);
+
+        // Extreme tiny window stays strictly inside titlebar and window bounds.
+        let tiny = RectF::new(8., 48., 292., 312.);
+        let tiny_placed = PickerLayout::place(PickerContext {
+            viewport_w: 300.,
+            viewport_h: 320.,
+            canvas: tiny,
+            composer_width: 240.,
+            is_draft: true,
+            trigger: Some(RectF::new(120., 160., 260., 188.)),
+        });
+        assert!(tiny_placed.top >= tiny.top + 4.);
+        assert!(tiny_placed.top + tiny_placed.layout.height <= tiny.bottom - 4.);
+        assert!(tiny_placed.left >= tiny.left + 8.);
+        assert!(tiny_placed.left + tiny_placed.layout.width <= tiny.right - 8.);
+        assert!(tiny_placed.flyout.max_list_height <= tiny_placed.layout.height);
     }
 }
