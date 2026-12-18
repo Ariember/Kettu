@@ -12,7 +12,7 @@ import { AgentOptionsStore, hasModelOption, type AgentOptionsFile } from './agen
 import { AgentManager } from './agents'
 import type { ExitInfo, SpawnedAgent } from './agent-process'
 import type { AgentConnection, AgentInit, ConnectionHooks, SessionOptions } from './connection'
-import type { Env } from './find-command'
+import { windowsPathProbe, type Env } from './find-command'
 import { formatCommand } from './quote'
 import { TextRing } from './ring'
 import { setLocale } from './i18n'
@@ -4113,20 +4113,22 @@ describe('Hosted CLI binaryPath switch without restarting running sessions (#651
   it('discovers a global cline CLI on PATH while keeping cline-sdk preferred for Kettu installs (#6538)', async () => {
     const dir = await tempFolder('kettu-cline-detect-')
     const binDir = path.join(dir, 'bin')
-    const globalCline = path.join(binDir, 'cline')
+    const windows = process.platform === 'win32'
+    const globalCline = path.join(binDir, windows ? 'cline.exe' : 'cline')
     await mkdir(binDir, { recursive: true })
     await writeFile(globalCline, '#!/bin/sh\necho 3.0.76\n')
     await chmod(globalCline, 0o755)
 
+    const env = { PATH: binDir }
     const detectedGlobal = await detectAgent(CLINE, {
-      platform: 'darwin',
-      env: { PATH: binDir },
+      platform: windows ? 'win32' : 'darwin',
+      env,
       nodeRuntime: { command: process.execPath, env: {} },
       binaryOverride: null,
       node: { nodePath: process.execPath, nodeVersion: '22.14.0', npmPath: '/usr/bin/npm' },
       adaptersDir: path.join(dir, 'harnesses'),
       versions: { wanted: '3.0.74' },
-      isExecutable: async (file) => file === globalCline,
+      isExecutable: windows ? windowsPathProbe(env) : async (file) => file === globalCline,
       isDesktopApp: async () => false,
       probeCli: async () => ({ version: '3.0.76' }),
     })

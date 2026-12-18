@@ -94,6 +94,8 @@ for (const [name, flags] of runs) {
       'editor',
       'changes',
       'shell',
+      'draft-models',
+      'filtered-models',
       'search',
       'options',
       'side',

@@ -45,6 +45,16 @@ const options = {
 
 export async function verifyLiveAgents(LiveAgents) {
   const calls = []
+  const now = () => Date.now()
+  const freshOptions = () => ({ ...options, observedAt: now() })
+  const agyOptions = {
+    agentId: agy.id,
+    config: [
+      select('engine', 'model', 'neon', ['neon', 'none', 'MODEL_PLACEHOLDER_X']),
+      select('__mode', 'mode', 'default', ['default', 'auto']),
+    ],
+    remembered: {},
+  }
   const responses = {
     'agents.list': [
       { ...codex, account: { name: 'private' }, detail: 'private' },
@@ -58,24 +68,14 @@ export async function verifyLiveAgents(LiveAgents) {
     'agents.check': [agy, codex],
     'agents.readFirstOptions': undefined,
     'agents.readOptions': undefined,
-    'agents.options': [
-      {
-        agentId: agy.id,
-        config: [
-          select('engine', 'model', 'neon', ['neon', 'none', 'MODEL_PLACEHOLDER_X']),
-          select('__mode', 'mode', 'default', ['default', 'auto']),
-        ],
-        remembered: {},
-      },
-      options,
-    ],
+    'agents.options': [agyOptions, freshOptions()],
   }
   const agents = new LiveAgents({
     async request(method, params) {
       calls.push([method, params])
       assert.ok(Object.hasOwn(responses, method))
       const response = responses[method]
-      return typeof response === 'function' ? response() : response
+      return typeof response === 'function' ? response(params) : response
     },
   })
 
@@ -86,16 +86,18 @@ export async function verifyLiveAgents(LiveAgents) {
   assert.deepEqual(calls, [['agents.list', undefined]])
   for (const id of ['fake-agent', 'opencode', 'pi', 'deepseek', 'cline', 'grok']) {
     await assert.rejects(agents.check(id, project), unavailable)
+    await assert.rejects(agents.check(id, project, { retry: true }), unavailable)
   }
   assert.ok(calls.every(([method]) => method === 'agents.list'))
   calls.length = 0
   const create = (model, mode) => agents.createParams('codex', project, model, mode)
   assert.throws(() => create(), unavailable)
+
+  // A known agent skips binary detection. The host still validates project config.
   const checked = await agents.check('codex', project)
   assert.deepEqual(calls, [
     ['agents.list', undefined],
-    ['agents.check', { agentId: 'codex' }],
-    ['agents.readFirstOptions', { agentId: 'codex' }],
+    ['agents.options', undefined],
     ['agents.readOptions', { agentId: 'codex', projectPath: project }],
     ['agents.options', undefined],
     ['agents.list', undefined],
@@ -121,12 +123,20 @@ export async function verifyLiveAgents(LiveAgents) {
   assert.throws(() => agents.createParams('codex', project + '-other'), unavailable)
   assert.throws(() => agents.createParams(agy.id, project), unavailable)
 
+  // Cold binary profile bootstraps via readFirstOptions once without duplicate readOptions.
   calls.length = 0
+  responses['agents.options'] = []
+  responses['agents.readFirstOptions'] = () => {
+    responses['agents.options'] = [{ ...agyOptions, observedAt: now() }]
+  }
   const neon = await agents.check(agy.id, project)
-  assert.deepEqual(
-    calls.filter(([method]) => method === 'agents.readFirstOptions'),
-    [['agents.readFirstOptions', { agentId: agy.id }]],
-  )
+  assert.deepEqual(calls, [
+    ['agents.list', undefined],
+    ['agents.options', undefined],
+    ['agents.readFirstOptions', { agentId: agy.id }],
+    ['agents.options', undefined],
+    ['agents.list', undefined],
+  ])
   assert.deepEqual(neon.models, [{ id: 'neon', name: 'NEON' }])
   assert.equal(neon.mode, 'default')
   assert.deepEqual(agents.createParams(agy.id, project, 'neon', 'auto').options, {
@@ -136,20 +146,61 @@ export async function verifyLiveAgents(LiveAgents) {
   assert.throws(() => agents.createParams(agy.id, project, 'none'), invalid)
   assert.throws(() => create(), unavailable)
 
+  // Install safety: a package-backed agent never calls readFirstOptions even on a cold profile.
+  calls.length = 0
+  responses['agents.readFirstOptions'] = undefined
+  responses['agents.list'] = [
+    { ...codex, package: { name: 'codex-adapter', version: '1.0.0', installed: true } },
+    agy,
+  ]
+  responses['agents.options'] = []
+  await agents.check('codex', project)
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ['agents.list', 'agents.options', 'agents.readOptions', 'agents.options', 'agents.list'],
+  )
+  responses['agents.list'] = [codex, agy]
+
+  // A project's default must not leak into a different folder.
   const key = path.sep === '\\' ? project.toLowerCase() : project
+  calls.length = 0
   responses['agents.options'] = [
-    { ...options, remembered: {}, defaults: { [key]: { model: 'two' } } },
+    { ...options, observedAt: now(), remembered: {}, defaults: { [key]: { model: 'two' } } },
   ]
   assert.equal((await agents.check('codex', project)).model, 'two')
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ['agents.list', 'agents.options', 'agents.readOptions', 'agents.options', 'agents.list'],
+  )
+  calls.length = 0
   assert.equal((await agents.check('codex', project + '-other')).model, undefined)
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ['agents.list', 'agents.options', 'agents.readOptions', 'agents.options', 'agents.list'],
+  )
   assert.throws(() => create(), unavailable)
 
+  // A provisional binary entry still needs its first complete options.
+  calls.length = 0
+  responses['agents.options'] = [{ ...options, observedAt: now() - 10 * 60_000 }]
+  await agents.check('codex', project)
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ['agents.list', 'agents.options', 'agents.readOptions', 'agents.options', 'agents.list'],
+  )
+
+  calls.length = 0
   responses['agents.options'] = [
-    { ...options, provisional: true, remembered: {}, startMode: undefined },
+    { ...options, observedAt: now(), provisional: true, remembered: {}, startMode: undefined },
   ]
   const provisional = await agents.check('codex', project)
   assert.equal(provisional.model, undefined)
   assert.equal(provisional.mode, undefined)
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ['agents.list', 'agents.options', 'agents.readFirstOptions', 'agents.options', 'agents.list'],
+  )
+
   responses['agents.options'] = []
   const defaults = await agents.check('codex', project)
   assert.deepEqual(defaults.models, [])
@@ -158,6 +209,7 @@ export async function verifyLiveAgents(LiveAgents) {
   assert.throws(() => create('one'), invalid)
   assert.throws(() => create(undefined, 'agent-full-access'), invalid)
 
+  // Blocked states trigger an explicit agents.check recovery probe and stop before option reads if still blocked.
   for (const blocked of [
     { state: 'not-installed' },
     { state: 'failed' },
@@ -166,6 +218,7 @@ export async function verifyLiveAgents(LiveAgents) {
     { credentialExpired: true },
   ]) {
     calls.length = 0
+    responses['agents.list'] = [{ ...codex, ...blocked }]
     responses['agents.check'] = [{ ...codex, ...blocked }]
     await assert.rejects(
       agents.check('codex', project),
@@ -178,8 +231,39 @@ export async function verifyLiveAgents(LiveAgents) {
     assert.throws(() => create(), unavailable)
   }
 
-  responses['agents.check'] = [codex]
-  responses['agents.options'] = [options]
+  // Recovery: if agents.check reports the agent is now available, retry succeeds and resets retry state.
+  calls.length = 0
+  responses['agents.list'] = [{ ...codex, state: 'not-installed' }]
+  responses['agents.check'] = () => {
+    responses['agents.list'] = [codex]
+    return [codex]
+  }
+  responses['agents.options'] = [freshOptions()]
+  await agents.check('codex', project)
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    [
+      'agents.list',
+      'agents.check',
+      'agents.options',
+      'agents.readOptions',
+      'agents.options',
+      'agents.list',
+    ],
+  )
+
+  // After a clean recovery, normal switches return to the fast path without agents.check.
+  calls.length = 0
+  responses['agents.list'] = [codex, agy]
+  responses['agents.options'] = [freshOptions()]
+  await agents.check('codex', project)
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ['agents.list', 'agents.options', 'agents.readOptions', 'agents.options', 'agents.list'],
+  )
+
+  // Superseded concurrent check stops early, preserves the newer draft, and does not taint retry state.
+  responses['agents.options'] = []
   const started = Promise.withResolvers()
   const release = Promise.withResolvers()
   responses['agents.readFirstOptions'] = () => {
@@ -189,10 +273,24 @@ export async function verifyLiveAgents(LiveAgents) {
   const earlier = agents.check('codex', project + '-other')
   await started.promise
   responses['agents.readFirstOptions'] = undefined
+  responses['agents.options'] = [freshOptions()]
   await agents.check('codex', project)
+  calls.length = 0
   release.resolve()
   await assert.rejects(earlier, unavailable)
+  assert.deepEqual(calls, [])
   assert.equal(create().projectPath, project)
+
+  // Next check stays on the fast path because the superseded check was not a real failure.
+  calls.length = 0
+  await agents.check('codex', project)
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ['agents.list', 'agents.options', 'agents.readOptions', 'agents.options', 'agents.list'],
+  )
+
+  // Real option-read failure clears checked state and triggers agents.check on the next retry.
+  responses['agents.options'] = [options]
   responses['agents.readOptions'] = () => {
     throw new Error('private')
   }
@@ -201,6 +299,25 @@ export async function verifyLiveAgents(LiveAgents) {
     message: 'agent_unavailable',
   })
   assert.throws(() => create(), unavailable)
+
+  calls.length = 0
+  responses['agents.readOptions'] = undefined
+  responses['agents.options'] = [freshOptions()]
+  await agents.check('codex', project)
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    [
+      'agents.list',
+      'agents.check',
+      'agents.options',
+      'agents.readOptions',
+      'agents.options',
+      'agents.list',
+    ],
+  )
+
+  // Post-read auth flip rejects with auth_required and clears checked state.
+  responses['agents.options'] = [options]
   responses['agents.readOptions'] = () => {
     responses['agents.list'] = [{ ...codex, signIn: 'required' }]
   }

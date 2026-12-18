@@ -2,6 +2,7 @@ mod attachments;
 pub(crate) use attachments::Submission;
 mod completions;
 mod live;
+mod models;
 mod panes;
 pub(crate) mod stash;
 mod usage;
@@ -681,6 +682,7 @@ pub(crate) struct Composer {
     committed: Rope,
     editor_rows: usize,
     wf_search: Entity<InputState>,
+    model_picker: models::Picker,
     drafts: panes::Drafts,
     local_projects: Vec<OpenedLocalProject>,
     wf_selections: Vec<(String, Option<workflow::WorkflowSelection>)>,
@@ -706,6 +708,7 @@ impl Composer {
                 .indent_with_tab(false)
         });
         let wf_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search workflows…"));
+        let model_picker = models::Picker::new(window, cx);
 
         let input_sub = cx.subscribe_in(
             &input,
@@ -750,6 +753,7 @@ impl Composer {
             committed: Rope::default(),
             editor_rows: 8,
             wf_search,
+            model_picker,
             drafts: panes::Drafts::default(),
             local_projects: Vec::new(),
             wf_selections: Vec::new(),
@@ -1041,6 +1045,11 @@ impl Workbench {
             }
         }
         self.composer.open_menu = (self.composer.open_menu != Some(kind)).then_some(kind);
+        if kind == ComposerMenu::Model && self.live.is_some() {
+            self.sessions[self.active].live.preview = None;
+            self.composer.model_picker.reset();
+            self.check_initial_agent(cx);
+        }
         cx.notify();
     }
 
@@ -2734,6 +2743,9 @@ impl Workbench {
         {
             self.prepare_live_mentions(window, cx);
         }
+        if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Model) {
+            self.prepare_model_picker(window, cx);
+        }
         let session = &self.sessions[index];
         let context = usage::Tray::for_session(session, self.settings.usage_composer_pills);
         if focused && context.is_none() && self.composer.open_menu == Some(ComposerMenu::Context) {
@@ -3345,13 +3357,19 @@ impl Workbench {
                 // GPUI dispatches input actions before raw key events. Capture only
                 // unmodified choices here, before the textarea can move or submit.
                 .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                    this.step_inline(true, window, cx);
+                    if !this.step_model(true, cx) {
+                        this.step_inline(true, window, cx);
+                    }
                 }))
                 .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                    this.step_inline(false, window, cx);
+                    if !this.step_model(false, cx) {
+                        this.step_inline(false, window, cx);
+                    }
                 }))
                 .capture_action(cx.listener(|this, action: &Enter, window, cx| {
-                    if this.composer.is_composing(cx) {
+                    if this.accept_model(window, cx) {
+                        cx.stop_propagation();
+                    } else if this.composer.is_composing(cx) {
                         this.composer.input.update(cx, |state, cx| {
                             EntityInputHandler::unmark_text(state, window, cx);
                         });
@@ -3395,7 +3413,7 @@ impl Workbench {
                     }
                 }))
                 .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                    if this.composer.is_composing(cx) {
+                    if this.composer.is_composing(cx) || this.model_composing(cx) {
                         return;
                     }
                     if this.composer.open_menu.take().is_some() {
@@ -3597,13 +3615,8 @@ impl Workbench {
                                             })
                                             .when(perm_open, |d| {
                                                 d.child(div().absolute().top_0().left_0().child(
-                                                    if let Some(live) = &self.live {
-                                                        self.live_popover(
-                                                            live,
-                                                            ComposerMenu::Permission,
-                                                            width,
-                                                            cx,
-                                                        )
+                                                    if self.live.is_some() {
+                                                        self.live_permission_popover(width, cx)
                                                     } else {
                                                         self.render_permission_popover(width, cx)
                                                             .into_any_element()
@@ -3635,7 +3648,16 @@ impl Workbench {
                                             )
                                         }
                                     })
-                                    .child(
+                                    .child(if let Some(live) = &self.live {
+                                        self.render_live_model_trigger(
+                                            live,
+                                            index,
+                                            focused,
+                                            width,
+                                            window.viewport_size(),
+                                            cx,
+                                        )
+                                    } else {
                                         div()
                                             .relative()
                                             .min_w_0()
@@ -3723,21 +3745,14 @@ impl Workbench {
                                                 ),
                                             )
                                             .when(model_open, |d| {
-                                                d.child(div().absolute().top_0().right_0().child(
-                                                    if let Some(live) = &self.live {
-                                                        self.live_popover(
-                                                            live,
-                                                            ComposerMenu::Model,
-                                                            width,
-                                                            cx,
-                                                        )
-                                                    } else {
+                                                d.child(
+                                                    div().absolute().top_0().right_0().child(
                                                         self.render_model_popover(width, cx)
-                                                            .into_any_element()
-                                                    },
-                                                ))
-                                            }),
-                                    )
+                                                            .into_any_element(),
+                                                    ),
+                                                )
+                                            })
+                                    })
                                     .child(send_slot),
                             ),
                     ),

@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { platform } from 'node:process'
 import type { AgentOptions, AgentStatus, HostParams } from '@shared/agent-host'
-import { harnessOf, isAgentId, isFullAccessMode, isStartMode, type AgentId } from '@shared/agents'
+import {
+  harnessOf,
+  isAgentId,
+  isFullAccessMode,
+  isStartMode,
+  sortAgentIds,
+  type AgentId,
+} from '@shared/agents'
 import { modelHasNoLevels } from '@shared/effort'
 import { redactLogText } from '@shared/log/process-log'
 import type { ConfigOption } from '@shared/thread'
@@ -29,6 +36,16 @@ export interface LiveAgent {
   mode?: string
 }
 
+export interface LiveAgentsFrame {
+  agents: LiveAgent[]
+  discovering?: true
+}
+
+export interface CheckAgentOptions {
+  retry?: boolean
+  stale?: () => boolean
+}
+
 interface Selection {
   optionId: string
   choices: Choice[]
@@ -43,11 +60,18 @@ interface CheckedAgent {
   efforts: Map<string | undefined, Selection & { revision: string; picked?: string }>
 }
 
-function visible(status: AgentStatus): boolean {
+function isTrackable(status: AgentStatus | undefined): status is AgentStatus {
   return (
+    !!status &&
     isAgentId(status.id) &&
     harnessOf(status.id) !== 'fake-agent' &&
-    status.harnessId !== 'fake-agent' &&
+    status.harnessId !== 'fake-agent'
+  )
+}
+
+function visible(status: AgentStatus): boolean {
+  return (
+    isTrackable(status) &&
     status.registered !== false &&
     !status.uninstalled &&
     !status.hidden &&
@@ -69,13 +93,160 @@ function stateOf(status: AgentStatus): LiveAgent['state'] {
   return 'unavailable'
 }
 
-function requireInstalled(statuses: AgentStatus[], id: AgentId): AgentStatus {
-  const status = statuses.find((item) => item.id === id && visible(item))
-  if (!status) throw new PreviewError('agent_unavailable')
+function isUsableState(state: LiveAgent['state']): boolean {
+  return state === 'available' || state === 'unchecked'
+}
+
+function toLiveAgent(status: AgentStatus): LiveAgent {
+  return {
+    id: status.id,
+    name: status.name,
+    state: stateOf(status),
+    models: [],
+    modes: [],
+  }
+}
+
+function sameLiveAgents(a: readonly LiveAgent[] | undefined, b: readonly LiveAgent[]): boolean {
+  if (!a || a.length !== b.length) return false
+  return a.every(
+    (item, index) =>
+      item.id === b[index]!.id && item.name === b[index]!.name && item.state === b[index]!.state,
+  )
+}
+
+function projectStatuses(
+  statuses: readonly AgentStatus[],
+  onStatus?: (status: AgentStatus) => void,
+): LiveAgent[] {
+  const byId = new Map<AgentId, AgentStatus>()
+  for (const status of statuses) {
+    if (visible(status)) byId.set(status.id, status)
+  }
+  const agents: LiveAgent[] = []
+  for (const id of sortAgentIds(byId.keys())) {
+    const status = byId.get(id)!
+    onStatus?.(status)
+    agents.push(toLiveAgent(status))
+  }
+  return agents
+}
+
+function requireStatusInstalled(status: AgentStatus | undefined): AgentStatus {
+  if (!status || !visible(status)) throw new PreviewError('agent_unavailable')
   const state = stateOf(status)
   if (state === 'auth_required') throw new PreviewError('auth_required')
-  if (state !== 'available' && state !== 'unchecked') throw new PreviewError('agent_unavailable')
+  if (!isUsableState(state)) throw new PreviewError('agent_unavailable')
   return status
+}
+
+function canBootstrapFirstOptions(agentId: AgentId, status: AgentStatus): boolean {
+  const harness = harnessOf(agentId)
+  return (
+    (harness === 'codex' || harness === 'antigravity') &&
+    Boolean(status.binaryPath) &&
+    !status.package
+  )
+}
+
+// Tracks live agent statuses across progressive discovery, agents.list calibration,
+// subsequent status updates and explicit retry state without leaking hidden/unavailable agents.
+export class LiveAgentCatalog {
+  private readonly statuses = new Map<AgentId, AgentStatus>()
+  private readonly removed = new Set<AgentId>()
+  private readonly failed = new Set<AgentId>()
+  private calibrated = false
+  private loadSeq = 0
+  private lastEmitted?: LiveAgent[]
+
+  constructor(private readonly onCheckUpdate?: () => void) {}
+
+  get isCalibrated(): boolean {
+    return this.calibrated
+  }
+
+  statusOf(id: AgentId): AgentStatus | undefined {
+    return this.statuses.get(id)
+  }
+
+  wasRemoved(id: AgentId): boolean {
+    return this.removed.has(id)
+  }
+
+  needsRetry(id: AgentId): boolean {
+    return this.failed.has(id)
+  }
+
+  markFailed(id: AgentId): void {
+    this.failed.add(id)
+  }
+
+  clearFailed(id: AgentId): void {
+    this.failed.delete(id)
+  }
+
+  assertUsable(id: AgentId): void {
+    if (this.removed.has(id)) throw new PreviewError('agent_unavailable')
+    const status = this.statuses.get(id)
+    if (status) {
+      requireStatusInstalled(status)
+    } else if (this.calibrated) {
+      throw new PreviewError('agent_unavailable')
+    }
+  }
+
+  receiveStatus(status: AgentStatus): void {
+    if (!isTrackable(status)) return
+    this.removed.delete(status.id)
+    this.statuses.set(status.id, status)
+  }
+
+  receiveRemoved(agentId: AgentId): void {
+    if (!isAgentId(agentId) || harnessOf(agentId) === 'fake-agent') return
+    this.statuses.delete(agentId)
+    this.removed.add(agentId)
+    this.failed.delete(agentId)
+  }
+
+  applyChecked(agentId: AgentId, match: AgentStatus | undefined): void {
+    if (isTrackable(match)) {
+      this.receiveStatus(match)
+    } else if (this.statuses.has(agentId)) {
+      this.receiveRemoved(agentId)
+    }
+    if (this.calibrated || this.lastEmitted !== undefined) {
+      this.onCheckUpdate?.()
+    }
+  }
+
+  beginLoad(): number {
+    return ++this.loadSeq
+  }
+
+  calibrate(
+    seq: number,
+    statuses: readonly AgentStatus[],
+    onStatus?: (status: AgentStatus) => void,
+  ): LiveAgent[] | undefined {
+    if (seq !== this.loadSeq) return undefined
+    this.statuses.clear()
+    this.removed.clear()
+    for (const status of statuses) {
+      if (isTrackable(status)) this.statuses.set(status.id, status)
+    }
+    this.calibrated = true
+    const agents = projectStatuses([...this.statuses.values()], onStatus)
+    this.lastEmitted = agents
+    return agents
+  }
+
+  nextFrame(): LiveAgentsFrame | undefined {
+    const agents = projectStatuses([...this.statuses.values()])
+    if (sameLiveAgents(this.lastEmitted, agents)) return
+    if (!this.calibrated && !this.lastEmitted && !agents.some((a) => isUsableState(a.state))) return
+    this.lastEmitted = agents
+    return this.calibrated ? { agents } : { agents, discovering: true }
+  }
 }
 
 // Cached choices can come from a previous launch in a different language.
@@ -199,25 +370,46 @@ function setChoice(
 }
 
 export class LiveAgents {
+  private readonly failed = new Set<AgentId>()
   private checked?: CheckedAgent
   private revision = 0
 
-  constructor(private readonly port: HostRequester) {}
+  constructor(
+    private readonly port: HostRequester,
+    private readonly catalog?: LiveAgentCatalog,
+  ) {}
+
+  private needsRetry(agent: AgentId): boolean {
+    return this.catalog ? this.catalog.needsRetry(agent) : this.failed.has(agent)
+  }
+
+  private markFailed(agent: AgentId): void {
+    if (this.catalog) this.catalog.markFailed(agent)
+    else this.failed.add(agent)
+  }
+
+  private clearFailed(agent: AgentId): void {
+    if (this.catalog) this.catalog.clearFailed(agent)
+    else this.failed.delete(agent)
+  }
+
+  private async resolveStatus(agent: AgentId): Promise<AgentStatus | undefined> {
+    if (this.catalog) {
+      if (this.catalog.wasRemoved(agent)) return undefined
+      const known = this.catalog.statusOf(agent)
+      if (known) return known
+      if (this.catalog.isCalibrated) return undefined
+    }
+    const statuses = await this.port.request('agents.list', undefined)
+    return statuses.find((item) => item.id === agent)
+  }
 
   async list(onStatus?: (status: AgentStatus) => void): Promise<LiveAgent[]> {
     try {
       const statuses = await this.port.request('agents.list', undefined)
-      const shown = statuses.filter(visible)
-      if (onStatus) shown.forEach(onStatus)
-      const agents = shown.map((status) => ({
-        id: status.id,
-        name: status.name,
-        state: stateOf(status),
-        models: [],
-        modes: [],
-      }))
+      const agents = projectStatuses(statuses, onStatus)
       const current = agents.find((agent) => agent.id === this.checked?.agentId)
-      if (current?.state !== 'available' && current?.state !== 'unchecked') this.checked = undefined
+      if (!current || !isUsableState(current.state)) this.checked = undefined
       return agents
     } catch (error) {
       this.checked = undefined
@@ -225,36 +417,60 @@ export class LiveAgents {
     }
   }
 
-  async check(agent: string, project: string): Promise<LiveAgent> {
+  async check(agent: string, project: string, options?: CheckAgentOptions): Promise<LiveAgent> {
     const revision = ++this.revision
     this.checked = undefined
+    const stale = () => revision !== this.revision || options?.stale?.() === true
+    let visibleAgent: AgentId | undefined
     try {
       if (!isAgentId(agent) || typeof project !== 'string' || !project.trim()) {
         throw new PreviewError('invalid_request')
       }
-      if (!(await this.list()).some((item) => item.id === agent)) {
+      const current = await this.resolveStatus(agent)
+      if (stale()) throw new PreviewError('agent_unavailable')
+      if (!current || !visible(current)) {
         throw new PreviewError('agent_unavailable')
       }
+      visibleAgent = agent
       const params = { agentId: agent }
-      const installed = requireInstalled(await this.port.request('agents.check', params), agent)
-      // readOptions only refreshes running agents on a cold profile. Bootstrap the
-      // selected binary like New session does, never a package that might install on start.
-      const harness = harnessOf(agent)
-      if (
-        (harness === 'codex' || harness === 'antigravity') &&
-        installed.binaryPath &&
-        !installed.package
-      ) {
-        await this.port.request('agents.readFirstOptions', params)
+      const forceCheck = options?.retry === true || this.needsRetry(agent)
+      let installed = current
+      if (forceCheck || !isUsableState(stateOf(current))) {
+        const before = this.catalog?.statusOf(agent)
+        const checkedStatuses = await this.port.request('agents.check', params)
+        if (stale()) throw new PreviewError('agent_unavailable')
+        // A removal or sign-in change received during the check takes precedence.
+        const latest = this.catalog?.statusOf(agent)
+        if (this.catalog?.wasRemoved(agent) || latest !== before) {
+          installed = requireStatusInstalled(latest)
+        } else {
+          const match = checkedStatuses.find((item) => item.id === agent)
+          this.catalog?.applyChecked(agent, match)
+          installed = requireStatusInstalled(match)
+        }
       }
-      await this.port.request('agents.readOptions', { ...params, projectPath: project })
-      const entries = await this.port.request('agents.options', undefined)
-      // readOptions can resolve after marking the agent as requiring sign-in.
-      const status = requireInstalled(await this.port.request('agents.list', undefined), agent)
-      const entry = entries.find((item) => item.agentId === agent)
+
+      // Only the host knows if the CLI config or the project's defaults have
+      // changed since observation. Its readOptions already skips fresh probes.
+      const cached = (await this.port.request('agents.options', undefined)).find(
+        (item) => item.agentId === agent,
+      )
+      if (stale()) throw new PreviewError('agent_unavailable')
+      if ((!cached || cached.provisional) && canBootstrapFirstOptions(agent, installed)) {
+        await this.port.request('agents.readFirstOptions', params)
+      } else {
+        await this.port.request('agents.readOptions', { ...params, projectPath: project })
+      }
+      if (stale()) throw new PreviewError('agent_unavailable')
+      const entry = (await this.port.request('agents.options', undefined)).find(
+        (item) => item.agentId === agent,
+      )
+      // Both option reads can resolve after marking the agent as requiring sign-in.
+      const status = requireStatusInstalled(await this.resolveStatus(agent))
+      if (stale()) throw new PreviewError('agent_unavailable')
       const model = selection(entry, project, 'model')
       const mode = selection(entry, project, 'mode')
-      if (revision !== this.revision) throw new PreviewError('agent_unavailable')
+      this.clearFailed(agent)
       this.checked = { agentId: agent, project, model, mode, efforts: draftLevels(entry, model) }
       return {
         id: agent,
@@ -266,6 +482,7 @@ export class LiveAgents {
         ...(mode?.value && { mode: mode.value }),
       }
     } catch (error) {
+      if (visibleAgent && !stale()) this.markFailed(visibleAgent)
       throw new PreviewError(toSafeErrorCode(error, 'agent_unavailable'))
     }
   }
@@ -273,6 +490,7 @@ export class LiveAgents {
   draftEffort(model: string | undefined) {
     const checked = this.checked
     if (!checked) throw new PreviewError('agent_unavailable')
+    this.catalog?.assertUsable(checked.agentId)
     if (model !== undefined && !checked.model?.choices.some((choice) => choice.id === model))
       throw new PreviewError('invalid_request')
     return checked.efforts.get(model)
@@ -288,6 +506,7 @@ export class LiveAgents {
     if (!checked || checked.agentId !== agent || checked.project !== project) {
       throw new PreviewError('agent_unavailable')
     }
+    this.catalog?.assertUsable(checked.agentId)
     // Only user picks override the host's current defaults, especially its permission mode.
     const options: Record<string, string> = {}
     setChoice(options, checked.model, model)

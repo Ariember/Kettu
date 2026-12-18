@@ -42,7 +42,12 @@ pub(super) async fn exercise(
             assert!(commands.is_empty());
             app.fixture_update(session::catalog(), window, cx);
             assert!(app.live.as_ref().unwrap().agents.is_none());
+            app.fixture_update(json!({"op":"agents","discovering":true,"agents":[
+                {"id":"antigravity","name":"Google Antigravity","state":"unchecked","models":[],"modes":[]}
+            ]}), window, cx);
+            assert!(app.live.as_ref().unwrap().discovering);
             app.fixture_update(session::agents(), window, cx);
+            assert!(!app.live.as_ref().unwrap().discovering);
             assert_eq!(app.live.as_ref().unwrap().agents()[0].id, "codex");
             let open = commands.try_recv().expect("missing startup project");
             assert_eq!(open.id, app.active);
@@ -83,6 +88,7 @@ pub(super) async fn exercise(
                 match (service,action) {
                     ("search","search") => app.receive_search(id,token,Ok(session::search()),window,cx),
                     ("options","list") => app.receive_options(id,token,Ok(session::options()),window,cx),
+                    ("options","draft") => app.receive_options(id,token,Ok(session::draft_options()),window,cx),
                     ("settings","get"|"patch") => {
                         let saved = crate::settings_live::capture(&app.settings);
                         app.receive_settings(id,token,Ok(saved),window,cx);

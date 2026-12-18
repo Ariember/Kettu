@@ -50,6 +50,11 @@ pub(crate) enum Request {
         token: u32,
         project: String,
         agent: String,
+        preview: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        accept: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Open {
         epoch: u32,
@@ -149,6 +154,10 @@ enum Update {
     },
     Agents {
         agents: Vec<live::Agent>,
+        #[serde(default)]
+        discovering: bool,
+        #[serde(rename = "defaultAgent")]
+        default_agent: Option<String>,
     },
     Project {
         id: usize,
@@ -547,6 +556,8 @@ impl Workbench {
         if let Some(live) = &mut self.live {
             live.error = None;
             live.agents = None;
+            live.discovering = true;
+            live.default_agent = None;
             if self.sessions[self.active].is_draft() {
                 self.sessions[self.active].agent = live::mark("");
             }

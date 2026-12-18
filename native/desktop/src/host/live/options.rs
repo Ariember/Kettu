@@ -24,7 +24,7 @@ impl Kind {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Item {
     pub name: String,
@@ -34,7 +34,7 @@ pub(crate) struct Item {
     pub full_access: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug, PartialEq, Eq)]
 pub(crate) struct Group {
     pub kind: Kind,
     pub disabled: bool,

@@ -75,6 +75,22 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     return frames.shift()
   }
   try {
+    const scan = new LiveSettings(profile, 'en')
+    assert.equal(scan.host().initialSetupDone, false)
+    const updates = []
+    await scan.bind(async (next) => updates.push(next), ['antigravity', 'codex'])
+    assert.equal(updates.length, 1)
+    const resume = new LiveSettings(profile, 'en')
+    await resume.load()
+    assert.equal(resume.host().initialSetupDone, true)
+    assert.equal(resume.defaultAgent(), 'codex')
+    assert(!('detected' in (await resume.handle(0, 1, { action: 'get' }))))
+    await resume.bind(async (next) => updates.push(next), ['codex', 'antigravity'])
+    assert.equal(updates.length, 1)
+    await resume.bind(async (next) => updates.push(next), ['antigravity'])
+    assert.equal(updates.length, 2)
+    assert.equal(resume.defaultAgent(), 'antigravity')
+    await rm(file)
     await settings.load()
     await settings.bind(async (next) => {
       if (gate) await gate

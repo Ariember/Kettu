@@ -1,5 +1,6 @@
 // Local development entry. The stdio pipe is private to this GPUI process.
 import process from 'node:process'
+import type { AgentStatus } from '@shared/agent-host'
 import { createRedactor } from '@shared/log/redact'
 import { LiveClient } from './live-client'
 import type { LiveResponse } from './live-protocol'
@@ -28,6 +29,10 @@ export async function startLiveHost(): Promise<void> {
     process.stdin.destroy()
   }
   function write(frame: LiveResponse): void {
+    if (frame.op === 'agents' && !frame.discovering) {
+      const preferred = service?.runtime.settings.defaultAgent()
+      if (preferred) frame.defaultAgent = preferred
+    }
     if (!stopped) process.stdout.write(encode(frame))
   }
   process.stdout.once('error', () => {
@@ -44,9 +49,17 @@ export async function startLiveHost(): Promise<void> {
     if (locale !== undefined && locale !== 'zh-CN' && locale !== 'en') {
       throw new Error('Unsupported desktop locale')
     }
-    service = await startLiveService((event) => client?.receive(event), locale)
+    // The catalog must precede agent updates, even on a fast local PATH.
+    const early = new Map<string, AgentStatus>()
+    service = await startLiveService((event) => {
+      if (client) client.receive(event)
+      else if (event.type === 'agent.status') early.set(event.status.id, event.status)
+      else if (event.type === 'agent.removed') early.delete(event.agentId)
+    }, locale)
     if (stopped) return
     client = new LiveClient(service.port, write, service.runtime)
+    for (const status of early.values()) client.receive({ type: 'agent.status', status })
+    early.clear()
     await client.start()
     if (stopped) return
     // Serve workspace requests while CLI discovery runs. A failed discovery must

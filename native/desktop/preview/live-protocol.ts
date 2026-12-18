@@ -47,7 +47,16 @@ export type LiveRequest =
   | Extract<AdapterRequest, { op: SessionOp }>
   | (Extract<AdapterRequest, { op: 'prompt' | 'queue' }> & LiveMessage)
   | { op: 'addproject'; id: number; path: string }
-  | { op: 'checkagent'; id: number; token: number; project: string; agent: string }
+  | {
+      op: 'checkagent'
+      id: number
+      token: number
+      project: string
+      agent: string
+      preview?: boolean
+      accept?: number
+      model?: string
+    }
   | { op: 'open'; id: number; epoch: number; session: string }
   | { op: 'detach'; id: number; epoch: number }
   | { op: 'retry'; id: number; epoch: number }
@@ -81,7 +90,7 @@ export type LiveResponse =
   | (Omit<ServiceRequest, 'data'> & { v: 1 } & ({ data: unknown } | { error: SafeErrorCode }))
   | { v: 1; op: 'accepted'; id: number }
   | { v: 1; op: 'catalog'; projects: LiveProject[]; sessions: LiveSummary[] }
-  | { v: 1; op: 'agents'; agents: LiveAgent[] }
+  | { v: 1; op: 'agents'; agents: LiveAgent[]; discovering?: true; defaultAgent?: string }
   | { v: 1; op: 'project'; id: number; project: LiveProject }
   | { v: 1; op: 'agent'; id: number; token: number; agent: LiveAgent }
   | { v: 1; op: 'created'; id: number; session: LiveSummary }
@@ -192,13 +201,22 @@ export function parseLiveRequest(line: string): LiveRequest {
       fields('path')
       return { op, id, path: projectPath(data.path) }
     case 'checkagent':
-      fields('token', 'project', 'agent')
+      fields('token', 'project', 'agent', 'preview', 'accept', 'model')
+      if (
+        (data.preview !== undefined && typeof data.preview !== 'boolean') ||
+        (data.preview && data.accept !== undefined) ||
+        (data.model !== undefined && data.accept === undefined)
+      )
+        throw new PreviewError('invalid_request')
       return {
         op,
         id,
         token: numberKey(data.token),
         project: projectPath(data.project),
         agent: identifier(data.agent),
+        ...(data.preview === true && { preview: true }),
+        ...(data.accept === undefined ? {} : { accept: numberKey(data.accept) }),
+        ...(data.model === undefined ? {} : { model: identifier(data.model) }),
       }
     case 'open':
       fields('session', 'epoch')

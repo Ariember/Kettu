@@ -1,6 +1,6 @@
 import { realpath, stat } from 'node:fs/promises'
-import type { HostEvent, SessionSummary } from '@shared/agent-host'
-import { LiveAgents } from './live-agents'
+import type { AgentStatus, HostEvent, SessionSummary } from '@shared/agent-host'
+import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
 import { sendLiveMessage } from './live-attachments'
 import { ProjectDirectory } from './live-projects'
 import {
@@ -29,6 +29,7 @@ export { TerminalService } from './live-terminal'
 export { UsageService } from './live-usage'
 
 type Command = Exclude<LiveRequest, PanelRequest | { op: 'service' }>
+type AgentCheck = Extract<Command, { op: 'checkagent' }>
 const fallback: Record<Command['op'], SafeErrorCode> = {
   addproject: 'project_add_failed',
   checkagent: 'agent_check_failed',
@@ -57,17 +58,27 @@ function panelRequest(req: LiveRequest): req is PanelRequest {
 // A desktop row never changes host identity in this connection. Only visible rows
 // hold a replica. Each new subscription gets its own epoch, even for the same row.
 export class LiveClient {
+  private readonly agentCatalog = new LiveAgentCatalog(() => this.emitAgents())
   private readonly drafts = new Map<number, LiveAgents>()
+  private readonly activeDraftChecks = new Map<number, AgentCheck>()
+  // Only one picker can be open. Browsing it leaves the draft and its effort intact.
+  private preview?: { req: AgentCheck; draft: LiveAgents; agent?: LiveAgent }
+  private readonly checkTasks = new Set<Promise<void>>()
   private readonly replicas: ReplicaManager
   private readonly services: LiveServices
   private readonly projects = new ProjectDirectory()
   private readonly sessions = new SessionDirectory(
-    (id) => this.pending.has(id) || this.drafts.has(id),
+    (id) =>
+      this.pending.has(id) ||
+      this.drafts.has(id) ||
+      this.activeDraftChecks.has(id) ||
+      this.preview?.req.id === id,
   )
   private readonly bindings = new Map<number, string>()
   private readonly epochs = new Map<number, number>()
   private readonly pending = new Map<number, Promise<void>>()
   private readonly panels = new Set<Promise<void>>()
+  private catalogSent = false
   private closing = false
 
   constructor(
@@ -97,7 +108,9 @@ export class LiveClient {
         activeOptions: (id, epoch) =>
           this.epochs.get(id) === epoch ? this.replicas.activeOptions(id) : undefined,
         draftOptions: (id) =>
-          this.bindings.has(id) || this.pending.has(id) ? undefined : this.drafts.get(id),
+          this.bindings.has(id) || this.pending.has(id) || this.activeDraftChecks.has(id)
+            ? undefined
+            : this.drafts.get(id),
         project: (path) => {
           if (typeof path !== 'string') throw new PreviewError('invalid_path')
           return this.project(path)
@@ -135,11 +148,23 @@ export class LiveClient {
     })
   }
 
+  private emitAgentsFrame(frame: LiveAgentsFrame): void {
+    if (this.closing) return
+    this.emit({ v: 1, op: 'agents', ...frame })
+  }
+
+  private emitAgents(): void {
+    if (this.closing || !this.catalogSent) return
+    const frame = this.agentCatalog.nextFrame()
+    if (frame) this.emitAgentsFrame(frame)
+  }
+
   async start(): Promise<void> {
     const [projects, sessions] = await Promise.all([
       this.port.request('projects.list', undefined),
       this.port.request('sessions.list', { excludeArchived: true }),
     ])
+    if (this.closing) return
     const visible = sessions.filter(listed)
     this.emit({
       v: 1,
@@ -147,19 +172,37 @@ export class LiveClient {
       projects: this.projects.catalog(projects),
       sessions: visible.map((session) => this.sessions.track(session)),
     })
+    this.catalogSent = true
+    this.emitAgents()
   }
 
   async loadAgents(): Promise<void> {
-    const agents = await new LiveAgents(this.port).list((status) => {
+    const seq = this.agentCatalog.beginLoad()
+    let statuses: AgentStatus[]
+    try {
+      statuses = await this.port.request('agents.list', undefined)
+    } catch (error) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (this.closing) return
+    const agents = this.agentCatalog.calibrate(seq, statuses, (status) => {
       if (!this.closing) this.replicas.receiveAgentStatus(status, true)
     })
-    if (!this.closing) this.emit({ v: 1, op: 'agents', agents })
+    // Always emit one calibrated snapshot without discovering when agents.list finishes.
+    if (agents && !this.closing) this.emitAgentsFrame({ agents })
   }
 
   receive(event: HostEvent): void {
     if (this.closing) return
     this.services.receive(event)
-    if (event.type === 'agent.status') this.replicas.receiveAgentStatus(event.status)
+    if (event.type === 'agent.status') {
+      this.replicas.receiveAgentStatus(event.status)
+      this.agentCatalog.receiveStatus(event.status)
+      this.emitAgents()
+    } else if (event.type === 'agent.removed') {
+      this.agentCatalog.receiveRemoved(event.agentId)
+      this.emitAgents()
+    }
     if (event.type === 'session.patches') this.replicas.receivePatchBatch(event.batch)
     if (event.type === 'session.summary' && this.sessions.matches(event.summary)) {
       // A new session is indexed only by its create response. This avoids a
@@ -200,6 +243,11 @@ export class LiveClient {
       this.panels.add(task)
       return
     }
+    // Switching agents on a draft must supersede a slow earlier check immediately.
+    if (req.op === 'checkagent') {
+      this.startCheckAgent(req)
+      return
+    }
     // Waiting for a model list or a snapshot must not block another row's Stop.
     const prior = this.pending.get(req.id) ?? Promise.resolve()
     const task = prior
@@ -232,10 +280,75 @@ export class LiveClient {
     return project.path
   }
 
+  private startCheckAgent(req: AgentCheck): void {
+    const { id } = req
+    const prior = this.pending.get(id) ?? Promise.resolve()
+    const preview = this.preview
+    const draft =
+      req.accept !== undefined && preview
+        ? preview.draft
+        : new LiveAgents(this.port, this.agentCatalog)
+    if (req.preview) {
+      this.preview = { req, draft }
+    } else {
+      this.activeDraftChecks.set(id, req)
+      if (req.accept === undefined) this.drafts.delete(id)
+      if (preview?.req.id === id) this.preview = undefined
+    }
+    const current = () =>
+      !this.closing && (req.preview ? this.preview?.req : this.activeDraftChecks.get(id)) === req
+    const task = prior
+      .then(async () => {
+        if (!current()) return
+        this.sessions.checkRow(id, 'checkagent')
+        if (this.bindings.has(id)) throw new PreviewError('invalid_session_id')
+        const project = this.project(req.project)
+        let agent: LiveAgent
+        if (req.accept !== undefined) {
+          if (!preview?.agent || preview.req.id !== id || preview.req.token !== req.accept)
+            throw new PreviewError('agent_unavailable')
+          if (preview.agent.models.length && req.model === undefined)
+            throw new PreviewError('invalid_request')
+          // Revalidate identity, project, login and the model against the original choices.
+          draft.createParams(req.agent, project, req.model)
+          agent = { ...preview.agent, model: req.model }
+        } else {
+          agent = await draft.check(req.agent, project, { stale: () => !current() })
+        }
+        if (!current()) return
+        this.sessions.checkRow(id, 'checkagent')
+        if (req.preview) {
+          this.preview = { req, draft, agent }
+        } else {
+          this.drafts.set(id, draft)
+          this.activeDraftChecks.delete(id)
+        }
+        this.emit({ v: 1, op: 'agent', id, token: req.token, agent })
+      })
+      .catch((error: unknown) => {
+        if (!current()) return
+        if (req.preview) this.preview = undefined
+        else this.activeDraftChecks.delete(id)
+        this.emit({
+          v: 1,
+          op: 'failure',
+          id,
+          action: 'checkagent',
+          token: req.token,
+          error: toSafeErrorCode(error, fallback.checkagent),
+        })
+      })
+      .finally(() => this.checkTasks.delete(task))
+    this.checkTasks.add(task)
+  }
+
   private async open(id: number, epoch: number, session: string): Promise<void> {
     if (!this.sessions.has(session)) throw new PreviewError('not_found')
     this.sessions.bind(id, session)
     this.bindings.set(id, session)
+    if (this.preview?.req.id === id) this.preview = undefined
+    this.activeDraftChecks.delete(id)
+    this.drafts.delete(id)
     if (this.replicas.hasSession(id)) await this.replicas.detach(id)
     this.epochs.set(id, epoch)
     try {
@@ -289,7 +402,7 @@ export class LiveClient {
     }
   }
 
-  private async dispatch(req: Command): Promise<void> {
+  private async dispatch(req: Exclude<Command, { op: 'checkagent' }>): Promise<void> {
     if (this.closing) return
     const { id } = req
     this.sessions.checkRow(id, req.op)
@@ -301,16 +414,9 @@ export class LiveClient {
         this.emit({ v: 1, op: 'project', id, project: liveProject(project) })
         return
       }
-      case 'checkagent': {
-        if (this.bindings.has(id)) throw new PreviewError('invalid_session_id')
-        const draft = new LiveAgents(this.port)
-        this.drafts.set(id, draft)
-        const agent = await draft.check(req.agent, this.project(req.project))
-        this.emit({ v: 1, op: 'agent', id, token: req.token, agent })
-        return
-      }
       case 'create': {
         if (this.bindings.has(id)) throw new PreviewError('invalid_session_id')
+        if (this.activeDraftChecks.has(id)) throw new PreviewError('agent_unavailable')
         const draft = this.drafts.get(id)
         if (!draft) throw new PreviewError('agent_unavailable')
         const options = draft.createParams(
@@ -325,10 +431,13 @@ export class LiveClient {
           () => this.project(req.project),
           (prompt) => {
             if (this.closing) throw new PreviewError('session_closed')
+            this.agentCatalog.assertUsable(options.agentId)
             return this.port.request('sessions.create', { ...options, prompt })
           },
         )
         const summary = this.sessions.track(session)
+        if (this.preview?.req.id === id) this.preview = undefined
+        this.activeDraftChecks.delete(id)
         this.drafts.delete(id)
         this.emit({ v: 1, op: 'created', id, session: summary })
         // Creation accepted the prompt. A failed subscription can only be
@@ -429,13 +538,18 @@ export class LiveClient {
   }
 
   async drain(): Promise<void> {
-    await Promise.all([...this.pending.values(), ...this.panels, this.services.drain()])
+    await Promise.all([
+      ...this.pending.values(),
+      ...this.checkTasks,
+      ...this.panels,
+      this.services.drain(),
+    ])
   }
 
   async close(): Promise<void> {
     this.closing = true
     try {
-      await Promise.all([...this.pending.values(), this.services.close()])
+      await Promise.all([...this.pending.values(), ...this.checkTasks, this.services.close()])
     } finally {
       await this.replicas.close()
     }

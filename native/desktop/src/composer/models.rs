@@ -1,0 +1,234 @@
+//! Navigation uses the original host indices, even when a search hides rows.
+use super::{Composer, ComposerMenu};
+use crate::{
+    Workbench,
+    host::live::options::{Group, Kind, Phase, Pick},
+    ui::{icon, row},
+};
+use gpui::{App, Context, Div, Entity, ScrollHandle, Subscription, Window, prelude::*, px};
+use gpui_component::{
+    Sizable as _,
+    input::{Input, InputEvent, InputState},
+};
+
+pub(super) struct Picker {
+    input: Entity<InputState>,
+    _change: Subscription,
+    words: Vec<String>,
+    highlighted: Option<usize>,
+    reset: bool,
+    pub(super) scroll: ScrollHandle,
+}
+
+impl Picker {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let change = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) || !this.model_open() {
+                return;
+            }
+            let text = input.read(cx).text().to_string();
+            let picker = &mut this.composer.model_picker;
+            picker.words = text.split_whitespace().map(str::to_lowercase).collect();
+            picker.highlighted = None;
+            picker.scroll.scroll_to_top_of_item(0);
+            let first = this.model_rows().first().map(|&(index, _)| index);
+            this.composer.model_picker.highlighted = first;
+            cx.notify();
+        });
+        Self {
+            input,
+            _change: change,
+            words: Vec::new(),
+            highlighted: None,
+            reset: true,
+            scroll: ScrollHandle::default(),
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.reset = true;
+        self.words.clear();
+        self.highlighted = None;
+        self.scroll.scroll_to_top_of_item(0);
+    }
+}
+
+impl Composer {
+    pub(crate) fn reset_model_filter(&mut self) {
+        self.model_picker.reset();
+    }
+}
+
+impl Workbench {
+    fn model_open(&self) -> bool {
+        self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Model)
+    }
+
+    pub(super) fn model_composing(&self, cx: &App) -> bool {
+        self.model_open() && self.composer.model_picker.input.read(cx).is_composing()
+    }
+
+    fn session_models(&self) -> Option<(u32, &Group)> {
+        let state = self.sessions[self.active].option_state()?;
+        let Phase::Ready(menu) = &state.phase else {
+            return None;
+        };
+        let group = menu.groups.iter().find(|group| group.kind == Kind::Model)?;
+        Some((state.token, group))
+    }
+
+    fn model_rows(&self) -> Vec<(usize, bool)> {
+        if let Some(agent) = self.sessions[self.active].live.picker_agent() {
+            return agent
+                .models
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| self.model_visible(*i, &m.name))
+                .map(|(i, m)| (i, agent.model.as_ref() == Some(&m.id)))
+                .collect();
+        }
+        let Some((_, models)) = self.session_models() else {
+            return Vec::new();
+        };
+        models
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| self.model_visible(*i, &m.name))
+            .map(|(i, m)| (i, m.selected))
+            .collect()
+    }
+
+    pub(super) fn prepare_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer.model_picker.reset {
+            return;
+        }
+        let rows = self.model_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let picker = &mut self.composer.model_picker;
+        picker.reset = false;
+        if let Some(selected) = rows.iter().position(|(_, selected)| *selected) {
+            picker.scroll.scroll_to_item(selected);
+        }
+        let placeholder = self.theme.tr("Search models…", "搜索模型…");
+        picker.input.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
+            if state.text().len() > 0 {
+                state.set_value("", window, cx);
+            }
+            if super::live::show_model_filter(rows.len()) {
+                state.focus(window, cx);
+            }
+        });
+    }
+
+    pub(super) fn model_filter_bar(&self) -> Div {
+        let t = self.theme;
+        let muted = t.c("text-tertiary");
+        row()
+            .h(px(32.))
+            .flex_shrink_0()
+            .px(px(8.))
+            .gap(px(6.))
+            .border_b_1()
+            .border_color(t.c("border-subtle"))
+            .child(icon("Search01Icon", 14., muted))
+            .child(
+                Input::new(&self.composer.model_picker.input)
+                    .xsmall()
+                    .appearance(false)
+                    .bordered(false)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(t.ui))
+                    .text_color(t.c("text-primary")),
+            )
+    }
+
+    pub(super) fn model_visible(&self, index: usize, name: &str) -> bool {
+        let words = &self.composer.model_picker.words;
+        if words.is_empty() {
+            return true;
+        }
+        let key = self.sessions[self.active]
+            .live
+            .picker_agent()
+            .and_then(|agent| agent.models.get(index))
+            .map_or("", |m| m.id.as_str());
+        let haystack = format!("{name} {key}").to_lowercase();
+        words.iter().all(|word| haystack.contains(word))
+    }
+
+    pub(super) fn model_highlighted(&self, index: usize) -> bool {
+        self.composer.model_picker.highlighted == Some(index)
+    }
+
+    pub(super) fn step_model(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        if !self.model_open() || self.model_composing(cx) || self.composer.is_composing(cx) {
+            return false;
+        }
+        cx.stop_propagation();
+        let rows = self.model_rows();
+        if !rows.is_empty() {
+            let picker = &mut self.composer.model_picker;
+            let current = rows
+                .iter()
+                .position(|(i, _)| picker.highlighted == Some(*i))
+                .or_else(|| rows.iter().position(|(_, selected)| *selected));
+            let next = match (down, current) {
+                (true, Some(i)) => (i + 1) % rows.len(),
+                (true, None) => 0,
+                (false, i) => (i.unwrap_or(0) + rows.len() - 1) % rows.len(),
+            };
+            picker.highlighted = Some(rows[next].0);
+            picker.scroll.scroll_to_item(next);
+            cx.notify();
+        }
+        true
+    }
+
+    pub(super) fn accept_model(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.model_open() || self.model_composing(cx) || self.composer.is_composing(cx) {
+            return false;
+        }
+        let rows = self.model_rows();
+        let Some(&(index, _)) = rows
+            .iter()
+            .find(|(i, _)| self.model_highlighted(*i))
+            .or_else(|| rows.iter().find(|(_, selected)| *selected))
+            .or_else(|| rows.first())
+        else {
+            return true;
+        };
+        let id = self.active;
+        if let Some(agent) = self.sessions[id].live.picker_agent() {
+            let (agent, model) = (agent.id.clone(), agent.models[index].id.clone());
+            self.pick_draft_option(ComposerMenu::Model, &agent, model, window, cx);
+        } else if let Some((token, group)) = self.session_models() {
+            if group.disabled {
+                return true;
+            }
+            let choice = &group.choices[index];
+            if choice.pending || choice.selected && !group.choices.iter().any(|c| c.pending) {
+                self.composer.open_menu = None;
+                self.composer.focus(window, cx);
+                cx.notify();
+            } else {
+                self.change_option(
+                    id,
+                    Pick {
+                        token,
+                        kind: Kind::Model,
+                        index,
+                    },
+                    false,
+                    cx,
+                );
+            }
+        }
+        true
+    }
+}

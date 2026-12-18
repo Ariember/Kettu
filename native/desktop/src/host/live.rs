@@ -11,7 +11,7 @@ pub(crate) use projects::Project;
 use serde::Deserialize;
 use std::collections::HashMap;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Choice {
     pub id: String,
@@ -62,7 +62,7 @@ impl Agent {
 }
 
 pub(crate) fn mark(agent: &str) -> &'static str {
-    match agent {
+    match agent.split('~').next().unwrap_or_default() {
         "codex" => "CodexMark",
         "antigravity" => "AntigravityMark",
         "claude-code" => "ClaudeMark",
@@ -122,8 +122,10 @@ pub(crate) struct Live {
     pub projects: Vec<Project>,
     startup_project: Option<(usize, String)>,
     project_pins: HashMap<u32, projects::PinTarget>,
-    /// None until the host has finished checking the local CLI installations.
+    /// None until the first snapshot. An early snapshot may omit slow CLIs.
     pub agents: Option<Vec<Agent>>,
+    pub discovering: bool,
+    pub(super) default_agent: Option<String>,
     pub error: Option<String>,
     pub archives: sessions::Archives,
     rows: HashMap<String, usize>,
@@ -133,6 +135,27 @@ pub(crate) struct Live {
 impl Live {
     pub(crate) fn agents(&self) -> &[Agent] {
         self.agents.as_deref().unwrap_or_default()
+    }
+
+    fn initial_agent(&self) -> Option<&str> {
+        if self.discovering {
+            return None;
+        }
+        let mut usable = self.agents().iter().filter(|agent| {
+            matches!(
+                agent.state,
+                Availability::Available | Availability::Unchecked
+            )
+        });
+        if let Some(id) = &self.default_agent {
+            return usable
+                .clone()
+                .find(|a| &a.id == id)
+                .or_else(|| usable.next())
+                .map(|a| a.id.as_str());
+        }
+        let first = usable.next()?;
+        usable.next().is_none().then_some(first.id.as_str())
     }
 
     pub(super) fn token(&mut self) -> u32 {
@@ -145,12 +168,20 @@ impl Live {
     }
 }
 
+pub(crate) struct AgentPreview {
+    pub id: String,
+    token: u32,
+    pub checked: Option<Box<Agent>>,
+    pub error: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct Slot {
     key: Option<String>,
     pub agent_id: String,
     pub checked: Option<Box<Agent>>,
     pub checking: Option<u32>,
+    pub preview: Option<Box<AgentPreview>>,
     options: Option<Box<options::State>>,
     epoch: Option<u32>,
     synced: bool,
@@ -166,6 +197,13 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    pub(crate) fn picker_agent(&self) -> Option<&Agent> {
+        match &self.preview {
+            Some(preview) => preview.checked.as_deref(),
+            None => self.checked.as_deref(),
+        }
+    }
+
     pub(super) fn begin_creation(&mut self, epoch: u32) {
         self.epoch = Some(epoch);
         self.synced = false;
@@ -188,6 +226,8 @@ impl Slot {
     }
 
     pub(super) fn disconnect(&mut self) {
+        self.preview = None;
+        self.clear_options();
         self.checked = None;
         self.checking = None;
         self.epoch = None;
@@ -228,6 +268,7 @@ impl Session {
     fn apply_summary(&mut self, summary: Summary, untitled: &'static str) {
         self.agent = mark(&summary.agent_id);
         self.live.agent_id = summary.agent_id;
+        self.live.preview = None;
         self.live.key = Some(summary.id);
         self.live.checked = None;
         self.live.handle = summary.handle;
@@ -343,7 +384,71 @@ impl Workbench {
         self.sessions.get(id)?.live_blocker()
     }
 
+    /// Only opening the model menu may start the default CLI for option discovery.
+    pub(crate) fn check_initial_agent(&mut self, cx: &mut Context<Self>) {
+        let row = &self.sessions[self.active];
+        if self.page == Page::Chat
+            && self.composer.open_menu == Some(crate::composer::ComposerMenu::Model)
+            && row.is_draft()
+            && !row.project.is_empty()
+            && row.live.agent_id.is_empty()
+            && row.live.preview.is_none()
+            && let Some(agent) = self.live.as_ref().and_then(Live::initial_agent)
+        {
+            self.check_live_agent(agent.to_owned(), cx);
+        }
+    }
+
     pub(crate) fn check_live_agent(&mut self, agent: String, cx: &mut Context<Self>) {
+        self.request_agent(agent, false, None, None, cx);
+    }
+
+    pub(crate) fn preview_agent(&mut self, agent: String, cx: &mut Context<Self>) {
+        let slot = &mut self.sessions[self.active].live;
+        if slot.agent_id == agent {
+            slot.preview = None;
+            self.composer.reset_model_filter();
+            self.check_live_agent(agent, cx);
+            cx.notify();
+        } else if !slot
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.id == agent && p.error.is_none())
+        {
+            self.request_agent(agent, true, None, None, cx);
+        }
+    }
+
+    pub(crate) fn accept_preview(
+        &mut self,
+        agent: &str,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let slot = &self.sessions[self.active].live;
+        let Some(preview) = slot.preview.as_ref().filter(|p| p.id == agent) else {
+            return;
+        };
+        let Some(checked) = &preview.checked else {
+            return;
+        };
+        if match &model {
+            Some(key) => !checked.models.iter().any(|m| m.id == *key),
+            None => !checked.models.is_empty(),
+        } {
+            return;
+        }
+        self.request_agent(agent.to_owned(), false, Some(preview.token), model, cx);
+    }
+
+    fn request_agent(
+        &mut self,
+        agent: String,
+        preview: bool,
+        accept: Option<u32>,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.active;
         let Some(live) = &mut self.live else { return };
         let session = &self.sessions[id];
@@ -362,11 +467,27 @@ impl Workbench {
             agent: agent.clone(),
             project: session.project.clone(),
             token,
+            preview,
+            accept,
+            model,
         };
         if self.send_host_for(id, request, cx) {
+            self.composer.reset_model_filter();
             let session = &mut self.sessions[id];
+            if preview {
+                session.live.preview = Some(Box::new(AgentPreview {
+                    id: agent,
+                    token,
+                    checked: None,
+                    error: None,
+                }));
+                cx.notify();
+                return;
+            }
+            session.live.preview = None;
             session.agent = mark(&agent);
             session.live.agent_id = agent;
+            session.live.clear_options();
             session.live.checked = None;
             session.live.checking = Some(token);
             session.live.error = None;
@@ -531,11 +652,46 @@ impl Workbench {
                 }
                 self.load_live_settings(cx);
             }
-            Update::Agents { agents } => {
-                if !host.ready || live.agents.is_some() {
+            Update::Agents {
+                agents,
+                discovering,
+                default_agent,
+            } => {
+                if !host.ready {
                     return Err("unsupported_version");
                 }
+                live.discovering = discovering;
+                live.default_agent = default_agent;
                 live.agents = Some(agents);
+                // Losing a login or uninstalling a CLI invalidates a checked
+                // draft. Never change the agent of an existing conversation.
+                for row in &mut self.sessions {
+                    if !row.is_draft() {
+                        continue;
+                    }
+                    let invalid =
+                        |id: &str| match live.agents().iter().find(|a| a.id == id).map(|a| a.state)
+                        {
+                            Some(Availability::AuthRequired) => Some("auth_required"),
+                            Some(Availability::Missing) => Some("agent_unavailable"),
+                            None if !discovering => Some("agent_unavailable"),
+                            _ => None,
+                        };
+                    if let Some(preview) = &mut row.live.preview
+                        && let Some(error) = invalid(&preview.id)
+                    {
+                        preview.checked = None;
+                        preview.error = Some(error.into());
+                    }
+                    if row.live.checked.is_some()
+                        && let Some(error) = invalid(&row.live.agent_id)
+                    {
+                        row.live.clear_options();
+                        row.live.checked = None;
+                        row.live.error = Some(error.into());
+                    }
+                }
+                self.check_initial_agent(cx);
             }
             Update::Project { id, project } => {
                 let path = project.path.clone();
@@ -546,12 +702,23 @@ impl Workbench {
             }
             Update::Agent { id, token, agent } => {
                 let row = self.sessions.get_mut(id).ok_or("invalid_session_id")?;
+                if let Some(preview) = &mut row.live.preview
+                    && preview.token == token
+                    && preview.id == agent.id
+                {
+                    preview.error = None;
+                    preview.checked = Some(agent);
+                    return Ok(());
+                }
                 if row.live.checking != Some(token) || row.live.agent_id != agent.id {
                     return Ok(());
                 }
                 row.live.checking = None;
                 if agent.state == Availability::Available {
                     row.live.checked = Some(agent);
+                    if self.active == id {
+                        self.load_options(cx);
+                    }
                 } else {
                     row.live.error = Some("agent_unavailable".into());
                 }
@@ -617,6 +784,12 @@ impl Workbench {
         .and_then(|message| message.attachment_error(&error, self.theme));
         match action.as_str() {
             "checkagent" => {
+                if let Some(preview) = &mut row.live.preview
+                    && Some(preview.token) == token
+                {
+                    preview.error = Some(error);
+                    return Ok(());
+                }
                 if row.live.checking != token {
                     return Ok(());
                 }
@@ -825,6 +998,30 @@ mod tests {
 
     fn draft() -> Session {
         Session::new(String::new(), "New session", mark(""), Vec::new())
+    }
+
+    #[test]
+    fn initial_agent_waits_for_discovery_and_honors_the_host_preference() {
+        let mut live = Live {
+            discovering: true,
+            agents: Some(from_value(json!([
+                {"id":"claude-code","name":"Claude","state":"missing","models":[],"modes":[]},
+                {"id":"codex","name":"Codex","state":"available","models":[],"modes":[]},
+                {"id":"antigravity","name":"Google Antigravity","state":"unchecked","models":[],"modes":[]}
+            ])).unwrap()),
+            default_agent: Some("antigravity".into()),
+            ..Default::default()
+        };
+        assert_eq!(live.initial_agent(), None);
+        live.discovering = false;
+        assert_eq!(live.initial_agent(), Some("antigravity"));
+        live.default_agent = None;
+        assert_eq!(live.initial_agent(), None);
+        live.agents.as_mut().unwrap()[2].state = Availability::AuthRequired;
+        assert_eq!(live.initial_agent(), Some("codex"));
+        live.default_agent = Some("antigravity".into());
+        assert_eq!(live.initial_agent(), Some("codex"));
+        assert_eq!(mark("antigravity~work"), "AntigravityMark");
     }
 
     fn saved() -> Session {

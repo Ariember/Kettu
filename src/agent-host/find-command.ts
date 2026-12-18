@@ -1,7 +1,7 @@
 // Finding executables on PATH, the way the platform's shell does, without spawning one.
 
 import { constants } from 'node:fs'
-import { access, stat } from 'node:fs/promises'
+import { access, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 
@@ -123,6 +123,38 @@ export async function isExecutableFile(file: string, platform: Platform): Promis
     return true
   } catch {
     return false
+  }
+}
+
+/** One Windows detection pass probes dozens of commands × PATH × PATHEXT.
+ * Share negative lookups only for this pass. Hits still need a regular-file
+ * check, and a folder can allow execution without allowing enumeration. */
+export function windowsPathProbe(
+  env: Env,
+  list: (dir: string) => Promise<string[]> = readdir,
+  check: (file: string) => Promise<boolean> = (file) => isExecutableFile(file, 'win32'),
+): FindCommandOptions['isExecutable'] {
+  const paths = new Set(
+    pathEntries(env, 'win32')
+      .filter((dir) => path.win32.isAbsolute(dir))
+      .map((dir) => path.win32.resolve(dir)),
+  )
+  const directories = new Map<string, Promise<Set<string> | null>>()
+  return async (file) => {
+    const dir = path.win32.dirname(file)
+    if (!paths.has(dir)) return check(file)
+    let entries = directories.get(dir)
+    if (!entries) {
+      entries = list(dir).then(
+        (names) => new Set(names.map((name) => name.toLowerCase())),
+        (error: NodeJS.ErrnoException) =>
+          error.code === 'ENOENT' || error.code === 'ENOTDIR' ? new Set<string>() : null,
+      )
+      directories.set(dir, entries)
+    }
+    const names = await entries
+    if (names && !names.has(path.win32.basename(file).toLowerCase())) return false
+    return check(file)
   }
 }
 

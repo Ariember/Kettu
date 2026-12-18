@@ -192,7 +192,15 @@ export async function startLiveService(
     return {
       port: {
         async request(method, params) {
-          if (method.startsWith('agents.')) await agentsReady()
+          // Options are requested only for a visible slot already reported by
+          // the host. Do not wait for unrelated CLIs or first-run registration.
+          if (
+            method.startsWith('agents.') &&
+            method !== 'agents.options' &&
+            method !== 'agents.readFirstOptions' &&
+            method !== 'agents.readOptions'
+          )
+            await agentsReady()
           return port.request(method, params)
         },
       },

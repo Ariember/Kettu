@@ -3,6 +3,7 @@
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { HostEvent } from '@shared/agent-host'
+import { HARNESS_IDS, type HarnessId } from '@shared/agents'
 import { resolveLocale, type Locale } from '@shared/locale'
 import { DEFAULT_SETTINGS, type SettingsFile, type HostSettings } from '@shared/settings'
 import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-file'
@@ -108,6 +109,7 @@ export class LiveSettings {
   private lastSession: string | null = null
   private apply?: (settings: HostSettings) => Promise<void>
   private unavailable = false
+  private detected?: HarnessId[]
 
   constructor(
     profile: string,
@@ -134,6 +136,13 @@ export class LiveSettings {
       throw new PreviewError('host_start_failed')
     const patch = { ...saved.value }
     delete patch.version
+    const detected = patch.detected
+    delete patch.detected
+    if (detected !== undefined) {
+      if (!Array.isArray(detected) || !detected.every((id) => typeof id === 'string'))
+        throw new PreviewError('host_start_failed')
+      this.register(detected)
+    }
     const last = patch.lastSession
     delete patch.lastSession
     if (last != null && (typeof last !== 'string' || !last || last.length > 512))
@@ -150,6 +159,25 @@ export class LiveSettings {
     return this.current.cloud.enabled
   }
 
+  defaultAgent(): string | null {
+    return this.current.general.defaultAgent
+  }
+
+  // Persist only catalog ids, never paths, credentials, availability or permissions.
+  // The next launch can register the same slots before detection and use the
+  // inherited Windows environment like a normal post-setup host.
+  private register(found: unknown[]): void {
+    this.detected = HARNESS_IDS.filter((id) => id !== 'fake-agent' && found.includes(id))
+    const initial = withFirstStart(DEFAULT_SETTINGS, this.detected)
+    this.current.initialSetup = initial.initialSetup
+    this.current.general.defaultAgent = initial.general.defaultAgent
+    this.current.agents = {
+      codex: { enabled: true },
+      antigravity: { enabled: true },
+      ...initial.agents,
+    }
+  }
+
   host(settings = this.current): HostSettings {
     const next = hostSettings(settings, this.systemLocale)
     next.downloadService = false
@@ -157,11 +185,14 @@ export class LiveSettings {
     return next
   }
 
-  async bind(apply: (settings: HostSettings) => Promise<void>, found?: unknown): Promise<void> {
+  async bind(apply: (settings: HostSettings) => Promise<void>, found?: HarnessId[]): Promise<void> {
     if (found !== undefined) {
-      const { agents } = withFirstStart(DEFAULT_SETTINGS, found)
-      this.current.agents = { ...this.current.agents, ...agents }
-      await apply(this.host())
+      const before = this.detected
+      this.register(found)
+      if (JSON.stringify(before) !== JSON.stringify(this.detected)) {
+        await apply(this.host())
+        await this.save(this.current, this.lastSession)
+      }
     }
     this.apply = apply
   }
@@ -171,7 +202,8 @@ export class LiveSettings {
     await checkFile(`${this.file}.tmp`)
     await writeFileAtomic(
       this.file,
-      JSON.stringify({ version: 1, lastSession, ...project(settings) }) + '\n',
+      JSON.stringify({ version: 1, lastSession, detected: this.detected, ...project(settings) }) +
+        '\n',
       0o600,
     )
     this.lastSession = lastSession

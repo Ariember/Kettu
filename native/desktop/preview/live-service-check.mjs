@@ -195,13 +195,23 @@ async function check() {
       step = 'private host pipe'
       desktop.stdin.write(JSON.stringify({ v: 1, op: 'addproject', id: 9, path: another }) + '\n')
       // CLI discovery and adding a project proceed independently.
-      const replies = [await read(), await read()]
-      const installed = replies.find((reply) => reply.op === 'agents')
+      let added
+      let installed
+      while (!added || !installed) {
+        const reply = await read()
+        if (reply.op === 'project') {
+          assert(!added)
+          added = reply
+        } else {
+          assert.equal(reply.op, 'agents')
+          assert.equal(new Set(reply.agents.map((a) => a.id)).size, reply.agents.length)
+          if (!reply.discovering) installed = reply
+        }
+      }
       assert.equal(installed.v, 1)
       for (const id of ['codex', 'antigravity']) {
         assert(installed.agents.some((agent) => agent.id === id))
       }
-      const added = replies.find((reply) => reply.op === 'project')
       assert.equal(added.op, 'project')
       assert.equal(added.id, 9)
       assert.equal(added.project.path, another)
@@ -209,7 +219,15 @@ async function check() {
         project: another,
         projectHandle: added.project.handle,
         desktop,
-        read,
+        read: async () => {
+          // Login and runtime state can change between workspace replies.
+          for (;;) {
+            const frame = await read()
+            if (frame.op !== 'agents') return frame
+            assert.equal(frame.discovering, undefined)
+            assert.equal(frame.v, 1)
+          }
+        },
         step: (name) => {
           step = name
         },

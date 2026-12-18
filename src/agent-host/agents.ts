@@ -311,7 +311,9 @@ import {
   getEnv,
   isExecutableFile,
   needsShell,
+  windowsPathProbe,
   type Env,
+  type FindCommandOptions,
 } from './find-command'
 import {
   fetchManifest,
@@ -1632,27 +1634,35 @@ export class AgentManager {
   detectAll(): Promise<void> {
     this.detected ??= (async () => {
       await this.deps.env.ready()
-      await Promise.all([...this.harnesses.values()].map((h) => this.detect(h)))
+      await this.detectBatch([...this.harnesses.values()])
       this.noteStartMoves()
     })()
     return this.detected
   }
 
-  private detect(h: Harness): Promise<void> {
-    const run = this.runDetect(h).finally(() => {
+  private async detectBatch(harnesses: readonly Harness[]): Promise<void> {
+    const probe =
+      this.deps.platform === 'win32' && harnesses.length > 1
+        ? windowsPathProbe(this.deps.env.agentEnv())
+        : undefined
+    await Promise.all(harnesses.map((h) => this.detect(h, probe)))
+  }
+
+  private detect(h: Harness, probe?: FindCommandOptions['isExecutable']): Promise<void> {
+    const run = this.runDetect(h, probe).finally(() => {
       if (h.detecting === run) h.detecting = null
     })
     h.detecting = run
     return run
   }
 
-  private async runDetect(h: Harness): Promise<void> {
+  private async runDetect(h: Harness, probe?: FindCommandOptions['isExecutable']): Promise<void> {
     const platform = this.deps.platform
     const harnessSettings = this.deps.settings().agents[h.def.id]
     const configuredBinaryPath = harnessSettings?.binaryPath ?? null
     const env = this.deps.env.agentEnv()
     const node = this.deps.env.nodeProbe()
-    const isExecutable = (file: string): Promise<boolean> => isExecutableFile(file, platform)
+    const isExecutable = probe ?? ((file: string) => isExecutableFile(file, platform))
     const uninstalled = harnessSettings?.uninstalled === true
     let effective: Detection
     let installedCli: string | null = null
@@ -1933,7 +1943,7 @@ export class AgentManager {
     clearCache: boolean,
   ): Promise<void> {
     if (clearCache) this.cliVersions.clear()
-    await Promise.all(harnesses.map((h) => this.detect(h)))
+    await this.detectBatch(harnesses)
     await Promise.all(harnesses.map((h) => h.binaryVersionAsked))
   }
 
@@ -2061,7 +2071,7 @@ export class AgentManager {
         previous.agents[h.def.id]?.uninstalled !== next.agents[h.def.id]?.uninstalled ||
         previous.agents[h.def.id]?.autoUpdate !== next.agents[h.def.id]?.autoUpdate,
     )
-    await Promise.all(changed.map((h) => this.detect(h)))
+    await this.detectBatch(changed)
     for (const h of automatic) void this.autoUpdate(h)
     // The manifest in force changes with whether the download service may be asked.
     if (previous.downloadService !== next.downloadService) {
@@ -5032,7 +5042,7 @@ export class AgentManager {
             onOutput,
           })
           this.cliVersions.clear()
-          await Promise.all([...this.harnesses.values()].map((other) => this.detect(other)))
+          await this.detectBatch([...this.harnesses.values()])
           if (this.programRuns(h)) return
           const folder = await installedFolder(plan, installs, {
             platform,
@@ -5083,7 +5093,7 @@ export class AgentManager {
         // The script adds its folder to PATH in shell startup files, which a new login shell reads.
         await this.deps.env.reload()
         this.cliVersions.clear()
-        await Promise.all([...this.harnesses.values()].map((other) => this.detect(other)))
+        await this.detectBatch([...this.harnesses.values()])
         if (this.programRuns(h)) return
         const folder = await installedFolder(plan, installs, {
           platform,

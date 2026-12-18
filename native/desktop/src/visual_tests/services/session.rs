@@ -32,8 +32,22 @@ pub(super) fn catalog() -> Value {
 pub(super) fn agents() -> Value {
     json!({
         "op": "agents",
-        "agents": [{"id":"codex","name":"Codex","state":"available","models":[],"modes":[]}]
+        "defaultAgent": "antigravity",
+        "agents": [
+            {"id":"codex","name":"Codex","state":"available","models":[],"modes":[]},
+            {"id":"antigravity","name":"Google Antigravity","state":"unchecked","models":[],"modes":[]},
+            {"id":"claude-code","name":"Claude Code","state":"auth_required","models":[],"modes":[]},
+            {"id":"devin","name":"Devin","state":"missing","models":[],"modes":[]}
+        ]
     })
+}
+
+pub(super) fn draft_options() -> Value {
+    let choices: Vec<_> = ["Low", "Medium", "High", "Extra High"]
+        .iter()
+        .map(|name| json!({"name":name,"selected":*name == "High","pending":false}))
+        .collect();
+    json!({"revision":"draft","groups":[{"kind":"effort","disabled":false,"choices":choices}]})
 }
 
 pub(super) fn search() -> Value {
@@ -68,6 +82,42 @@ impl Chat {
     ) {
         let mut send = |data: Value| app.fixture_update(data, window, cx);
         match request {
+            Request::CheckAgent {
+                token,
+                agent,
+                project,
+                preview,
+                accept,
+                model,
+            } => {
+                assert_eq!(project, PROJECT);
+                if agent == "codex" {
+                    assert_eq!(preview, accept.is_none());
+                    if !preview {
+                        assert_eq!(model.as_deref(), Some("mini"));
+                    }
+                    send(json!({"op":"agent","id":id,"token":token,"agent":{
+                        "id":agent, "name":"Codex","state":"available","modes":[],
+                        "model":model.as_deref().unwrap_or("default"),"models":[
+                            {"id":"default","name":"Codex"},{"id":"mini","name":"Codex Mini"}
+                        ]
+                    }}));
+                    return;
+                }
+                assert_eq!(agent, "antigravity");
+                send(json!({"op":"agent","id":id,"token":token,"agent":{
+                    "id":agent, "name":"Google Antigravity","state":"available","modes":[],
+                    "model":"neon","models":[
+                        {"id":"carbon","name":"Gemini 4 Carbon"},
+                        {"id":"neon","name":"Gemini 4 Neon"},
+                        {"id":"hydrogen","name":"Gemini 4 Hydrogen"},
+                        {"id":"orchestrator","name":"Orchestrator (Carbon)"},
+                        {"id":"neon-orchestrator","name":"Orchestrator (Neon)"},
+                        {"id":"opus","name":"Claude Opus"},
+                        {"id":"sonnet","name":"Claude Sonnet"}
+                    ]
+                }}));
+            }
             Request::Open { session, epoch } if session == "build" => {
                 self.epoch = epoch;
                 send(json!({"op":"thread","id":id,"epoch":epoch,"from":0,
@@ -155,8 +205,67 @@ pub(super) async fn exercise(
         view.update(cx, |app, cx| {
             app.show_pane(None, cx);
             app.composer.focus(window, cx);
+            app.toggle_composer_menu(ComposerMenu::Model, Default::default(), cx);
         })
     })?;
+    wait_for("draft model options", view, cx, |app| {
+        app.sessions[app.active].draft_effort() == Some("High")
+    })
+    .await?;
+    frame(path, "draft-models", cx).await?;
+    for stroke in ["n", "e", "o", "n", "down"] {
+        key(stroke, cx).await?;
+    }
+    frame(path, "filtered-models", cx).await?;
+    key("enter", cx).await?;
+    wait_for("filtered model picked by original index", view, cx, |app| {
+        app.composer.open_menu.is_none()
+            && app.sessions[app.active]
+                .live
+                .checked
+                .as_ref()
+                .and_then(|agent| agent.model.as_deref())
+                == Some("neon-orchestrator")
+    })
+    .await?;
+    cx.update(|_, cx| assert!(view.read(cx).composer.value(cx).is_empty()))?;
+    for cancel in [true, false] {
+        cx.update(|window, cx| {
+            view.update(cx, |app, cx| {
+                app.composer.focus(window, cx);
+                app.toggle_composer_menu(ComposerMenu::Model, Default::default(), cx);
+                app.preview_agent("codex".into(), cx);
+            })
+        })?;
+        wait_for("agent preview", view, cx, |app| {
+            app.sessions[app.active]
+                .live
+                .picker_agent()
+                .is_some_and(|a| a.id == "codex")
+        })
+        .await?;
+        if cancel {
+            key("escape", cx).await?;
+            wait_for("dismissed preview keeps original model", view, cx, |app| {
+                let slot = &app.sessions[app.active].live;
+                app.composer.open_menu.is_none()
+                    && slot.agent_id == "antigravity"
+                    && slot.checked.as_ref().and_then(|a| a.model.as_deref())
+                        == Some("neon-orchestrator")
+            })
+            .await?;
+        } else {
+            key("down", cx).await?;
+            key("enter", cx).await?;
+            wait_for("agent and model selected together", view, cx, |app| {
+                let slot = &app.sessions[app.active].live;
+                app.composer.open_menu.is_none()
+                    && slot.agent_id == "codex"
+                    && slot.checked.as_ref().and_then(|a| a.model.as_deref()) == Some("mini")
+            })
+            .await?;
+        }
+    }
     for stroke in ["mod-k", "q", "u", "a", "r", "t", "z"] {
         key(stroke, cx).await?;
     }

@@ -1,17 +1,22 @@
 //! Drafts choose an agent. An open conversation can only change its own host options.
+mod model;
+mod picker;
+pub(super) use model::show_model_filter;
+
+use self::model::{DotTone, SessionSnapshot, SpeedTone, build_trigger};
 use super::{ComposerMenu, host_controls_notice, inset_ring};
 use crate::{
     Page, Workbench,
     host::live::{
-        Availability, Live, label, mark,
+        Live, label,
         options::{Group, Kind, Phase, Pick, error_label},
     },
     sidebar::agent_mark_color,
     ui::{Theme, col, icon, row},
 };
 use gpui::{
-    Anchor, AnyElement, Context, Div, FontWeight, PromptButton, PromptLevel, SharedString,
-    Stateful, Window, div, prelude::*, px,
+    Anchor, AnyElement, Context, Div, FontWeight, Pixels, PromptButton, PromptLevel, SharedString,
+    Size, Stateful, Window, div, prelude::*, px,
 };
 
 fn heading(t: Theme, text: &'static str) -> Div {
@@ -152,11 +157,17 @@ impl Workbench {
         let model = if slot.checking.is_some() {
             t.tr("Checking…", "检查中…")
         } else if let Some(checked) = &slot.checked {
-            checked
-                .label(false)
-                .unwrap_or(t.tr("Host default", "主机默认模型"))
+            checked.label(false).unwrap_or_else(|| {
+                if checked.models.is_empty() {
+                    checked.name.as_str()
+                } else {
+                    t.tr("Host default", "主机默认模型")
+                }
+            })
         } else if row.is_draft() && live.agents.is_none() && live.error.is_none() {
             t.tr("Detecting agents…", "正在检测智能体…")
+        } else if row.is_draft() && !slot.agent_id.is_empty() {
+            name
         } else if row.is_draft() {
             t.tr("Choose agent", "选择智能体")
         } else {
@@ -165,15 +176,175 @@ impl Workbench {
         (row.agent, name.to_owned(), model.to_owned())
     }
 
-    fn render_option_group(&self, group: &Group, token: u32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_live_model_trigger(
+        &self,
+        live: &Live,
+        index: usize,
+        focused: bool,
+        width: f32,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let session = &self.sessions[index];
+        let snap = SessionSnapshot::from_live(session, live, self.live_reason(index));
+        let trig = build_trigger(&snap, width, t);
+        let model_open = focused && self.composer.open_menu == Some(ComposerMenu::Model);
+        let locked = self.locked_controls(ComposerMenu::Model).is_some();
+
+        let status_color = match trig.dot {
+            Some(DotTone::Attention) => t.c("attention"),
+            Some(DotTone::Danger) => t.c("danger"),
+            _ => t.c("composer-muted"),
+        };
+
+        let mut button = self
+            .toolbar_menu_button(
+                "composer-model-btn",
+                ComposerMenu::Model,
+                trig.aria_label,
+                focused,
+                cx,
+            )
+            .px(px(6.))
+            .gap(px(6.))
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(px(6.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(t.ui))
+            .line_height(px(20.));
+
+        if let Some(mark_name) = trig.mark {
+            button = button.child(
+                row()
+                    .relative()
+                    .size(px(18.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(icon(mark_name, 14., agent_mark_color(mark_name, t)))
+                    .when_some(trig.dot, |d, tone| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom(px(0.))
+                                .right(px(0.))
+                                .size(px(6.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(t.c("composer-bg"))
+                                .bg(picker::dot_color(tone, t)),
+                        )
+                    }),
+            );
+        } else if trig.loading_icon {
+            button = button.child(
+                row()
+                    .size(px(18.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(icon("Loading03Icon", 13., t.c("composer-muted"))),
+            );
+        } else if let Some(tone) = trig.dot {
+            button = button.child(
+                div()
+                    .size(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(picker::dot_color(tone, t)),
+            );
+        }
+
+        button = button
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(if model_open {
+                        t.c("composer-ink")
+                    } else if trig.muted_label {
+                        t.c("composer-muted")
+                    } else {
+                        t.c("text-secondary")
+                    })
+                    .truncate()
+                    .child(trig.label),
+            )
+            .when_some(trig.status_detail, |d, detail| {
+                d.child(
+                    div()
+                        .ml(px(-2.))
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(px(12.))
+                        .text_color(status_color)
+                        .child(detail),
+                )
+            })
+            .when_some(trig.speed_badge, |d, (name, tone)| {
+                let (bg, fg) = match tone {
+                    SpeedTone::Accent => (t.c("control-on-tint"), t.c("control-on")),
+                    SpeedTone::Intense => (t.c("warning-tint"), t.c("warning")),
+                };
+                d.child(
+                    row()
+                        .h(px(18.))
+                        .px(px(5.))
+                        .gap(px(3.))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .bg(bg)
+                        .child(icon("FlashIcon", 11., fg))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(name),
+                        ),
+                )
+            })
+            .when_some(trig.effort, |d, level| {
+                d.child(
+                    div()
+                        .ml(px(-2.))
+                        .max_w(px(width * 0.18))
+                        .font_weight(FontWeight::NORMAL)
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if trig.effort_intense {
+                            t.c("composer-ultra-text")
+                        } else {
+                            t.c("composer-muted")
+                        })
+                        .child(SharedString::new(level)),
+                )
+            })
+            .child(row().ml(px(-2.)).flex_shrink_0().child(if locked {
+                icon("SquareLock02Icon", 14., t.c("composer-faint"))
+            } else if model_open {
+                icon("ArrowUp01Icon", 14., t.c("composer-ink"))
+            } else {
+                icon("ArrowDown01Icon", 14., t.c("composer-muted"))
+            }));
+
+        div()
+            .relative()
+            .min_w_0()
+            .child(button)
+            .when(model_open, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .child(self.render_live_model_popover(live, width, viewport, cx)),
+                )
+            })
+    }
+
+    fn render_permission_group(&self, group: &Group, token: u32, cx: &mut Context<Self>) -> Div {
         let id = self.active;
         let t = self.theme;
-        let (key, title) = match group.kind {
-            Kind::Mode => ("live-mode", t.tr("Permission mode", "权限模式")),
-            Kind::Model => ("live-model", t.tr("Model", "模型")),
-            Kind::Effort => ("live-effort", t.tr("Reasoning effort", "推理强度")),
-            Kind::Speed => ("live-speed", t.tr("Speed", "速度")),
-        };
         let queued = group.choices.iter().any(|c| c.pending);
         let hint = if group.disabled {
             Some(t.tr("Available when the agent is idle.", "智能体空闲后可选。"))
@@ -182,51 +353,54 @@ impl Workbench {
                 "Select the current value to cancel the queued change.",
                 "选择当前值可取消排队中的更改。",
             ))
-        } else if group.kind == Kind::Model && self.sessions[id].running {
-            Some(t.tr("Changes apply after this turn.", "本轮结束后切换模型。"))
-        } else if group.kind == Kind::Speed {
-            Some(t.tr("Faster tiers may cost more.", "更快的档位可能增加费用。"))
         } else {
             None
         };
         let mut section = col()
             .flex_shrink_0()
             .gap(px(2.))
-            .child(heading(t, title))
+            .child(heading(t, t.tr("Permission mode", "权限模式")))
             .when_some(hint, |d, hint| d.child(heading(t, hint)));
         for (index, choice) in group.choices.iter().enumerate() {
             let pick = Pick {
                 token,
-                kind: group.kind,
+                kind: Kind::Mode,
                 index,
             };
             let name = choice.name.clone();
             let full = choice.full_access;
             let unchanged = choice.pending || (choice.selected && !queued);
-            let button = item(t, key, index, name.clone(), choice.selected, group.disabled)
-                .when(full, |d| d.child(icon("Alert02Icon", 15., t.c("danger"))))
-                .child(text(t, name.clone()))
-                .when(choice.pending, |d| {
-                    d.child(heading(t, t.tr("Queued", "待切换")))
-                })
-                .when(choice.selected, |d| {
-                    d.child(icon("Tick02Icon", 14., t.c("text-primary")))
-                });
+            let button = item(
+                t,
+                "live-mode",
+                index,
+                name.clone(),
+                choice.selected,
+                group.disabled,
+            )
+            .when(full, |d| d.child(icon("Alert02Icon", 15., t.c("danger"))))
+            .child(text(t, name.clone()))
+            .when(choice.pending, |d| {
+                d.child(heading(t, t.tr("Queued", "待切换")))
+            })
+            .when(choice.selected, |d| {
+                d.child(icon("Tick02Icon", 14., t.c("text-primary")))
+            });
             section = section.child(button.when(!group.disabled, |d| {
                 d.on_click(cx.listener(move |this, _, window, cx| {
-                    if this.active != id || this.composer.open_menu != Some(pick.kind.menu()) {
+                    if this.active != id
+                        || this.composer.open_menu != Some(ComposerMenu::Permission)
+                    {
                         return;
                     }
                     if unchanged {
                         this.composer.open_menu = None;
                         this.composer.focus(window, cx);
                         cx.notify();
-                    } else if pick.kind == Kind::Mode {
+                    } else {
                         this.confirm_live_mode(&name, full, window, cx, move |this, _, cx| {
                             this.change_option(id, pick, true, cx);
                         });
-                    } else {
-                        this.change_option(id, pick, false, cx);
                     }
                 }))
             }));
@@ -234,7 +408,7 @@ impl Workbench {
         section
     }
 
-    fn render_session_options(&self, kind: ComposerMenu, cx: &mut Context<Self>) -> Div {
+    fn render_permission_options(&self, cx: &mut Context<Self>) -> Div {
         let id = self.active;
         let session = &self.sessions[id];
         let t = self.theme;
@@ -243,12 +417,11 @@ impl Workbench {
         }
         let loading = t.tr("Loading options…", "正在加载选项…");
         let Some(state) = session.option_state() else {
-            // An agent check can finish while the draft picker is open.
             let view = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = view.update(cx, |this, cx| {
                     if this.active == id
-                        && this.composer.open_menu == Some(kind)
+                        && this.composer.open_menu == Some(ComposerMenu::Permission)
                         && this.sessions[id].option_state().is_none()
                     {
                         this.load_options(cx);
@@ -269,7 +442,9 @@ impl Workbench {
                         item(t, "live-options-retry", 0, retry.into(), false, false)
                             .child(retry)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.active == id && this.composer.open_menu == Some(kind) {
+                                if this.active == id
+                                    && this.composer.open_menu == Some(ComposerMenu::Permission)
+                                {
                                     this.load_options(cx);
                                 }
                             })),
@@ -279,7 +454,7 @@ impl Workbench {
                 let mut sections = menu
                     .groups
                     .iter()
-                    .filter(|g| g.kind.menu() == kind && !g.choices.is_empty())
+                    .filter(|g| g.kind == Kind::Mode && !g.choices.is_empty())
                     .peekable();
                 if sections.peek().is_none() && !session.is_draft() {
                     return heading(
@@ -291,13 +466,13 @@ impl Workbench {
                     );
                 }
                 col().flex_shrink_0().children(
-                    sections.map(|group| self.render_option_group(group, state.token, cx)),
+                    sections.map(|group| self.render_permission_group(group, state.token, cx)),
                 )
             }
         }
     }
 
-    fn pick_draft_option(
+    pub(super) fn pick_draft_option(
         &mut self,
         kind: ComposerMenu,
         agent: &str,
@@ -307,6 +482,12 @@ impl Workbench {
     ) {
         let session = &mut self.sessions[self.active];
         if !session.is_draft() {
+            return;
+        }
+        if kind == ComposerMenu::Model && session.live.preview.is_some() {
+            self.accept_preview(agent, Some(key), cx);
+            self.composer.open_menu = None;
+            self.composer.focus(window, cx);
             return;
         }
         let Some(checked) = &mut session.live.checked else {
@@ -330,96 +511,28 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn live_popover(
-        &self,
-        live: &Live,
-        kind: ComposerMenu,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn live_permission_popover(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let id = self.active;
         let session = &self.sessions[id];
         let slot = &session.live;
         let draft = session.is_draft();
-        let permission = kind == ComposerMenu::Permission;
         let mut list = col()
             .id("live-options")
             .gap(px(2.))
             .max_h(px(300.))
             .overflow_y_scroll();
-        if draft && !permission {
-            list = list.child(heading(t, t.tr("Local agents", "本机智能体")));
-            for (n, agent) in live.agents().iter().enumerate() {
-                let selected = slot.agent_id == agent.id;
-                let key = agent.id.clone();
-                let icon_name = mark(&agent.id);
-                let state = if selected && slot.checking.is_some() {
-                    t.tr("Checking…", "检查中…")
-                } else if selected && slot.checked.is_some() {
-                    t.tr("Ready", "就绪")
-                } else if selected && slot.error.as_deref() == Some("auth_required") {
-                    t.tr("Sign in required", "需要登录")
-                } else if selected && slot.error.is_some() {
-                    t.tr("Retry", "重试")
-                } else {
-                    match agent.state {
-                        Availability::Unchecked => t.tr("Check", "检查"),
-                        Availability::Available => t.tr("Available", "可用"),
-                        Availability::Missing => t.tr("Not installed", "未安装"),
-                        Availability::AuthRequired => t.tr("Sign in required", "需要登录"),
-                        Availability::Unavailable => t.tr("Unavailable", "不可用"),
-                    }
-                };
-                list = list.child(
-                    item(t, "live-agent", n, agent.name.clone(), selected, false)
-                        .child(icon(icon_name, 16., agent_mark_color(icon_name, t)))
-                        .child(text(t, agent.name.clone()))
-                        .child(
-                            div()
-                                .text_size(px(t.ui - 1.))
-                                .text_color(t.c("text-tertiary"))
-                                .child(state),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.active == id {
-                                this.check_live_agent(key.clone(), cx);
-                                if this.sessions[id].live.checking.is_some() {
-                                    this.sessions[id].live.clear_options();
-                                }
-                            }
-                        })),
-                );
-            }
-            if live.agents.is_none() {
-                list = list.child(heading(t, t.tr("Detecting agents…", "正在检测智能体…")));
-            } else if live.agents().is_empty() {
-                list = list.child(heading(
-                    t,
-                    t.tr("No local agents found", "未找到本机智能体"),
-                ));
-            }
-        }
 
-        if !draft || (!permission && slot.checked.is_some()) {
-            list = list.child(self.render_session_options(kind, cx));
+        if !draft {
+            list = list.child(self.render_permission_options(cx));
         }
         if draft && let Some(agent) = &slot.checked {
-            let (title, choices, selected) = if permission {
-                (
-                    t.tr("Permission mode", "权限模式"),
-                    &agent.modes,
-                    &agent.mode,
-                )
-            } else {
-                (t.tr("Model", "模型"), &agent.models, &agent.model)
-            };
-            list = list.child(heading(t, title));
-            if choices.is_empty() {
+            list = list.child(heading(t, t.tr("Permission mode", "权限模式")));
+            if agent.modes.is_empty() {
                 list = list.child(heading(t, t.tr("Using the host default", "使用主机默认值")));
             }
-            for (n, choice) in choices.iter().enumerate() {
-                let active = selected.as_ref() == Some(&choice.id);
+            for (n, choice) in agent.modes.iter().enumerate() {
+                let active = agent.mode.as_ref() == Some(&choice.id);
                 let key = choice.id.clone();
                 let agent_id = agent.id.clone();
                 let name = choice.name.clone();
@@ -436,7 +549,7 @@ impl Workbench {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this.active != id
                                 || !this.sessions[id].is_draft()
-                                || this.composer.open_menu != Some(kind)
+                                || this.composer.open_menu != Some(ComposerMenu::Permission)
                             {
                                 return;
                             }
@@ -444,7 +557,7 @@ impl Workbench {
                                 this.composer.open_menu = None;
                                 this.composer.focus(window, cx);
                                 cx.notify();
-                            } else if permission {
+                            } else {
                                 let agent_id = agent_id.clone();
                                 let key = key.clone();
                                 this.confirm_live_mode(
@@ -453,11 +566,15 @@ impl Workbench {
                                     window,
                                     cx,
                                     move |this, window, cx| {
-                                        this.pick_draft_option(kind, &agent_id, key, window, cx);
+                                        this.pick_draft_option(
+                                            ComposerMenu::Permission,
+                                            &agent_id,
+                                            key,
+                                            window,
+                                            cx,
+                                        );
                                     },
                                 );
-                            } else {
-                                this.pick_draft_option(kind, &agent_id, key.clone(), window, cx);
                             }
                         })),
                 );
@@ -465,15 +582,11 @@ impl Workbench {
         } else if draft && let Some(reason) = self.live_reason(id) {
             list = list.child(heading(t, label(reason, t)));
         }
-        let (key, anchor) = if permission {
-            ("live-permissions", Anchor::BottomLeft)
-        } else {
-            ("live-models", Anchor::BottomRight)
-        };
+
         self.render_popup_surface(
-            kind,
-            key,
-            anchor,
+            ComposerMenu::Permission,
+            "live-permissions",
+            Anchor::BottomLeft,
             (width - 16.).clamp(240., 320.),
             div().child(list),
             cx,
