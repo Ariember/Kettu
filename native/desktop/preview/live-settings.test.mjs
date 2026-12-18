@@ -1670,6 +1670,90 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       subtask: 'pop',
       error: 'none',
     })
+
+    // Onboarding state: fresh profile starts unfinished, persists step/done without clobbering
+    // other settings, serializes with concurrent preference patches, and skips legacy profiles.
+    const onboardingProfile = await mkdtemp(join(tmpdir(), 'kettu-live-onboarding-'))
+    try {
+      const fresh = new LiveSettings(onboardingProfile, 'en')
+      await fresh.load()
+      await fresh.bind(async () => {}, ['codex'])
+      const initialOb = await fresh.handle(0, 1, get)
+      assert.deepEqual(initialOb.onboarding, { done: false, step: 'welcome' })
+
+      // A restart before finishing onboarding must resume at the saved unfinished state.
+      const resumedBeforeStep = new LiveSettings(onboardingProfile, 'en')
+      await resumedBeforeStep.load()
+      assert.deepEqual((await resumedBeforeStep.handle(0, 1, get)).onboarding, {
+        done: false,
+        step: 'welcome',
+      })
+
+      // Interleaved language choice and onboarding step save must serialize without clobbering.
+      const [langReply, stepReply] = await Promise.all([
+        fresh.handle(0, 2, { action: 'patch', patch: { general: { language: 'zh-CN' } } }),
+        fresh.handle(0, 3, { action: 'patch', patch: { onboarding: { step: 'agents' } } }),
+      ])
+      assert.equal(langReply.general.language, 'zh-CN')
+      assert.equal(stepReply.general.language, 'zh-CN')
+      assert.deepEqual(stepReply.onboarding, { done: false, step: 'agents' })
+      assert.ok(stepReply.revision > langReply.revision)
+
+      // Invalid onboarding patches are rejected without mutating saved state.
+      for (const badPatch of [
+        { onboarding: { step: 'not-a-step' } },
+        { onboarding: { done: 'yes' } },
+        { onboarding: { extra: true } },
+      ]) {
+        await assert.rejects(
+          () => fresh.handle(0, 4, { action: 'patch', patch: badPatch }),
+          (err) => err?.code === 'invalid_request' || err?.code === 'unexpected_field',
+        )
+      }
+
+      const resumedAgents = new LiveSettings(onboardingProfile, 'en')
+      await resumedAgents.load()
+      await resumedAgents.bind(async () => {})
+      const resumedAgentsWire = await resumedAgents.handle(0, 5, get)
+      assert.equal(resumedAgentsWire.general.language, 'zh-CN')
+      assert.deepEqual(resumedAgentsWire.onboarding, { done: false, step: 'agents' })
+
+      const doneReply = await resumedAgents.handle(0, 6, {
+        action: 'patch',
+        patch: { onboarding: { done: true } },
+      })
+      assert.deepEqual(doneReply.onboarding, { done: true, step: 'agents' })
+
+      const reloadedDone = new LiveSettings(onboardingProfile, 'en')
+      await reloadedDone.load()
+      const reloadedDoneWire = await reloadedDone.handle(0, 7, get)
+      assert.deepEqual(reloadedDoneWire.onboarding, { done: true, step: 'agents' })
+      assert.equal(reloadedDoneWire.general.language, 'zh-CN')
+
+      // Legacy GPUI settings.json written before onboarding support (no onboarding key) must
+      // load as completed so existing users are never re-prompted.
+      const onDisk = JSON.parse(
+        await readFile(path.join(onboardingProfile, 'settings.json'), 'utf8'),
+      )
+      delete onDisk.onboarding
+      await writeFile(path.join(onboardingProfile, 'settings.json'), JSON.stringify(onDisk) + '\n')
+
+      const legacyLoaded = new LiveSettings(onboardingProfile, 'en')
+      await legacyLoaded.load()
+      const legacyWire = await legacyLoaded.handle(0, 8, get)
+      assert.deepEqual(legacyWire.onboarding, { done: true, step: 'welcome' })
+      assert.equal(legacyWire.general.language, 'zh-CN')
+
+      // Corrupted onboarding on disk still fails strict load.
+      await writeFile(
+        path.join(onboardingProfile, 'settings.json'),
+        JSON.stringify({ ...onDisk, onboarding: { done: 'invalid', step: 'welcome' } }) + '\n',
+      )
+      const corruptLoaded = new LiveSettings(onboardingProfile, 'en')
+      await assert.rejects(() => corruptLoaded.load())
+    } finally {
+      await rm(onboardingProfile, { recursive: true, force: true, maxRetries: 3 })
+    }
   } finally {
     await client.close()
     await rm(profile, { recursive: true, force: true, maxRetries: 3 })

@@ -13,6 +13,7 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 
+mod live;
 mod pictures;
 use pictures::{render_agents_stage, render_browser_stage};
 
@@ -192,6 +193,27 @@ pub(crate) struct Onboarding {
     needs_focus: bool,
     agents: Vec<AgentKind>,
     scanning: bool,
+    live_first_run: bool,
+}
+
+impl Onboarding {
+    pub(crate) fn is_live_first_run(&self) -> bool {
+        self.live_first_run
+    }
+
+    pub(crate) fn sync_language(&mut self, language: LanguagePref) {
+        self.lang_mode = language;
+    }
+
+    fn live_first_run(step: Step, lang_mode: LanguagePref, system_zh: bool) -> Self {
+        Self {
+            step,
+            lang_mode,
+            system_zh: Some(system_zh),
+            live_first_run: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Onboarding {
@@ -213,6 +235,7 @@ impl Default for Onboarding {
             needs_focus: true,
             agents: Vec::new(),
             scanning: false,
+            live_first_run: false,
         }
     }
 }
@@ -251,13 +274,21 @@ impl Workbench {
         let step_seq = ob.step_seq;
         let leaving = ob.leaving;
         let lang_open = ob.lang_open;
+        let live_first_run = ob.live_first_run;
         let reduce_motion = t.reduce_motion || cx.reduce_motion();
 
-        let step_view = match step {
-            Step::Welcome => self.render_welcome_step(width, height, cx),
-            Step::Choose => self.render_choose_step(width, height, cx),
-            Step::SignIn => self.render_sign_in_step(width, height, cx),
-            Step::Agents => self.render_agents_step(width, height, cx),
+        let step_view = if live_first_run {
+            match step {
+                Step::Agents => self.render_live_agents_step(width, height, cx),
+                _ => self.render_live_welcome_step(width, height, cx),
+            }
+        } else {
+            match step {
+                Step::Welcome => self.render_welcome_step(width, height, cx),
+                Step::Choose => self.render_choose_step(width, height, cx),
+                Step::SignIn => self.render_sign_in_step(width, height, cx),
+                Step::Agents => self.render_agents_step(width, height, cx),
+            }
         };
 
         let animated_step: AnyElement = if reduce_motion {
@@ -380,7 +411,16 @@ impl Workbench {
             self.apply_theme(window, cx);
         }
         if self.live.is_some() {
-            self.live_settings.select_welcome_language(mode);
+            if self
+                .onboarding
+                .as_ref()
+                .is_some_and(Onboarding::is_live_first_run)
+                && self.live_settings.loaded()
+            {
+                self.sync_live_onboarding_language(mode, cx);
+            } else {
+                self.live_settings.select_welcome_language(mode);
+            }
         }
         cx.notify();
     }
@@ -416,7 +456,7 @@ impl Workbench {
         cx.notify();
     }
 
-    fn begin_finish_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn begin_finish_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let reduce_motion = self.theme.reduce_motion || cx.reduce_motion();
         let Some(ob) = self.onboarding.as_mut() else {
             return;
@@ -467,6 +507,7 @@ impl Workbench {
         let lang_mode = ob.lang_mode;
         let choice = ob.choice;
         let sign_in_notice = ob.sign_in_notice;
+        let live_first_run = ob.live_first_run;
 
         if lang_open && step == Step::Welcome {
             match key {
@@ -492,6 +533,29 @@ impl Workbench {
                     };
                     self.select_onboarding_language(next, true, window, cx);
                 }
+                _ => {}
+            }
+            return;
+        }
+
+        if live_first_run {
+            match step {
+                Step::Welcome => match key {
+                    "enter" => self.advance_live_onboarding_to_agents(cx),
+                    "escape" => self.complete_live_onboarding(cx),
+                    "tab" => {
+                        if let Some(ob) = self.onboarding.as_mut() {
+                            ob.lang_open = !ob.lang_open;
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                },
+                Step::Agents => match key {
+                    "enter" => self.complete_live_onboarding(cx),
+                    "escape" | "backspace" => self.back_live_onboarding_to_welcome(cx),
+                    _ => {}
+                },
                 _ => {}
             }
             return;
@@ -579,10 +643,15 @@ impl Workbench {
     // ---- Step 1: Welcome
 
     fn start_from_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.onboarding.is_none() {
+        let Some(ob) = self.onboarding.as_ref() else {
+            return;
+        };
+        if ob.live_first_run {
+            self.advance_live_onboarding_to_agents(cx);
             return;
         }
         if self.live.is_some() {
+            self.live_settings.onboarding.mark_local_connected();
             self.finish_onboarding(window, cx);
             if self.host.is_none() {
                 self.connect_host(window, cx);

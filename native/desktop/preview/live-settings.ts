@@ -130,6 +130,7 @@ const fields = {
   terminal: ['fontSize', 'ctrlCopyPaste'],
   usage: ['fromComputer', 'sidebar', 'limits', 'tokenUnit', 'indicators'],
   cloud: ['enabled'],
+  onboarding: ['done', 'step'],
 } satisfies { [K in keyof SettingsFile]?: (keyof SettingsFile[K])[] }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -380,6 +381,7 @@ export class LiveSettings {
     if (saved.kind === 'missing') return
     if (saved.kind !== 'ok' || !object(saved.value) || saved.value.version !== 1)
       throw new PreviewError('host_start_failed')
+    const hasOnboarding = Object.hasOwn(saved.value, 'onboarding')
     const patch = { ...saved.value }
     delete patch.version
     const detected = patch.detected
@@ -420,6 +422,10 @@ export class LiveSettings {
     )
       throw new PreviewError('host_start_failed')
     this.current = mergeSettings(this.current, checked(patch))
+    if (!hasOnboarding) {
+      // Existing GPUI profiles written before onboarding support must not be re-prompted.
+      this.current = { ...this.current, onboarding: { done: true, step: 'welcome' } }
+    }
     if (disabledAgents !== undefined || startModes !== undefined) {
       const extraPatch: Record<string, unknown> = {}
       if (disabledAgents !== undefined) extraPatch.disabledAgents = disabledAgents

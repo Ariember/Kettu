@@ -1,0 +1,648 @@
+//! Lightweight, bilingual, keyboard-accessible real first-run onboarding for
+//! `--live` sessions backed by real local host discovery and persisted
+//! `onboarding.{done,step}` settings.
+use gpui::{
+    AnyElement, Context, ElementId, FontWeight, Hsla, SharedString, Window, div, prelude::*, px,
+    relative,
+};
+use serde_json::json;
+
+use crate::{
+    Workbench,
+    host::live::{Agent, Availability, mark},
+    settings_live::LiveOnboardingStep,
+    ui::{Theme, col, icon, row},
+};
+
+use super::{
+    AgentKind, Onboarding, Step, back_button, brand_icon, card_shadow, fine_line, ghost_lg_button,
+    language_select_trigger, outline_lg_button, primary_lg_button, render_agents_stage,
+    render_fox_stage, render_no_agents_stage, render_split, steps_bar, title_h1,
+    warning_notice_card,
+};
+
+fn live_agent_stage_kinds(agents: &[Agent]) -> Vec<AgentKind> {
+    let mut kinds = Vec::new();
+    for agent in agents {
+        if matches!(
+            agent.state,
+            Availability::Missing | Availability::Unavailable
+        ) {
+            continue;
+        }
+        let base = agent.id.split('~').next().unwrap_or_default();
+        let kind = match base {
+            "claude-code" => Some(AgentKind::Claude),
+            "codex" => Some(AgentKind::Codex),
+            "opencode" => Some(AgentKind::OpenCode),
+            "antigravity" => Some(AgentKind::Antigravity),
+            "devin" => Some(AgentKind::Devin),
+            "pi" => Some(AgentKind::Pi),
+            "gemini" | "gemini-cli" => Some(AgentKind::Gemini),
+            "copilot" | "github-copilot" => Some(AgentKind::Copilot),
+            _ => None,
+        };
+        if let Some(kind) = kind
+            && !kinds.contains(&kind)
+        {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+fn availability_badge(state: Availability, t: Theme) -> (&'static str, Hsla, Hsla) {
+    match state {
+        Availability::Available => (
+            t.tr("Ready", "可用"),
+            t.c("thread-done"),
+            t.c("thread-done").opacity(0.12),
+        ),
+        Availability::Unchecked => (
+            t.tr("Installed", "已安装"),
+            t.c("shell-row"),
+            t.c("bg-subtle"),
+        ),
+        Availability::AuthRequired => (
+            t.tr("Sign-in required", "需要登录"),
+            t.c("warning"),
+            t.c("warning-tint"),
+        ),
+        Availability::Missing => (
+            t.tr("Not installed", "未安装"),
+            t.c("shell-muted"),
+            t.c("bg-subtle"),
+        ),
+        Availability::Unavailable => (
+            t.tr("Unavailable", "不可用"),
+            t.c("shell-muted"),
+            t.c("bg-subtle"),
+        ),
+    }
+}
+
+fn render_live_agent_row(agent: &Agent, idx: usize, t: Theme) -> AnyElement {
+    let (status_label, fg, bg) = availability_badge(agent.state, t);
+    let mark_name = mark(&agent.id);
+    row()
+        .id(ElementId::NamedInteger("kob-live-agent".into(), idx as u64))
+        .gap(px(11.))
+        .py(px(8.))
+        .px(px(9.))
+        .rounded(px(9.))
+        .child(
+            div()
+                .size(px(30.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .bg(t.c("bg-app"))
+                .border(px(0.5))
+                .border_color(t.c("border-default"))
+                .child(icon(mark_name, 16.0, t.c("shell-ink"))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(t.ui))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("shell-ink"))
+                .truncate()
+                .child(SharedString::from(agent.name.clone())),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .bg(bg)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(status_label),
+        )
+        .into_any_element()
+}
+
+impl Workbench {
+    pub(crate) fn open_live_onboarding(
+        &mut self,
+        step: LiveOnboardingStep,
+        cx: &mut Context<Self>,
+    ) {
+        let mapped = match step {
+            LiveOnboardingStep::Welcome => Step::Welcome,
+            LiveOnboardingStep::Agents => Step::Agents,
+        };
+        let system_zh = Theme::system(cx).zh;
+        self.onboarding = Some(Onboarding::live_first_run(
+            mapped,
+            self.settings.language,
+            system_zh,
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn advance_live_onboarding_to_agents(&mut self, cx: &mut Context<Self>) {
+        self.set_onboarding_step(Step::Agents, cx);
+        self.save_live_onboarding_step(LiveOnboardingStep::Agents, cx);
+        if self.live_settings.agents_overview.is_none()
+            && self.live_settings.agents_overview_token.is_none()
+        {
+            self.refresh_live_agents_overview(cx);
+        }
+    }
+
+    pub(super) fn back_live_onboarding_to_welcome(&mut self, cx: &mut Context<Self>) {
+        self.set_onboarding_step(Step::Welcome, cx);
+        self.save_live_onboarding_step(LiveOnboardingStep::Welcome, cx);
+    }
+
+    fn dismiss_live_onboarding_on_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live_settings.onboarding.completed_locally = true;
+        self.notice(
+            self.theme.tr(
+                "Closed setup without saving. It will reappear on next launch.",
+                "已暂时关闭引导（未保存完成状态，下次启动将继续提示）。",
+            ),
+            cx,
+        );
+        self.finish_onboarding(window, cx);
+    }
+
+    fn render_live_error_block(&self, t: Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let host_disconnected =
+            self.host.is_none() || self.live.as_ref().is_some_and(|l| l.error.is_some());
+        let settings_failed = self.live_settings.failed;
+        let save_error = self.live_settings.onboarding.error.as_deref();
+        if !host_disconnected && !settings_failed && save_error.is_none() {
+            return None;
+        }
+        let (title, body) = if host_disconnected {
+            (
+                t.tr("Local service unavailable", "本机服务不可用"),
+                t.tr(
+                    "Reconnect to the local host before saving setup progress, or close setup to inspect the connection status.",
+                    "请先重新连接本机服务再保存首启进度，或暂时关闭引导以查看连接状态。",
+                ),
+            )
+        } else if settings_failed {
+            (
+                t.tr("Could not sync settings", "无法同步设置"),
+                t.tr(
+                    "Settings failed to load or save. Retry loading settings or close setup for this launch.",
+                    "设置读取或保存失败，可以重试加载设置，或本次先关闭引导。",
+                ),
+            )
+        } else {
+            (
+                t.tr("Could not save setup progress", "无法保存首启进度"),
+                t.tr(
+                    "Your profile was not updated yet. Retry saving or close setup for this launch.",
+                    "配置尚未写入磁盘，可以重试保存，或本次先关闭引导。",
+                ),
+            )
+        };
+        let card = col()
+            .child(warning_notice_card(title, body, t))
+            .child(
+                row()
+                    .mt(px(10.))
+                    .gap(px(8.))
+                    .child(if host_disconnected {
+                        outline_lg_button(
+                            "kob-live-reconnect",
+                            t.tr("Reconnect", "重新连接"),
+                            Some("RefreshIcon"),
+                            t,
+                            cx.listener(|this, _, window, cx| {
+                                this.connect_host(window, cx);
+                            }),
+                        )
+                    } else if settings_failed {
+                        outline_lg_button(
+                            "kob-live-reload-settings",
+                            t.tr("Retry", "重试"),
+                            Some("RefreshIcon"),
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.load_live_settings(cx);
+                            }),
+                        )
+                    } else {
+                        outline_lg_button(
+                            "kob-live-retry-save",
+                            t.tr("Retry save", "重试保存"),
+                            Some("RefreshIcon"),
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.complete_live_onboarding(cx);
+                            }),
+                        )
+                    })
+                    .child(ghost_lg_button(
+                        "kob-live-close-unpersisted",
+                        t.tr("Close for now", "暂时关闭"),
+                        t,
+                        cx.listener(|this, _, window, cx| {
+                            this.dismiss_live_onboarding_on_error(window, cx);
+                        }),
+                    )),
+            )
+            .into_any_element();
+        Some(card)
+    }
+
+    pub(super) fn render_live_welcome_step(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let ob = self.onboarding.as_ref();
+        let lang_mode = ob.map_or(self.settings.language, |o| o.lang_mode);
+        let lang_open = ob.is_some_and(|o| o.lang_open);
+        let sys_zh = ob.and_then(|o| o.system_zh).unwrap_or(t.zh);
+        let saving = self.live_settings.onboarding.is_saving_complete();
+        let error_block = self.render_live_error_block(t, cx);
+
+        let body = col()
+            .child(div().mb(px(24.)).child(brand_icon(48.0, true, t)))
+            .child(title_h1(
+                32.0,
+                t.tr("Welcome to Kettu", "欢迎使用 Kettu"),
+                t,
+            ))
+            .child(
+                div()
+                    .max_w(px(390.))
+                    .mt(px(11.))
+                    .text_size(px(t.prose))
+                    .line_height(relative(1.55))
+                    .text_color(t.c("shell-row"))
+                    .child(t.tr(
+                        "Choose your interface language and review which local coding agents are ready on this computer.",
+                        "选择界面语言，并查看这台电脑上已就绪的本机编码智能体状态。",
+                    )),
+            )
+            .child(
+                row()
+                    .gap(px(8.))
+                    .mt(px(26.))
+                    .child(primary_lg_button(
+                        "kob-welcome-start",
+                        t.tr("Continue", "继续"),
+                        Some("ArrowRight01Icon"),
+                        !saving,
+                        true,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.advance_live_onboarding_to_agents(cx);
+                        }),
+                    ))
+                    .child(ghost_lg_button(
+                        "kob-live-skip",
+                        if saving {
+                            t.tr("Saving…", "保存中…")
+                        } else {
+                            t.tr("Skip", "跳过")
+                        },
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.complete_live_onboarding(cx);
+                        }),
+                    )),
+            )
+            .child(fine_line(
+                "SecurityCheckIcon",
+                t.tr(
+                    "Uses your local CLI sign-ins. No cloud account is required.",
+                    "沿用本机命令行登录，无需云端账号。",
+                ),
+                t,
+            ))
+            .when_some(error_block, |el, card| el.child(card));
+
+        let foot = div()
+            .w(px(220.))
+            .child(language_select_trigger(lang_mode, sys_zh, lang_open, t, cx));
+
+        render_split(
+            width,
+            height,
+            Some(steps_bar(1, 2, t)),
+            body.into_any_element(),
+            foot.into_any_element(),
+            |geom| render_fox_stage(geom, t),
+            t,
+        )
+    }
+
+    pub(super) fn render_live_agents_step(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let live = self.live.as_ref();
+        let host_disconnected = self.host.is_none() || live.is_some_and(|l| l.error.is_some());
+        let discovering = live.is_none_or(|l| l.agents.is_none() || l.discovering);
+        let rechecking = self.live_settings.active_agent_action() == Some("check");
+        let agents = live.map_or(&[][..], |l| l.agents());
+        let env_error = self.live_settings.agents_extra.last_env_error.clone();
+        let saving = self.live_settings.onboarding.is_saving_complete();
+        let error_block = self.render_live_error_block(t, cx);
+
+        let content = if host_disconnected {
+            col()
+                .child(title_h1(
+                    32.0,
+                    t.tr("Local agents on this computer", "这台电脑上的本机智能体"),
+                    t,
+                ))
+                .child(
+                    div()
+                        .max_w(px(390.))
+                        .mt(px(11.))
+                        .text_size(px(t.prose))
+                        .line_height(relative(1.55))
+                        .text_color(t.c("shell-row"))
+                        .child(t.tr(
+                            "Could not read local agents while the local host is disconnected.",
+                            "本机服务未连接，暂时无法读取本机智能体状态。",
+                        )),
+                )
+        } else if discovering {
+            col()
+                .child(title_h1(
+                    32.0,
+                    t.tr("Checking local agents…", "正在检测本机智能体…"),
+                    t,
+                ))
+                .child(
+                    div()
+                        .max_w(px(390.))
+                        .mt(px(11.))
+                        .text_size(px(t.prose))
+                        .line_height(relative(1.55))
+                        .text_color(t.c("shell-row"))
+                        .child(t.tr(
+                            "Asking the local host which coding agents are installed on this computer.",
+                            "正在向本机服务查询这台电脑上已安装的编码智能体。",
+                        )),
+                )
+        } else if agents.is_empty() {
+            col()
+                .child(title_h1(
+                    32.0,
+                    t.tr("No local agents detected yet", "暂未检测到本机智能体"),
+                    t,
+                ))
+                .child(
+                    div()
+                        .max_w(px(390.))
+                        .mt(px(11.))
+                        .text_size(px(t.prose))
+                        .line_height(relative(1.55))
+                        .text_color(t.c("shell-row"))
+                        .child(t.tr(
+                            "Install a supported coding CLI (such as Claude Code, Codex, OpenCode or Pi) in your terminal, then re-check here or configure agents later in Settings › Agents.",
+                            "你可以在终端安装支持的编码 CLI（如 Claude Code、Codex、OpenCode 或 Pi），随后在此重新检测，或稍后在“设置 › 智能体”中配置。",
+                        )),
+                )
+                .child(
+                    row().mt(px(20.)).child(outline_lg_button(
+                        "kob-live-redetect-empty",
+                        if rechecking {
+                            t.tr("Checking…", "检测中…")
+                        } else {
+                            t.tr("Re-check", "重新检测")
+                        },
+                        Some("RefreshIcon"),
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.run_live_agent_action("check", json!({"action": "agentCheck"}), cx);
+                        }),
+                    )),
+                )
+        } else {
+            let ready_count = agents
+                .iter()
+                .filter(|a| matches!(a.state, Availability::Available | Availability::Unchecked))
+                .count();
+            let summary: SharedString = if t.zh {
+                format!(
+                    "已发现 {} 个本机智能体（{} 个可用或已安装）。可随时在“设置 › 智能体”中调整。",
+                    agents.len(),
+                    ready_count
+                )
+                .into()
+            } else {
+                format!(
+                    "Found {} local agents ({} ready or installed). You can manage them any time in Settings › Agents.",
+                    agents.len(),
+                    ready_count
+                )
+                .into()
+            };
+            col()
+                .child(title_h1(
+                    32.0,
+                    t.tr("Local agents on this computer", "这台电脑上的本机智能体"),
+                    t,
+                ))
+                .child(
+                    div()
+                        .max_w(px(390.))
+                        .mt(px(11.))
+                        .text_size(px(t.prose))
+                        .line_height(relative(1.55))
+                        .text_color(t.c("shell-row"))
+                        .child(summary),
+                )
+                .child(
+                    col()
+                        .id("kob-live-agents-list")
+                        .mt(px(20.))
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .p(px(5.))
+                        .rounded(px(13.))
+                        .bg(t.c("bg-surface"))
+                        .border(px(0.5))
+                        .border_color(t.c("border-subtle"))
+                        .shadow(card_shadow(t))
+                        .children(
+                            agents
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, agent)| render_live_agent_row(agent, idx, t)),
+                        ),
+                )
+                .child(row().mt(px(12.)).gap(px(8.)).child(outline_lg_button(
+                    "kob-live-redetect",
+                    if rechecking {
+                        t.tr("Checking…", "检测中…")
+                    } else {
+                        t.tr("Re-check", "重新检测")
+                    },
+                    Some("RefreshIcon"),
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.run_live_agent_action("check", json!({"action": "agentCheck"}), cx);
+                    }),
+                )))
+        };
+
+        let body = content
+            .when_some(env_error, |el, msg| {
+                el.child(
+                    div()
+                        .mt(px(12.))
+                        .py(px(10.))
+                        .px(px(12.))
+                        .rounded(px(10.))
+                        .bg(t.c("warning-tint"))
+                        .border(px(0.5))
+                        .border_color(t.c("warning").opacity(0.3))
+                        .text_size(px(12.5))
+                        .text_color(t.c("shell-ink"))
+                        .child(SharedString::from(msg)),
+                )
+            })
+            .when_some(error_block, |el, card| el.child(card));
+
+        let foot = row()
+            .w_full()
+            .gap(px(8.))
+            .child(back_button(
+                "kob-agents-back",
+                t,
+                cx.listener(|this, _, _, cx| {
+                    this.back_live_onboarding_to_welcome(cx);
+                }),
+            ))
+            .child(div().flex_1())
+            .child(ghost_lg_button(
+                "kob-agents-skip",
+                t.tr("Skip", "跳过"),
+                t,
+                cx.listener(|this, _, _, cx| {
+                    this.complete_live_onboarding(cx);
+                }),
+            ))
+            .child(primary_lg_button(
+                "kob-agents-finish",
+                if saving {
+                    t.tr("Saving…", "保存中…")
+                } else {
+                    t.tr("Start using Kettu", "开始使用 Kettu")
+                },
+                Some("ArrowRight01Icon"),
+                !saving,
+                true,
+                t,
+                cx.listener(|this, _, _, cx| {
+                    this.complete_live_onboarding(cx);
+                }),
+            ));
+
+        let stage_kinds = live_agent_stage_kinds(agents);
+        render_split(
+            width,
+            height,
+            Some(steps_bar(2, 2, t)),
+            body.into_any_element(),
+            foot.into_any_element(),
+            move |geom| {
+                if stage_kinds.is_empty() {
+                    render_no_agents_stage(geom, t)
+                } else {
+                    render_agents_stage(geom, &stage_kinds, t)
+                }
+            },
+            t,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::LanguagePref;
+
+    fn agent(id: &str, state: Availability) -> Agent {
+        Agent {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            state,
+            models: Vec::new(),
+            modes: Vec::new(),
+            model: None,
+            mode: None,
+        }
+    }
+
+    #[test]
+    fn live_agent_stage_kinds_maps_known_and_filters_missing() {
+        let agents = vec![
+            agent("claude-code~work", Availability::Available),
+            agent("codex", Availability::Unchecked),
+            agent("opencode", Availability::AuthRequired),
+            agent("pi", Availability::Missing),
+            agent("antigravity", Availability::Unavailable),
+            agent("codex~personal", Availability::Available),
+            agent("custom-acp", Availability::Available),
+        ];
+        assert_eq!(
+            live_agent_stage_kinds(&agents),
+            vec![AgentKind::Claude, AgentKind::Codex, AgentKind::OpenCode]
+        );
+    }
+
+    fn test_theme(zh: bool) -> Theme {
+        Theme {
+            dark: false,
+            zh,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        }
+    }
+
+    #[test]
+    fn availability_badge_covers_all_states_in_both_languages() {
+        let en = test_theme(false);
+        let zh = test_theme(true);
+        for state in [
+            Availability::Available,
+            Availability::Unchecked,
+            Availability::AuthRequired,
+            Availability::Missing,
+            Availability::Unavailable,
+        ] {
+            let (en_label, _, _) = availability_badge(state, en);
+            let (zh_label, _, _) = availability_badge(state, zh);
+            assert!(!en_label.is_empty());
+            assert!(!zh_label.is_empty());
+            assert_ne!(en_label, zh_label);
+        }
+    }
+
+    #[test]
+    fn onboarding_live_first_run_initializes_requested_step() {
+        let ob = Onboarding::live_first_run(Step::Agents, LanguagePref::Chinese, true);
+        assert!(ob.is_live_first_run());
+        assert_eq!(ob.step, Step::Agents);
+        assert_eq!(ob.lang_mode, LanguagePref::Chinese);
+        assert_eq!(ob.system_zh, Some(true));
+        assert!(!Onboarding::default().is_live_first_run());
+    }
+}

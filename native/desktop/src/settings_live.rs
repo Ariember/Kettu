@@ -14,9 +14,12 @@ use std::collections::{BTreeMap, HashMap};
 
 mod agents;
 mod close;
+mod onboarding;
 mod updates;
 
 pub(crate) use agents::*;
+pub(crate) use onboarding::LiveOnboardingStep;
+use onboarding::{LiveOnboardingState, WireOnboarding};
 
 const PAGES: [&str; 6] = [
     "overview",
@@ -259,6 +262,8 @@ pub(super) struct Snapshot {
     terminal: Terminal,
     usage: Usage,
     cloud: Cloud,
+    #[serde(default)]
+    pub(super) onboarding: Option<WireOnboarding>,
 }
 
 impl Snapshot {
@@ -785,6 +790,7 @@ pub(crate) struct State {
     pub(crate) agent_details: HashMap<String, Vec<LiveAgentConfigPlace>>,
     agent_details_token: Option<u32>,
     pub(crate) agents_extra: LiveAgentsExtra,
+    pub(crate) onboarding: LiveOnboardingState,
 }
 
 impl State {
@@ -822,6 +828,7 @@ impl State {
             startup: true,
             startup_language: options.zh,
             startup_dark: options.dark,
+            onboarding: LiveOnboardingState::new(options.scene == crate::Scene::Live),
             ..Self::default()
         }
     }
@@ -853,6 +860,7 @@ impl State {
         self.agent_details.clear();
         self.agent_details_token = None;
         self.agents_extra.clear();
+        self.onboarding.disconnected();
     }
 
     pub(crate) fn active_agent_action(&self) -> Option<&'static str> {
@@ -1190,6 +1198,11 @@ impl Workbench {
             .set_submit_on_enter(self.settings.send_with_enter, cx);
         let left = self.settings.usage_show_left;
         self.set_limit_display(left);
+        if let Some(ob) = self.onboarding.as_mut()
+            && ob.is_live_first_run()
+        {
+            ob.sync_language(self.settings.language);
+        }
         self.apply_theme(window, cx);
     }
 
@@ -1221,16 +1234,23 @@ impl Workbench {
                     self.refresh_today(cx);
                 } else if data["event"] == "agents" {
                     self.refresh_live_agents_overview(cx);
-                } else if data["event"] == "updated"
-                    && updates::apply_external_update(
+                } else if data["event"] == "updated" {
+                    let ext_onboarding = onboarding::external_onboarding_update(
+                        self.live_settings.confirmed_revision,
+                        &data,
+                    );
+                    if updates::apply_external_update(
                         &mut self.live_settings,
                         &mut self.settings,
                         &data,
-                    )
-                {
-                    self.sync_ui_from_settings(window, cx);
-                    if self.page == Page::Usage && self.live_usage.dirty {
-                        self.ensure_live_usage_loaded(cx);
+                    ) {
+                        self.sync_ui_from_settings(window, cx);
+                        if self.page == Page::Usage && self.live_usage.dirty {
+                            self.ensure_live_usage_loaded(cx);
+                        }
+                    }
+                    if let Some(wire) = ext_onboarding {
+                        self.handle_external_onboarding_update(wire, window, cx);
                     }
                 }
             }
@@ -1434,6 +1454,9 @@ impl Workbench {
             }
             return;
         }
+        if self.handle_onboarding_save_response(token, &result, window, cx) {
+            return;
+        }
         let Some(pending) = self.live_settings.pending.take_if(|p| p.token == token) else {
             return;
         };
@@ -1449,6 +1472,7 @@ impl Workbench {
                 self.install_preferences(&saved, window, cx);
                 self.sync_live_settings(cx);
                 self.restore_live_selection(&saved, window, cx);
+                self.handle_initial_live_onboarding(&saved, cx);
                 self.load_live_account(cx);
                 self.ensure_live_plan_limits_loaded(cx);
                 self.refresh_today(cx);
