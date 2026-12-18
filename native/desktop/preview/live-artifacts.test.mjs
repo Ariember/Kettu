@@ -49,6 +49,8 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   let authorizedProjects = new Set(['/workspace/kettu'])
   let saveToProjectReceiptOverride
   let exportResponseOverride
+  let failStopSync = false
+  let ignoreStopSyncMutation = false
   let docOmitImages = false
   const savedProjectFiles = new Set(['docs/existing.md'])
   const docVersions = [
@@ -633,6 +635,15 @@ export async function verifyLiveArtifacts(ArtifactsService) {
             savedProjectFiles.add(params.path)
             return { path: params.path }
           }
+          case 'artifacts.stopSync': {
+            if (failStopSync) throw new Error(SECRET)
+            const item = activeItems.get(params.id)
+            if (!item) throw new Error('missing ' + SECRET)
+            if (!ignoreStopSyncMutation) {
+              item.projectFile = null
+            }
+            return
+          }
           case 'artifacts.export': {
             if (exportResponseOverride !== undefined) {
               const out = exportResponseOverride
@@ -767,6 +778,37 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     [{ action: 'export', id: DOC_ID, version: 2, format: 'docx', sheet: 0 }, 'invalid_request'],
     [{ action: 'export', id: SHEET_ID, version: 1, format: 'csv', sheet: -1 }, 'invalid_request'],
     [{ action: 'export', id: SHEET_ID, version: 1, format: 'csv', extra: 1 }, 'unexpected_field'],
+    [
+      { action: 'stopSync', id: DOC_ID, version: 2, projectFile: 'docs/spec.md' },
+      'invalid_request',
+    ],
+    [
+      { action: 'stopSync', id: DOC_ID, version: 2, projectFile: 'docs/spec.md', confirm: false },
+      'invalid_request',
+    ],
+    [
+      { action: 'stopSync', id: DOC_ID, version: 0, projectFile: 'docs/spec.md', confirm: true },
+      'invalid_request',
+    ],
+    [
+      { action: 'stopSync', id: DOC_ID, version: 2, projectFile: '../escape.md', confirm: true },
+      'invalid_path',
+    ],
+    [
+      { action: 'stopSync', id: DOC_ID, version: 2, projectFile: 'docs/spec.html', confirm: true },
+      'invalid_path',
+    ],
+    [
+      {
+        action: 'stopSync',
+        id: DOC_ID,
+        version: 2,
+        projectFile: 'docs/spec.md',
+        confirm: true,
+        deleteFile: true,
+      },
+      'unexpected_field',
+    ],
   ]) {
     const before = calls.length
     await assert.rejects(() => service.handle(0, 1, bad), { name: 'PreviewError', code })
@@ -1378,6 +1420,173 @@ export async function verifyLiveArtifacts(ArtifactsService) {
       return true
     },
   )
+
+  // 9f. artifacts.stopSync: strict binding/version/editing/permission/post-flight verification.
+  const docLive = activeItems.get(DOC_ID)
+  // Unbound document rejects before calling host stopSync.
+  calls.length = 0
+  await assert.rejects(
+    () =>
+      service.handle(0, 203, {
+        action: 'stopSync',
+        id: DOC_ID,
+        version: docLive.version,
+        projectFile: 'docs/spec.md',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.equal(
+    calls.some(([m]) => m === 'artifacts.stopSync'),
+    false,
+    'Unbound document must not call artifacts.stopSync',
+  )
+
+  // Non-document and deleted artifacts are rejected.
+  await assert.rejects(
+    () =>
+      service.handle(0, 204, {
+        action: 'stopSync',
+        id: WEB_ID,
+        version: 1,
+        projectFile: 'docs/web.md',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 205, {
+        action: 'stopSync',
+        id: TRASH_ID,
+        version: 1,
+        projectFile: 'docs/old.md',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Bind projectFile on DOC_ID and test editing, version drift, path drift, and unauthorized project.
+  docLive.projectFile = 'docs/spec.md'
+  savedProjectFiles.add('docs/spec.md')
+
+  docLive.editing = ['sess-1']
+  calls.length = 0
+  await assert.rejects(
+    () =>
+      service.handle(0, 206, {
+        action: 'stopSync',
+        id: DOC_ID,
+        version: docLive.version,
+        projectFile: 'docs/spec.md',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.equal(
+    calls.some(([m]) => m === 'artifacts.stopSync'),
+    false,
+  )
+  docLive.editing = []
+
+  // Version mismatch & projectFile mismatch abort before calling host stopSync.
+  calls.length = 0
+  await assert.rejects(
+    () =>
+      service.handle(0, 207, {
+        action: 'stopSync',
+        id: DOC_ID,
+        version: 1,
+        projectFile: 'docs/spec.md',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 208, {
+        action: 'stopSync',
+        id: DOC_ID,
+        version: docLive.version,
+        projectFile: 'docs/other.md',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.equal(
+    calls.some(([m]) => m === 'artifacts.stopSync'),
+    false,
+  )
+
+  // Unauthorized project is blocked before calling host stopSync.
+  authorizedProjects = new Set()
+  calls.length = 0
+  await assert.rejects(
+    () =>
+      service.handle(0, 209, {
+        action: 'stopSync',
+        id: DOC_ID,
+        version: docLive.version,
+        projectFile: 'docs/spec.md',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'project_unavailable' },
+  )
+  assert.equal(
+    calls.some(([m]) => m === 'artifacts.stopSync'),
+    false,
+  )
+  authorizedProjects = new Set(['/workspace/kettu'])
+
+  // Host error does not leak secrets and leaves binding intact for retry.
+  failStopSync = true
+  await assert.rejects(
+    () =>
+      service.handle(0, 210, {
+        action: 'stopSync',
+        id: DOC_ID,
+        version: docLive.version,
+        projectFile: 'docs/spec.md',
+        confirm: true,
+      }),
+    (error) => {
+      assert.equal(error.name, 'PreviewError')
+      assert.equal(error.code, 'request_failed')
+      assert.ok(!error.message.includes(SECRET))
+      return true
+    },
+  )
+  failStopSync = false
+
+  // Host that silently leaves projectFile bound must fail post-flight check (never fake success).
+  ignoreStopSyncMutation = true
+  await assert.rejects(
+    () =>
+      service.handle(0, 211, {
+        action: 'stopSync',
+        id: DOC_ID,
+        version: docLive.version,
+        projectFile: 'docs/spec.md',
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  ignoreStopSyncMutation = false
+
+  // Valid confirmed stopSync clears projectFile while preserving artifact and local project file.
+  const stoppedSync = assertClean(
+    await service.handle(0, 212, {
+      action: 'stopSync',
+      id: DOC_ID,
+      version: docLive.version,
+      projectFile: 'docs/spec.md',
+      confirm: true,
+    }),
+  )
+  assert.equal(stoppedSync.action, 'stopSync')
+  assert.equal(stoppedSync.stoppedPath, 'docs/spec.md')
+  assert.equal(stoppedSync.items.find((i) => i.id === DOC_ID)?.projectFile, null)
+  assert.equal(savedProjectFiles.has('docs/spec.md'), true, 'Local project file must stay intact')
 
   // 10. Host errors are mapped to safe static error codes without leaking secrets.
   failList = true

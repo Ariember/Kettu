@@ -1,9 +1,12 @@
 //! Compact, read-only artifact browser in the side panel.
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
-    Stateful, Window, div, prelude::*, px,
+    AnyElement, BoxShadow, Context, Div, Entity, FocusHandle, Focusable as _, FontWeight,
+    KeyDownEvent, Role, ScrollHandle, Stateful, Subscription, Window, div, prelude::*, px,
 };
-use gpui_component::tooltip::Tooltip;
+use gpui_component::{
+    input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
+};
 
 use crate::{
     Page, Pane, Workbench,
@@ -103,6 +106,8 @@ pub(crate) struct ArtifactPanel {
     scope: Scope,
     focus: Option<FocusHandle>,
     scroll: ScrollHandle,
+    search_input: Option<Entity<InputState>>,
+    subscriptions: Vec<Subscription>,
 }
 
 impl ArtifactPanel {
@@ -224,6 +229,11 @@ fn controls(active: Scope, focus: FocusHandle, t: Theme, cx: &mut Context<Workbe
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.artifact_panel.select(scope);
+                if let Some(inp) = this.artifact_panel.search_input.clone()
+                    && !inp.read(cx).value().is_empty()
+                {
+                    inp.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                }
                 window.focus(&handle, cx);
                 cx.notify();
             }));
@@ -440,14 +450,25 @@ fn empty_state(
 
 fn live_entry_row(
     item: &ArtifactSummary,
+    synced_file: Option<&str>,
     index: usize,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Stateful<Div> {
     let (fg, bg) = item.kind.colors(t);
     let title: gpui::SharedString = item.title.clone().into();
-    let tip = title.clone();
+    let tip: gpui::SharedString = match synced_file {
+        Some(pf) => {
+            if t.zh {
+                format!("{} · 已同步到 {pf}", item.title).into()
+            } else {
+                format!("{} · Synced to {pf}", item.title).into()
+            }
+        }
+        None => title.clone(),
+    };
     let art_id = item.id.clone();
+    let synced_owned = synced_file.map(str::to_owned);
     row()
         .id(("panel-live-artifacts-row", index))
         .role(Role::Button)
@@ -465,7 +486,8 @@ fn live_entry_row(
         .hover(|s| s.bg(t.c("bg-hover")))
         .w_full()
         .flex_none()
-        .h(px(36.))
+        .min_h(px(36.))
+        .py(px(6.))
         .px(px(10.))
         .gap(px(10.))
         .rounded(px(6.))
@@ -478,25 +500,68 @@ fn live_entry_row(
                 .bg(bg)
                 .child(icon(item.kind.icon_name(), 12., fg)),
         )
-        .when(item.unseen, |el| {
+        .when(item.unseen && !item.editing, |el| {
             el.child(status_dot(t.c("attention-dot"), 6.))
         })
         .child(
-            div()
+            col()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(px(13.5))
-                .text_color(t.c("text-primary"))
-                .child(title),
+                .gap(px(2.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.5))
+                        .line_height(px(18.))
+                        .text_color(t.c("text-primary"))
+                        .child(title),
+                )
+                .when_some(synced_owned, |el, pf| {
+                    el.child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(icon("FolderMark", 10.5, t.c("kind-document")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .line_height(px(14.))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(pf),
+                            ),
+                    )
+                }),
         )
-        .child(
-            div()
+        .child(if item.editing {
+            row()
                 .flex_none()
-                .text_size(px(12.))
-                .text_color(t.c("text-tertiary"))
-                .child(format!("v{}", item.version)),
-        )
+                .gap(px(5.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(999.))
+                .bg(t.c("success-tint"))
+                .child(status_dot(t.c("success"), 5.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("success"))
+                        .child(t.tr("Writing", "正在写入")),
+                )
+        } else {
+            row().flex_none().child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(format!("v{}", item.version)),
+            )
+        })
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(cx.listener(move |this, _, _, cx| {
             if this.composer.is_composing(cx) {
@@ -531,12 +596,124 @@ fn live_scoped_items<'a>(
     (visible, project_count)
 }
 
-fn live_panel_list(
-    app: &mut Workbench,
+fn live_filter_items<'a>(
+    items: &[&'a ArtifactSummary],
+    query: &str,
+    synced_lookup: impl Fn(&str) -> Option<&'a str>,
+) -> Vec<&'a ArtifactSummary> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return items.to_vec();
+    }
+    items
+        .iter()
+        .copied()
+        .filter(|item| {
+            item.title.to_lowercase().contains(&q)
+                || item
+                    .project_name
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&q))
+                || item
+                    .session_title
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(&q))
+                || synced_lookup(&item.id).is_some_and(|pf| pf.to_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+struct LiveListArgs<'a> {
     scope: Scope,
     started: bool,
-    project: &str,
-    session_key: Option<&str>,
+    project: &'a str,
+    session_key: Option<&'a str>,
+    query: &'a str,
+}
+
+fn live_search_bar(app: &Workbench, query: &str, t: Theme, cx: &mut Context<Workbench>) -> Div {
+    let loading = app.live_artifacts.is_list_loading();
+    let refresh_tip: gpui::SharedString = if loading {
+        t.tr("Refreshing…", "刷新中…").into()
+    } else {
+        t.tr("Refresh artifacts", "刷新产物").into()
+    };
+    let mut bar = row()
+        .flex_none()
+        .w_full()
+        .px(px(12.))
+        .pb(px(8.))
+        .gap(px(6.));
+    if let Some(search_input) = &app.artifact_panel.search_input {
+        bar = bar.child(
+            row()
+                .flex_1()
+                .min_w_0()
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(6.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .bg(t.c("bg-surface"))
+                .child(icon("Search01Icon", 12.5, t.c("text-tertiary")))
+                .child(
+                    Input::new(search_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .w_full()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-primary"))
+                        .px_0()
+                        .py_0(),
+                )
+                .when(!query.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .id("panel-live-arts-search-clear")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(inp) = this.artifact_panel.search_input.clone() {
+                                    inp.update(cx, |st, cx| {
+                                        st.set_value(String::new(), window, cx)
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon("Cancel01Icon", 12., t.c("text-tertiary"))),
+                    )
+                }),
+        );
+    }
+    bar.child(
+        row()
+            .id("panel-live-arts-refresh")
+            .role(Role::Button)
+            .aria_label(refresh_tip.clone())
+            .flex_none()
+            .size(px(28.))
+            .justify_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .bg(t.c("bg-surface"))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .when(loading, |el| el.opacity(0.45))
+            .tooltip(move |window, cx| Tooltip::new(refresh_tip.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.live_artifacts.is_list_loading() {
+                    this.request_live_artifacts_list(cx);
+                }
+            }))
+            .child(icon("RefreshIcon", 13., t.c("text-secondary"))),
+    )
+}
+
+fn live_panel_list(
+    app: &mut Workbench,
+    args: LiveListArgs<'_>,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
@@ -629,15 +806,64 @@ fn live_panel_list(
         );
     }
 
-    let (visible, project_count) =
-        live_scoped_items(&app.live_artifacts.items, scope, session_key, project);
-    if visible.is_empty() {
-        let count = if scope == Scope::Session {
+    let (in_scope, project_count) = live_scoped_items(
+        &app.live_artifacts.items,
+        args.scope,
+        args.session_key,
+        args.project,
+    );
+    if in_scope.is_empty() {
+        let count = if args.scope == Scope::Session {
             project_count
         } else {
             0
         };
-        return list.child(empty_state(scope.empty(started, project, t), count, t, cx));
+        return list.child(empty_state(
+            args.scope.empty(args.started, args.project, t),
+            count,
+            t,
+            cx,
+        ));
+    }
+
+    let visible = live_filter_items(&in_scope, args.query, |id| {
+        app.live_artifacts.synced_project_file(id)
+    });
+    if visible.is_empty() {
+        let msg = if t.zh {
+            format!("没有匹配「{}」的产物", args.query.trim())
+        } else {
+            format!("No artifacts matching “{}”", args.query.trim())
+        };
+        return list.child(
+            col()
+                .p(px(20.))
+                .gap(px(10.))
+                .items_center()
+                .text_center()
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(px(12.5))
+                        .text_color(t.c("text-secondary"))
+                        .child(msg),
+                )
+                .child(
+                    action_btn(
+                        "panel-live-arts-clear-filter",
+                        Some("Cancel01Icon"),
+                        t.tr("Clear filter", "清除筛选"),
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(inp) = this.artifact_panel.search_input.clone() {
+                            inp.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                        }
+                        cx.notify();
+                    })),
+                ),
+        );
     }
 
     if app.live_artifacts.items_truncated {
@@ -650,7 +876,7 @@ fn live_panel_list(
                 .child(t.tr("Showing first 1,000 artifacts.", "仅展示前 1,000 个产物。")),
         );
     }
-    if scope == Scope::All {
+    if args.scope == Scope::All {
         list = list.child(
             row()
                 .w_full()
@@ -678,7 +904,15 @@ fn live_panel_list(
     let rows: Vec<Stateful<Div>> = visible
         .iter()
         .enumerate()
-        .map(|(i, item)| live_entry_row(item, i, t, cx))
+        .map(|(i, item)| {
+            live_entry_row(
+                item,
+                app.live_artifacts.synced_project_file(&item.id),
+                i,
+                t,
+                cx,
+            )
+        })
         .collect();
     list.children(rows)
 }
@@ -687,7 +921,7 @@ pub(crate) fn content(
     app: &mut Workbench,
     width: f32,
     height: f32,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = app.theme;
@@ -707,9 +941,51 @@ pub(crate) fn content(
         .clone();
     let scope = app.artifact_panel.scope;
 
+    let search_bar = if app.live.is_some() {
+        if app.artifact_panel.search_input.is_none() {
+            let ph = t.tr("Search artifacts", "搜索产物");
+            let entity = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+            let sub = cx.subscribe_in(
+                &entity,
+                window,
+                |_this, _state, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            );
+            app.artifact_panel.subscriptions.push(sub);
+            app.artifact_panel.search_input = Some(entity);
+        }
+        let query = app
+            .artifact_panel
+            .search_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        Some((live_search_bar(app, &query, t, cx), query))
+    } else {
+        None
+    };
+
     let list = if app.live.is_some() {
         app.ensure_live_artifacts_loaded(cx);
-        live_panel_list(app, scope, started, &project, session_key.as_deref(), t, cx)
+        let query = search_bar
+            .as_ref()
+            .map(|(_, q)| q.as_str())
+            .unwrap_or_default();
+        live_panel_list(
+            app,
+            LiveListArgs {
+                scope,
+                started,
+                project: &project,
+                session_key: session_key.as_deref(),
+                query,
+            },
+            t,
+            cx,
+        )
     } else {
         let sources = if app.demo {
             app.sessions.as_slice()
@@ -771,6 +1047,7 @@ pub(crate) fn content(
         .min_h_0()
         .bg(t.c("bg-app"))
         .child(controls(scope, focus.clone(), t, cx))
+        .when_some(search_bar, |el, (bar, _)| el.child(bar))
         .child(
             div()
                 .relative()
@@ -790,6 +1067,33 @@ pub(crate) fn content(
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             let key = &event.keystroke;
             let m = key.modifiers;
+            if let Some(inp) = this.artifact_panel.search_input.clone() {
+                let (focused, composing, has_text) = {
+                    let st = inp.read(cx);
+                    (
+                        st.focus_handle(cx).is_focused(window),
+                        st.is_composing(),
+                        !st.value().is_empty(),
+                    )
+                };
+                if focused || composing {
+                    if !composing
+                        && !key.is_ime_in_progress()
+                        && !m.control
+                        && !m.alt
+                        && !m.platform
+                        && !m.shift
+                        && key.key == "escape"
+                        && has_text
+                    {
+                        inp.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
+            }
             if key.is_ime_in_progress()
                 || m.control
                 || m.alt
@@ -954,5 +1258,56 @@ mod tests {
                     .replace("{{count}}", "2")
             );
         }
+    }
+
+    #[test]
+    fn live_panel_filter_matches_title_project_and_synced_file() {
+        let items: Vec<ArtifactSummary> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3",
+                "title": "Architecture Spec",
+                "kind": "document",
+                "project": "/repo/kettu",
+                "projectName": "kettu",
+                "sessionId": "sess-1",
+                "sessionTitle": "Core",
+                "version": 2,
+                "size": 512,
+                "updatedAt": 2000,
+                "deletedAt": null,
+                "unseen": false,
+                "editing": true,
+                "supported": true
+            },
+            {
+                "id": "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D4",
+                "title": "Q4 Deck",
+                "kind": "slides",
+                "project": "/repo/other",
+                "projectName": "other",
+                "sessionId": "sess-2",
+                "sessionTitle": "Growth",
+                "version": 1,
+                "size": 800,
+                "updatedAt": 1000,
+                "deletedAt": null,
+                "unseen": true,
+                "editing": false,
+                "supported": true
+            }
+        ]))
+        .unwrap();
+        let (scoped, _) = live_scoped_items(&items, Scope::Computer, None, "");
+        let lookup = |id: &str| {
+            if id == "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3" {
+                Some("docs/arch.md")
+            } else {
+                None
+            }
+        };
+        assert_eq!(live_filter_items(&scoped, "", lookup).len(), 2);
+        assert_eq!(live_filter_items(&scoped, "arch.md", lookup).len(), 1);
+        assert_eq!(live_filter_items(&scoped, "growth", lookup).len(), 1);
+        assert!(live_filter_items(&scoped, "nonexistent", lookup).is_empty());
     }
 }

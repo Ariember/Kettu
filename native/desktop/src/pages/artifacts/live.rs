@@ -27,6 +27,7 @@ use crate::{
 mod canvas;
 mod export;
 mod slides;
+mod sync;
 
 #[derive(Clone, Copy)]
 struct PageMetrics {
@@ -1513,7 +1514,19 @@ impl Workbench {
                             t.c("success-tint"),
                             t.c("success"),
                         ))
-                    }),
+                    })
+                    .when_some(
+                        self.live_artifacts
+                            .synced_project_file(&item.id)
+                            .map(str::to_owned),
+                        |el, pf| {
+                            el.child(pill_badge(
+                                pf,
+                                t.c("kind-document-tint"),
+                                t.c("kind-document"),
+                            ))
+                        },
+                    ),
             )
             .child(
                 row()
@@ -1776,6 +1789,7 @@ impl Workbench {
                             this.live_artifacts.saving_to_project = None;
                             this.live_artifacts.saved_notice = None;
                             this.live_artifacts.invalidate_export();
+                            this.live_artifacts.invalidate_stop_sync();
                             this.live_artifacts.slides_presenting = false;
                             this.live_artifacts.slides_grid = false;
                             this.live_artifacts.new_comment = None;
@@ -2028,11 +2042,18 @@ impl Workbench {
             page_col = page_col.child(banner);
         }
 
+        if let Some(banner) = self.render_live_sync_banners(cx) {
+            page_col = page_col.child(banner);
+        }
+
         if let Some(banner) = self.render_live_mutation_banners(now, cx) {
             page_col = page_col.child(banner);
         }
 
         if let Some(d) = &detail {
+            if let Some(sync_strip) = self.render_live_sync_strip(d, cx) {
+                page_col = page_col.child(sync_strip);
+            }
             if let Some(export_bar) = self.render_live_export_actions(d, cx) {
                 page_col = page_col.child(export_bar);
             }

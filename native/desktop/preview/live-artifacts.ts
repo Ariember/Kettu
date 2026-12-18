@@ -114,6 +114,7 @@ const SAVE_TO_PROJECT_KEYS = new Set([
   'replace',
   'confirmReplace',
 ])
+const STOP_SYNC_KEYS = new Set(['action', 'id', 'version', 'projectFile', 'confirm'])
 const EXPORT_KEYS = new Set(['action', 'id', 'version', 'format', 'sheet'])
 
 export type WireArtifactKind = 'document' | 'slides' | 'sheet' | 'canvas' | 'web'
@@ -295,6 +296,13 @@ type ParsedRequest =
   | { action: 'reply'; id: string; threadId: string; body: string }
   | { action: 'resolve'; id: string; threadId: string; resolved: boolean }
   | { action: 'saveToProject'; id: string; version: number; path: string; replace: boolean }
+  | {
+      action: 'stopSync'
+      id: string
+      version: number
+      projectFile: string
+      confirm: true
+    }
   | {
       action: 'export'
       id: string
@@ -941,6 +949,29 @@ export class ArtifactsService {
           replace: rawReplace === true && rawConfirmReplace === true,
         }
       }
+      case 'stopSync': {
+        checkAllowedKeys(data, STOP_SYNC_KEYS)
+        const id = parseArtifactId(ownField(data, 'id'))
+        const version = parseVersionParam(ownField(data, 'version'))
+        const rawProjectFile = ownField(data, 'projectFile')
+        if (typeof rawProjectFile !== 'string' || hasControlChars(rawProjectFile)) {
+          throw new PreviewError('invalid_path')
+        }
+        const trimmed = rawProjectFile.trim()
+        if (projectFileProblem(trimmed) !== null) {
+          throw new PreviewError('invalid_path')
+        }
+        if (ownField(data, 'confirm') !== true) {
+          throw new PreviewError('invalid_request')
+        }
+        return {
+          action: 'stopSync',
+          id,
+          version,
+          projectFile: normalizeProjectFile(trimmed),
+          confirm: true,
+        }
+      }
       case 'export': {
         checkAllowedKeys(data, EXPORT_KEYS)
         const id = parseArtifactId(ownField(data, 'id'))
@@ -1442,6 +1473,58 @@ export class ArtifactsService {
     }
   }
 
+  private async stopArtifactSync(
+    id: string,
+    version: number,
+    projectFile: string,
+  ): Promise<{
+    action: 'stopSync'
+    id: string
+    version: number
+    stoppedPath: string
+    items: WireArtifactSummary[]
+    deleted: WireArtifactSummary[]
+    itemsTruncated: boolean
+    deletedTruncated: boolean
+  }> {
+    // Re-read fresh host state before mutating so stale version, editing, or changed binding aborts.
+    await this.fetchLists()
+    const fresh = await this.resolveOwned(id, 'active')
+    if (fresh.kind !== 'document' || fresh.scratch || !fresh.project) {
+      throw new PreviewError('operation_restricted')
+    }
+    try {
+      this.ctx.project(fresh.project)
+    } catch (error) {
+      throw classifyHostError(error, 'project_unavailable')
+    }
+    if (
+      fresh.editing ||
+      fresh.version !== version ||
+      fresh.projectFile === null ||
+      fresh.projectFile !== projectFile
+    ) {
+      throw new PreviewError('conflict')
+    }
+    try {
+      await this.ctx.port.request('artifacts.stopSync', { id })
+    } catch (error) {
+      throw classifyHostError(error)
+    }
+    const lists = await this.fetchLists()
+    const after = this.knownActive.get(id)
+    if (!after || after.projectFile !== null) {
+      throw new PreviewError('request_failed')
+    }
+    return {
+      action: 'stopSync',
+      id,
+      version: after.version,
+      stoppedPath: projectFile,
+      ...lists,
+    }
+  }
+
   receive(event: HostEvent): void {
     if (this.closing) return
     switch (event.type) {
@@ -1579,6 +1662,8 @@ export class ArtifactsService {
       }
       case 'saveToProject':
         return this.saveDocumentToProject(req.id, req.version, req.path, req.replace)
+      case 'stopSync':
+        return this.stopArtifactSync(req.id, req.version, req.projectFile)
       case 'export': {
         const summary = await this.resolveOwned(req.id, 'active')
         try {

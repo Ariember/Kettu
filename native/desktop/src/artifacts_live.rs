@@ -1,4 +1,6 @@
 //! Live artifacts state, cached Markdown blocks, host responses, and strict token+row coordination.
+use std::collections::HashMap;
+
 use gpui::{App, AppContext as _, Context, Entity, FocusHandle, Hsla, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -8,6 +10,7 @@ use serde_json::{Value, json};
 use crate::{Page, Pane, Workbench, ui::Theme};
 
 pub(crate) mod export;
+pub(crate) mod sync;
 
 pub(crate) const ARTIFACT_TITLE_MAX_CHARS: usize = 120;
 pub(crate) const ARTIFACT_COMMENT_MAX_CHARS: usize = 4_000;
@@ -568,13 +571,13 @@ pub(crate) fn parse_markdown_blocks(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ListPayload {
-    items: Vec<ArtifactSummary>,
-    deleted: Vec<ArtifactSummary>,
+pub(crate) struct ListPayload {
+    pub(crate) items: Vec<ArtifactSummary>,
+    pub(crate) deleted: Vec<ArtifactSummary>,
     #[serde(default)]
-    items_truncated: bool,
+    pub(crate) items_truncated: bool,
     #[serde(default)]
-    deleted_truncated: bool,
+    pub(crate) deleted_truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -749,6 +752,7 @@ pub(crate) struct State {
     pub(crate) dirty: bool,
     pub(crate) items: Vec<ArtifactSummary>,
     pub(crate) deleted: Vec<ArtifactSummary>,
+    pub(crate) synced_files: HashMap<String, String>,
     pub(crate) items_truncated: bool,
     pub(crate) deleted_truncated: bool,
     pub(crate) list_error: Option<String>,
@@ -787,6 +791,10 @@ pub(crate) struct State {
     pub(crate) export_generation: u64,
     pub(crate) export_notice: Option<String>,
     pub(crate) export_error: Option<String>,
+    pub(crate) confirm_stop_sync: Option<sync::ConfirmStopSync>,
+    pub(crate) stop_sync_in_flight: Option<sync::PendingStopSync>,
+    pub(crate) stop_sync_notice: Option<String>,
+    pub(crate) stop_sync_error: Option<String>,
     pub(crate) new_comment: Option<NewCommentDraft>,
     pub(crate) action_in_flight: Option<PendingAction>,
     pub(crate) action_error: Option<String>,
@@ -871,6 +879,7 @@ impl State {
         });
         if target_changed {
             self.invalidate_export();
+            self.invalidate_stop_sync();
             self.slides_presenting = false;
             self.slides_grid = false;
         }
@@ -923,7 +932,7 @@ impl State {
         self.selected_sheet = 0;
     }
 
-    fn apply_list_payload(&mut self, payload: ListPayload) {
+    pub(crate) fn apply_list_payload(&mut self, payload: ListPayload) {
         self.items = payload.items;
         self.deleted = payload.deleted;
         self.items_truncated = payload.items_truncated;
@@ -979,10 +988,16 @@ impl State {
                 return false;
             }
             match result {
-                Ok(value) => match serde_json::from_value::<ListPayload>(value) {
-                    Ok(payload) => self.apply_list_payload(payload),
-                    Err(_) => self.list_error = Some("invalid_response".into()),
-                },
+                Ok(value) => {
+                    let synced = sync::extract_synced_files_from_list(&value);
+                    match serde_json::from_value::<ListPayload>(value) {
+                        Ok(payload) => {
+                            self.synced_files = synced;
+                            self.apply_list_payload(payload);
+                        }
+                        Err(_) => self.list_error = Some("invalid_response".into()),
+                    }
+                }
                 Err(code) => self.list_error = Some(code),
             }
             return true;
@@ -997,16 +1012,29 @@ impl State {
                 return false;
             }
             match result {
-                Ok(value) => match serde_json::from_value::<ReadPayload>(value) {
-                    Ok(payload) => {
-                        if payload.detail.summary.id != pending.artifact_id {
-                            self.detail_error = Some("invalid_response".into());
-                            return true;
+                Ok(value) => {
+                    let detail_synced = sync::extract_detail_synced_file(&value);
+                    match serde_json::from_value::<ReadPayload>(value) {
+                        Ok(payload) => {
+                            if payload.detail.summary.id != pending.artifact_id {
+                                self.detail_error = Some("invalid_response".into());
+                                return true;
+                            }
+                            if let Some((sid, pf)) = detail_synced {
+                                match pf {
+                                    Some(path) => {
+                                        self.synced_files.insert(sid, path);
+                                    }
+                                    None => {
+                                        self.synced_files.remove(&sid);
+                                    }
+                                }
+                            }
+                            self.set_detail(payload.detail);
                         }
-                        self.set_detail(payload.detail);
+                        Err(_) => self.detail_error = Some("invalid_response".into()),
                     }
-                    Err(_) => self.detail_error = Some("invalid_response".into()),
-                },
+                }
                 Err(code) => self.detail_error = Some(code),
             }
             return true;
@@ -1056,39 +1084,47 @@ impl State {
             let is_reply = matches!(pending.kind, ActionKind::Reply { .. });
             match pending.kind {
                 ActionKind::Rename | ActionKind::Trash | ActionKind::Restore => match result {
-                    Ok(value) => match serde_json::from_value::<ListPayload>(value) {
-                        Ok(payload) => {
-                            self.apply_list_payload(payload);
-                            self.action_error = None;
-                            if matches!(pending.kind, ActionKind::Rename) {
-                                self.renaming = None;
+                    Ok(value) => {
+                        let synced = sync::extract_synced_files_from_list(&value);
+                        match serde_json::from_value::<ListPayload>(value) {
+                            Ok(payload) => {
+                                self.synced_files = synced;
+                                self.apply_list_payload(payload);
+                                self.action_error = None;
+                                if matches!(pending.kind, ActionKind::Rename) {
+                                    self.renaming = None;
+                                }
+                                if matches!(pending.kind, ActionKind::Trash) {
+                                    self.confirm_trash = None;
+                                }
                             }
-                            if matches!(pending.kind, ActionKind::Trash) {
-                                self.confirm_trash = None;
-                            }
+                            Err(_) => self.action_error = Some("invalid_response".into()),
                         }
-                        Err(_) => self.action_error = Some("invalid_response".into()),
-                    },
+                    }
                     Err(code) => self.action_error = Some(code),
                 },
                 ActionKind::RestoreVersion { id: art_id } => match result {
-                    Ok(value) => match serde_json::from_value::<RestoreVersionPayload>(value) {
-                        Ok(payload) if payload.detail.summary.id == art_id => {
-                            self.apply_list_payload(ListPayload {
-                                items: payload.items,
-                                deleted: payload.deleted,
-                                items_truncated: payload.items_truncated,
-                                deleted_truncated: payload.deleted_truncated,
-                            });
-                            if self.selected_id.as_deref() == Some(art_id.as_str()) {
-                                self.set_detail(payload.detail);
+                    Ok(value) => {
+                        let synced = sync::extract_synced_files_from_list(&value);
+                        match serde_json::from_value::<RestoreVersionPayload>(value) {
+                            Ok(payload) if payload.detail.summary.id == art_id => {
+                                self.synced_files = synced;
+                                self.apply_list_payload(ListPayload {
+                                    items: payload.items,
+                                    deleted: payload.deleted,
+                                    items_truncated: payload.items_truncated,
+                                    deleted_truncated: payload.deleted_truncated,
+                                });
+                                if self.selected_id.as_deref() == Some(art_id.as_str()) {
+                                    self.set_detail(payload.detail);
+                                }
+                                self.confirm_restore_version = None;
+                                self.action_error = None;
                             }
-                            self.confirm_restore_version = None;
-                            self.action_error = None;
+                            Ok(_) => return false,
+                            Err(_) => self.action_error = Some("invalid_response".into()),
                         }
-                        Ok(_) => return false,
-                        Err(_) => self.action_error = Some("invalid_response".into()),
-                    },
+                    }
                     Err(code) => {
                         self.confirm_restore_version = None;
                         self.action_error = Some(code);
@@ -1451,6 +1487,7 @@ impl Workbench {
         self.live_artifacts.saving_to_project = None;
         self.live_artifacts.saved_notice = None;
         self.live_artifacts.invalidate_export();
+        self.live_artifacts.invalidate_stop_sync();
         self.live_artifacts.slides_presenting = false;
         self.live_artifacts.slides_grid = false;
         self.live_artifacts.new_comment = None;
@@ -1528,6 +1565,7 @@ impl Workbench {
         }
         if let Some(token) = self.send_service("artifacts", id, Value::Object(payload), cx) {
             self.live_artifacts.invalidate_export();
+            self.live_artifacts.invalidate_stop_sync();
             self.live_artifacts.requested_version = version;
             self.live_artifacts.read_in_flight = Some(PendingRead {
                 token,
@@ -2048,6 +2086,17 @@ impl Workbench {
             );
             self.handle_live_export_outcome(outcome, cx);
             cx.notify();
+            return;
+        }
+        if self.live_artifacts.matches_stop_sync_token(token) {
+            let outcome = self.live_artifacts.finish_stop_sync_response(
+                id,
+                token,
+                self.active,
+                self.page == Page::Artifacts,
+                result,
+            );
+            self.handle_live_stop_sync_outcome(outcome, cx);
             return;
         }
         let is_comments_push = token == 0
