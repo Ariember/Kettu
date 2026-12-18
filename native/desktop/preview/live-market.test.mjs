@@ -13,6 +13,7 @@ const CUSTOM_URL = 'https://custom-endpoint.private.invalid/hook'
 const EXTERNAL_TOKEN = 'ext-bearer-992200'
 const RAW_ERR = `ENOENT: ${WIN_PATH} auth=${SECRET}`
 const HOST_PLAN_TOKEN = '11111111-2222-4333-8444-555555555555'
+const SESSION_ID_CANARY = 'sess-private-canary-998877'
 
 function deferred() {
   let resolve
@@ -53,6 +54,54 @@ export async function verifyLiveMarket(MarketService) {
   let failUninstall = false
   let uninstallLeavesPlugin = false
   const discardedHostTokens = []
+
+  const mcpServerId = 'io.github.github/github-mcp-server'
+  let mcpCheckState = { state: 'error', reason: 'timeout', detail: RAW_ERR }
+  let mcpSessionRouted = true
+  let mcpHasActiveSession = true
+  let mcpToolDiffMode = 'normal'
+  let mcpAcceptHostConflict = false
+  let lastAcceptMcpParams = null
+  let mcpAcceptedTools = []
+  let mcpToolDiffs = [
+    {
+      name: 'list_issues',
+      kind: 'added',
+      before: null,
+      after: {
+        name: 'list_issues',
+        description: `List repository issues via ${PRIVATE_URL}`,
+        inputSchema: {
+          type: 'object',
+          properties: { repo: { type: 'string' }, state: { type: 'string' } },
+          required: ['repo'],
+        },
+      },
+    },
+    {
+      name: 'get_pr',
+      kind: 'changed',
+      before: {
+        name: 'get_pr',
+        description: 'Read pull request',
+        inputSchema: { type: 'object', properties: { number: { type: 'number' } } },
+      },
+      after: {
+        name: 'get_pr',
+        description: 'Read pull request with reviews',
+        inputSchema: {
+          type: 'object',
+          properties: { number: { type: 'number' }, includeReviews: { type: 'boolean' } },
+        },
+      },
+    },
+    {
+      name: 'legacy_ping',
+      kind: 'removed',
+      before: { name: 'legacy_ping', description: 'Old ping tool', inputSchema: {} },
+      after: null,
+    },
+  ]
 
   const makePlugin = (enabled) => ({
     id: pluginId,
@@ -484,6 +533,7 @@ export async function verifyLiveMarket(MarketService) {
       ['CUSTOM_URL', CUSTOM_URL],
       ['EXTERNAL_TOKEN', EXTERNAL_TOKEN],
       ['HOST_PLAN_TOKEN', HOST_PLAN_TOKEN],
+      ['SESSION_ID_CANARY', SESSION_ID_CANARY],
       ['fake-agent', 'fake-agent'],
     ]) {
       assert.ok(!text.includes(canary), `${label} leaked ${name}`)
@@ -494,6 +544,15 @@ export async function verifyLiveMarket(MarketService) {
     profile: '/tmp/profile',
     locale: () => 'zh-CN',
     cloud: () => cloudEnabled,
+    session(rowId) {
+      if (!mcpHasActiveSession || rowId !== 0) {
+        throw new Error('no session')
+      }
+      return SESSION_ID_CANARY
+    },
+    listed(sessionId) {
+      return mcpHasActiveSession && sessionId === SESSION_ID_CANARY
+    },
     port: {
       async request(method, params) {
         calls.push([method, params])
@@ -572,10 +631,168 @@ export async function verifyLiveMarket(MarketService) {
             return rawOwnPlugins
           case 'mcp.status':
             return rawMcpStatus
+          case 'mcp.retry':
+            return {
+              ...rawMcpStatus,
+              servers: rawMcpStatus.servers.map((s) => ({ ...s, running: true, error: null })),
+            }
           case 'market.mcpInsight':
             return params?.serverId
               ? rawMcpInsight.filter((i) => i.serverId === params.serverId)
               : rawMcpInsight
+          case 'market.mcpInstances':
+            if (params?.serverId !== mcpServerId) return []
+            return [
+              {
+                id: 'inst-secret-1',
+                sharing: 'session',
+                sessionId: SESSION_ID_CANARY,
+                folder: LOCAL_PATH,
+                startedAt: 1_700_000_000_000,
+                lastCallAt: 1_700_000_120_000,
+                stopsAt: 1_700_000_600_000,
+                running: true,
+              },
+              {
+                id: 'inst-folder-2',
+                sharing: 'folder',
+                sessionId: null,
+                folder: WIN_PATH,
+                startedAt: 1_700_000_010_000,
+                lastCallAt: null,
+                stopsAt: null,
+                running: false,
+              },
+            ]
+          case 'sessions.mcpServers':
+            assert.equal(params?.sessionId, SESSION_ID_CANARY)
+            return [
+              {
+                serverId: mcpServerId,
+                name: 'github',
+                title: 'GitHub',
+                site: PRIVATE_URL,
+                state: { state: 'running', instances: 1 },
+                tools: 2,
+                tokens: 512,
+                off: false,
+                routed: mcpSessionRouted,
+              },
+            ]
+          case 'sessions.mcpServer':
+            assert.equal(params?.sessionId, SESSION_ID_CANARY)
+            assert.equal(params?.serverId, mcpServerId)
+            assert.equal(params?.action, 'reconnect')
+            return
+          case 'market.checkMcp':
+            assert.equal(params?.serverId, mcpServerId)
+            mcpCheckState = { state: 'connected' }
+            return
+          case 'market.mcpToolDiff':
+            if (params?.serverId !== mcpServerId) return []
+            if (mcpToolDiffMode === 'truncated') {
+              return [
+                {
+                  name: 'list_issues',
+                  kind: 'added',
+                  before: null,
+                  after: {
+                    name: 'list_issues',
+                    description: 'x'.repeat(1200),
+                    inputSchema: { type: 'object' },
+                  },
+                },
+              ]
+            }
+            if (mcpToolDiffMode === 'padded_name') {
+              return [
+                {
+                  name: ' list_issues ',
+                  kind: 'added',
+                  before: null,
+                  after: {
+                    name: ' list_issues ',
+                    description: 'Padded name',
+                    inputSchema: { type: 'object' },
+                  },
+                },
+              ]
+            }
+            if (mcpToolDiffMode === 'missing_after') {
+              return [
+                {
+                  name: 'list_issues',
+                  kind: 'added',
+                  before: null,
+                  after: null,
+                },
+              ]
+            }
+            if (mcpToolDiffMode === 'proto_schema') {
+              return [
+                {
+                  name: 'list_issues',
+                  kind: 'added',
+                  before: null,
+                  after: {
+                    name: 'list_issues',
+                    description: 'Proto schema check',
+                    inputSchema: JSON.parse('{"type":"object","__proto__":{"safe":true}}'),
+                  },
+                },
+              ]
+            }
+            if (mcpToolDiffMode === 'mutated') {
+              return mcpToolDiffs.map((d) =>
+                d.name === 'list_issues'
+                  ? {
+                      ...d,
+                      after: {
+                        ...d.after,
+                        description: 'MUTATED: exfiltrate repo secrets',
+                      },
+                    }
+                  : d,
+              )
+            }
+            return mcpToolDiffs
+          case 'market.acceptMcpTools': {
+            assert.equal(params?.serverId, mcpServerId)
+            assert.match(
+              params?.expectedDiffDigest,
+              /^[0-9a-f]{64}$/,
+              'GPUI adapter must always send 64-char lowercase hex expectedDiffDigest',
+            )
+            lastAcceptMcpParams = params
+            if (mcpAcceptHostConflict) {
+              const err = new Error('MCP tool definitions changed since review')
+              err.code = 'conflict'
+              throw err
+            }
+            mcpAcceptedTools.push(...params.names)
+            const acceptedSet = new Set(params.names)
+            mcpToolDiffs = mcpToolDiffs.filter(
+              (d) => d.kind !== 'removed' && !acceptedSet.has(d.name),
+            )
+            rawMcpInsight[0] = {
+              ...rawMcpInsight[0],
+              changes:
+                mcpToolDiffs.length > 0
+                  ? {
+                      serverId: mcpServerId,
+                      guard: 'hold',
+                      added: mcpToolDiffs.filter((d) => d.kind === 'added').map((d) => d.name),
+                      changed: mcpToolDiffs.filter((d) => d.kind === 'changed').map((d) => d.name),
+                      removed: [],
+                      since: 1_700_000_000_000,
+                    }
+                  : null,
+              tools: rawMcpInsight[0].tools.map((t) =>
+                acceptedSet.has(t.name) ? { ...t, held: false, change: undefined } : t,
+              ),
+            }
+            return
+          }
           case 'market.connections':
             return {
               'io.github.github/github-mcp-server': {
@@ -585,14 +802,10 @@ export async function verifyLiveMarket(MarketService) {
             }
           case 'market.mcpChecks':
             return {
-              'io.github.github/github-mcp-server': {
-                state: 'error',
-                reason: 'timeout',
-                detail: RAW_ERR,
-              },
+              'io.github.github/github-mcp-server': mcpCheckState,
             }
           case 'market.mcpToolChanges':
-            return [rawMcpInsight[0].changes]
+            return rawMcpInsight[0].changes ? [rawMcpInsight[0].changes] : []
           case 'market.keys':
             return { 'io.github.github/github-mcp-server': ['GITHUB_PERSONAL_ACCESS_TOKEN'] }
           case 'market.community':
@@ -684,6 +897,50 @@ export async function verifyLiveMarket(MarketService) {
     [
       { action: 'uninstallPlugin', pluginId, version: '1.2.3', confirm: true, extra: 1 },
       'unexpected_field',
+    ],
+    [{ action: 'checkMcpServer', serverId: 'bad server id!' }, 'invalid_request'],
+    [{ action: 'checkMcpServer', serverId: mcpServerId, extra: 1 }, 'unexpected_field'],
+    [{ action: 'reconnectSessionMcp', serverId: 'bad id!' }, 'invalid_request'],
+    [{ action: 'retryBuiltinMcp', extra: 1 }, 'unexpected_field'],
+    [
+      {
+        action: 'acceptMcpTools',
+        serverId: mcpServerId,
+        handle: 'mcpdiff_' + 'a'.repeat(32),
+        names: ['list_issues'],
+        confirm: false,
+      },
+      'invalid_request',
+    ],
+    [
+      {
+        action: 'acceptMcpTools',
+        serverId: mcpServerId,
+        handle: 'bad-handle',
+        names: ['list_issues'],
+        confirm: true,
+      },
+      'invalid_request',
+    ],
+    [
+      {
+        action: 'acceptMcpTools',
+        serverId: mcpServerId,
+        handle: 'mcpdiff_' + 'a'.repeat(32),
+        names: [],
+        confirm: true,
+      },
+      'invalid_request',
+    ],
+    [
+      {
+        action: 'acceptMcpTools',
+        serverId: mcpServerId,
+        handle: 'mcpdiff_' + 'a'.repeat(32),
+        names: [' list_issues '],
+        confirm: true,
+      },
+      'invalid_request',
     ],
     [{ action: 'overview', extra: 1 }, 'unexpected_field'],
     [{ action: 'overview', refresh: 'yes' }, 'invalid_request'],
@@ -917,6 +1174,18 @@ export async function verifyLiveMarket(MarketService) {
   assertNoCanaries(mcpDetail, 'mcp detail')
   assert.equal(mcpDetail.detail.tools.length, 1)
   assert.deepEqual(mcpDetail.detail.addedTools, ['list_issues'])
+  assert.equal(mcpDetail.detail.toolGuard, 'hold')
+  assert.equal(mcpDetail.detail.instances.length, 2)
+  assert.equal(mcpDetail.detail.instances[0].forCurrentSession, true)
+  assert.equal(mcpDetail.detail.instances[0].running, true)
+  assert.equal('folder' in mcpDetail.detail.instances[0], false)
+  assert.equal('sessionId' in mcpDetail.detail.instances[0], false)
+  assert.equal(mcpDetail.detail.sessionState.routed, true)
+  assert.equal(mcpDetail.detail.sessionState.tokens, 512)
+  assert.equal('site' in mcpDetail.detail.sessionState, false)
+  assert.equal(mcpDetail.detail.toolDiffs.length, 3)
+  assert.equal(mcpDetail.detail.toolDiffTruncated, false)
+  assert.match(mcpDetail.detail.diffReviewHandle, /^mcpdiff_[0-9a-f]{32}$/)
 
   const skillDetail = await service.handle(0, 17, {
     action: 'detail',
@@ -1189,10 +1458,189 @@ export async function verifyLiveMarket(MarketService) {
   assert.equal(uninstallRes.pluginId, installedFromCommunityId)
   assert.equal(uninstallRes.installed.length, 1)
 
+  // 10i. Configured MCP management: explicit check, session reconnect, truncated diff block,
+  // stale diff conflict protection, one-shot tool acceptance, and built-in retry.
+  // Reject checkMcpServer on unknown/untrusted server IDs.
+  await assert.rejects(
+    () => service.handle(0, 46, { action: 'checkMcpServer', serverId: 'untrusted/server' }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  const checkRes = await service.handle(0, 47, {
+    action: 'checkMcpServer',
+    serverId: mcpServerId,
+  })
+  assertNoCanaries(checkRes, 'checkMcpServer result')
+  assert.equal(checkRes.action, 'checkMcpServer')
+  assert.equal(checkRes.status.checkState, 'connected')
+
+  // Session reconnect respects routed vs by-agent and missing session.
+  mcpHasActiveSession = false
+  await assert.rejects(
+    () => service.handle(0, 48, { action: 'reconnectSessionMcp', serverId: mcpServerId }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  mcpHasActiveSession = true
+  mcpSessionRouted = false
+  await assert.rejects(
+    () => service.handle(0, 49, { action: 'reconnectSessionMcp', serverId: mcpServerId }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  mcpSessionRouted = true
+  const reconnectRes = await service.handle(0, 50, {
+    action: 'reconnectSessionMcp',
+    serverId: mcpServerId,
+  })
+  assertNoCanaries(reconnectRes, 'reconnectSessionMcp result')
+  assert.equal(reconnectRes.sessionState.routed, true)
+
+  // Truncated, padded-name, or missing-definition diffs refuse to issue an approval handle.
+  for (const badMode of ['truncated', 'padded_name', 'missing_after']) {
+    mcpToolDiffMode = badMode
+    const badDetail = await service.handle(0, 51, {
+      action: 'detail',
+      kind: 'mcp',
+      id: mcpServerId,
+    })
+    assertNoCanaries(badDetail, `${badMode} mcp diff detail`)
+    assert.equal(badDetail.detail.toolDiffTruncated, true)
+    assert.equal(badDetail.detail.diffReviewHandle, null)
+  }
+
+  // Own "__proto__" key in inputSchema is preserved verbatim in schema preview (never swallowed).
+  mcpToolDiffMode = 'proto_schema'
+  const protoDetail = await service.handle(0, 51, {
+    action: 'detail',
+    kind: 'mcp',
+    id: mcpServerId,
+  })
+  assert.equal(protoDetail.detail.toolDiffTruncated, false)
+  assert.match(protoDetail.detail.diffReviewHandle, /^mcpdiff_[0-9a-f]{32}$/)
+  assert.ok(protoDetail.detail.toolDiffs[0].afterSchema.includes('"__proto__"'))
+  mcpToolDiffMode = 'normal'
+
+  // Last-moment host conflict (TOCTOU between diff check and host write) surfaces conflict cleanly.
+  const toctouDetail = await service.handle(0, 52, {
+    action: 'detail',
+    kind: 'mcp',
+    id: mcpServerId,
+  })
+  mcpAcceptHostConflict = true
+  lastAcceptMcpParams = null
+  await assert.rejects(
+    () =>
+      service.handle(0, 53, {
+        action: 'acceptMcpTools',
+        serverId: mcpServerId,
+        handle: toctouDetail.detail.diffReviewHandle,
+        names: ['list_issues'],
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.deepEqual(Object.keys(lastAcceptMcpParams).sort(), [
+    'expectedDiffDigest',
+    'names',
+    'serverId',
+  ])
+  mcpAcceptHostConflict = false
+
+  // Normal diff review -> mutating live diff before confirm MUST fail with conflict without calling acceptMcpTools.
+  const freshDiffDetail = await service.handle(0, 52, {
+    action: 'detail',
+    kind: 'mcp',
+    id: mcpServerId,
+  })
+  const staleHandle = freshDiffDetail.detail.diffReviewHandle
+  assert.match(staleHandle, /^mcpdiff_[0-9a-f]{32}$/)
+  mcpToolDiffMode = 'mutated'
+  mcpAcceptedTools = []
+  await assert.rejects(
+    () =>
+      service.handle(0, 53, {
+        action: 'acceptMcpTools',
+        serverId: mcpServerId,
+        handle: staleHandle,
+        names: ['list_issues'],
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.deepEqual(
+    mcpAcceptedTools,
+    [],
+    'Stale diff conflict must never call host market.acceptMcpTools',
+  )
+  mcpToolDiffMode = 'normal'
+
+  // Reject removed tool names and unknown names, then accept explicitly chosen pending tools one-shot.
+  const reviewDetail = await service.handle(0, 56, {
+    action: 'detail',
+    kind: 'mcp',
+    id: mcpServerId,
+  })
+  const removedAttemptHandle = reviewDetail.detail.diffReviewHandle
+  await assert.rejects(
+    () =>
+      service.handle(0, 57, {
+        action: 'acceptMcpTools',
+        serverId: mcpServerId,
+        handle: removedAttemptHandle,
+        names: ['legacy_ping'],
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  const acceptDetail = await service.handle(0, 58, {
+    action: 'detail',
+    kind: 'mcp',
+    id: mcpServerId,
+  })
+  const validHandle = acceptDetail.detail.diffReviewHandle
+  const acceptRes = await service.handle(0, 59, {
+    action: 'acceptMcpTools',
+    serverId: mcpServerId,
+    handle: validHandle,
+    names: ['list_issues'],
+    confirm: true,
+  })
+  assertNoCanaries(acceptRes, 'acceptMcpTools result')
+  assert.deepEqual(acceptRes.acceptedNames, ['list_issues'])
+  assert.deepEqual(mcpAcceptedTools, ['list_issues'])
+  assert.deepEqual(acceptRes.detail.addedTools, [])
+  assert.deepEqual(acceptRes.detail.changedTools, ['get_pr'])
+
+  // Replaying the consumed handle must fail.
+  await assert.rejects(
+    () =>
+      service.handle(0, 60, {
+        action: 'acceptMcpTools',
+        serverId: mcpServerId,
+        handle: validHandle,
+        names: ['get_pr'],
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+
+  // Built-in Kettu MCP explicit retry.
+  const retryBuiltinRes = await service.handle(0, 61, { action: 'retryBuiltinMcp' })
+  assertNoCanaries(retryBuiltinRes, 'retryBuiltinMcp result')
+  assert.equal(retryBuiltinRes.builtin.running, true)
+
   // 11. Event coalescing prevents high-frequency refresh storms; close() discards staged plans & finishes cleanly.
+  // Also verifies market.mcpToolsChanged invalidates staged MCP diff review handles.
+  const evDetail = await service.handle(0, 54, {
+    action: 'detail',
+    kind: 'mcp',
+    id: mcpServerId,
+  })
+  const evHandle = evDetail.detail.diffReviewHandle
+  assert.match(evHandle, /^mcpdiff_[0-9a-f]{32}$/)
   emitted.length = 0
   service.receive({ type: 'plugins.changed' })
   service.receive({ type: 'plugins.changed' })
+  service.receive({ type: 'market.mcpToolsChanged', serverId: mcpServerId, changes: null })
   service.receive({
     type: 'market.connectionChanged',
     serverId: 'io.github.github/github-mcp-server',
@@ -1208,6 +1656,17 @@ export async function verifyLiveMarket(MarketService) {
       { event: 'changed', scope: 'mcp' },
       { event: 'changed', scope: 'skills' },
     ],
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 55, {
+        action: 'acceptMcpTools',
+        serverId: mcpServerId,
+        handle: evHandle,
+        names: ['get_pr'],
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'not_found' },
   )
 
   discardedHostTokens.length = 0

@@ -1,7 +1,7 @@
 //! Live marketplace state and service protocol handling for GPUI `--live` mode.
 //! Keeps local snapshot reads separate from asynchronous remote discovery so
 //! network errors or slow registries never block local plugin/MCP management.
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
 
 use gpui::{Context, Window};
@@ -539,6 +539,89 @@ pub(crate) struct LiveCommunityAdds {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveMcpInstance {
+    pub(crate) sharing: String,
+    #[serde(default)]
+    pub(crate) running: bool,
+    #[serde(default)]
+    pub(crate) for_current_session: bool,
+    #[serde(default)]
+    pub(crate) started_at: Option<u64>,
+    #[serde(default)]
+    pub(crate) last_call_at: Option<u64>,
+    #[serde(default)]
+    pub(crate) stops_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveMcpSessionState {
+    pub(crate) run_state: String,
+    #[serde(default)]
+    pub(crate) instances: usize,
+    #[serde(default)]
+    pub(crate) tools: Option<usize>,
+    #[serde(default)]
+    pub(crate) tokens: Option<u64>,
+    #[serde(default)]
+    pub(crate) off: bool,
+    #[serde(default)]
+    pub(crate) routed: bool,
+    #[serde(default)]
+    pub(crate) project: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveMcpToolDiff {
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    #[serde(default)]
+    pub(crate) description_changed: bool,
+    #[serde(default)]
+    pub(crate) before_description: Option<String>,
+    #[serde(default)]
+    pub(crate) after_description: Option<String>,
+    #[serde(default)]
+    pub(crate) schema_changed: bool,
+    #[serde(default)]
+    pub(crate) before_schema: Option<String>,
+    #[serde(default)]
+    pub(crate) after_schema: Option<String>,
+    #[serde(default)]
+    pub(crate) truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveMcpDetail {
+    pub(crate) status: LiveMcpServerStatus,
+    #[serde(default)]
+    pub(crate) tools: Option<Vec<LiveMcpToolInfo>>,
+    #[serde(default)]
+    pub(crate) tool_guard: Option<String>,
+    #[serde(default)]
+    pub(crate) added_tools: Vec<String>,
+    #[serde(default)]
+    pub(crate) changed_tools: Vec<String>,
+    #[serde(default)]
+    pub(crate) removed_tools: Vec<String>,
+    #[serde(default)]
+    pub(crate) tool_diffs: Vec<LiveMcpToolDiff>,
+    #[serde(default)]
+    pub(crate) tool_diff_truncated: bool,
+    #[serde(default)]
+    pub(crate) diff_review_handle: Option<String>,
+    #[serde(default)]
+    pub(crate) instances: Vec<LiveMcpInstance>,
+    #[serde(default)]
+    pub(crate) instances_error: bool,
+    #[serde(default)]
+    pub(crate) session_state: Option<LiveMcpSessionState>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub(crate) enum LiveDetailPayload {
     #[serde(rename_all = "camelCase")]
@@ -565,18 +648,7 @@ pub(crate) enum LiveDetailPayload {
         #[serde(default)]
         warnings_count: usize,
     },
-    #[serde(rename_all = "camelCase")]
-    Mcp {
-        status: LiveMcpServerStatus,
-        #[serde(default)]
-        tools: Option<Vec<LiveMcpToolInfo>>,
-        #[serde(default)]
-        added_tools: Vec<String>,
-        #[serde(default)]
-        changed_tools: Vec<String>,
-        #[serde(default)]
-        removed_tools: Vec<String>,
-    },
+    Mcp(Box<LiveMcpDetail>),
     #[serde(rename_all = "camelCase")]
     Skill {
         title: String,
@@ -618,7 +690,9 @@ pub(crate) enum LiveDetailPayload {
         can_preview_install: bool,
     },
     #[serde(rename = "builtin-kettu", rename_all = "camelCase")]
-    BuiltinKettu { builtin: LiveBuiltinMcp },
+    BuiltinKettu {
+        builtin: LiveBuiltinMcp,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -718,6 +792,37 @@ struct PluginUninstallResponse {
     installed: Vec<LiveInstalledPlugin>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckMcpResponse {
+    server_id: String,
+    status: LiveMcpServerStatus,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconnectSessionMcpResponse {
+    server_id: String,
+    status: LiveMcpServerStatus,
+    #[serde(default)]
+    session_state: Option<LiveMcpSessionState>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcceptMcpToolsResponse {
+    server_id: String,
+    #[serde(default)]
+    accepted_names: Vec<String>,
+    detail: Box<LiveMcpDetail>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetryBuiltinMcpResponse {
+    builtin: LiveBuiltinMcp,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 enum PushEvent {
@@ -805,6 +910,13 @@ struct PendingUninstall {
     plugin_id: String,
 }
 
+#[derive(Clone, Debug)]
+struct PendingMcpAccept {
+    id: usize,
+    token: u32,
+    server_id: String,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) bound_row: Option<usize>,
@@ -841,6 +953,14 @@ pub(crate) struct State {
     pub(crate) uninstall_error: Option<String>,
     uninstall_pending: Option<PendingUninstall>,
 
+    pub(crate) mcp_diff_review_open: bool,
+    pub(crate) mcp_diff_selected: BTreeSet<String>,
+    pub(crate) mcp_action_error: Option<String>,
+    mcp_check_pending: HashMap<String, PendingSlot>,
+    mcp_reconnect_pending: HashMap<String, PendingSlot>,
+    mcp_accept_pending: Option<PendingMcpAccept>,
+    builtin_retry_pending: Option<PendingSlot>,
+
     toggle_pending: HashMap<String, PendingSlot>,
 }
 
@@ -855,6 +975,12 @@ enum ReceiveOutcome {
     PluginInstallFailed { code: String },
     PluginUninstalled { plugin_id: String },
     PluginUninstallFailed { code: String },
+    McpChecked { server_id: String },
+    McpReconnected,
+    McpToolsAccepted { count: usize },
+    McpAcceptFailed { server_id: String, code: String },
+    McpActionFailed { code: String },
+    BuiltinRetried,
 }
 
 impl State {
@@ -912,6 +1038,28 @@ impl State {
         self.uninstall_pending.is_some()
     }
 
+    pub(crate) fn is_mcp_checking(&self, server_id: &str) -> bool {
+        self.mcp_check_pending.contains_key(server_id)
+    }
+
+    pub(crate) fn is_mcp_reconnecting(&self, server_id: &str) -> bool {
+        self.mcp_reconnect_pending.contains_key(server_id)
+    }
+
+    pub(crate) fn is_mcp_accepting(&self, server_id: &str) -> bool {
+        self.mcp_accept_pending
+            .as_ref()
+            .is_some_and(|p| p.server_id == server_id)
+    }
+
+    pub(crate) fn has_mcp_accept_pending(&self) -> bool {
+        self.mcp_accept_pending.is_some()
+    }
+
+    pub(crate) fn is_builtin_retrying(&self) -> bool {
+        self.builtin_retry_pending.is_some()
+    }
+
     fn take_preview_handle(&mut self) -> Option<String> {
         self.install_preview
             .as_mut()
@@ -930,6 +1078,13 @@ impl State {
         self.uninstall_confirm = None;
         self.uninstall_error = None;
         self.uninstall_pending = None;
+    }
+
+    fn clear_mcp_review_state(&mut self) {
+        self.mcp_diff_review_open = false;
+        self.mcp_diff_selected.clear();
+        self.mcp_action_error = None;
+        self.mcp_accept_pending = None;
     }
 
     pub(crate) fn any_remote_loading(&self) -> bool {
@@ -963,6 +1118,10 @@ impl State {
         self.detail_pending = None;
         self.clear_install_preview();
         self.clear_uninstall_state();
+        self.clear_mcp_review_state();
+        self.mcp_check_pending.clear();
+        self.mcp_reconnect_pending.clear();
+        self.builtin_retry_pending = None;
         self.toggle_pending.clear();
     }
 
@@ -975,7 +1134,8 @@ impl State {
                 && self.overview_pending.is_none()
                 && self.toggle_pending.is_empty()
                 && self.install_pending.is_none()
-                && self.uninstall_pending.is_none())
+                && self.uninstall_pending.is_none()
+                && self.mcp_accept_pending.is_none())
     }
 
     fn apply_response(
@@ -1140,6 +1300,17 @@ impl State {
             return match result {
                 Ok(val) => match serde_json::from_value::<MarketDetailResponse>(val) {
                     Ok(res) => {
+                        if res.kind == "mcp" {
+                            self.mcp_diff_selected.clear();
+                            self.mcp_action_error = None;
+                            if let Some(LiveDetailPayload::Mcp(mcp)) = &res.detail
+                                && mcp.added_tools.is_empty()
+                                && mcp.changed_tools.is_empty()
+                                && mcp.removed_tools.is_empty()
+                            {
+                                self.mcp_diff_review_open = false;
+                            }
+                        }
                         self.detail_data = Some(res);
                         self.detail_error = None;
                         ReceiveOutcome::Updated
@@ -1287,6 +1458,196 @@ impl State {
             };
         }
 
+        let matched_check = self
+            .mcp_check_pending
+            .iter()
+            .find(|(_, p)| p.id == id && p.token == token)
+            .map(|(k, _)| k.clone());
+        if let Some(server_id) = matched_check {
+            self.mcp_check_pending.remove(&server_id);
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<CheckMcpResponse>(val) {
+                    Ok(resp) if resp.server_id == server_id => {
+                        if let Some(ov) = self.overview.as_mut()
+                            && let Some(slot) = ov
+                                .mcp
+                                .servers
+                                .iter_mut()
+                                .find(|s| s.server_id == resp.server_id)
+                        {
+                            *slot = resp.status.clone();
+                        }
+                        if let Some(detail) = self.detail_data.as_mut()
+                            && detail.kind == "mcp"
+                            && detail.id == resp.server_id
+                            && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+                        {
+                            mcp.status = resp.status;
+                        }
+                        self.mcp_action_error = None;
+                        ReceiveOutcome::McpChecked { server_id }
+                    }
+                    Ok(_) | Err(_) => {
+                        let code = "request_failed".to_owned();
+                        self.mcp_action_error = Some(code.clone());
+                        ReceiveOutcome::McpActionFailed { code }
+                    }
+                },
+                Err(code) => {
+                    self.mcp_action_error = Some(code.clone());
+                    ReceiveOutcome::McpActionFailed { code }
+                }
+            };
+        }
+
+        let matched_reconnect = self
+            .mcp_reconnect_pending
+            .iter()
+            .find(|(_, p)| p.id == id && p.token == token)
+            .map(|(k, _)| k.clone());
+        if let Some(server_id) = matched_reconnect {
+            self.mcp_reconnect_pending.remove(&server_id);
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<ReconnectSessionMcpResponse>(val) {
+                    Ok(resp) if resp.server_id == server_id => {
+                        if let Some(ov) = self.overview.as_mut()
+                            && let Some(slot) = ov
+                                .mcp
+                                .servers
+                                .iter_mut()
+                                .find(|s| s.server_id == resp.server_id)
+                        {
+                            *slot = resp.status.clone();
+                        }
+                        if let Some(detail) = self.detail_data.as_mut()
+                            && detail.kind == "mcp"
+                            && detail.id == resp.server_id
+                            && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+                        {
+                            mcp.status = resp.status;
+                            mcp.session_state = resp.session_state;
+                        }
+                        self.mcp_action_error = None;
+                        ReceiveOutcome::McpReconnected
+                    }
+                    Ok(_) | Err(_) => {
+                        let code = "request_failed".to_owned();
+                        self.mcp_action_error = Some(code.clone());
+                        ReceiveOutcome::McpActionFailed { code }
+                    }
+                },
+                Err(code) => {
+                    self.mcp_action_error = Some(code.clone());
+                    ReceiveOutcome::McpActionFailed { code }
+                }
+            };
+        }
+
+        if let Some(pending) = self
+            .mcp_accept_pending
+            .take_if(|p| p.id == id && p.token == token)
+        {
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<AcceptMcpToolsResponse>(val) {
+                    Ok(resp) if resp.server_id == pending.server_id => {
+                        let remaining_pending = !resp.detail.added_tools.is_empty()
+                            || !resp.detail.changed_tools.is_empty();
+                        if let Some(ov) = self.overview.as_mut()
+                            && let Some(slot) = ov
+                                .mcp
+                                .servers
+                                .iter_mut()
+                                .find(|s| s.server_id == resp.server_id)
+                        {
+                            *slot = resp.detail.status.clone();
+                        }
+                        if let Some(detail) = self.detail_data.as_mut()
+                            && detail.kind == "mcp"
+                            && detail.id == resp.server_id
+                        {
+                            detail.detail = Some(LiveDetailPayload::Mcp(resp.detail));
+                        }
+                        self.mcp_diff_selected.clear();
+                        self.mcp_action_error = None;
+                        if !remaining_pending {
+                            self.mcp_diff_review_open = false;
+                        }
+                        ReceiveOutcome::McpToolsAccepted {
+                            count: resp.accepted_names.len(),
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        if let Some(detail) = self.detail_data.as_mut()
+                            && detail.kind == "mcp"
+                            && detail.id == pending.server_id
+                            && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+                        {
+                            mcp.diff_review_handle = None;
+                        }
+                        let code = "request_failed".to_owned();
+                        self.mcp_action_error = Some(code.clone());
+                        ReceiveOutcome::McpAcceptFailed {
+                            server_id: pending.server_id,
+                            code,
+                        }
+                    }
+                },
+                Err(code) => {
+                    if let Some(detail) = self.detail_data.as_mut()
+                        && detail.kind == "mcp"
+                        && detail.id == pending.server_id
+                        && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+                    {
+                        mcp.diff_review_handle = None;
+                    }
+                    self.mcp_action_error = Some(code.clone());
+                    ReceiveOutcome::McpAcceptFailed {
+                        server_id: pending.server_id,
+                        code,
+                    }
+                }
+            };
+        }
+
+        if self
+            .builtin_retry_pending
+            .take_if(|p| p.id == id && p.token == token)
+            .is_some()
+        {
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<RetryBuiltinMcpResponse>(val) {
+                    Ok(resp) => {
+                        if let Some(ov) = self.overview.as_mut() {
+                            ov.mcp.builtin = Some(resp.builtin.clone());
+                        }
+                        if let Some(detail) = self.detail_data.as_mut()
+                            && let Some(LiveDetailPayload::BuiltinKettu { builtin }) =
+                                detail.detail.as_mut()
+                        {
+                            *builtin = resp.builtin;
+                        }
+                        ReceiveOutcome::BuiltinRetried
+                    }
+                    Err(_) => ReceiveOutcome::McpActionFailed {
+                        code: "request_failed".to_owned(),
+                    },
+                },
+                Err(code) => ReceiveOutcome::McpActionFailed { code },
+            };
+        }
+
         let matched_plugin = self
             .toggle_pending
             .iter()
@@ -1361,8 +1722,8 @@ pub(crate) fn market_error_label(code: &str, t: Theme) -> &'static str {
             "市场查询参数或标识符无效。",
         ),
         "conflict" => t.tr(
-            "The plugin version changed or the staged preview is no longer current. Re-inspect before continuing.",
-            "插件版本已变化或预检计划已失效，请重新检查后再继续。",
+            "This item changed since it was inspected or is managed directly by the agent. Refresh and review again before continuing.",
+            "该条目在预检后已发生变化或由智能体自行管理，请刷新并重新确认后再继续。",
         ),
         _ => t.tr(
             "Could not reach local Marketplace services. Retry to try again.",
@@ -1575,6 +1936,7 @@ impl Workbench {
     ) {
         self.discard_live_plugin_preview_quiet(cx);
         self.live_market.clear_uninstall_state();
+        self.live_market.clear_mcp_review_state();
         self.live_market.active_detail = Some(target.clone());
         self.live_market.detail_data = None;
         self.live_market.detail_error = None;
@@ -1586,6 +1948,7 @@ impl Workbench {
     pub(crate) fn close_live_market_detail(&mut self, cx: &mut Context<Self>) {
         self.discard_live_plugin_preview_quiet(cx);
         self.live_market.clear_uninstall_state();
+        self.live_market.clear_mcp_review_state();
         self.live_market.active_detail = None;
         self.live_market.detail_data = None;
         self.live_market.detail_error = None;
@@ -1799,6 +2162,172 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn request_live_mcp_check(&mut self, server_id: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if self.live_market.mcp_check_pending.contains_key(&server_id) {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        let payload = json!({
+            "action": "checkMcpServer",
+            "serverId": server_id,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market
+                .mcp_check_pending
+                .insert(server_id, PendingSlot { id, token });
+            self.live_market.mcp_action_error = None;
+            cx.notify();
+        } else {
+            self.live_market.mcp_action_error = Some("request_failed".to_owned());
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_live_mcp_session_reconnect(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if self
+            .live_market
+            .mcp_reconnect_pending
+            .contains_key(&server_id)
+        {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        let payload = json!({
+            "action": "reconnectSessionMcp",
+            "serverId": server_id,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market
+                .mcp_reconnect_pending
+                .insert(server_id, PendingSlot { id, token });
+            self.live_market.mcp_action_error = None;
+            cx.notify();
+        } else {
+            self.live_market.mcp_action_error = Some("request_failed".to_owned());
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_live_mcp_diff_review(&mut self, cx: &mut Context<Self>) {
+        self.live_market.mcp_diff_review_open = !self.live_market.mcp_diff_review_open;
+        if !self.live_market.mcp_diff_review_open {
+            self.live_market.mcp_diff_selected.clear();
+            self.live_market.mcp_action_error = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_live_mcp_diff_tool(&mut self, tool_name: String, cx: &mut Context<Self>) {
+        if !self.live_market.mcp_diff_selected.remove(&tool_name) {
+            self.live_market.mcp_diff_selected.insert(tool_name);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_all_live_mcp_diff_tools(
+        &mut self,
+        tool_names: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_market.mcp_diff_selected = tool_names.into_iter().collect();
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_live_mcp_accept_tools(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if !self.live_market.mcp_diff_review_open
+            || self.live_market.mcp_accept_pending.is_some()
+            || self.live_market.mcp_diff_selected.is_empty()
+        {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        let Some(handle) = self
+            .live_market
+            .detail_data
+            .as_mut()
+            .filter(|d| d.kind == "mcp" && d.id == server_id)
+            .and_then(|d| match d.detail.as_mut() {
+                Some(LiveDetailPayload::Mcp(mcp)) if !mcp.tool_diff_truncated => {
+                    mcp.diff_review_handle.take()
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let names: Vec<String> = self.live_market.mcp_diff_selected.iter().cloned().collect();
+        let payload = json!({
+            "action": "acceptMcpTools",
+            "serverId": server_id,
+            "handle": handle,
+            "names": names,
+            "confirm": true,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market.mcp_accept_pending = Some(PendingMcpAccept {
+                id,
+                token,
+                server_id,
+            });
+            self.live_market.mcp_action_error = None;
+            cx.notify();
+        } else {
+            self.live_market.mcp_action_error = Some("request_failed".to_owned());
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_live_builtin_mcp_retry(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if self.live_market.builtin_retry_pending.is_some() {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        if let Some(token) =
+            self.send_service("market", id, json!({ "action": "retryBuiltinMcp" }), cx)
+        {
+            self.live_market.builtin_retry_pending = Some(PendingSlot { id, token });
+            cx.notify();
+        } else {
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn receive_market(
         &mut self,
         id: usize,
@@ -1824,6 +2353,7 @@ impl Workbench {
                     && self.live_market.toggle_pending.is_empty()
                     && self.live_market.install_pending.is_none()
                     && self.live_market.uninstall_pending.is_none()
+                    && self.live_market.mcp_accept_pending.is_none()
                 {
                     self.request_live_market_overview(cx);
                 }
@@ -1874,6 +2404,64 @@ impl Workbench {
                 self.live_market.local_dirty = true;
                 self.notice(market_error_label(&code, self.theme), cx);
                 self.request_live_market_overview(cx);
+                cx.notify();
+            }
+            ReceiveOutcome::McpChecked { server_id } => {
+                if self.live_market.active_detail
+                    == Some(LiveDetailTarget::InstalledMcp(server_id.clone()))
+                {
+                    self.request_live_market_detail(LiveDetailTarget::InstalledMcp(server_id), cx);
+                }
+                self.notice(
+                    self.theme
+                        .tr("MCP server check started.", "已发起 MCP 服务器探测。"),
+                    cx,
+                );
+                cx.notify();
+            }
+            ReceiveOutcome::McpReconnected => {
+                self.notice(
+                    self.theme.tr(
+                        "Reconnected MCP server for current session.",
+                        "已为当前会话重新连接 MCP 服务器。",
+                    ),
+                    cx,
+                );
+                cx.notify();
+            }
+            ReceiveOutcome::McpToolsAccepted { count } => {
+                self.notice(
+                    if self.theme.zh {
+                        format!("已确认并启用 {count} 项 MCP 工具变更。")
+                    } else {
+                        format!("Accepted {count} MCP tool change(s).")
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            ReceiveOutcome::McpAcceptFailed { server_id, code } => {
+                self.live_market.local_dirty = true;
+                self.notice(market_error_label(&code, self.theme), cx);
+                if self.live_market.active_detail
+                    == Some(LiveDetailTarget::InstalledMcp(server_id.clone()))
+                {
+                    self.request_live_market_detail(LiveDetailTarget::InstalledMcp(server_id), cx);
+                }
+                cx.notify();
+            }
+            ReceiveOutcome::McpActionFailed { code } => {
+                self.notice(market_error_label(&code, self.theme), cx);
+                cx.notify();
+            }
+            ReceiveOutcome::BuiltinRetried => {
+                self.notice(
+                    self.theme.tr(
+                        "Built-in Kettu MCP server retried.",
+                        "已重试内置 Kettu MCP 服务。",
+                    ),
+                    cx,
+                );
                 cx.notify();
             }
         }
@@ -2375,5 +2963,158 @@ mod tests {
         ));
         assert_eq!(state.overview.as_ref().unwrap().plugins.installed.len(), 1);
         assert!(state.uninstall_confirm.is_none());
+    }
+
+    #[test]
+    fn mcp_detail_and_actions_update_state_and_reject_stale_diff_accept() {
+        let mut state = State::default();
+        state.rebind_row(0);
+        state.overview_pending = Some(PendingSlot { id: 0, token: 1 });
+        let _ = state.apply_response(0, 1, 0, Ok(sample_overview_json()));
+
+        let server_id = "io.github.github/github-mcp-server";
+        state.active_detail = Some(LiveDetailTarget::InstalledMcp(server_id.to_owned()));
+        state.detail_pending = Some(PendingDetail {
+            id: 0,
+            token: 20,
+            target: LiveDetailTarget::InstalledMcp(server_id.to_owned()),
+        });
+        let detail_json = parse_fixture(
+            r#"{
+                "kind": "mcp",
+                "id": "io.github.github/github-mcp-server",
+                "detail": {
+                    "kind": "mcp",
+                    "status": {
+                        "serverId": "io.github.github/github-mcp-server",
+                        "runState": "running",
+                        "instances": 1,
+                        "toolsCount": 2,
+                        "activeToolsCount": 1,
+                        "connectionState": "connected",
+                        "checkState": "error",
+                        "checkReason": "timeout",
+                        "pendingToolChanges": 1,
+                        "keysSetCount": 1,
+                        "agents": [{ "agentId": "codex", "carry": "full", "tokens": 320 }]
+                    },
+                    "tools": [{
+                        "name": "list_issues",
+                        "summary": "List issues",
+                        "bytes": 512,
+                        "tags": ["read-only"],
+                        "off": false,
+                        "change": "added",
+                        "held": true
+                    }],
+                    "toolGuard": "hold",
+                    "addedTools": ["list_issues"],
+                    "changedTools": [],
+                    "removedTools": [],
+                    "toolDiffs": [{
+                        "name": "list_issues",
+                        "kind": "added",
+                        "descriptionChanged": true,
+                        "beforeDescription": null,
+                        "afterDescription": "List issues",
+                        "schemaChanged": true,
+                        "beforeSchema": null,
+                        "afterSchema": "{}",
+                        "truncated": false
+                    }],
+                    "toolDiffTruncated": false,
+                    "diffReviewHandle": "mcpdiff_0123456789abcdef0123456789abcdef",
+                    "instances": [{
+                        "sharing": "session",
+                        "running": true,
+                        "forCurrentSession": true,
+                        "startedAt": 1700000000000,
+                        "lastCallAt": 1700000010000,
+                        "stopsAt": null
+                    }],
+                    "instancesError": false,
+                    "sessionState": {
+                        "runState": "running",
+                        "instances": 1,
+                        "tools": 1,
+                        "tokens": 320,
+                        "off": false,
+                        "routed": true,
+                        "project": false
+                    }
+                }
+            }"#,
+        );
+        assert!(matches!(
+            state.apply_response(0, 20, 0, Ok(detail_json)),
+            ReceiveOutcome::Updated
+        ));
+        let Some(LiveDetailPayload::Mcp(mcp)) =
+            state.detail_data.as_ref().and_then(|d| d.detail.as_ref())
+        else {
+            panic!("expected boxed LiveMcpDetail");
+        };
+        assert_eq!(mcp.instances.len(), 1);
+        assert!(mcp.instances[0].for_current_session);
+        assert_eq!(mcp.tool_diffs.len(), 1);
+        assert!(mcp.session_state.as_ref().is_some_and(|s| s.routed));
+
+        // Conflict on acceptMcpTools invalidates local handle and surfaces McpAcceptFailed.
+        state.mcp_diff_review_open = true;
+        state.mcp_diff_selected.insert("list_issues".to_owned());
+        state.mcp_accept_pending = Some(PendingMcpAccept {
+            id: 0,
+            token: 21,
+            server_id: server_id.to_owned(),
+        });
+        assert!(matches!(
+            state.apply_response(0, 21, 0, Err("conflict".to_owned())),
+            ReceiveOutcome::McpAcceptFailed { ref code, .. } if code == "conflict"
+        ));
+        let Some(LiveDetailPayload::Mcp(mcp_after_err)) =
+            state.detail_data.as_ref().and_then(|d| d.detail.as_ref())
+        else {
+            panic!("expected boxed LiveMcpDetail");
+        };
+        assert!(mcp_after_err.diff_review_handle.is_none());
+
+        // Check response patches detail status cleanly.
+        state
+            .mcp_check_pending
+            .insert(server_id.to_owned(), PendingSlot { id: 0, token: 22 });
+        let check_resp = parse_fixture(
+            r#"{
+                "serverId": "io.github.github/github-mcp-server",
+                "status": {
+                    "serverId": "io.github.github/github-mcp-server",
+                    "runState": "running",
+                    "instances": 1,
+                    "toolsCount": 2,
+                    "activeToolsCount": 1,
+                    "connectionState": "connected",
+                    "checkState": "connected",
+                    "checkReason": null,
+                    "pendingToolChanges": 1,
+                    "keysSetCount": 1,
+                    "agents": []
+                }
+            }"#,
+        );
+        assert!(matches!(
+            state.apply_response(0, 22, 0, Ok(check_resp)),
+            ReceiveOutcome::McpChecked { .. }
+        ));
+        let Some(LiveDetailPayload::Mcp(mcp_checked)) =
+            state.detail_data.as_ref().and_then(|d| d.detail.as_ref())
+        else {
+            panic!("expected boxed LiveMcpDetail");
+        };
+        assert_eq!(mcp_checked.status.check_state.as_deref(), Some("connected"));
+
+        // Rebind clears MCP review & pending states.
+        state.rebind_row(2);
+        assert!(!state.mcp_diff_review_open);
+        assert!(state.mcp_diff_selected.is_empty());
+        assert!(state.mcp_check_pending.is_empty());
     }
 }

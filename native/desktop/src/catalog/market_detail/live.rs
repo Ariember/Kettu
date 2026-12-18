@@ -20,8 +20,9 @@ use crate::catalog::widgets::{
 use crate::host::live as host_live;
 use crate::market_live::{
     LiveBuiltinMcp, LiveCatalogServer, LiveCatalogSkill, LiveCommunityItem, LiveDetailPayload,
-    LiveDetailTarget, LiveInstalledPlugin, LiveMcpServerStatus, LivePluginInstallPreview,
-    LiveToolAgents, market_error_label, plugin_refusal_label,
+    LiveDetailTarget, LiveInstalledPlugin, LiveMcpDetail, LiveMcpInstance, LiveMcpServerStatus,
+    LiveMcpSessionState, LiveMcpToolDiff, LivePluginInstallPreview, LiveToolAgents,
+    market_error_label, plugin_refusal_label,
 };
 use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
 
@@ -64,6 +65,13 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} KB", bytes as f64 / 1024.)
     }
+}
+
+fn format_utc_hm(ms: u64) -> String {
+    let secs = (ms / 1000) % 86_400;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    format!("{h:02}:{m:02} UTC")
 }
 
 fn controlled_install_notice(t: Theme) -> Div {
@@ -324,48 +332,81 @@ impl Workbench {
             (t.tr("Stopped", "未启动"), PillTone::Warn)
         };
 
+        let retrying_builtin = self.live_market.is_builtin_retrying();
+        let show_builtin_retry = !builtin.running || builtin.has_error;
+
         let hero = row()
+            .w_full()
             .items_start()
+            .justify_between()
+            .flex_wrap()
             .gap(px(16.))
-            .child(item_tile(TileBrand::Kettu, true, t))
             .child(
-                col()
+                row()
                     .flex_1()
-                    .min_w_0()
-                    .gap(px(4.))
+                    .min_w(px(240.))
+                    .items_start()
+                    .gap(px(16.))
+                    .child(item_tile(TileBrand::Kettu, true, t))
                     .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(8.))
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("shell-strong"))
+                                            .child(builtin.title.clone()),
+                                    )
+                                    .child(status_pill(t, state_lbl, state_tone))
+                                    .child(status_pill(
+                                        t,
+                                        if builtin.external_enabled {
+                                            t.tr("External MCP on", "外部 MCP 已开启")
+                                        } else {
+                                            t.tr("Local only", "仅本机")
+                                        },
+                                        PillTone::Neutral,
+                                    )),
+                            )
                             .child(
                                 div()
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-strong"))
-                                    .child(builtin.title.clone()),
-                            )
-                            .child(status_pill(t, state_lbl, state_tone))
-                            .child(status_pill(
-                                t,
-                                if builtin.external_enabled {
-                                    t.tr("External MCP on", "外部 MCP 已开启")
-                                } else {
-                                    t.tr("Local only", "仅本机")
-                                },
-                                PillTone::Neutral,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(px(20.))
-                            .text_color(t.c("shell-muted"))
-                            .child(t.tr(
-                                "Built-in Kettu MCP server providing artifacts, sessions, memory and controlled tools to local agents.",
-                                "Kettu 内置 MCP 服务器，为本机智能体提供产物、会话、记忆与受控工具能力。",
-                            )),
+                                    .text_size(px(13.5))
+                                    .line_height(px(20.))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(t.tr(
+                                        "Built-in Kettu MCP server providing artifacts, sessions, memory and controlled tools to local agents.",
+                                        "Kettu 内置 MCP 服务器，为本机智能体提供产物、会话、记忆与受控工具能力。",
+                                    )),
+                            ),
                     ),
-            );
+            )
+            .when(show_builtin_retry, |el| {
+                el.child(
+                    button_base(
+                        "live-mkt-builtin-retry",
+                        if retrying_builtin {
+                            t.tr("Retrying…", "重试中…")
+                        } else {
+                            t.tr("Retry server", "重试服务")
+                        },
+                        Some("RefreshIcon"),
+                        BtnVariant::Secondary,
+                        BtnSize::Sm,
+                        t,
+                    )
+                    .when(retrying_builtin, |b| b.opacity(0.5))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.request_live_builtin_mcp_retry(cx);
+                    })),
+                )
+            });
 
         let facts = row()
             .w_full()
@@ -1152,25 +1193,13 @@ impl Workbench {
         let t = self.theme;
         let target = LiveDetailTarget::InstalledMcp(server_id.to_owned());
 
-        let detail_payload = self
+        let detail_mcp: Option<&LiveMcpDetail> = self
             .live_market
             .detail_data
             .as_ref()
             .filter(|d| d.kind == "mcp" && d.id == server_id)
             .and_then(|d| match &d.detail {
-                Some(LiveDetailPayload::Mcp {
-                    status,
-                    tools,
-                    added_tools,
-                    changed_tools,
-                    removed_tools,
-                }) => Some((
-                    status.clone(),
-                    tools.clone(),
-                    added_tools.clone(),
-                    changed_tools.clone(),
-                    removed_tools.clone(),
-                )),
+                Some(LiveDetailPayload::Mcp(mcp)) => Some(mcp.as_ref()),
                 _ => None,
             });
 
@@ -1194,11 +1223,7 @@ impl Workbench {
             })
             .cloned();
 
-        let Some(status) = detail_payload
-            .as_ref()
-            .map(|(s, ..)| s.clone())
-            .or(overview_status)
-        else {
+        let Some(status) = detail_mcp.map(|m| m.status.clone()).or(overview_status) else {
             return self
                 .render_live_market_detail_status(target, cx)
                 .unwrap_or_else(|| missing_detail_card(t));
@@ -1214,55 +1239,128 @@ impl Workbench {
             "mcp",
         );
         let (run_lbl, run_tone) = mcp_run_state_pill(&status.run_state, status.instances, t);
+        let checking = self.live_market.is_mcp_checking(server_id)
+            || status.check_state.as_deref() == Some("checking");
+        let reconnecting = self.live_market.is_mcp_reconnecting(server_id);
+        let can_reconnect_session = detail_mcp
+            .and_then(|m| m.session_state.as_ref())
+            .is_some_and(|s| s.routed);
+        let sid_check = server_id.to_owned();
+        let sid_reconnect = server_id.to_owned();
 
         let hero = row()
+            .w_full()
             .items_start()
+            .justify_between()
+            .flex_wrap()
             .gap(px(16.))
-            .child(item_tile(tile, true, t))
             .child(
-                col()
+                row()
                     .flex_1()
-                    .min_w_0()
-                    .gap(px(4.))
+                    .min_w(px(240.))
+                    .items_start()
+                    .gap(px(16.))
+                    .child(item_tile(tile, true, t))
                     .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(8.))
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .font_weight(text_medium(&title))
+                                            .text_color(t.c("shell-strong"))
+                                            .child(title),
+                                    )
+                                    .child(status_pill(t, run_lbl, run_tone))
+                                    .when_some(status.connection_state.as_ref(), |el, conn| {
+                                        let (cl, ct) = match conn.as_str() {
+                                            "connected" => {
+                                                (t.tr("Connected", "已连接"), PillTone::Ok)
+                                            }
+                                            "needs-reconnect" => {
+                                                (t.tr("Reconnect", "需重新连接"), PillTone::Warn)
+                                            }
+                                            "error" => {
+                                                (t.tr("Auth error", "认证异常"), PillTone::Bad)
+                                            }
+                                            _ => {
+                                                (t.tr("Disconnected", "未连接"), PillTone::Neutral)
+                                            }
+                                        };
+                                        el.child(status_pill(t, cl, ct))
+                                    }),
+                            )
                             .child(
                                 div()
-                                    .text_size(px(22.))
-                                    .font_weight(text_medium(&title))
-                                    .text_color(t.c("shell-strong"))
-                                    .child(title),
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(12.))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(status.server_id.clone()),
                             )
-                            .child(status_pill(t, run_lbl, run_tone))
-                            .when_some(status.connection_state.as_ref(), |el, conn| {
-                                let (cl, ct) = match conn.as_str() {
-                                    "connected" => (t.tr("Connected", "已连接"), PillTone::Ok),
-                                    "needs-reconnect" => {
-                                        (t.tr("Reconnect", "需重新连接"), PillTone::Warn)
-                                    }
-                                    "error" => (t.tr("Auth error", "认证异常"), PillTone::Bad),
-                                    _ => (t.tr("Disconnected", "未连接"), PillTone::Neutral),
-                                };
-                                el.child(status_pill(t, cl, ct))
+                            .when_some(catalog_info.as_ref(), |el, cat| {
+                                el.child(
+                                    div()
+                                        .mt(px(4.))
+                                        .text_size(px(13.5))
+                                        .line_height(px(20.))
+                                        .text_color(t.c("shell-text"))
+                                        .child(cat.description.clone()),
+                                )
                             }),
-                    )
+                    ),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(12.))
-                            .text_color(t.c("shell-muted"))
-                            .child(status.server_id.clone()),
+                        button_base(
+                            "live-mkt-mcp-check",
+                            if checking {
+                                t.tr("Checking…", "探测中…")
+                            } else {
+                                t.tr("Check connection", "探测连接")
+                            },
+                            Some("RefreshIcon"),
+                            BtnVariant::Secondary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .when(checking, |el| el.opacity(0.5))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_live_mcp_check(sid_check.clone(), cx);
+                        })),
                     )
-                    .when_some(catalog_info.as_ref(), |el, cat| {
+                    .when(can_reconnect_session, |el| {
                         el.child(
-                            div()
-                                .mt(px(4.))
-                                .text_size(px(13.5))
-                                .line_height(px(20.))
-                                .text_color(t.c("shell-text"))
-                                .child(cat.description.clone()),
+                            button_base(
+                                "live-mkt-mcp-reconnect",
+                                if reconnecting {
+                                    t.tr("Reconnecting…", "重连中…")
+                                } else {
+                                    t.tr("Reconnect session", "重连当前会话")
+                                },
+                                None,
+                                BtnVariant::Secondary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .when(reconnecting, |b| b.opacity(0.5))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.request_live_mcp_session_reconnect(
+                                        sid_reconnect.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
                     }),
             );
@@ -1317,42 +1415,36 @@ impl Workbench {
         if let Some(banner) = self.render_live_market_detail_status(target, cx) {
             main_col = main_col.child(banner);
         }
+        if let Some(code) = &self.live_market.mcp_action_error
+            && !self.live_market.mcp_diff_review_open
+        {
+            main_col = main_col.child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(9.))
+                    .bg(t.c("tone-red-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-red-edge"))
+                    .text_size(px(12.5))
+                    .text_color(t.c("tone-red"))
+                    .child(market_error_label(code, t)),
+            );
+        }
 
-        if let Some((_, tools, added, changed, removed)) = detail_payload {
-            if !added.is_empty() || !changed.is_empty() || !removed.is_empty() {
-                main_col = main_col.child(
-                    card_surface(t)
-                        .p(px(14.))
-                        .gap(px(6.))
-                        .child(section_title(
-                            t.tr("Tool schema changes", "工具定义变更"),
-                            t,
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(t.c("shell-muted"))
-                                .child(if t.zh {
-                                    format!(
-                                        "新增 {} · 修改 {} · 移除 {}",
-                                        added.len(),
-                                        changed.len(),
-                                        removed.len()
-                                    )
-                                } else {
-                                    format!(
-                                        "Added {} · Changed {} · Removed {}",
-                                        added.len(),
-                                        changed.len(),
-                                        removed.len()
-                                    )
-                                }),
-                        ),
-                );
+        if let Some(mcp) = detail_mcp {
+            let has_changes = !mcp.added_tools.is_empty()
+                || !mcp.changed_tools.is_empty()
+                || !mcp.removed_tools.is_empty()
+                || !mcp.tool_diffs.is_empty();
+            if has_changes {
+                main_col =
+                    main_col.child(self.render_live_market_mcp_diff_card(server_id, mcp, cx));
             }
 
             main_col = main_col.child(section_title(t.tr("Exposed tools", "提供的工具"), t));
-            if let Some(list) = tools {
+            if let Some(list) = &mcp.tools {
                 if list.is_empty() {
                     main_col = main_col.child(
                         card_surface(t).p(px(14.)).child(
@@ -1364,7 +1456,7 @@ impl Workbench {
                     );
                 } else {
                     main_col = main_col.child(card_surface(t).overflow_hidden().children(
-                        list.into_iter().enumerate().map(|(idx, tool)| {
+                        list.iter().enumerate().map(|(idx, tool)| {
                             row()
                                 .w_full()
                                 .px(px(14.))
@@ -1385,22 +1477,23 @@ impl Workbench {
                                                 .font_family("JetBrains Mono")
                                                 .text_size(px(12.5))
                                                 .text_color(t.c("shell-ink"))
-                                                .child(tool.name),
+                                                .child(tool.name.clone()),
                                         )
                                         .when(!tool.summary.is_empty(), |el| {
                                             el.child(
                                                 div()
                                                     .text_size(px(12.))
                                                     .text_color(t.c("shell-muted"))
-                                                    .child(tool.summary),
+                                                    .child(tool.summary.clone()),
                                             )
                                         }),
                                 )
                                 .child(
                                     row()
                                         .flex_none()
+                                        .flex_wrap()
                                         .gap(px(4.))
-                                        .children(tool.tags.into_iter().map(|tag| {
+                                        .children(tool.tags.iter().map(|tag| {
                                             let tone = if tag == "deletes" {
                                                 PillTone::Bad
                                             } else if tag == "changes" {
@@ -1408,7 +1501,7 @@ impl Workbench {
                                             } else {
                                                 PillTone::Neutral
                                             };
-                                            status_pill(t, tag, tone)
+                                            status_pill(t, tag.clone(), tone)
                                         }))
                                         .when(tool.held, |el| {
                                             el.child(status_pill(
@@ -1424,8 +1517,8 @@ impl Workbench {
                                                 PillTone::Neutral,
                                             ))
                                         })
-                                        .when_some(tool.change, |el, ch| {
-                                            el.child(status_pill(t, ch, PillTone::Info))
+                                        .when_some(tool.change.as_ref(), |el, ch| {
+                                            el.child(status_pill(t, ch.clone(), PillTone::Info))
                                         })
                                         .child(
                                             div()
@@ -1438,22 +1531,61 @@ impl Workbench {
                     ));
                 }
             } else {
+                let sid_probe = server_id.to_owned();
                 main_col = main_col.child(
                     card_surface(t).p(px(14.)).child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(t.c("shell-muted"))
-                            .child(t.tr(
-                                "This server has not reported its tool schema yet.",
-                                "该服务器尚未上报工具列表。",
-                            )),
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(13.))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(t.tr(
+                                        "This server has not reported its tool schema yet.",
+                                        "该服务器尚未上报工具列表。",
+                                    )),
+                            )
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-tools-probe",
+                                    if checking {
+                                        t.tr("Checking…", "探测中…")
+                                    } else {
+                                        t.tr("Check now", "立即探测")
+                                    },
+                                    Some("RefreshIcon"),
+                                    BtnVariant::Secondary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(checking, |el| el.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_mcp_check(sid_probe.clone(), cx);
+                                    },
+                                )),
+                            ),
                     ),
                 );
             }
         }
 
-        let side_col = col()
-            .gap(px(12.))
+        let mut side_col = col().gap(px(12.));
+        if let Some(mcp) = detail_mcp {
+            side_col = side_col
+                .child(render_live_mcp_session_card(mcp.session_state.as_ref(), t))
+                .child(render_live_mcp_instances_card(
+                    &mcp.instances,
+                    mcp.instances_error,
+                    t,
+                ));
+        }
+
+        side_col = side_col
             .child(
                 col()
                     .gap(px(8.))
@@ -1514,7 +1646,7 @@ impl Workbench {
                         )
                     }),
             )
-            .child(controlled_install_notice(t));
+            .child(controlled_mcp_review_notice(t));
 
         col()
             .w_full()
@@ -1522,6 +1654,475 @@ impl Workbench {
             .child(hero)
             .child(facts)
             .child(two_col_layout(two_cols, main_col, side_col))
+    }
+
+    fn render_live_market_mcp_diff_card(
+        &self,
+        server_id: &str,
+        mcp: &LiveMcpDetail,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let review_open = self.live_market.mcp_diff_review_open;
+        let accepting = self.live_market.is_mcp_accepting(server_id);
+        let guard_badge = match mcp.tool_guard.as_deref() {
+            Some("hold") => Some((t.tr("Held back", "已暂缓生效"), PillTone::Warn)),
+            Some("note") => Some((t.tr("Noted", "变更提示"), PillTone::Info)),
+            Some("by-agent") => Some((t.tr("By agent", "智能体自管"), PillTone::Neutral)),
+            _ => None,
+        };
+        let summary_line = if t.zh {
+            format!(
+                "新增 {} · 修改 {} · 移除 {}",
+                mcp.added_tools.len(),
+                mcp.changed_tools.len(),
+                mcp.removed_tools.len()
+            )
+        } else {
+            format!(
+                "Added {} · Changed {} · Removed {}",
+                mcp.added_tools.len(),
+                mcp.changed_tools.len(),
+                mcp.removed_tools.len()
+            )
+        };
+
+        let pending_names: Vec<String> = mcp
+            .tool_diffs
+            .iter()
+            .filter(|d| d.kind == "added" || d.kind == "changed")
+            .map(|d| d.name.clone())
+            .collect();
+        let selected_count = pending_names
+            .iter()
+            .filter(|name| self.live_market.mcp_diff_selected.contains(name.as_str()))
+            .count();
+        let can_accept = !mcp.tool_diff_truncated
+            && mcp.diff_review_handle.is_some()
+            && !pending_names.is_empty();
+
+        let mut card = card_surface(t)
+            .p(px(14.))
+            .gap(px(10.))
+            .when(mcp.tool_guard.as_deref() == Some("hold"), |el| {
+                el.border_color(t.c("tone-amber-edge"))
+            })
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .child(section_title(
+                                        t.tr("Tool schema changes", "工具定义变更"),
+                                        t,
+                                    ))
+                                    .when_some(guard_badge, |el, (lbl, tone)| {
+                                        el.child(status_pill(t, lbl, tone))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(summary_line),
+                            ),
+                    )
+                    .child(
+                        button_base(
+                            "live-mkt-mcp-diff-toggle",
+                            if review_open {
+                                t.tr("Hide diff", "收起差异")
+                            } else {
+                                t.tr("Review diff", "查看差异")
+                            },
+                            Some("Shield01Icon"),
+                            if review_open {
+                                BtnVariant::Ghost
+                            } else {
+                                BtnVariant::Secondary
+                            },
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.live_market.has_mcp_accept_pending() {
+                                this.toggle_live_mcp_diff_review(cx);
+                            }
+                        })),
+                    ),
+            );
+
+        if !review_open {
+            return card;
+        }
+
+        if mcp.tool_diff_truncated || mcp.diff_review_handle.is_none() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .bg(t.c("tone-amber-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-amber-edge"))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(t.c("tone-amber"))
+                    .child(if mcp.tool_diff_truncated {
+                        t.tr(
+                            "Part of this tool diff was truncated or unavailable for complete display. Approval is disabled here until the full diff can be inspected.",
+                            "部分工具差异因超长截断或未能完整读取，无法确保完整审阅；此处已禁用确认授予，仅供只读查看。",
+                        )
+                    } else {
+                        t.tr(
+                            "No confirmable pending tool changes remain on this snapshot. Refresh to re-inspect if needed.",
+                            "当前快照下没有可确认的新增/修改工具；如需重新核对请点击刷新。",
+                        )
+                    }),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(17.5))
+                    .text_color(t.c("shell-faint"))
+                    .child(t.tr(
+                        "New or changed tools stay held until you explicitly select them below and confirm. If the server changes schemas before confirmation, approval is rejected automatically.",
+                        "新增或变更的工具在你下方逐项勾选并显式确认前不会授予权限；若确认前宿主机工具定义再次变化，将自动拒绝以防过期授权。",
+                    )),
+            );
+        }
+
+        if mcp.tool_diffs.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.tr(
+                        "No detailed tool diff entries returned by host.",
+                        "宿主机未返回详细工具差异条目。",
+                    )),
+            );
+        } else {
+            card = card.children(mcp.tool_diffs.iter().enumerate().map(|(idx, diff)| {
+                self.render_live_market_mcp_diff_row(idx, diff, can_accept, accepting, cx)
+            }));
+        }
+
+        if let Some(code) = &self.live_market.mcp_action_error {
+            let sid_refresh = server_id.to_owned();
+            card = card.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .bg(t.c("tone-red-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-red-edge"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(t.c("tone-red"))
+                            .child(market_error_label(code, t)),
+                    )
+                    .child(
+                        button_base(
+                            "live-mkt-mcp-diff-refresh",
+                            t.tr("Refresh diff", "刷新差异"),
+                            Some("RefreshIcon"),
+                            BtnVariant::Secondary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_live_market_detail(
+                                LiveDetailTarget::InstalledMcp(sid_refresh.clone()),
+                                cx,
+                            );
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
+        if can_accept {
+            let all_names = pending_names.clone();
+            let sid_accept = server_id.to_owned();
+            let accept_lbl = if accepting {
+                t.tr("Confirming…", "确认中…").to_owned()
+            } else if t.zh {
+                format!("确认并启用所选（{selected_count}）")
+            } else {
+                format!("Confirm & accept ({selected_count})")
+            };
+
+            card = card.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        button_base(
+                            "live-mkt-mcp-select-all",
+                            if selected_count == all_names.len() {
+                                t.tr("Clear selection", "取消全选")
+                            } else {
+                                t.tr("Select all reviewed", "全选已审阅项")
+                            },
+                            None,
+                            BtnVariant::Ghost,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .when(accepting, |el| el.opacity(0.5))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.live_market.has_mcp_accept_pending() {
+                                return;
+                            }
+                            if this.live_market.mcp_diff_selected.len() == all_names.len() {
+                                this.select_all_live_mcp_diff_tools(Vec::new(), cx);
+                            } else {
+                                this.select_all_live_mcp_diff_tools(all_names.clone(), cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-diff-cancel",
+                                    t.tr("Cancel", "取消"),
+                                    None,
+                                    BtnVariant::Ghost,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(accepting, |el| el.opacity(0.5))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if !this.live_market.has_mcp_accept_pending() {
+                                            this.toggle_live_mcp_diff_review(cx);
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-diff-confirm",
+                                    accept_lbl,
+                                    Some("Tick02Icon"),
+                                    BtnVariant::Primary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(accepting || selected_count == 0, |el| el.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm_live_mcp_accept_tools(sid_accept.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        card
+    }
+
+    fn render_live_market_mcp_diff_row(
+        &self,
+        idx: usize,
+        diff: &LiveMcpToolDiff,
+        can_accept: bool,
+        accepting: bool,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let is_removed = diff.kind == "removed";
+        let selectable = can_accept && !is_removed;
+        let checked = self.live_market.mcp_diff_selected.contains(&diff.name);
+        let (kind_lbl, kind_tone) = match diff.kind.as_str() {
+            "added" => (t.tr("Added", "新增"), PillTone::Info),
+            "changed" => (t.tr("Changed", "修改"), PillTone::Warn),
+            _ => (t.tr("Removed", "已移除"), PillTone::Neutral),
+        };
+        let tool_toggle_name = diff.name.clone();
+
+        let mut box_el = col()
+            .w_full()
+            .p(px(12.))
+            .gap(px(8.))
+            .rounded(px(9.))
+            .bg(t.c("bg-subtle"))
+            .border_1()
+            .border_color(if checked {
+                t.c("focus")
+            } else {
+                t.c("border-subtle")
+            })
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .when(selectable, |el| {
+                                el.child(
+                                    button_base(
+                                        SharedString::from(format!("live-mcp-diff-chk-{idx}")),
+                                        if checked {
+                                            t.tr("Selected", "已选")
+                                        } else {
+                                            t.tr("Select", "选择")
+                                        },
+                                        checked.then_some("Tick02Icon"),
+                                        if checked {
+                                            BtnVariant::Primary
+                                        } else {
+                                            BtnVariant::Secondary
+                                        },
+                                        BtnSize::Xs,
+                                        t,
+                                    )
+                                    .when(accepting, |b| b.opacity(0.5))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if !this.live_market.has_mcp_accept_pending() {
+                                                this.toggle_live_mcp_diff_tool(
+                                                    tool_toggle_name.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("shell-ink"))
+                                    .child(diff.name.clone()),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(status_pill(t, kind_lbl, kind_tone))
+                            .when(diff.truncated, |el| {
+                                el.child(status_pill(
+                                    t,
+                                    t.tr("Truncated", "已截断"),
+                                    PillTone::Warn,
+                                ))
+                            }),
+                    ),
+            );
+
+        if is_removed {
+            return box_el.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.tr(
+                        "Removed from server; shown for awareness and not selectable for approval.",
+                        "该工具已从服务器移除，仅作告知，无需授予权限。",
+                    )),
+            );
+        }
+
+        if diff.description_changed || diff.kind == "added" {
+            box_el = box_el.child(
+                col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(text_medium(t.tr("Description", "工具说明")))
+                            .text_color(t.c("shell-faint"))
+                            .child(t.tr("Description", "工具说明")),
+                    )
+                    .when_some(diff.before_description.as_ref(), |el, before| {
+                        el.child(diff_text_block(
+                            t.tr("Before", "变更前"),
+                            before.clone(),
+                            false,
+                            t,
+                        ))
+                    })
+                    .when_some(diff.after_description.as_ref(), |el, after| {
+                        el.child(diff_text_block(
+                            t.tr("After", "变更后"),
+                            if after.is_empty() {
+                                t.tr("(No description)", "（无说明）").to_owned()
+                            } else {
+                                after.clone()
+                            },
+                            false,
+                            t,
+                        ))
+                    }),
+            );
+        }
+
+        if diff.schema_changed || diff.kind == "added" {
+            box_el = box_el.child(
+                col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(text_medium(t.tr("Parameters schema", "参数定义")))
+                            .text_color(t.c("shell-faint"))
+                            .child(t.tr("Parameters schema", "参数定义")),
+                    )
+                    .when_some(diff.before_schema.as_ref(), |el, before| {
+                        el.child(diff_text_block(
+                            t.tr("Before", "变更前"),
+                            before.clone(),
+                            true,
+                            t,
+                        ))
+                    })
+                    .when_some(diff.after_schema.as_ref(), |el, after| {
+                        el.child(diff_text_block(
+                            t.tr("After", "变更后"),
+                            after.clone(),
+                            true,
+                            t,
+                        ))
+                    }),
+            );
+        }
+
+        box_el
     }
 
     fn render_live_market_catalog_mcp_body(&self, server_id: &str, two_cols: bool) -> Div {
@@ -3016,6 +3617,259 @@ impl Workbench {
                 ),
         )
     }
+}
+
+fn controlled_mcp_review_notice(t: Theme) -> Div {
+    card_surface(t)
+        .p(px(14.))
+        .gap(px(6.))
+        .child(
+            row()
+                .gap(px(6.))
+                .child(icon("Shield01Icon", 14., t.c("shell-muted")))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(text_medium(t.tr("Controlled MCP review", "受控 MCP 管理")))
+                        .text_color(t.c("shell-ink"))
+                        .child(t.tr("Controlled MCP review", "受控 MCP 管理")),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .line_height(px(18.5))
+                .text_color(t.c("shell-muted"))
+                .child(t.tr(
+                    "Only configured servers reported by the host can be probed, reconnected, or have reviewed tool diffs approved. Commands, arguments, environment variables, secrets, and process logs stay hidden.",
+                    "此处仅支持对宿主机已配置的受信任 MCP 服务器执行探测、重连与工具差异确认；命令、参数、环境变量、密钥与运行日志均保持隐藏。",
+                )),
+        )
+}
+
+fn diff_text_block(label: &'static str, body: String, mono: bool, t: Theme) -> Div {
+    col()
+        .w_full()
+        .gap(px(3.))
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(px(7.))
+        .bg(t.c("shell-card"))
+        .border_1()
+        .border_color(t.c("border-subtle"))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(t.c("shell-faint"))
+                .child(label),
+        )
+        .child(
+            div()
+                .when(mono, |el| el.font_family("JetBrains Mono"))
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(t.c("shell-text"))
+                .child(body),
+        )
+}
+
+fn render_live_mcp_session_card(session: Option<&LiveMcpSessionState>, t: Theme) -> Div {
+    let section = col()
+        .gap(px(8.))
+        .child(section_title(t.tr("Current session", "当前会话状态"), t));
+
+    let Some(s) = session else {
+        return section.child(
+            card_surface(t).p(px(14.)).child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.tr(
+                        "Not handed to the current active session.",
+                        "当前活动会话未挂载此服务器。",
+                    )),
+            ),
+        );
+    };
+
+    let (run_lbl, run_tone) = mcp_run_state_pill(&s.run_state, s.instances, t);
+    section.child(
+        card_surface(t)
+            .p(px(14.))
+            .gap(px(8.))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(status_pill(t, run_lbl, run_tone))
+                    .child(status_pill(
+                        t,
+                        if s.routed {
+                            t.tr("Router managed", "路由托管")
+                        } else {
+                            t.tr("By agent", "由智能体管理")
+                        },
+                        if s.routed {
+                            PillTone::Info
+                        } else {
+                            PillTone::Neutral
+                        },
+                    ))
+                    .when(s.off, |el| {
+                        el.child(status_pill(
+                            t,
+                            t.tr("Off in session", "本会话已关闭"),
+                            PillTone::Warn,
+                        ))
+                    })
+                    .when(s.project, |el| {
+                        el.child(status_pill(
+                            t,
+                            t.tr("Project scoped", "项目级"),
+                            PillTone::Neutral,
+                        ))
+                    }),
+            )
+            .child(summary_kv(
+                t.tr("Active tools", "可用工具数"),
+                s.tools.map_or_else(|| "—".to_owned(), |n| n.to_string()),
+                t,
+            ))
+            .child(summary_kv(
+                t.tr("Turn context", "会话上下文"),
+                s.tokens
+                    .map_or_else(|| "—".to_owned(), |tok| format!("{tok} tok")),
+                t,
+            )),
+    )
+}
+
+fn render_live_mcp_instances_card(
+    instances: &[LiveMcpInstance],
+    instances_error: bool,
+    t: Theme,
+) -> Div {
+    let section = col()
+        .gap(px(8.))
+        .child(section_title(t.tr("Instances", "运行实例"), t));
+
+    if instances_error {
+        return section.child(
+            card_surface(t).p(px(14.)).child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.c("settings-warn-ink"))
+                    .child(t.tr(
+                        "Could not read running instances from host.",
+                        "无法从宿主机读取运行实例状态。",
+                    )),
+            ),
+        );
+    }
+
+    if instances.is_empty() {
+        return section.child(
+            card_surface(t).p(px(14.)).child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.tr("No active instances reported.", "当前无运行中实例。")),
+            ),
+        );
+    }
+
+    section.child(
+        card_surface(t)
+            .overflow_hidden()
+            .children(instances.iter().enumerate().map(|(idx, inst)| {
+                let scope_lbl = match inst.sharing.as_str() {
+                    "all" => t.tr("Shared across sessions", "全局共享实例"),
+                    "folder" => t.tr("Shared by workspace", "按工作区共享"),
+                    "link" => t.tr("Linked session", "关联会话实例"),
+                    _ => t.tr("Session instance", "单会话实例"),
+                };
+                let mut facts: Vec<String> = Vec::new();
+                if let Some(started) = inst.started_at {
+                    let hm = format_utc_hm(started);
+                    facts.push(if t.zh {
+                        format!("启动 {hm}")
+                    } else {
+                        format!("Started {hm}")
+                    });
+                }
+                if let Some(last_call) = inst.last_call_at {
+                    let hm = format_utc_hm(last_call);
+                    facts.push(if t.zh {
+                        format!("最近调用 {hm}")
+                    } else {
+                        format!("Last call {hm}")
+                    });
+                } else {
+                    facts.push(t.tr("No calls yet", "尚无调用").to_owned());
+                }
+                if let Some(stops) = inst.stops_at {
+                    let hm = format_utc_hm(stops);
+                    facts.push(if t.zh {
+                        format!("空闲停止 {hm}")
+                    } else {
+                        format!("Auto-stop {hm}")
+                    });
+                }
+
+                col()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .gap(px(4.))
+                    .when(idx > 0, |el| {
+                        el.border_t_1().border_color(t.c("border-subtle"))
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(text_medium(scope_lbl))
+                                    .text_color(t.c("shell-ink"))
+                                    .child(scope_lbl),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .child(status_pill(
+                                        t,
+                                        if inst.running {
+                                            t.tr("Running", "运行中")
+                                        } else {
+                                            t.tr("Stopped", "已停止")
+                                        },
+                                        if inst.running {
+                                            PillTone::Ok
+                                        } else {
+                                            PillTone::Neutral
+                                        },
+                                    ))
+                                    .when(inst.for_current_session, |el| {
+                                        el.child(status_pill(
+                                            t,
+                                            t.tr("Current session", "当前会话"),
+                                            PillTone::Info,
+                                        ))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("shell-muted"))
+                            .child(facts.join(" · ")),
+                    )
+            })),
+    )
 }
 
 fn controlled_plugin_preview_notice(t: Theme) -> Div {

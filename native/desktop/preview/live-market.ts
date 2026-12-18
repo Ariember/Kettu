@@ -53,6 +53,15 @@ import {
   type PluginSetting,
 } from '@shared/plugins'
 import {
+  isDiffReviewHandle,
+  MarketMcpLifecycle,
+  strictToolName,
+  type WireMcpDetail,
+  type WireMcpInstance,
+  type WireMcpSessionState,
+  type WireMcpToolDiff,
+} from './live-market-mcp'
+import {
   isPlanHandle,
   isSafeOptionalVersion,
   MarketPluginLifecycle,
@@ -61,7 +70,7 @@ import {
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
-export type { WirePluginInstallPreview }
+export type { WireMcpInstance, WireMcpSessionState, WireMcpToolDiff, WirePluginInstallPreview }
 
 const MAX_QUERY_CHARS = 120
 const MAX_ID_CHARS = 160
@@ -103,6 +112,10 @@ const INSPECT_PLUGIN_KEYS = new Set(['action', 'listingId'])
 const INSTALL_PLUGIN_KEYS = new Set(['action', 'handle', 'listingId', 'version', 'confirm'])
 const DISCARD_PLAN_KEYS = new Set(['action', 'handle'])
 const UNINSTALL_PLUGIN_KEYS = new Set(['action', 'pluginId', 'version', 'confirm'])
+const CHECK_MCP_KEYS = new Set(['action', 'serverId'])
+const RECONNECT_SESSION_MCP_KEYS = new Set(['action', 'serverId'])
+const ACCEPT_MCP_TOOLS_KEYS = new Set(['action', 'serverId', 'handle', 'names', 'confirm'])
+const RETRY_BUILTIN_MCP_KEYS = new Set(['action'])
 
 const SAFE_KETTU_ORIGIN = /^@[a-z0-9][a-z0-9-]{0,31}\/[a-z0-9][a-z0-9._-]{0,63}$/
 const SAFE_MCP_ID = /^[A-Za-z0-9._:/@-]{1,160}$/
@@ -117,6 +130,10 @@ type ParsedRequest =
   | { action: 'installPlugin'; handle: string; listingId: string; version: string }
   | { action: 'discardPluginPlan'; handle?: string }
   | { action: 'uninstallPlugin'; pluginId: string; version: string | null }
+  | { action: 'checkMcpServer'; serverId: string }
+  | { action: 'reconnectSessionMcp'; serverId: string }
+  | { action: 'acceptMcpTools'; serverId: string; handle: string; names: string[] }
+  | { action: 'retryBuiltinMcp' }
 
 export interface WireCatalogServer {
   id: string
@@ -421,14 +438,7 @@ export type WireMarketDetailPayload =
       settings: WirePluginSettingSummary[]
       warningsCount: number
     }
-  | {
-      kind: 'mcp'
-      status: WireMcpServerStatus
-      tools: WireMcpToolInfo[] | null
-      addedTools: string[]
-      changedTools: string[]
-      removedTools: string[]
-    }
+  | WireMcpDetail<WireMcpServerStatus, WireMcpToolInfo>
   | {
       kind: 'skill' | 'builtin-skill'
       name: string
@@ -917,7 +927,7 @@ function projectBuiltinMcp(status: McpStatus | null): WireBuiltinMcp | null {
 }
 
 function projectMcpTool(tool: McpToolInfo): WireMcpToolInfo | null {
-  const name = safeTokenLabel(tool.name, 100)
+  const name = strictToolName(tool.name)
   if (!name) return null
   const tags = Array.isArray(tool.tags)
     ? tool.tags.filter(
@@ -1083,6 +1093,11 @@ export class MarketService {
   }
   private readonly sourceMode = new Map<RemoteSource, DiscoverMode>()
   private readonly pluginLifecycle: MarketPluginLifecycle<WireInstalledPlugin>
+  private readonly mcpLifecycle: MarketMcpLifecycle<
+    WireMcpServerStatus,
+    WireMcpToolInfo,
+    WireBuiltinMcp
+  >
 
   constructor(private readonly ctx: ServiceContext) {
     this.pluginLifecycle = new MarketPluginLifecycle(ctx, {
@@ -1093,6 +1108,14 @@ export class MarketService {
         this.knownPlugins.clear()
         for (const id of ids) this.knownPlugins.add(id)
       },
+    })
+    this.mcpLifecycle = new MarketMcpLifecycle(ctx, {
+      isSafeMcpId: (id) => SAFE_MCP_ID.test(id),
+      sanitizeMultilineText,
+      nonNegInt,
+      projectMcpStatus,
+      projectMcpTool,
+      projectBuiltinMcp,
     })
   }
 
@@ -1266,6 +1289,57 @@ export class MarketService {
       return { action: 'uninstallPlugin', pluginId: data.pluginId, version: data.version }
     }
 
+    if (action === 'checkMcpServer') {
+      for (const key of Object.keys(data)) {
+        if (!CHECK_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (typeof data.serverId !== 'string' || !SAFE_MCP_ID.test(data.serverId)) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'checkMcpServer', serverId: data.serverId }
+    }
+
+    if (action === 'reconnectSessionMcp') {
+      for (const key of Object.keys(data)) {
+        if (!RECONNECT_SESSION_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (typeof data.serverId !== 'string' || !SAFE_MCP_ID.test(data.serverId)) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'reconnectSessionMcp', serverId: data.serverId }
+    }
+
+    if (action === 'acceptMcpTools') {
+      for (const key of Object.keys(data)) {
+        if (!ACCEPT_MCP_TOOLS_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (
+        data.confirm !== true ||
+        typeof data.serverId !== 'string' ||
+        !SAFE_MCP_ID.test(data.serverId) ||
+        !isDiffReviewHandle(data.handle) ||
+        !Array.isArray(data.names) ||
+        data.names.length === 0 ||
+        data.names.length > 64 ||
+        !data.names.every((name) => strictToolName(name) !== null)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'acceptMcpTools',
+        serverId: data.serverId,
+        handle: data.handle,
+        names: data.names as string[],
+      }
+    }
+
+    if (action === 'retryBuiltinMcp') {
+      for (const key of Object.keys(data)) {
+        if (!RETRY_BUILTIN_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      return { action: 'retryBuiltinMcp' }
+    }
+
     throw new PreviewError('unsupported_op')
   }
 
@@ -1337,6 +1411,7 @@ export class MarketService {
       .slice(0, MAX_LIST_ITEMS)
       .map((item) => projectMcpStatus(item, connections, checks, toolChanges, keys))
       .filter((item): item is WireMcpServerStatus => item !== null)
+    this.mcpLifecycle.setKnownServers(mcpServers.map((s) => s.serverId))
 
     if (!cloudEnabled) {
       this.communityData = emptyCommunity()
@@ -1602,7 +1677,11 @@ export class MarketService {
     }
   }
 
-  private async loadDetail(kind: MarketDetailKind, id: string): Promise<WireMarketDetail> {
+  private async loadDetail(
+    rowId: number,
+    kind: MarketDetailKind,
+    id: string,
+  ): Promise<WireMarketDetail> {
     const locale = this.ctx.locale()
 
     if (kind === 'builtin-kettu') {
@@ -1666,54 +1745,16 @@ export class MarketService {
     }
 
     if (kind === 'mcp') {
-      const [insightRes, connectionsRes, checksRes, toolChangesRes, keysRes] =
-        await Promise.allSettled([
-          this.ctx.port.request('market.mcpInsight', { serverId: id }),
-          this.ctx.port.request('market.connections', undefined),
-          this.ctx.port.request('market.mcpChecks', undefined),
-          this.ctx.port.request('market.mcpToolChanges', undefined),
-          this.ctx.port.request('market.keys', undefined),
-        ])
-      const insightS = settled(insightRes)
-      if (!insightS.ok) throw new PreviewError('request_failed')
-      const list = Array.isArray(insightS.value) ? insightS.value : []
-      const matched = list.find((entry) => entry.serverId === id)
-      if (!matched) {
+      const detail = await this.mcpLifecycle.loadMcpDetail(rowId, id, MAX_DETAIL_TOOLS)
+      if (!detail) {
         return { action: 'detail', kind, id, missing: true, detail: null }
       }
-      const connections = settled(connectionsRes).value ?? {}
-      const checks = settled(checksRes).value ?? {}
-      const toolChanges = settled(toolChangesRes).value ?? []
-      const keys = settled(keysRes).value ?? {}
-      const status = projectMcpStatus(matched, connections, checks, toolChanges, keys)
-      if (!status) {
-        return { action: 'detail', kind, id, missing: true, detail: null }
-      }
-      const tools = Array.isArray(matched.tools)
-        ? matched.tools
-            .slice(0, MAX_DETAIL_TOOLS)
-            .map(projectMcpTool)
-            .filter((t): t is WireMcpToolInfo => t !== null)
-        : null
-      const changes = matched.changes ?? toolChanges.find((c) => c.serverId === id) ?? null
-      const safeNames = (arr: readonly string[] | undefined) =>
-        (Array.isArray(arr) ? arr : [])
-          .slice(0, 64)
-          .map((n) => safeTokenLabel(n, 100))
-          .filter((n): n is string => n !== null)
       return {
         action: 'detail',
         kind,
         id,
         missing: false,
-        detail: {
-          kind: 'mcp',
-          status,
-          tools,
-          addedTools: safeNames(changes?.added),
-          changedTools: safeNames(changes?.changed),
-          removedTools: safeNames(changes?.removed),
-        },
+        detail,
       }
     }
 
@@ -1855,7 +1896,7 @@ export class MarketService {
     }
   }
 
-  async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
+  async handle(id: number, _token: number, data: unknown): Promise<unknown> {
     if (this.closing) throw new PreviewError('request_failed')
     const req = this.parseRequest(data)
     try {
@@ -1867,7 +1908,7 @@ export class MarketService {
         case 'search':
           return await this.runSearch(req.query, req.kind)
         case 'detail':
-          return await this.loadDetail(req.kind, req.id)
+          return await this.loadDetail(id, req.kind, req.id)
         case 'setPluginEnabled':
           return await this.setPluginEnabled(req.pluginId, req.enabled)
         case 'inspectPlugin':
@@ -1881,6 +1922,20 @@ export class MarketService {
           }
         case 'uninstallPlugin':
           return await this.pluginLifecycle.uninstallPlugin(req.pluginId, req.version)
+        case 'checkMcpServer':
+          return await this.mcpLifecycle.checkMcpServer(req.serverId)
+        case 'reconnectSessionMcp':
+          return await this.mcpLifecycle.reconnectSessionMcp(id, req.serverId)
+        case 'acceptMcpTools':
+          return await this.mcpLifecycle.acceptMcpTools(
+            id,
+            req.serverId,
+            req.handle,
+            req.names,
+            MAX_DETAIL_TOOLS,
+          )
+        case 'retryBuiltinMcp':
+          return await this.mcpLifecycle.retryBuiltinMcp()
       }
     } catch (error) {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
@@ -1901,8 +1956,11 @@ export class MarketService {
       case 'plugins.changed':
         this.emitChanged('plugins')
         break
-      case 'market.mcpCheckChanged':
       case 'market.mcpToolsChanged':
+        this.mcpLifecycle.invalidateServerReviews(event.serverId)
+        this.emitChanged('mcp')
+        break
+      case 'market.mcpCheckChanged':
       case 'market.connectionChanged':
       case 'market.discoveryChanged':
       case 'market.keysChanged':
@@ -1926,6 +1984,7 @@ export class MarketService {
     this.sourceMode.clear()
     this.knownPlugins.clear()
     this.lastEmitAt.clear()
+    this.mcpLifecycle.close()
     await this.pluginLifecycle.close()
   }
 }

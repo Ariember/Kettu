@@ -2400,6 +2400,20 @@ impl Workbench {
                                     .child(display_name),
                             )
                             .child(status_pill(t, run_lbl, run_tone))
+                            .when(server.check_state.as_deref() == Some("checking"), |el| {
+                                el.child(status_pill(
+                                    t,
+                                    t.tr("Checking…", "探测中…"),
+                                    PillTone::Info,
+                                ))
+                            })
+                            .when(server.check_state.as_deref() == Some("error"), |el| {
+                                el.child(status_pill(
+                                    t,
+                                    t.tr("Check failed", "探测失败"),
+                                    PillTone::Bad,
+                                ))
+                            })
                             .when(server.pending_tool_changes > 0, |el| {
                                 el.child(status_pill(
                                     t,
