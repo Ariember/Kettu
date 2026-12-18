@@ -2,9 +2,13 @@
 //! split panes and the host all keep their original session IDs.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::{FolderStats, SessionSortMode, session_is_running};
+use super::{
+    FolderStats, SessionSortMode,
+    projects::{LivePinnedSort, ProjectGroup, ProjectMeta},
+    session_is_running,
+};
 use crate::{Session, host::live::Live};
 
 // src/shared/sidebar-reveal.ts::SIDEBAR_ROWS_SHOWN
@@ -14,6 +18,68 @@ pub(super) struct ProjectRows<'a> {
     pub pinned_projects: Vec<&'a str>,
     pub unpinned_projects: Vec<&'a str>,
     pub pinned_sessions: Vec<usize>,
+}
+
+pub(super) struct GroupedProjects<'a> {
+    pub group: &'a ProjectGroup,
+    pub projects: Vec<&'a str>,
+}
+
+pub(super) struct PartitionedProjects<'a> {
+    pub grouped: Vec<GroupedProjects<'a>>,
+    pub ungrouped: Vec<&'a str>,
+}
+
+/// Apply persisted host project order for Manual mode while keeping No project last.
+pub(super) fn order_manual_projects(
+    projects: &mut [&str],
+    meta_by_path: &HashMap<String, ProjectMeta>,
+) {
+    projects.sort_by_key(|&path| {
+        if path.trim().is_empty() {
+            return (2u8, usize::MAX);
+        }
+        match meta_by_path.get(path).and_then(|meta| meta.order) {
+            Some(order) => (0u8, order),
+            None => (1u8, usize::MAX),
+        }
+    });
+}
+
+/// Match `src/shared/project-groups.ts::partitionProjectsByGroup`: named groups first
+/// in display order, followed by ungrouped projects (including No project and orphan IDs).
+pub(super) fn partition_projects_by_group<'a>(
+    projects: &[&'a str],
+    groups: &'a [ProjectGroup],
+    meta_by_path: &HashMap<String, ProjectMeta>,
+) -> PartitionedProjects<'a> {
+    if groups.is_empty() {
+        return PartitionedProjects {
+            grouped: Vec::new(),
+            ungrouped: projects.to_vec(),
+        };
+    }
+    let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(groups.len());
+    let mut grouped: Vec<GroupedProjects<'a>> = Vec::with_capacity(groups.len());
+    for (idx, group) in groups.iter().enumerate() {
+        index_by_id.insert(group.id.as_str(), idx);
+        grouped.push(GroupedProjects {
+            group,
+            projects: Vec::new(),
+        });
+    }
+    let mut ungrouped = Vec::new();
+    for &path in projects {
+        if !path.trim().is_empty()
+            && let Some(group_id) = meta_by_path.get(path).and_then(|m| m.group_id.as_deref())
+            && let Some(&bucket) = index_by_id.get(group_id)
+        {
+            grouped[bucket].projects.push(path);
+        } else {
+            ungrouped.push(path);
+        }
+    }
+    PartitionedProjects { grouped, ungrouped }
 }
 
 pub(super) fn globally_pinned(session: &Session) -> bool {
@@ -117,7 +183,7 @@ fn timestamps(session: &Session) -> (Option<i128>, Option<i128>) {
     )
 }
 
-/// Equivalent to session-pin.ts for the two modes exposed here. The example
+/// Equivalent to session-pin.ts for the modes exposed here. The example
 /// sessions' construction times are incidental, so keep their authored order.
 pub(super) fn sort_rows(
     ids: &mut [usize],
@@ -127,10 +193,14 @@ pub(super) fn sort_rows(
 ) {
     match mode {
         SessionSortMode::Title => ids.sort_by_cached_key(|&id| sessions[id].title.to_lowercase()),
+        SessionSortMode::Created if !demo => ids.sort_by_key(|&id| {
+            let (updated, created) = timestamps(&sessions[id]);
+            (Reverse((created, updated)), id)
+        }),
         SessionSortMode::Activity if !demo => {
             ids.sort_by_key(|&id| (Reverse(timestamps(&sessions[id])), id))
         }
-        SessionSortMode::Activity => {}
+        SessionSortMode::Activity | SessionSortMode::Created => {}
     }
     if ids
         .iter()
@@ -142,6 +212,20 @@ pub(super) fn sort_rows(
             let at = slot.project_pinned_at;
             (at.is_none(), at, at.and(slot.session_key()))
         });
+    }
+}
+
+pub(super) fn sort_pinned_rows(
+    ids: &mut [usize],
+    sessions: &[Session],
+    mode: LivePinnedSort,
+    demo: bool,
+) {
+    match mode {
+        LivePinnedSort::Pin | LivePinnedSort::Custom => {}
+        LivePinnedSort::Activity => sort_rows(ids, sessions, SessionSortMode::Activity, demo),
+        LivePinnedSort::Created => sort_rows(ids, sessions, SessionSortMode::Created, demo),
+        LivePinnedSort::Name => sort_rows(ids, sessions, SessionSortMode::Title, demo),
     }
 }
 
@@ -324,5 +408,81 @@ mod tests {
         let mut ids: Vec<_> = (0..sessions.len()).collect();
         limit_rows(&mut ids, &sessions, Some(10));
         assert_eq!(ids, [0, 1, 2, 3, 4, 6, 7, 8, 10]);
+    }
+
+    #[test]
+    fn groups_partition_and_manual_order_preserve_no_project_and_orphans() {
+        let groups = vec![
+            ProjectGroup {
+                id: "g1".into(),
+                name: "AI".into(),
+                order: 0,
+            },
+            ProjectGroup {
+                id: "g2".into(),
+                name: "Empty".into(),
+                order: 1,
+            },
+        ];
+        let mut meta = HashMap::new();
+        meta.insert(
+            "/a".into(),
+            ProjectMeta {
+                name: "A".into(),
+                group_id: Some("g1".into()),
+                order: Some(2),
+                ..ProjectMeta::default()
+            },
+        );
+        meta.insert(
+            "/b".into(),
+            ProjectMeta {
+                name: "B".into(),
+                group_id: Some("g1".into()),
+                order: Some(0),
+                ..ProjectMeta::default()
+            },
+        );
+        meta.insert(
+            "/orphan".into(),
+            ProjectMeta {
+                name: "Orphan".into(),
+                group_id: Some("deleted".into()),
+                order: Some(1),
+                ..ProjectMeta::default()
+            },
+        );
+
+        let mut projects = vec!["", "/a", "/orphan", "/b"];
+        order_manual_projects(&mut projects, &meta);
+        assert_eq!(projects, ["/b", "/orphan", "/a", ""]);
+
+        let partitioned = partition_projects_by_group(&projects, &groups, &meta);
+        assert_eq!(partitioned.grouped.len(), 2);
+        assert_eq!(partitioned.grouped[0].group.id, "g1");
+        assert_eq!(partitioned.grouped[0].projects, ["/b", "/a"]);
+        assert_eq!(partitioned.grouped[1].group.id, "g2");
+        assert!(partitioned.grouped[1].projects.is_empty());
+        assert_eq!(partitioned.ungrouped, ["/orphan", ""]);
+    }
+
+    #[test]
+    fn created_sort_orders_by_creation_then_update_and_keeps_project_pins_on_top() {
+        let mut sessions = [
+            chat("older-updated-later", 10, Some(90)),
+            chat("same-created-older-update", 30, Some(40)),
+            chat("same-created-newer-update", 30, Some(80)),
+            chat("project-pinned-oldest", 5, Some(10)),
+        ];
+        sessions[3].pinned = true;
+        sessions[3].live.project_pinned_at = Some(1);
+        let mut ids = [0, 1, 2, 3];
+        sort_rows(&mut ids, &sessions, SessionSortMode::Created, false);
+        assert_eq!(ids, [3, 2, 1, 0]);
+        let mut pinned = [0, 1, 2];
+        sort_pinned_rows(&mut pinned, &sessions, LivePinnedSort::Pin, false);
+        assert_eq!(pinned, [0, 1, 2]);
+        sort_pinned_rows(&mut pinned, &sessions, LivePinnedSort::Created, false);
+        assert_eq!(pinned, [2, 1, 0]);
     }
 }

@@ -1,6 +1,7 @@
 mod archives;
 mod peek;
 pub(crate) mod plan_ring;
+pub(crate) mod projects;
 mod rows;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -101,6 +102,7 @@ pub(crate) enum ProjectSortMode {
 pub(crate) enum SessionSortMode {
     #[default]
     Activity,
+    Created,
     Title,
 }
 
@@ -109,6 +111,7 @@ enum HoveredItem {
     BotsHead,
     PinnedHead,
     ProjectsHead,
+    ProjectGroup(String),
     Project(String),
     Session { index: usize, scope: &'static str },
 }
@@ -118,7 +121,17 @@ enum SidebarPopup {
     Host,
     Account,
     PlanLimits,
-    Project { project: String, pos: Point<Pixels> },
+    PinnedSort {
+        pos: Point<Pixels>,
+    },
+    ProjectGroup {
+        group_id: String,
+        pos: Point<Pixels>,
+    },
+    Project {
+        project: String,
+        pos: Point<Pixels>,
+    },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -160,6 +173,7 @@ pub(crate) struct SidebarState {
     pub(crate) pinned_projects: Vec<String>,
     pub(crate) expanded_all_rows: HashSet<String>,
     pub(crate) title_sorted_projects: HashSet<String>,
+    pub(crate) projects: projects::SidebarProjectsState,
     pub(crate) host_name: String,
     hovered: Option<HoveredItem>,
     popup: Option<SidebarPopup>,
@@ -189,6 +203,7 @@ impl Default for SidebarState {
             pinned_projects: Vec::new(),
             expanded_all_rows: HashSet::new(),
             title_sorted_projects: HashSet::new(),
+            projects: projects::SidebarProjectsState::default(),
             host_name,
             hovered: None,
             popup: None,
@@ -207,6 +222,20 @@ impl SidebarState {
     pub(crate) fn close_popups(&mut self) -> bool {
         self.plan_ring_hovered = false;
         self.popup.take().is_some()
+    }
+
+    pub(crate) fn disconnect_projects(&mut self) {
+        self.projects.disconnect();
+        if matches!(
+            self.popup,
+            Some(
+                SidebarPopup::Project { .. }
+                    | SidebarPopup::ProjectGroup { .. }
+                    | SidebarPopup::PinnedSort { .. }
+            )
+        ) {
+            self.popup = None;
+        }
     }
 
     fn toggle_project_collapsed(&mut self, project: &str) {
@@ -1191,6 +1220,10 @@ impl Workbench {
         let t = self.theme;
         let chip = t.c("shell-chip");
 
+        if self.live.is_some() {
+            self.schedule_live_projects_load(cx);
+        }
+
         if self.live.is_none() && self.settings.sidebar_pages[6] {
             let bots_active = self.page == Page::Bots;
             let bots_hovered = self.sidebar.hovered == Some(HoveredItem::BotsHead);
@@ -1268,19 +1301,37 @@ impl Workbench {
             &self.sessions,
             real_indices,
         );
-        rows::sort_rows(
-            &mut pinned_sessions,
-            &self.sessions,
-            self.sidebar.pinned_sort,
-            self.demo,
-        );
+        if self.live.is_some() {
+            rows::sort_pinned_rows(
+                &mut pinned_sessions,
+                &self.sessions,
+                self.sidebar.projects.meta.no_project.pinned_session_sort,
+                self.demo,
+            );
+        } else {
+            rows::sort_rows(
+                &mut pinned_sessions,
+                &self.sessions,
+                self.sidebar.pinned_sort,
+                self.demo,
+            );
+        }
 
         if self.sidebar.project_sort == ProjectSortMode::Activity {
+            let meta_by_path = &self.sidebar.projects.meta.by_path;
             unpinned_projects.sort_by(|a, b| {
                 let sa = self.project_folder_stats(a, real_indices, false);
                 let sb = self.project_folder_stats(b, real_indices, false);
-                (sb.waiting, sb.running, sb.unread).cmp(&(sa.waiting, sa.running, sa.unread))
+                let la = meta_by_path.get(*a).and_then(|m| m.last_activity_at);
+                let lb = meta_by_path.get(*b).and_then(|m| m.last_activity_at);
+                (sb.waiting, sb.running, sb.unread, lb)
+                    .cmp(&(sa.waiting, sa.running, sa.unread, la))
             });
+        } else if self.live.is_some() {
+            rows::order_manual_projects(
+                &mut unpinned_projects,
+                &self.sidebar.projects.meta.by_path,
+            );
         }
 
         if !pinned_projects.is_empty() || !pinned_sessions.is_empty() {
@@ -1356,8 +1407,13 @@ impl Workbench {
                         },
                     )
                     .when(pinned_hovered && pinned_sessions.len() > 1, |el| {
-                        let by_title = self.sidebar.pinned_sort == SessionSortMode::Title;
-                        let fg = if by_title {
+                        let sort_active = if self.live.is_some() {
+                            self.sidebar.projects.meta.no_project.pinned_session_sort
+                                != projects::LivePinnedSort::Pin
+                        } else {
+                            self.sidebar.pinned_sort == SessionSortMode::Title
+                        };
+                        let fg = if sort_active {
                             t.c("shell-ink")
                         } else {
                             t.c("shell-muted")
@@ -1374,14 +1430,29 @@ impl Workbench {
                                 chip,
                                 t,
                             )
-                            .when(by_title, |b| b.bg(t.c("shell-select")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar.pinned_sort = match this.sidebar.pinned_sort {
-                                    SessionSortMode::Activity => SessionSortMode::Title,
-                                    SessionSortMode::Title => SessionSortMode::Activity,
-                                };
-                                cx.notify();
-                            })),
+                            .when(sort_active, |b| b.bg(t.c("shell-select")))
+                            .on_click(cx.listener(
+                                |this, ev: &ClickEvent, _, cx| {
+                                    if this.live.is_some() {
+                                        let same = matches!(
+                                            this.sidebar.popup,
+                                            Some(SidebarPopup::PinnedSort { .. })
+                                        );
+                                        this.sidebar.popup = if same {
+                                            None
+                                        } else {
+                                            Some(SidebarPopup::PinnedSort { pos: ev.position() })
+                                        };
+                                    } else {
+                                        this.sidebar.pinned_sort = match this.sidebar.pinned_sort {
+                                            SessionSortMode::Activity
+                                            | SessionSortMode::Created => SessionSortMode::Title,
+                                            SessionSortMode::Title => SessionSortMode::Activity,
+                                        };
+                                    }
+                                    cx.notify();
+                                },
+                            )),
                         )
                     }),
             );
@@ -1515,6 +1586,26 @@ impl Workbench {
                                     )),
                             )
                         })
+                        .when(self.live.is_some() && self.services_ready(), |el| {
+                            el.child(
+                                icon_btn(
+                                    "section-projects-new-group",
+                                    (24., 24.),
+                                    6.,
+                                    "Layers01Icon",
+                                    14.,
+                                    t.tr("New group", "新建分组"),
+                                    t.c("shell-muted"),
+                                    chip,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_create_group_editor(None, window, cx);
+                                    },
+                                )),
+                            )
+                        })
                         .child(
                             icon_btn(
                                 "section-projects-open",
@@ -1538,7 +1629,52 @@ impl Workbench {
         );
         *child_ix += 1;
 
-        if unpinned_projects.is_empty() {
+        scroller = self.append_projects_status_and_create_editor(scroller, m, child_ix, cx);
+
+        let has_groups = self.live.is_some() && !self.sidebar.projects.meta.groups.is_empty();
+        if has_groups {
+            let partitioned = rows::partition_projects_by_group(
+                &unpinned_projects,
+                &self.sidebar.projects.meta.groups,
+                &self.sidebar.projects.meta.by_path,
+            );
+            for section in partitioned.grouped {
+                scroller = self.append_project_group_section(
+                    scroller,
+                    section.group,
+                    &section.projects,
+                    real_indices,
+                    active_real_chat_idx,
+                    m,
+                    child_ix,
+                    cx,
+                );
+            }
+            if !partitioned.ungrouped.is_empty() {
+                scroller = scroller.child(
+                    div()
+                        .w_full()
+                        .h(px(1.0 / m.scale))
+                        .mt(m.snap(8.0))
+                        .mb(m.snap(4.0))
+                        .bg(t.c("border-subtle"))
+                        .flex_shrink_0(),
+                );
+                *child_ix += 1;
+                for proj_key in partitioned.ungrouped {
+                    scroller = self.append_project_folder(
+                        scroller,
+                        proj_key,
+                        real_indices,
+                        false,
+                        active_real_chat_idx,
+                        m,
+                        child_ix,
+                        cx,
+                    );
+                }
+            }
+        } else if unpinned_projects.is_empty() {
             scroller = scroller.child(
                 row()
                     .w_full()
@@ -1589,7 +1725,8 @@ impl Workbench {
         let saving_pin = self
             .live
             .as_ref()
-            .is_some_and(|live| live.project_pin_pending(project_key));
+            .is_some_and(|live| live.project_pin_pending(project_key))
+            || self.sidebar.projects.meta.project_pending(project_key);
 
         let mut folder_sessions: Vec<usize> = real_indices
             .iter()
@@ -1597,7 +1734,13 @@ impl Workbench {
             .filter(|&i| rows::in_folder(&self.sessions[i], project_key, include_pinned))
             .collect();
 
-        let mode = if self.sidebar.title_sorted_projects.contains(project_key) {
+        let mode = if self.live.is_some() {
+            self.sidebar
+                .projects
+                .meta
+                .session_sort_of(project_key)
+                .to_sidebar_mode()
+        } else if self.sidebar.title_sorted_projects.contains(project_key) {
             SessionSortMode::Title
         } else {
             SessionSortMode::Activity
@@ -1750,6 +1893,8 @@ impl Workbench {
                 }),
         );
         *child_ix += 1;
+
+        scroller = self.append_project_rename_editor_if_active(scroller, project_key, child_ix, cx);
 
         if open && !folder_sessions.is_empty() {
             let all_shown = self.sidebar.expanded_all_rows.contains(project_key);
@@ -2722,8 +2867,25 @@ impl Workbench {
                         ),
                     ),
                 ),
+            SidebarPopup::PinnedSort { pos } => anchored()
+                .position(pos)
+                .anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    card_shell("popup-pinned-sort-menu", 200.0, cx)
+                        .children(self.render_pinned_sort_popup_items(cx)),
+                ),
+            SidebarPopup::ProjectGroup { group_id, pos } => anchored()
+                .position(pos)
+                .anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    card_shell("popup-project-group-menu", 210.0, cx)
+                        .children(self.render_group_popup_items(&group_id, cx)),
+                ),
             SidebarPopup::Project { project, pos } => {
                 let pin = self.render_project_pin(&project, cx);
+                let live_extras = self.render_live_project_menu_extras(&project, cx);
                 let by_title = self.sidebar.title_sorted_projects.contains(&project);
                 let has_unread = self.sessions.iter().any(|s| {
                     s.session_available() && !s.is_draft() && s.project == project && s.unread
@@ -2737,7 +2899,9 @@ impl Workbench {
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(8.))
                     .child(
-                        card_shell("popup-project-menu", 220.0, cx)
+                        card_shell("popup-project-menu", 224.0, cx)
+                            .max_h(px(460.))
+                            .overflow_y_scroll()
                             .child(self.render_popup_item(
                                 "proj-menu-new",
                                 "PencilEdit02Icon",
@@ -2751,23 +2915,28 @@ impl Workbench {
                                 }),
                             ))
                             .children(pin)
-                            .child(self.render_popup_item(
-                                "proj-menu-sort",
-                                "ArrowUpDownIcon",
-                                if by_title {
-                                    t.tr("Sort by recent activity", "按最近活跃排序")
-                                } else {
-                                    t.tr("Sort by name", "按名称排序")
-                                },
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    if !this.sidebar.title_sorted_projects.remove(&p_sort) {
-                                        this.sidebar.title_sorted_projects.insert(p_sort.clone());
-                                    }
-                                    this.sidebar.close_popups();
-                                    cx.notify();
-                                }),
-                            ))
+                            .when(self.live.is_none(), |el| {
+                                el.child(self.render_popup_item(
+                                    "proj-menu-sort",
+                                    "ArrowUpDownIcon",
+                                    if by_title {
+                                        t.tr("Sort by recent activity", "按最近活跃排序")
+                                    } else {
+                                        t.tr("Sort by name", "按名称排序")
+                                    },
+                                    None,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.sidebar.title_sorted_projects.remove(&p_sort) {
+                                            this.sidebar
+                                                .title_sorted_projects
+                                                .insert(p_sort.clone());
+                                        }
+                                        this.sidebar.close_popups();
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .children(live_extras)
                             .child(menu_divider(t))
                             .child(self.render_popup_item(
                                 "proj-menu-files",
@@ -2955,6 +3124,15 @@ impl Workbench {
         self.sidebar.activity_view = false;
         if rows::globally_pinned(&self.sessions[self.active]) || self.project_is_pinned(&proj) {
             self.sidebar.pinned_collapsed = false;
+        }
+        if let Some(gid) = self
+            .sidebar
+            .projects
+            .meta
+            .group_id_of(&proj)
+            .map(str::to_owned)
+        {
+            self.sidebar.projects.collapsed_groups.remove(&gid);
         }
         self.sidebar.collapsed_projects.remove(&proj);
         self.sidebar.pending_scroll_active.set(true);

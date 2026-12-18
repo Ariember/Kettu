@@ -1,18 +1,182 @@
 import { randomUUID } from 'node:crypto'
-import type { HostEvent, Project } from '@shared/agent-host'
+import {
+  isPinnedSessionSortMode,
+  isSessionSortMode,
+  type HostEvent,
+  type NoProject,
+  type PinnedSessionSortMode,
+  type Project,
+  type ProjectGroup,
+  type SessionSortMode,
+} from '@shared/agent-host'
+import {
+  isValidProjectGroupId,
+  MAX_PROJECT_GROUPS,
+  validateProjectGroupName,
+} from '@shared/project-groups'
 import { liveProject, projectPath } from './live-protocol'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
 
 type ListedProject = Project & { handle?: string }
 
+const PROJECT_NAME_MAX = 200
+const CONTROL_OR_SURROGATE = /[\p{Cc}\ud800-\udfff]/u
+
+export interface SafeProjectGroup {
+  id: string
+  name: string
+  order: number
+}
+
+export interface SafeProjectMeta {
+  path: string
+  name: string
+  customName?: true
+  missing: boolean
+  pinnedAt?: number | null
+  groupId?: string
+  sessionSort?: SessionSortMode
+  order?: number | null
+  lastActivityAt?: number
+}
+
+export interface SafeNoProjectMeta {
+  pinnedAt: number | null
+  sessionSort?: SessionSortMode
+  pinnedSessionSort?: PinnedSessionSortMode
+}
+
+interface Snapshot {
+  groups: SafeProjectGroup[]
+  projects: SafeProjectMeta[]
+  noProject: SafeNoProjectMeta
+}
+
 function validPin(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+}
+
+function validNonNegInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function validHandle(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 64
+}
+
+function checkFields(raw: Record<string, unknown>, allowed: readonly string[]): void {
+  if (Object.keys(raw).some((key) => !allowed.includes(key))) {
+    throw new PreviewError('unexpected_field')
+  }
 }
 
 function activeProject(projects: Project[], path: string): Project | undefined {
   const matches = projects.filter((project) => project.path === path)
   return matches.length === 1 && matches[0]?.archivedAt == null ? matches[0] : undefined
+}
+
+function projectGroup(raw: unknown): SafeProjectGroup {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PreviewError('request_failed')
+  }
+  const record = raw as Record<string, unknown>
+  if (!isValidProjectGroupId(record.id) || CONTROL_OR_SURROGATE.test(record.id)) {
+    throw new PreviewError('request_failed')
+  }
+  const checkedName = validateProjectGroupName(record.name)
+  if (!checkedName.ok || CONTROL_OR_SURROGATE.test(checkedName.name)) {
+    throw new PreviewError('request_failed')
+  }
+  if (!validNonNegInt(record.order)) {
+    throw new PreviewError('request_failed')
+  }
+  return { id: record.id, name: checkedName.name, order: record.order }
+}
+
+function projectGroups(raw: unknown): SafeProjectGroup[] {
+  if (!Array.isArray(raw) || raw.length > MAX_PROJECT_GROUPS) {
+    throw new PreviewError('request_failed')
+  }
+  const seen = new Set<string>()
+  const out: Array<{ group: SafeProjectGroup; index: number }> = []
+  for (const [index, entry] of raw.entries()) {
+    const group = projectGroup(entry)
+    if (seen.has(group.id)) throw new PreviewError('conflict')
+    seen.add(group.id)
+    out.push({ group, index })
+  }
+  out.sort((a, b) => a.group.order - b.group.order || a.index - b.index)
+  return out.map(({ group }, order) => ({ id: group.id, name: group.name, order }))
+}
+
+function projectMeta(raw: Project, validGroupIds: ReadonlySet<string>): SafeProjectMeta {
+  if (
+    typeof raw.path !== 'string' ||
+    !raw.path ||
+    typeof raw.name !== 'string' ||
+    typeof raw.missing !== 'boolean'
+  ) {
+    throw new PreviewError('request_failed')
+  }
+  if (raw.pinnedAt !== undefined && !validPin(raw.pinnedAt)) {
+    throw new PreviewError('request_failed')
+  }
+  const groupId =
+    isValidProjectGroupId(raw.groupId) && validGroupIds.has(raw.groupId) ? raw.groupId : undefined
+  const sessionSort = isSessionSortMode(raw.sessionSort) ? raw.sessionSort : undefined
+  const order = raw.order === null || validNonNegInt(raw.order) ? raw.order : undefined
+  const lastActivityAt = validNonNegInt(raw.lastActivityAt) ? raw.lastActivityAt : undefined
+  return {
+    path: raw.path,
+    name: raw.name,
+    ...(raw.customName === true && { customName: true as const }),
+    missing: raw.missing,
+    ...(raw.pinnedAt !== undefined && { pinnedAt: raw.pinnedAt }),
+    ...(groupId !== undefined && { groupId }),
+    ...(sessionSort !== undefined && { sessionSort }),
+    ...(order !== undefined && { order }),
+    ...(lastActivityAt !== undefined && { lastActivityAt }),
+  }
+}
+
+function projectNoProject(raw: NoProject | unknown): SafeNoProjectMeta {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PreviewError('request_failed')
+  }
+  const record = raw as Record<string, unknown>
+  if (!validPin(record.pinnedAt)) {
+    throw new PreviewError('request_failed')
+  }
+  const sessionSort = isSessionSortMode(record.sessionSort) ? record.sessionSort : undefined
+  const pinnedSessionSort = isPinnedSessionSortMode(record.pinnedSessionSort)
+    ? record.pinnedSessionSort
+    : undefined
+  return {
+    pinnedAt: record.pinnedAt,
+    ...(sessionSort !== undefined && { sessionSort }),
+    ...(pinnedSessionSort !== undefined && { pinnedSessionSort }),
+  }
+}
+
+function validateGroupNameInput(raw: unknown): string {
+  if (typeof raw !== 'string' || CONTROL_OR_SURROGATE.test(raw)) {
+    throw new PreviewError('invalid_request')
+  }
+  const checked = validateProjectGroupName(raw)
+  if (!checked.ok) throw new PreviewError('invalid_request')
+  return checked.name
+}
+
+function validateProjectNameInput(raw: unknown): string | null {
+  if (raw === null) return null
+  if (typeof raw !== 'string' || raw.includes('\0') || CONTROL_OR_SURROGATE.test(raw)) {
+    throw new PreviewError('invalid_request')
+  }
+  if (raw.trim().length > PROJECT_NAME_MAX) {
+    throw new PreviewError('invalid_request')
+  }
+  return raw
 }
 
 // Only catalog, add and restore may register roots. A pin is host metadata, so a
@@ -54,17 +218,39 @@ export class ProjectsService {
   // LiveServices serializes these requests. A newer host event may invalidate
   // an outstanding read, but can never confirm the write on its own.
   private reading?: { path: string; changed?: number | null; invalid?: boolean }
+  private handling = false
+  private subscribed = false
+  private closed = false
+  private eventSeq = 0
 
   constructor(private readonly ctx: ServiceContext) {}
 
-  receive(event: HostEvent): void {
-    if (event.type !== 'projects.changed' || !this.reading) return
-    const current = activeProject(event.projects, this.reading.path)
-    if (!current || !validPin(current.pinnedAt)) this.reading.invalid = true
-    else this.reading.changed = current.pinnedAt
+  async close(): Promise<void> {
+    this.closed = true
+    this.subscribed = false
   }
 
-  private async read(path: string) {
+  receive(event: HostEvent): void {
+    if (this.closed || event.type !== 'projects.changed') return
+    this.eventSeq += 1
+    if (this.reading) {
+      const current = activeProject(event.projects, this.reading.path)
+      if (!current || !validPin(current.pinnedAt)) this.reading.invalid = true
+      else this.reading.changed = current.pinnedAt
+    }
+    if (this.subscribed && !this.handling) {
+      this.ctx.emit(0, { event: 'changed' })
+    }
+  }
+
+  private authorize(handle: unknown): { handle: string; row: ListedProject; path: string } {
+    if (!validHandle(handle)) throw new PreviewError('invalid_request')
+    const row = this.ctx.projectForPin(handle)
+    if (!row) throw new PreviewError('project_unavailable')
+    return { handle, row, path: projectPath(row.path) }
+  }
+
+  private async readPin(path: string) {
     this.reading = { path }
     try {
       const projects = await this.ctx.port.request('projects.list', undefined)
@@ -80,27 +266,384 @@ export class ProjectsService {
     }
   }
 
+  private async verifyActive(target: {
+    handle: string
+    row: ListedProject
+    path: string
+  }): Promise<Project> {
+    const seqBefore = this.eventSeq
+    const projects = await this.ctx.port.request('projects.list', undefined)
+    if (this.eventSeq !== seqBefore) throw new PreviewError('conflict')
+    if (this.ctx.projectForPin(target.handle) !== target.row) {
+      throw new PreviewError('conflict')
+    }
+    const current = activeProject(projects, target.path)
+    if (!current) throw new PreviewError('project_unavailable')
+    return current
+  }
+
+  private async readGroups(): Promise<SafeProjectGroup[]> {
+    const raw = await this.ctx.port.request('projects.groups', undefined)
+    return projectGroups(raw)
+  }
+
+  private async readSnapshot(): Promise<Snapshot> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const seqBefore = this.eventSeq
+      const [rawProjects, rawGroups, rawNoProject] = await Promise.all([
+        this.ctx.port.request('projects.list', undefined),
+        this.ctx.port.request('projects.groups', undefined),
+        this.ctx.port.request('projects.noProject', undefined),
+      ])
+      if (this.closed) throw new PreviewError('operation_restricted')
+      if (this.eventSeq !== seqBefore) {
+        if (attempt === 0) continue
+        throw new PreviewError('conflict')
+      }
+      if (!Array.isArray(rawProjects)) throw new PreviewError('request_failed')
+      const groups = projectGroups(rawGroups)
+      const validGroupIds = new Set(groups.map((group) => group.id))
+      const seen = new Set<string>()
+      const projects: SafeProjectMeta[] = []
+      for (const project of rawProjects) {
+        if (!project || typeof project !== 'object' || typeof project.path !== 'string') {
+          throw new PreviewError('request_failed')
+        }
+        if (seen.has(project.path)) throw new PreviewError('conflict')
+        seen.add(project.path)
+        if (project.archivedAt != null) continue
+        projects.push(projectMeta(project, validGroupIds))
+      }
+      const noProject = projectNoProject(rawNoProject)
+      return { groups, projects, noProject }
+    }
+    throw new PreviewError('conflict')
+  }
+
   async handle(id: number, _token: number, data: unknown): Promise<unknown> {
+    if (this.closed) throw new PreviewError('operation_restricted')
     if (id !== 0 || !data || typeof data !== 'object' || Array.isArray(data))
       throw new PreviewError('invalid_request')
-    const { action, handle, pinned } = data as Record<string, unknown>
-    if (action !== 'pin') throw new PreviewError('unsupported_op')
-    if (Object.keys(data).some((key) => !['action', 'handle', 'pinned'].includes(key)))
-      throw new PreviewError('unexpected_field')
-    if (typeof handle !== 'string' || !handle || handle.length > 64 || typeof pinned !== 'boolean')
+    const raw = data as Record<string, unknown>
+    const { action } = raw
+    this.handling = true
+    try {
+      switch (action) {
+        case 'pin':
+          return await this.handlePin(raw)
+        case 'list':
+          return await this.handleList(raw)
+        case 'createGroup':
+          return await this.handleCreateGroup(raw)
+        case 'renameGroup':
+          return await this.handleRenameGroup(raw)
+        case 'deleteGroup':
+          return await this.handleDeleteGroup(raw)
+        case 'reorderGroups':
+          return await this.handleReorderGroups(raw)
+        case 'move':
+          return await this.handleMove(raw)
+        case 'update':
+          return await this.handleUpdate(raw)
+        case 'setSessionSort':
+          return await this.handleSetSessionSort(raw)
+        default:
+          throw new PreviewError('unsupported_op')
+      }
+    } finally {
+      this.handling = false
+    }
+  }
+
+  private async handlePin(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'pinned'])
+    const { handle, pinned } = raw
+    if (!validHandle(handle) || typeof pinned !== 'boolean')
       throw new PreviewError('invalid_request')
     const row = this.ctx.projectForPin(handle)
     if (!row) throw new PreviewError('project_unavailable')
     const path = projectPath(row.path)
-    const before = await this.read(path)
+    const before = await this.readPin(path)
     if (this.ctx.projectForPin(handle) !== row || before !== row.pinnedAt)
       throw new PreviewError('conflict')
     await this.ctx.port.request('projects.pin', { path, pinned })
     // projects.pin returns void, and projects.changed can precede a failed reply.
-    const after = await this.read(path)
+    const after = await this.readPin(path)
     if (this.ctx.projectForPin(handle) !== row || (after !== null) !== pinned)
       throw new PreviewError('conflict')
     row.pinnedAt = after
-    return { action, project: liveProject(row) }
+    return { action: 'pin', project: liveProject(row) }
+  }
+
+  private async handleList(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action'])
+    const snapshot = await this.readSnapshot()
+    this.subscribed = true
+    return { action: 'list', ...snapshot }
+  }
+
+  private async handleCreateGroup(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'name', 'handle'])
+    const name = validateGroupNameInput(raw.name)
+    const target = raw.handle === undefined ? undefined : this.authorize(raw.handle)
+    if (target) {
+      await this.verifyActive(target)
+    }
+    const createdRaw: ProjectGroup = await this.ctx.port.request('projects.createGroup', { name })
+    const group = projectGroup(createdRaw)
+    if (target) {
+      if (this.ctx.projectForPin(target.handle) !== target.row) {
+        throw new PreviewError('conflict')
+      }
+      await this.ctx.port.request('projects.move', {
+        path: target.path,
+        before: null,
+        groupId: group.id,
+      })
+    }
+    const snapshot = await this.readSnapshot()
+    if (!snapshot.groups.some((entry) => entry.id === group.id)) {
+      throw new PreviewError('conflict')
+    }
+    if (target) {
+      if (this.ctx.projectForPin(target.handle) !== target.row) {
+        throw new PreviewError('conflict')
+      }
+      const moved = snapshot.projects.find((entry) => entry.path === target.path)
+      if (!moved || moved.groupId !== group.id) {
+        throw new PreviewError('conflict')
+      }
+    }
+    return { action: 'createGroup', group, ...snapshot }
+  }
+
+  private async handleRenameGroup(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'id', 'name'])
+    const id = raw.id
+    if (!isValidProjectGroupId(id) || CONTROL_OR_SURROGATE.test(id)) {
+      throw new PreviewError('invalid_request')
+    }
+    const name = validateGroupNameInput(raw.name)
+    const existing = await this.readGroups()
+    if (!existing.some((group) => group.id === id)) {
+      throw new PreviewError('not_found')
+    }
+    const renamedRaw: ProjectGroup = await this.ctx.port.request('projects.renameGroup', {
+      id,
+      name,
+    })
+    const group = projectGroup(renamedRaw)
+    if (group.id !== id || group.name !== name) {
+      throw new PreviewError('conflict')
+    }
+    const snapshot = await this.readSnapshot()
+    const confirmed = snapshot.groups.find((entry) => entry.id === id)
+    if (!confirmed || confirmed.name !== name) {
+      throw new PreviewError('conflict')
+    }
+    return { action: 'renameGroup', group: confirmed, ...snapshot }
+  }
+
+  private async handleDeleteGroup(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'id'])
+    const id = raw.id
+    if (!isValidProjectGroupId(id) || CONTROL_OR_SURROGATE.test(id)) {
+      throw new PreviewError('invalid_request')
+    }
+    const existing = await this.readGroups()
+    if (!existing.some((group) => group.id === id)) {
+      throw new PreviewError('not_found')
+    }
+    await this.ctx.port.request('projects.deleteGroup', { id })
+    const snapshot = await this.readSnapshot()
+    if (snapshot.groups.some((entry) => entry.id === id)) {
+      throw new PreviewError('conflict')
+    }
+    return { action: 'deleteGroup', id, ...snapshot }
+  }
+
+  private async handleReorderGroups(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'ids'])
+    const rawIds = raw.ids
+    if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > MAX_PROJECT_GROUPS) {
+      throw new PreviewError('invalid_request')
+    }
+    const seen = new Set<string>()
+    const ids: string[] = []
+    for (const entry of rawIds) {
+      if (!isValidProjectGroupId(entry) || CONTROL_OR_SURROGATE.test(entry) || seen.has(entry)) {
+        throw new PreviewError('invalid_request')
+      }
+      seen.add(entry)
+      ids.push(entry)
+    }
+    const existing = await this.readGroups()
+    const known = new Set(existing.map((group) => group.id))
+    if (ids.some((id) => !known.has(id))) {
+      throw new PreviewError('not_found')
+    }
+    await this.ctx.port.request('projects.reorderGroups', { ids })
+    const snapshot = await this.readSnapshot()
+    return { action: 'reorderGroups', ...snapshot }
+  }
+
+  private async handleMove(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'beforeHandle', 'groupId'])
+    if (raw.beforeHandle === undefined && raw.groupId === undefined) {
+      throw new PreviewError('invalid_request')
+    }
+    const target = this.authorize(raw.handle)
+    const beforeTarget =
+      raw.beforeHandle === undefined || raw.beforeHandle === null
+        ? null
+        : this.authorize(raw.beforeHandle)
+    if (beforeTarget && beforeTarget.path === target.path) {
+      throw new PreviewError('invalid_request')
+    }
+    let groupId: string | null | undefined
+    if (raw.groupId !== undefined) {
+      if (raw.groupId === null) {
+        groupId = null
+      } else if (isValidProjectGroupId(raw.groupId) && !CONTROL_OR_SURROGATE.test(raw.groupId)) {
+        groupId = raw.groupId
+      } else {
+        throw new PreviewError('invalid_request')
+      }
+    }
+    await this.verifyActive(target)
+    if (beforeTarget) {
+      await this.verifyActive(beforeTarget)
+    }
+    if (typeof groupId === 'string') {
+      const existing = await this.readGroups()
+      if (!existing.some((group) => group.id === groupId)) {
+        throw new PreviewError('not_found')
+      }
+    }
+    if (this.ctx.projectForPin(target.handle) !== target.row) {
+      throw new PreviewError('conflict')
+    }
+    if (beforeTarget && this.ctx.projectForPin(beforeTarget.handle) !== beforeTarget.row) {
+      throw new PreviewError('conflict')
+    }
+    await this.ctx.port.request('projects.move', {
+      path: target.path,
+      before: beforeTarget ? beforeTarget.path : null,
+      ...(groupId !== undefined && { groupId }),
+    })
+    const snapshot = await this.readSnapshot()
+    if (this.ctx.projectForPin(target.handle) !== target.row) {
+      throw new PreviewError('conflict')
+    }
+    const moved = snapshot.projects.find((entry) => entry.path === target.path)
+    if (!moved) throw new PreviewError('conflict')
+    if (groupId !== undefined && (moved.groupId ?? null) !== groupId) {
+      throw new PreviewError('conflict')
+    }
+    return { action: 'move', ...snapshot }
+  }
+
+  private async handleUpdate(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle', 'name', 'groupId'])
+    if (raw.name === undefined && raw.groupId === undefined) {
+      throw new PreviewError('invalid_request')
+    }
+    const target = this.authorize(raw.handle)
+    const name = raw.name === undefined ? undefined : validateProjectNameInput(raw.name)
+    let groupId: string | null | undefined
+    if (raw.groupId !== undefined) {
+      if (raw.groupId === null) {
+        groupId = null
+      } else if (isValidProjectGroupId(raw.groupId) && !CONTROL_OR_SURROGATE.test(raw.groupId)) {
+        groupId = raw.groupId
+      } else {
+        throw new PreviewError('invalid_request')
+      }
+    }
+    await this.verifyActive(target)
+    if (typeof groupId === 'string') {
+      const existing = await this.readGroups()
+      if (!existing.some((group) => group.id === groupId)) {
+        throw new PreviewError('not_found')
+      }
+    }
+    if (this.ctx.projectForPin(target.handle) !== target.row) {
+      throw new PreviewError('conflict')
+    }
+    const updated = await this.ctx.port.request('projects.update', {
+      path: target.path,
+      ...(name !== undefined && { name }),
+      ...(groupId !== undefined && { groupId }),
+    })
+    if (
+      !updated ||
+      typeof updated !== 'object' ||
+      updated.path !== target.path ||
+      updated.archivedAt != null ||
+      typeof updated.name !== 'string'
+    ) {
+      throw new PreviewError('conflict')
+    }
+    const snapshot = await this.readSnapshot()
+    if (this.ctx.projectForPin(target.handle) !== target.row) {
+      throw new PreviewError('conflict')
+    }
+    const confirmed = snapshot.projects.find((entry) => entry.path === target.path)
+    if (!confirmed || confirmed.name !== updated.name) {
+      throw new PreviewError('conflict')
+    }
+    if (groupId !== undefined && (confirmed.groupId ?? null) !== groupId) {
+      throw new PreviewError('conflict')
+    }
+    target.row.name = confirmed.name
+    return { action: 'update', project: liveProject(target.row), ...snapshot }
+  }
+
+  private async handleSetSessionSort(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'target', 'handle', 'sort'])
+    const scope = raw.target
+    const sort = raw.sort
+    if (scope === 'project') {
+      if (!isSessionSortMode(sort)) throw new PreviewError('invalid_request')
+      const target = this.authorize(raw.handle)
+      await this.verifyActive(target)
+      if (this.ctx.projectForPin(target.handle) !== target.row) {
+        throw new PreviewError('conflict')
+      }
+      await this.ctx.port.request('projects.setSessionSort', { path: target.path, sort })
+      const snapshot = await this.readSnapshot()
+      if (this.ctx.projectForPin(target.handle) !== target.row) {
+        throw new PreviewError('conflict')
+      }
+      const confirmed = snapshot.projects.find((entry) => entry.path === target.path)
+      if (!confirmed || (confirmed.sessionSort ?? 'activity') !== sort) {
+        throw new PreviewError('conflict')
+      }
+      return { action: 'setSessionSort', ...snapshot }
+    }
+    if (scope === 'noProject') {
+      if (raw.handle !== undefined || !isSessionSortMode(sort)) {
+        throw new PreviewError('invalid_request')
+      }
+      await this.ctx.port.request('projects.setSessionSort', { path: null, sort })
+      const snapshot = await this.readSnapshot()
+      if ((snapshot.noProject.sessionSort ?? 'activity') !== sort) {
+        throw new PreviewError('conflict')
+      }
+      return { action: 'setSessionSort', ...snapshot }
+    }
+    if (scope === 'pinned') {
+      if (raw.handle !== undefined || !isPinnedSessionSortMode(sort)) {
+        throw new PreviewError('invalid_request')
+      }
+      await this.ctx.port.request('projects.setSessionSort', { pinned: true, sort })
+      const snapshot = await this.readSnapshot()
+      if ((snapshot.noProject.pinnedSessionSort ?? 'pin') !== sort) {
+        throw new PreviewError('conflict')
+      }
+      return { action: 'setSessionSort', ...snapshot }
+    }
+    throw new PreviewError('invalid_request')
   }
 }

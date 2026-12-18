@@ -236,6 +236,319 @@ export async function verifyLiveProjects(LiveClient) {
   await closing
   assert.deepEqual(frames, [])
   assert.equal(project.pinnedAt, null)
+
+  await verifyProjectManagement(LiveClient, project.path)
+}
+
+async function verifyProjectManagement(LiveClient, realDir) {
+  const secret = 'secret-project-token-9911'
+  const secondPath = path.resolve('second', 'beta')
+  const archivedPath = path.resolve('archived', 'gamma')
+  const projects = [
+    {
+      path: realDir,
+      name: 'Alpha',
+      missing: false,
+      archivedAt: null,
+      pinnedAt: null,
+      order: 0,
+      lastActivityAt: 1000,
+      scripts: [secret],
+      folders: [realDir, secret],
+      repositories: [{ path: realDir, name: 'Alpha', source: 'primary', git: true }],
+      secretField: secret,
+    },
+    {
+      path: secondPath,
+      name: 'Beta',
+      missing: true,
+      archivedAt: null,
+      pinnedAt: 10,
+      order: 1,
+      lastActivityAt: 2000,
+      scripts: [secret],
+    },
+    {
+      path: archivedPath,
+      name: 'Gamma',
+      missing: false,
+      archivedAt: 5,
+      pinnedAt: null,
+      scripts: [secret],
+    },
+  ]
+  let groups = [{ id: 'grp-1', name: 'Core', order: 0, secret }]
+  const noProject = {
+    pinnedAt: null,
+    sessionSort: undefined,
+    pinnedSessionSort: undefined,
+    sessionOrder: [secret],
+  }
+  const calls = []
+  const frames = []
+  let token = 0
+  let failGroups = false
+  let client
+
+  const port = {
+    async request(method, params) {
+      calls.push([method, params])
+      switch (method) {
+        case 'projects.list':
+          return projects.map((p) => ({ ...p }))
+        case 'projects.groups':
+          if (failGroups) throw new Error(secret)
+          return groups.map((g) => ({ ...g }))
+        case 'projects.noProject':
+          return { ...noProject }
+        case 'sessions.list':
+        case 'agents.list':
+          return []
+        case 'projects.createGroup': {
+          const created = {
+            id: `grp-${groups.length + 1}`,
+            name: params.name,
+            order: groups.length,
+          }
+          groups.push(created)
+          return { ...created, secret }
+        }
+        case 'projects.renameGroup': {
+          const target = groups.find((g) => g.id === params.id)
+          assert.ok(target)
+          target.name = params.name
+          return { ...target, secret }
+        }
+        case 'projects.deleteGroup': {
+          groups = groups.filter((g) => g.id !== params.id).map((g, order) => ({ ...g, order }))
+          for (const row of projects) {
+            if (row.groupId === params.id) delete row.groupId
+          }
+          return
+        }
+        case 'projects.reorderGroups': {
+          const byId = new Map(groups.map((g) => [g.id, g]))
+          groups = params.ids.map((id, order) => ({ ...byId.get(id), order }))
+          return groups.map((g) => ({ ...g }))
+        }
+        case 'projects.move': {
+          const row = projects.find((p) => p.path === params.path)
+          assert.ok(row)
+          if (params.groupId === null) delete row.groupId
+          else if (params.groupId !== undefined) row.groupId = params.groupId
+          const ordered = projects.filter((p) => p !== row)
+          const idx = params.before
+            ? ordered.findIndex((p) => p.path === params.before)
+            : ordered.length
+          ordered.splice(idx < 0 ? ordered.length : idx, 0, row)
+          ordered.forEach((p, order) => (p.order = order))
+          projects.splice(0, projects.length, ...ordered)
+          return
+        }
+        case 'projects.update': {
+          const row = projects.find((p) => p.path === params.path)
+          assert.ok(row)
+          if (params.name !== undefined) {
+            const trimmed = params.name === null ? '' : params.name.trim()
+            if (!trimmed) {
+              row.name = path.basename(row.path)
+              delete row.customName
+            } else {
+              row.name = trimmed
+              row.customName = true
+            }
+          }
+          if (params.groupId !== undefined) {
+            if (params.groupId === null) delete row.groupId
+            else row.groupId = params.groupId
+          }
+          return { ...row, secret }
+        }
+        case 'projects.setSessionSort': {
+          if (params.pinned) {
+            noProject.pinnedSessionSort = params.sort === 'pin' ? undefined : params.sort
+          } else if (params.path === null) {
+            noProject.sessionSort = params.sort === 'activity' ? undefined : params.sort
+          } else {
+            const row = projects.find((p) => p.path === params.path)
+            assert.ok(row)
+            row.sessionSort = params.sort === 'activity' ? undefined : params.sort
+          }
+          return
+        }
+        default:
+          assert.fail(`Unexpected host request: ${method}`)
+      }
+    },
+  }
+
+  async function invoke(data) {
+    client.processLine(
+      JSON.stringify({ v: 1, op: 'service', service: 'projects', id: 0, token: ++token, data }),
+    )
+    await client.drain()
+    assert.equal(frames.length, 1)
+    const frame = frames.shift()
+    assert.equal(frame.op, 'service')
+    assert.equal(frame.service, 'projects')
+    assert.equal(frame.token, token)
+    assert(!JSON.stringify(frame).includes(secret), 'Secret leaked in projects reply')
+    return frame
+  }
+
+  client = new LiveClient(port, (frame) => frames.push(frame))
+  await client.start()
+  const catalog = frames.shift()
+  assert.equal(catalog.op, 'catalog')
+  const [alpha, beta] = catalog.projects
+  assert.ok(alpha.handle && beta.handle)
+
+  // Real load failure surfaces safe error code without leaking host error details.
+  failGroups = true
+  const failedList = await invoke({ action: 'list' })
+  assert.equal(failedList.error, 'request_failed')
+  failGroups = false
+
+  // Successful list projects only allowlisted fields and omits archived projects.
+  const listed = await invoke({ action: 'list' })
+  assert.equal(listed.data.action, 'list')
+  assert.deepEqual(listed.data.groups, [{ id: 'grp-1', name: 'Core', order: 0 }])
+  assert.equal(listed.data.projects.length, 2)
+  assert.equal(listed.data.projects[0].path, realDir)
+  assert.equal('scripts' in listed.data.projects[0], false)
+  assert.equal('sessionOrder' in listed.data.noProject, false)
+
+  // Reject raw paths, unknown handles, unknown fields, invalid names, and self-move.
+  const callsBeforeReject = calls.length
+  for (const bad of [
+    { action: 'list', extra: 1 },
+    { action: 'createGroup', name: '   ' },
+    { action: 'createGroup', name: 'Bad\nName' },
+    { action: 'createGroup', name: 'Valid', handle: realDir },
+    { action: 'renameGroup', id: 'grp-1', name: '' },
+    { action: 'move', handle: realDir, groupId: 'grp-1' },
+    { action: 'move', handle: alpha.handle },
+    { action: 'move', handle: alpha.handle, beforeHandle: alpha.handle },
+    { action: 'move', handle: alpha.handle, path: secondPath, groupId: 'grp-1' },
+    { action: 'update', handle: archivedPath, name: 'Nope' },
+    { action: 'update', handle: alpha.handle },
+    { action: 'update', handle: alpha.handle, name: 'x'.repeat(201) },
+    { action: 'setSessionSort', target: 'project', handle: alpha.handle, sort: 'pin' },
+    { action: 'setSessionSort', target: 'noProject', handle: alpha.handle, sort: 'name' },
+    { action: 'setSessionSort', target: 'pinned', handle: alpha.handle, sort: 'name' },
+    { action: 'setSessionSort', target: 'other', sort: 'name' },
+  ]) {
+    assert.ok((await invoke(bad)).error, `Expected rejection for ${JSON.stringify(bad)}`)
+  }
+  assert.equal(calls.length, callsBeforeReject)
+
+  // Create group and assign project atomically via handle.
+  const created = await invoke({
+    action: 'createGroup',
+    name: '  AI Tools  ',
+    handle: alpha.handle,
+  })
+  assert.equal(created.data.group.name, 'AI Tools')
+  assert.equal(created.data.groups.length, 2)
+  assert.equal(
+    created.data.projects.find((p) => p.path === realDir)?.groupId,
+    created.data.group.id,
+  )
+
+  // Rename and reorder groups.
+  const renamed = await invoke({ action: 'renameGroup', id: created.data.group.id, name: 'Agents' })
+  assert.equal(renamed.data.group.name, 'Agents')
+  const reordered = await invoke({ action: 'reorderGroups', ids: [created.data.group.id, 'grp-1'] })
+  assert.deepEqual(
+    reordered.data.groups.map((g) => g.id),
+    [created.data.group.id, 'grp-1'],
+  )
+
+  // Move project before another handle & ungroup (groupId: null).
+  const moved = await invoke({
+    action: 'move',
+    handle: beta.handle,
+    beforeHandle: alpha.handle,
+    groupId: 'grp-1',
+  })
+  assert.equal(moved.data.projects.find((p) => p.path === secondPath)?.groupId, 'grp-1')
+  assert.equal(moved.data.projects[0].path, secondPath)
+  const ungrouped = await invoke({ action: 'move', handle: alpha.handle, groupId: null })
+  assert.equal(ungrouped.data.projects.find((p) => p.path === realDir)?.groupId, undefined)
+
+  // Rename project display name & reset to folder basename with null.
+  const renamedProj = await invoke({ action: 'update', handle: alpha.handle, name: 'Kettu Main' })
+  assert.equal(renamedProj.data.project.name, 'Kettu Main')
+  assert.equal(renamedProj.data.projects.find((p) => p.path === realDir)?.customName, true)
+  const resetProj = await invoke({ action: 'update', handle: alpha.handle, name: null })
+  assert.equal(resetProj.data.project.name, path.basename(realDir))
+  assert.equal(resetProj.data.projects.find((p) => p.path === realDir)?.customName, undefined)
+
+  // Persist session sort across project, noProject, and pinned scopes (including created).
+  const sortedProj = await invoke({
+    action: 'setSessionSort',
+    target: 'project',
+    handle: alpha.handle,
+    sort: 'created',
+  })
+  assert.equal(sortedProj.data.projects.find((p) => p.path === realDir)?.sessionSort, 'created')
+  const sortedProjName = await invoke({
+    action: 'setSessionSort',
+    target: 'project',
+    handle: alpha.handle,
+    sort: 'name',
+  })
+  assert.equal(sortedProjName.data.projects.find((p) => p.path === realDir)?.sessionSort, 'name')
+  const sortedNoProj = await invoke({
+    action: 'setSessionSort',
+    target: 'noProject',
+    sort: 'created',
+  })
+  assert.equal(sortedNoProj.data.noProject.sessionSort, 'created')
+  const sortedPinned = await invoke({
+    action: 'setSessionSort',
+    target: 'pinned',
+    sort: 'created',
+  })
+  assert.equal(sortedPinned.data.noProject.pinnedSessionSort, 'created')
+  const rereadAfterSort = await invoke({ action: 'list' })
+  assert.equal(rereadAfterSort.data.projects.find((p) => p.path === realDir)?.sessionSort, 'name')
+  assert.equal(rereadAfterSort.data.noProject.sessionSort, 'created')
+  assert.equal(rereadAfterSort.data.noProject.pinnedSessionSort, 'created')
+
+  // Dissolve group without removing projects.
+  const deleted = await invoke({ action: 'deleteGroup', id: 'grp-1' })
+  assert.equal(deleted.data.groups.length, 1)
+  assert.equal(deleted.data.projects.length, 2)
+  assert.equal(deleted.data.projects.find((p) => p.path === secondPath)?.groupId, undefined)
+
+  // External projects.changed while idle pushes a reload trigger to the UI.
+  client.receive({ type: 'projects.changed', projects, projectGroups: groups, noProject })
+  assert.deepEqual(frames.shift(), {
+    v: 1,
+    op: 'service',
+    service: 'projects',
+    id: 0,
+    token: 0,
+    data: { event: 'changed' },
+  })
+
+  // Closing stops push events and rejects stale handles across reconnects without calling host.
+  const oldHandle = alpha.handle
+  await client.close()
+  const callsAfterClose = calls.length
+  client.receive({ type: 'projects.changed', projects, projectGroups: groups, noProject })
+  assert.deepEqual(frames, [])
+  assert.equal(calls.length, callsAfterClose)
+
+  client = new LiveClient(port, (frame) => frames.push(frame))
+  await client.start()
+  frames.shift()
+  const callsBeforeStale = calls.length
+  const stale = await invoke({ action: 'update', handle: oldHandle, name: 'Stale' })
+  assert.equal(stale.error, 'project_unavailable')
+  assert.equal(calls.length, callsBeforeStale)
+  await client.close()
 }
 
 if (import.meta.main) {
@@ -247,5 +560,5 @@ if (import.meta.main) {
     logLevel: 'silent',
   })
   await verifyLiveProjects(module.LiveClient)
-  console.log('Live project pin checks passed.')
+  console.log('Live project checks passed.')
 }

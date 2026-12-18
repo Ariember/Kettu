@@ -1,4 +1,5 @@
 //! Project metadata is independent of the active session and its replica.
+mod meta;
 use super::Live;
 use crate::{Workbench, host::Request};
 use gpui::Context;
@@ -40,6 +41,10 @@ impl Project {
             Pin::At(time) => Some(time),
             _ => None,
         }
+    }
+
+    pub(crate) fn handle(&self) -> Option<&str> {
+        self.handle.as_deref()
     }
 
     fn valid(&self) -> bool {
@@ -113,6 +118,10 @@ impl Live {
 
     pub(crate) fn project(&self, path: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.path == path)
+    }
+
+    pub(crate) fn project_handle(&self, path: &str) -> Option<&str> {
+        self.project(path)?.handle()
     }
 
     pub(crate) fn project_pin_target(&self, path: &str) -> Option<PinTarget> {
@@ -247,24 +256,38 @@ impl Workbench {
         result: Result<Value, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(live) = &mut self.live else { return };
-        match live.confirm_pin(id, token, result) {
-            Ok(Some(Pin::At(_))) => self.sidebar.pinned_collapsed = false,
-            Ok(_) => {}
-            Err(_) => self.notice(
-                self.theme.tr(
-                    "Could not confirm the project pin. Reconnect to check its status.",
-                    "未能确认项目置顶状态，请重新连接后核对。",
-                ),
-                cx,
-            ),
+        if self.live.is_none() {
+            return;
         }
+        let is_pin = id == 0
+            && token != 0
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.project_pins.contains_key(&token));
+        if is_pin {
+            let Some(live) = &mut self.live else { return };
+            match live.confirm_pin(id, token, result) {
+                Ok(Some(Pin::At(_))) => self.sidebar.pinned_collapsed = false,
+                Ok(_) => {}
+                Err(_) => self.notice(
+                    self.theme.tr(
+                        "Could not confirm the project pin. Reconnect to check its status.",
+                        "未能确认项目置顶状态，请重新连接后核对。",
+                    ),
+                    cx,
+                ),
+            }
+            return;
+        }
+        self.receive_projects_meta(id, token, result, cx);
     }
 
     pub(crate) fn disconnect_projects(&mut self) {
         if let Some(live) = &mut self.live {
             live.disconnect_projects();
         }
+        self.sidebar.disconnect_projects();
     }
 }
 
