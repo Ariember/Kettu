@@ -1,3 +1,7 @@
+mod context;
+
+use std::collections::HashSet;
+
 use gpui::{
     AnyElement, Context, Div, Entity, Focusable, FontWeight, Hsla, KeyDownEvent, Window, div,
     prelude::*, px,
@@ -7,9 +11,10 @@ use gpui_component::{
     scroll::ScrollableElement as _,
 };
 
+use self::context::step_state_visual;
 use super::{LiveReviewItem, OverviewTab, PulseSpec, ReviewKey, fact_chip, pulse_card};
 use crate::{
-    Page, Pane, Workbench,
+    Page, Workbench,
     host::live::mark,
     inbox_live::{
         InboxAnswer, InboxAnswerAction, InboxItem, InboxKind, InboxPreviewKind, MessageViewMode,
@@ -25,6 +30,23 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OverviewTaskCard {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) workflow_name: String,
+    pub(super) project_name: String,
+    pub(super) branch: Option<String>,
+    pub(super) step_done: usize,
+    pub(super) step_total: usize,
+    pub(super) needs_you: bool,
+    pub(super) error: bool,
+    pub(super) pinned: bool,
+    pub(super) unread: bool,
+    pub(super) updated_at: i64,
+    pub(super) active_step: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum LiveFilter {
     #[default]
@@ -38,11 +60,13 @@ pub(super) enum LiveFilter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LiveQueueKey {
     Permission(ReviewKey),
+    Task(String),
     Inbox(String),
 }
 
 enum LiveQueueEntry<'a> {
     Permission(LiveReviewItem),
+    Task(&'a OverviewTaskCard),
     Inbox(&'a InboxItem),
 }
 
@@ -50,6 +74,7 @@ impl LiveQueueEntry<'_> {
     fn key(&self) -> LiveQueueKey {
         match self {
             Self::Permission(item) => LiveQueueKey::Permission(item.key.clone()),
+            Self::Task(task) => LiveQueueKey::Task(task.id.clone()),
             Self::Inbox(item) => LiveQueueKey::Inbox(item.id.clone()),
         }
     }
@@ -60,8 +85,44 @@ impl LiveQueueEntry<'_> {
         }
         match self {
             Self::Permission(_) => filter == LiveFilter::Approval,
+            Self::Task(task) => task_filter_bucket(task) == filter,
             Self::Inbox(item) => item_filter_bucket(item) == filter,
         }
+    }
+}
+
+fn task_filter_bucket(task: &OverviewTaskCard) -> LiveFilter {
+    if task.error {
+        LiveFilter::Failure
+    } else {
+        LiveFilter::Decision
+    }
+}
+
+fn dedup_attention_tasks(
+    running_tasks: &[OverviewTaskCard],
+    open_inbox: &[InboxItem],
+) -> Vec<OverviewTaskCard> {
+    let covered: HashSet<&str> = open_inbox
+        .iter()
+        .filter_map(|item| item.task_id.as_deref())
+        .collect();
+    running_tasks
+        .iter()
+        .filter(|task| (task.needs_you || task.error) && !covered.contains(task.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn resolve_live_default_tab(
+    pending_count: usize,
+    loading_initial: bool,
+    has_initial_error: bool,
+) -> OverviewTab {
+    if pending_count > 0 || loading_initial || has_initial_error {
+        OverviewTab::Review
+    } else {
+        OverviewTab::Panorama
     }
 }
 
@@ -395,6 +456,68 @@ impl Workbench {
         }
     }
 
+    fn collect_live_running_tasks(&self) -> Vec<OverviewTaskCard> {
+        let t = self.theme;
+        self.live_tasks
+            .active_task_ids()
+            .into_iter()
+            .map(|id| {
+                let workflow_name = self
+                    .live_tasks
+                    .task_workflow_name(id)
+                    .unwrap_or("")
+                    .to_owned();
+                let title = self
+                    .live_tasks
+                    .task_title(id)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| (!workflow_name.is_empty()).then(|| workflow_name.clone()))
+                    .unwrap_or_else(|| id.to_owned());
+                let project_name = self
+                    .live_tasks
+                    .task_project_name(id)
+                    .unwrap_or_else(|| t.tr("No project", "无项目"))
+                    .to_owned();
+                let (step_done, step_total) = self.live_tasks.task_progress(id).unwrap_or((0, 0));
+                OverviewTaskCard {
+                    id: id.to_owned(),
+                    title,
+                    workflow_name,
+                    project_name,
+                    branch: self.live_tasks.task_branch(id).map(str::to_owned),
+                    step_done,
+                    step_total,
+                    needs_you: self.live_tasks.task_is_needs_you(id),
+                    error: self.live_tasks.task_is_error(id),
+                    pinned: self.live_tasks.task_is_pinned(id),
+                    unread: self.live_tasks.task_is_unread(id),
+                    updated_at: self.live_tasks.task_updated_at(id).unwrap_or(0),
+                    active_step: self.live_tasks.task_active_step_name(id).map(str::to_owned),
+                }
+            })
+            .collect()
+    }
+
+    fn refresh_live_overview_sources(&mut self, cx: &mut Context<Self>) {
+        self.refresh_live_inbox(cx);
+        if self.services_ready() {
+            self.refresh_live_tasks(cx);
+        }
+    }
+
+    fn retry_failed_live_overview_sources(&mut self, cx: &mut Context<Self>) {
+        let retry_inbox = self.live_inbox.error().is_some() || !self.live_inbox.loaded();
+        let retry_tasks =
+            self.live_tasks.list_error_code().is_some() || !self.live_tasks.is_loaded();
+        if retry_inbox {
+            self.refresh_live_inbox(cx);
+        }
+        if retry_tasks && self.services_ready() {
+            self.refresh_live_tasks(cx);
+        }
+    }
+
     pub(super) fn render_live_overview_page(
         &mut self,
         width: f32,
@@ -403,6 +526,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_live_inbox_loaded(cx);
+        self.ensure_live_tasks_loaded(cx);
 
         if !self.live_inbox.cleared_draft_ids.is_empty() {
             let cleared = std::mem::take(&mut self.live_inbox.cleared_draft_ids);
@@ -432,20 +556,25 @@ impl Workbench {
         let done_inbox: Vec<InboxItem> =
             self.live_inbox.done_items().into_iter().cloned().collect();
         let resolved_perms = self.collect_resolved_records();
+        let running_tasks = self.collect_live_running_tasks();
+        let attention_tasks = dedup_attention_tasks(&running_tasks, &open_inbox);
 
-        let pending_count = permissions.len() + open_inbox.len();
+        let pending_count = permissions.len() + attention_tasks.len() + open_inbox.len();
         let resolved_count = done_inbox.len() + resolved_perms.len();
+        let loading_initial = (!self.live_inbox.loaded() && self.live_inbox.loading())
+            || (!self.live_tasks.is_loaded() && self.live_tasks.is_list_loading());
+        let has_initial_error = (!self.live_inbox.loaded() && self.live_inbox.error().is_some())
+            || (!self.live_tasks.is_loaded() && self.live_tasks.list_error_code().is_some());
 
-        let active_tab = self.pages.overview.tab.unwrap_or(if pending_count == 0 {
-            OverviewTab::Panorama
-        } else {
-            OverviewTab::Review
+        let active_tab = self.pages.overview.tab.unwrap_or_else(|| {
+            resolve_live_default_tab(pending_count, loading_initial, has_initial_error)
         });
 
         let entries: Vec<LiveQueueEntry<'_>> = permissions
             .iter()
             .cloned()
             .map(LiveQueueEntry::Permission)
+            .chain(attention_tasks.iter().map(LiveQueueEntry::Task))
             .chain(open_inbox.iter().map(LiveQueueEntry::Inbox))
             .collect();
 
@@ -464,7 +593,7 @@ impl Workbench {
             .iter()
             .filter_map(|k| match k {
                 LiveQueueKey::Permission(rk) => Some(rk.clone()),
-                LiveQueueKey::Inbox(_) => None,
+                LiveQueueKey::Task(_) | LiveQueueKey::Inbox(_) => None,
             })
             .collect();
 
@@ -484,10 +613,6 @@ impl Workbench {
             .filter(|key| self.pages.overview.live.visible.contains(key))
             .or_else(|| self.pages.overview.live.visible.first().cloned());
         self.pages.overview.live.selected = current_selected.clone();
-
-        if !matches!(current_selected, Some(LiveQueueKey::Permission(_))) {
-            self.pages.overview.drawer_open = false;
-        }
 
         // Prune reply inputs for items no longer open.
         self.pages
@@ -531,12 +656,22 @@ impl Workbench {
         };
 
         let body = match active_tab {
-            OverviewTab::Review => {
-                self.render_live_review_desk(&permissions, &open_inbox, now_ms, viewport, cx)
-            }
-            OverviewTab::Panorama => {
-                self.render_live_panorama(&permissions, &open_inbox, &done_inbox, width, cx)
-            }
+            OverviewTab::Review => self.render_live_review_desk(
+                &permissions,
+                &attention_tasks,
+                &open_inbox,
+                now_ms,
+                viewport,
+                cx,
+            ),
+            OverviewTab::Panorama => self.render_live_panorama(
+                pending_count,
+                &running_tasks,
+                &open_inbox,
+                &done_inbox,
+                width,
+                cx,
+            ),
             OverviewTab::Done => self.render_live_resolved(&done_inbox, &resolved_perms, width, cx),
         };
 
@@ -675,7 +810,7 @@ impl Workbench {
             }
         }
 
-        let refreshing = self.live_inbox.loading();
+        let refreshing = self.live_inbox.loading() || self.live_tasks.is_list_loading();
         right = right.child(
             row()
                 .id("ov-refresh-btn")
@@ -687,7 +822,7 @@ impl Workbench {
                 .cursor_pointer()
                 .hover(|s| s.bg(t.c("bg-hover")))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh_live_inbox(cx);
+                    this.refresh_live_overview_sources(cx);
                 }))
                 .child(icon(
                     "ArrowReloadHorizontalIcon",
@@ -777,14 +912,34 @@ impl Workbench {
                                     .text_size(px(12.0))
                                     .text_color(t.c("warning"))
                                     .child(t.tr(
-                                        "Local host is disconnected. Inbox actions are unavailable until reconnected.",
-                                        "本机主机已断开，恢复连接后可继续操作收件箱。",
+                                        "Local host is disconnected. Inbox and task actions are unavailable until reconnected.",
+                                        "本机主机已断开，恢复连接后可继续操作收件箱与任务。",
                                     )),
                             ),
                     ),
             );
         }
-        let code = self.live_inbox.error()?;
+        let inbox_err = self.live_inbox.error().map(|code| error_label(code, t));
+        let tasks_err = self.live_tasks.list_error_label(t);
+        let msg = match (inbox_err, tasks_err) {
+            (Some(a), Some(b)) => {
+                if t.zh {
+                    format!("收件箱：{a} · 任务：{b}")
+                } else {
+                    format!("Inbox: {a} · Tasks: {b}")
+                }
+            }
+            (Some(a), None) => a.to_owned(),
+            (None, Some(b)) => {
+                if t.zh {
+                    format!("任务列表加载失败：{b}")
+                } else {
+                    format!("Could not load tasks: {b}")
+                }
+            }
+            (None, None) => return None,
+        };
+        let can_dismiss_inbox = inbox_err.is_some() && tasks_err.is_none();
         Some(
             row()
                 .flex_none()
@@ -810,7 +965,7 @@ impl Workbench {
                                 .whitespace_normal()
                                 .text_size(px(12.0))
                                 .text_color(t.c("danger"))
-                                .child(error_label(code, t)),
+                                .child(msg),
                         ),
                 )
                 .child(
@@ -828,24 +983,26 @@ impl Workbench {
                             .h(px(24.0))
                             .text_size(px(11.5))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_live_inbox(cx);
+                                this.retry_failed_live_overview_sources(cx);
                             })),
                         )
-                        .child(
-                            row()
-                                .id("ov-live-err-dismiss")
-                                .justify_center()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.c("bg-hover")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.live_inbox.clear_error();
-                                    cx.notify();
-                                }))
-                                .child(icon("Cancel01Icon", 13.0, t.c("danger"))),
-                        ),
+                        .when(can_dismiss_inbox, |el| {
+                            el.child(
+                                row()
+                                    .id("ov-live-err-dismiss")
+                                    .justify_center()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.c("bg-hover")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.live_inbox.clear_error();
+                                        cx.notify();
+                                    }))
+                                    .child(icon("Cancel01Icon", 13.0, t.c("danger"))),
+                            )
+                        }),
                 ),
         )
     }
@@ -853,6 +1010,7 @@ impl Workbench {
     fn render_live_review_desk(
         &self,
         permissions: &[LiveReviewItem],
+        attention_tasks: &[OverviewTaskCard],
         open_inbox: &[InboxItem],
         now_ms: i64,
         viewport: DeskViewport,
@@ -860,10 +1018,18 @@ impl Workbench {
     ) -> AnyElement {
         let t = self.theme;
         let banner = self.render_live_status_banner(cx);
-        let total = permissions.len() + open_inbox.len();
+        let total = permissions.len() + attention_tasks.len() + open_inbox.len();
+        let loading_initial = (!self.live_inbox.loaded() && self.live_inbox.loading())
+            || (!self.live_tasks.is_loaded() && self.live_tasks.is_list_loading());
+        let inbox_init_err = (!self.live_inbox.loaded())
+            .then(|| self.live_inbox.error().map(|code| error_label(code, t)))
+            .flatten();
+        let tasks_init_err = (!self.live_tasks.is_loaded())
+            .then(|| self.live_tasks.list_error_label(t))
+            .flatten();
 
         if total == 0 {
-            let empty_body = if !self.live_inbox.loaded() && self.live_inbox.loading() {
+            let empty_body = if loading_initial {
                 col()
                     .max_w(px(540.0))
                     .mx_auto()
@@ -871,15 +1037,48 @@ impl Workbench {
                     .items_center()
                     .child(empty_card(
                         "Clock01Icon",
-                        t.tr("Loading inbox…", "正在加载收件箱…"),
+                        t.tr("Loading review queue…", "正在加载待评审队列…"),
                         t.tr(
-                            "Syncing pending approvals and agent inbox items from the local host.",
-                            "正在从本机主机同步待审批请求与智能体收件箱。",
+                            "Syncing pending approvals, workflow tasks, and agent inbox items from the local host.",
+                            "正在从本机主机同步待审批请求、工作流任务与智能体收件箱。",
                         ),
                         t,
                     ))
-            } else if !self.live_inbox.loaded() && self.live_inbox.error().is_some() {
-                let code = self.live_inbox.error().unwrap_or("request_failed");
+            } else if inbox_init_err.is_some() || tasks_init_err.is_some() {
+                let (empty_desc, err_detail) = match (inbox_init_err, tasks_init_err) {
+                    (Some(a), Some(b)) => (
+                        t.tr(
+                            "Could not load agent inbox or workflow tasks from the local host.",
+                            "未能从本机主机加载收件箱与工作流任务。",
+                        ),
+                        if t.zh {
+                            format!("收件箱：{a} · 任务：{b}")
+                        } else {
+                            format!("Inbox: {a} · Tasks: {b}")
+                        },
+                    ),
+                    (Some(a), None) => (
+                        t.tr(
+                            "Could not load agent inbox items from the local host.",
+                            "未能从本机主机加载智能体收件箱。",
+                        ),
+                        a.to_owned(),
+                    ),
+                    (None, Some(b)) => (
+                        t.tr(
+                            "Could not load workflow tasks from the local host.",
+                            "未能从本机主机加载工作流任务列表。",
+                        ),
+                        b.to_owned(),
+                    ),
+                    (None, None) => (
+                        t.tr(
+                            "Could not load review items from the local host.",
+                            "未能从本机主机加载待评审数据。",
+                        ),
+                        String::new(),
+                    ),
+                };
                 col()
                     .max_w(px(540.0))
                     .mx_auto()
@@ -887,10 +1086,22 @@ impl Workbench {
                     .items_center()
                     .child(empty_card(
                         "Alert02Icon",
-                        t.tr("Couldn’t load inbox", "收件箱加载失败"),
-                        error_label(code, t),
+                        t.tr("Couldn’t load review queue", "待评审数据加载失败"),
+                        empty_desc,
                         t,
                     ))
+                    .when(!err_detail.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .max_w(px(460.0))
+                                .whitespace_normal()
+                                .text_center()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(t.c("danger"))
+                                .child(err_detail),
+                        )
+                    })
                     .child(
                         action_btn(
                             "ov-live-empty-retry",
@@ -900,7 +1111,7 @@ impl Workbench {
                             t,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_live_inbox(cx);
+                            this.retry_failed_live_overview_sources(cx);
                         })),
                     )
             } else {
@@ -913,8 +1124,8 @@ impl Workbench {
                         "CheckmarkCircle02Icon",
                         t.tr("All clear, staying quiet", "已全部清空，保持安静"),
                         t.tr(
-                            "Pending tool approvals, hand-offs, decisions, and agent reports across active sessions appear here.",
-                            "活跃会话中的待审批请求、交接事项、方案选择与智能体汇报会汇总在这里。",
+                            "Pending tool approvals, workflow task gates, hand-offs, and agent reports across active sessions appear here.",
+                            "活跃会话中的待审批请求、待处理任务节点、交接事项与智能体汇报会汇总在这里。",
                         ),
                         t,
                     ))
@@ -956,6 +1167,7 @@ impl Workbench {
             .iter()
             .cloned()
             .map(LiveQueueEntry::Permission)
+            .chain(attention_tasks.iter().map(LiveQueueEntry::Task))
             .chain(open_inbox.iter().map(LiveQueueEntry::Inbox))
             .collect();
 
@@ -981,9 +1193,17 @@ impl Workbench {
                 LiveQueueEntry::Permission(perm) => {
                     self.render_review_stage(perm, drawer_open, inline_drawer, compact, cx)
                 }
-                LiveQueueEntry::Inbox(item) => {
-                    self.render_live_inbox_stage(item, now_ms, compact, cx)
+                LiveQueueEntry::Task(task) => {
+                    self.render_live_task_stage(task, drawer_open, inline_drawer, compact, cx)
                 }
+                LiveQueueEntry::Inbox(item) => self.render_live_inbox_stage(
+                    item,
+                    now_ms,
+                    drawer_open,
+                    inline_drawer,
+                    compact,
+                    cx,
+                ),
             }
         } else {
             div()
@@ -1020,11 +1240,19 @@ impl Workbench {
                 .child(queue_col)
                 .child(stage_col);
 
-            if side_drawer
-                && self.pages.overview.batch_selected.is_empty()
-                && let Some(LiveQueueEntry::Permission(perm)) = selected_entry
-            {
-                desk = desk.child(self.render_overview_drawer(perm, false, cx));
+            if side_drawer && self.pages.overview.batch_selected.is_empty() {
+                match selected_entry {
+                    Some(LiveQueueEntry::Permission(perm)) => {
+                        desk = desk.child(self.render_overview_drawer(perm, false, cx));
+                    }
+                    Some(LiveQueueEntry::Task(task)) => {
+                        desk = desk.child(self.render_live_task_context_drawer(task, false, cx));
+                    }
+                    Some(LiveQueueEntry::Inbox(item)) => {
+                        desk = desk.child(self.render_live_inbox_context_drawer(item, false, cx));
+                    }
+                    None => {}
+                }
             }
             desk.into_any_element()
         };
@@ -1221,6 +1449,109 @@ impl Workbench {
                                     .text_color(t.c("text-secondary"))
                                     .truncate()
                                     .child(item.target.clone()),
+                            ),
+                    );
+                }
+                LiveQueueEntry::Task(task) => {
+                    let task_id = task.id.clone();
+                    let (badge_lbl, badge_bg, badge_fg) = if task.error {
+                        (t.tr("Error", "异常"), t.c("danger-tint"), t.c("danger"))
+                    } else {
+                        (
+                            t.tr("Needs you", "等你处理"),
+                            t.c("warning-tint"),
+                            t.c("warning"),
+                        )
+                    };
+                    let subtitle = match task.active_step.as_deref() {
+                        Some(step) if !task.workflow_name.is_empty() => {
+                            format!("{} · {step}", task.workflow_name)
+                        }
+                        Some(step) => step.to_owned(),
+                        None if !task.workflow_name.is_empty() => task.workflow_name.clone(),
+                        None => format_inbox_timestamp(task.updated_at, t.zh),
+                    };
+                    list = list.child(
+                        col()
+                            .id(("ov-live-q-item", i))
+                            .flex_shrink_0()
+                            .p(px(11.0))
+                            .gap(px(6.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .cursor_pointer()
+                            .border_color(if selected {
+                                t.c("border-strong")
+                            } else {
+                                t.c("border-subtle")
+                            })
+                            .bg(if selected {
+                                t.c("bg-selected")
+                            } else {
+                                t.c("bg-surface")
+                            })
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pages.overview.batch_selected.clear();
+                                this.pages.overview.live.selected =
+                                    Some(LiveQueueKey::Task(task_id.clone()));
+                                cx.notify();
+                            }))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        row()
+                                            .min_w_0()
+                                            .gap(px(6.0))
+                                            .when(task.unread, |el| {
+                                                el.child(status_dot(t.c("attention-dot"), 6.0))
+                                            })
+                                            .child(icon("FlowIcon", 14.0, badge_fg))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.c("text-tertiary"))
+                                                    .child(task.project_name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .flex_none()
+                                            .gap(px(4.0))
+                                            .when(task.step_total > 0, |el| {
+                                                el.child(pill_badge(
+                                                    format!(
+                                                        "{}/{}",
+                                                        task.step_done, task.step_total
+                                                    ),
+                                                    t.c("bg-subtle"),
+                                                    t.c("text-tertiary"),
+                                                ))
+                                            })
+                                            .child(pill_badge(badge_lbl, badge_bg, badge_fg)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(if task.unread {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(t.c("text-primary"))
+                                    .truncate()
+                                    .child(task.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .truncate()
+                                    .child(subtitle),
                             ),
                     );
                 }
@@ -1449,10 +1780,259 @@ impl Workbench {
         rail.into_any_element()
     }
 
+    fn render_live_task_stage(
+        &self,
+        task: &OverviewTaskCard,
+        drawer_open: bool,
+        inline_drawer: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let ready = self.services_ready();
+        let (badge_lbl, badge_bg, badge_fg) = if task.error {
+            (
+                t.tr("Task error", "任务异常"),
+                t.c("danger-tint"),
+                t.c("danger"),
+            )
+        } else {
+            (
+                t.tr("Task needs you", "任务等你处理"),
+                t.c("warning-tint"),
+                t.c("warning"),
+            )
+        };
+        let time_lbl = format_inbox_timestamp(task.updated_at, t.zh);
+        let mut meta_parts = Vec::with_capacity(4);
+        if !task.workflow_name.is_empty() {
+            meta_parts.push(task.workflow_name.clone());
+        }
+        meta_parts.push(task.project_name.clone());
+        if let Some(branch) = task.branch.as_deref() {
+            meta_parts.push(branch.to_owned());
+        }
+        meta_parts.push(time_lbl);
+
+        let open_id_top = task.id.clone();
+        let open_id_primary = task.id.clone();
+        let header_actions = row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(
+                action_btn(
+                    "ov-task-drawer-toggle",
+                    Some("SidebarRightIcon"),
+                    t.tr("Steps", "步骤"),
+                    drawer_open,
+                    t,
+                )
+                .flex_none()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pages.overview.drawer_open = !this.pages.overview.drawer_open;
+                    cx.notify();
+                })),
+            )
+            .child(
+                action_btn(
+                    "ov-task-open-top",
+                    Some("ArrowUpRight01Icon"),
+                    t.tr("Open task", "打开任务"),
+                    false,
+                    t,
+                )
+                .flex_none()
+                .when(!ready, |el| el.opacity(0.5))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_live_tasks(Some(open_id_top.clone()), window, cx);
+                })),
+            );
+
+        let header = row()
+            .flex_wrap()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                row()
+                    .min_w_0()
+                    .max_w_full()
+                    .gap(px(8.0))
+                    .child(icon("FlowIcon", 16.0, badge_fg))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-secondary"))
+                            .child(meta_parts.join(" · ")),
+                    ),
+            )
+            .child(header_actions);
+
+        let title_row = row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(pill_badge(badge_lbl, badge_bg, badge_fg))
+            .when(task.pinned, |el| {
+                el.child(pill_badge(
+                    t.tr("Pinned", "已置顶"),
+                    t.c("bg-subtle"),
+                    t.c("text-secondary"),
+                ))
+            })
+            .when(task.step_total > 0, |el| {
+                let prog = if t.zh {
+                    format!("进度 {}/{} 步", task.step_done, task.step_total)
+                } else {
+                    format!("Progress {}/{} steps", task.step_done, task.step_total)
+                };
+                el.child(pill_badge(prog, t.c("bg-subtle"), t.c("text-secondary")))
+            });
+
+        let summary_text = if task.error {
+            match task.active_step.as_deref() {
+                Some(step) if t.zh => format!("步骤“{step}”执行出错，请进入任务详情查看报错并处理。"),
+                Some(step) => format!(
+                    "Step “{step}” hit an error. Open the task detail to inspect and recover."
+                ),
+                None => t
+                    .tr(
+                        "This workflow task encountered an error. Open the task detail to inspect and retry.",
+                        "该工作流任务遇到异常，请打开任务详情查看原因并处理。",
+                    )
+                    .to_owned(),
+            }
+        } else {
+            match task.active_step.as_deref() {
+                Some(step) if t.zh => format!("步骤“{step}”正等待你的评审或人工输入。"),
+                Some(step) => format!("Step “{step}” is waiting for your review or input."),
+                None => t
+                    .tr(
+                        "This workflow task is waiting for your decision or input.",
+                        "该工作流任务正等待你的评审或人工输入。",
+                    )
+                    .to_owned(),
+            }
+        };
+
+        let mut content = col()
+            .max_w(px(680.0))
+            .w_full()
+            .mx_auto()
+            .gap(px(14.0))
+            .child(header)
+            .child(title_row)
+            .child(
+                div()
+                    .whitespace_normal()
+                    .font_family("Manrope")
+                    .text_size(px(19.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("text-primary"))
+                    .child(task.title.clone()),
+            )
+            .child(
+                surface_card(t).p(px(15.0)).child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(px(t.ui))
+                        .line_height(px(21.0))
+                        .text_color(t.c("text-secondary"))
+                        .child(summary_text),
+                ),
+            );
+
+        let steps = self.live_tasks.task_steps_summary(&task.id);
+        if !steps.is_empty() {
+            let mut steps_card = surface_card(t).p(px(12.0)).gap(px(6.0));
+            for (name, state, rounds) in steps.into_iter().take(6) {
+                let (lbl, bg, fg) = step_state_visual(state, t);
+                steps_card = steps_card.child(
+                    row()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .py(px(3.0))
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(6.0))
+                                .child(status_dot(fg, 6.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(t.c("text-primary"))
+                                        .child(name.to_owned()),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_none()
+                                .gap(px(6.0))
+                                .when(rounds > 1, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(format!("×{rounds}")),
+                                    )
+                                })
+                                .child(pill_badge(lbl, bg, fg)),
+                        ),
+                );
+            }
+            content = content.child(steps_card);
+        }
+
+        content = content.child(
+            row()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .when(!compact, |el| el.child(kbd_cap("Enter", t)))
+                .child(
+                    action_btn(
+                        "ov-task-open-primary",
+                        Some("Layers01Icon"),
+                        t.tr("Open task detail", "打开任务详情"),
+                        true,
+                        t,
+                    )
+                    .flex_none()
+                    .when(!ready, |el| el.opacity(0.55))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_live_tasks(Some(open_id_primary.clone()), window, cx);
+                    })),
+                ),
+        );
+
+        if inline_drawer {
+            content = content.child(self.render_live_task_context_drawer(task, true, cx));
+        }
+
+        div()
+            .id("ov-live-task-stage-scroll")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .px(px(if compact { 16.0 } else { 28.0 }))
+            .py(px(if compact { 14.0 } else { 24.0 }))
+            .child(content)
+            .into_any_element()
+    }
+
     fn render_live_inbox_stage(
         &self,
         item: &InboxItem,
         now_ms: i64,
+        drawer_open: bool,
+        inline_drawer: bool,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1504,6 +2084,20 @@ impl Workbench {
             );
         }
         header_actions = header_actions
+            .child(
+                action_btn(
+                    "ov-inbox-drawer-toggle",
+                    Some("SidebarRightIcon"),
+                    t.tr("Context", "上下文"),
+                    drawer_open,
+                    t,
+                )
+                .flex_none()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pages.overview.drawer_open = !this.pages.overview.drawer_open;
+                    cx.notify();
+                })),
+            )
             .child(
                 action_btn(
                     "ov-inbox-toggle-read",
@@ -1850,6 +2444,7 @@ impl Workbench {
         if !item.artifacts.is_empty() {
             let mut chips = row().flex_wrap().gap(px(6.0));
             for (idx, art) in item.artifacts.iter().enumerate() {
+                let art_id = art.id.clone();
                 let art_sess = item.session_id.clone();
                 let mut label = art.title.clone();
                 if let Some(ver) = art.version {
@@ -1863,14 +2458,12 @@ impl Workbench {
                         .h(px(26.0))
                         .text_size(px(11.5))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(s_idx) = this.sessions.iter().position(|s| {
-                                !s.archived && s.live.session_key() == Some(art_sess.as_str())
-                            }) {
-                                this.open_session(s_idx, window, cx);
-                                this.show_pane(Some(Pane::Artifacts), cx);
-                            } else {
-                                this.open_inbox_session(&art_sess, window, cx);
-                            }
+                            this.open_overview_live_artifact(
+                                art_id.clone(),
+                                art_sess.clone(),
+                                window,
+                                cx,
+                            );
                         })),
                 );
             }
@@ -2031,6 +2624,10 @@ impl Workbench {
                 .child(right_actions),
         );
 
+        if inline_drawer {
+            content = content.child(self.render_live_inbox_context_drawer(item, true, cx));
+        }
+
         div()
             .id("ov-live-stage-scroll")
             .flex_1()
@@ -2045,7 +2642,8 @@ impl Workbench {
 
     fn render_live_panorama(
         &self,
-        permissions: &[LiveReviewItem],
+        pending_count: usize,
+        running_tasks: &[OverviewTaskCard],
         open_inbox: &[InboxItem],
         done_inbox: &[InboxItem],
         width: f32,
@@ -2060,8 +2658,12 @@ impl Workbench {
             .copied()
             .filter(|&i| self.sessions[i].running)
             .collect();
-        let pending_count = permissions.len() + open_inbox.len();
+        let running_total = running_indices.len() + running_tasks.len();
         let unread_count = self.live_inbox.unread_open_count();
+        let tasks_loading_init = !self.live_tasks.is_loaded() && self.live_tasks.is_list_loading();
+        let tasks_init_err = (!self.live_tasks.is_loaded())
+            .then(|| self.live_tasks.list_error_label(t))
+            .flatten();
 
         let max_quota: Option<f64> = self
             .live_usage
@@ -2177,10 +2779,28 @@ impl Workbench {
                 PulseSpec {
                     id: "ov-pulse-running",
                     label: t.tr("Running now", "正在并行"),
-                    figure: running_indices.len().to_string(),
+                    figure: if running_total == 0 && tasks_loading_init {
+                        "…".to_owned()
+                    } else {
+                        running_total.to_string()
+                    },
                     unit: Some(t.tr("active jobs", "个作业")),
-                    hint: if running_indices.is_empty() {
-                        t.tr("All agents are currently idle", "所有智能体当前空闲")
+                    hint: if running_total == 0 && tasks_loading_init {
+                        t.tr("Syncing running tasks…", "正在同步运行中的任务…")
+                    } else if running_total == 0 && tasks_init_err.is_some() {
+                        t.tr(
+                            "Tasks unavailable · Retry above",
+                            "任务加载失败 · 请在上方重试",
+                        )
+                    } else if running_total == 0 {
+                        t.tr("All agents and tasks are idle", "智能体与任务当前均空闲")
+                    } else if !running_tasks.is_empty() && !running_indices.is_empty() {
+                        t.tr(
+                            "Sessions and workflow tasks active",
+                            "会话与工作流任务正在并行",
+                        )
+                    } else if !running_tasks.is_empty() {
+                        t.tr("Workflow tasks in progress", "工作流任务正在运行")
                     } else {
                         t.tr("Streaming turns in progress", "后台对话轮次正在运行")
                     },
@@ -2238,44 +2858,96 @@ impl Workbench {
                         .text_size(px(12.0))
                         .line_height(px(18.0))
                         .text_color(t.c("text-tertiary"))
-                        .child(running_indices.len().to_string()),
+                        .child(running_total.to_string()),
                 ),
         );
 
-        if running_indices.is_empty() {
-            running_section = running_section.child(
-                row()
-                    .flex_wrap()
-                    .justify_between()
-                    .min_h(px(46.0))
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .gap(px(10.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(t.c("border-subtle"))
-                    .bg(t.c("bg-surface"))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .line_height(px(18.0))
-                            .text_color(t.c("text-secondary"))
-                            .child(t.tr("No jobs running right now", "当前没有正在运行的作业")),
-                    )
-                    .child(
-                        action_btn(
-                            "ov-pano-new-session",
-                            Some("Add01Icon"),
-                            t.tr("New session", "新建会话"),
-                            false,
-                            t,
+        if running_total == 0 {
+            if tasks_loading_init {
+                running_section = running_section.child(
+                    row()
+                        .min_h(px(46.0))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .bg(t.c("bg-surface"))
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(t.c("text-secondary"))
+                        .child(t.tr("Syncing running tasks…", "正在同步运行中的任务…")),
+                );
+            } else if let Some(err_lbl) = tasks_init_err {
+                running_section = running_section.child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .min_h(px(46.0))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .gap(px(10.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .bg(t.c("bg-surface"))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(t.c("danger"))
+                                .child(err_lbl),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let proj = this.live_projects().into_iter().next();
-                            this.new_session(proj, window, cx);
-                        })),
-                    ),
-            );
+                        .child(
+                            action_btn(
+                                "ov-pano-tasks-retry",
+                                Some("RefreshIcon"),
+                                t.tr("Retry", "重试"),
+                                false,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_live_tasks(cx);
+                            })),
+                        ),
+                );
+            } else {
+                running_section = running_section.child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .min_h(px(46.0))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .gap(px(10.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .bg(t.c("bg-surface"))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(t.c("text-secondary"))
+                                .child(t.tr("No jobs running right now", "当前没有正在运行的作业")),
+                        )
+                        .child(
+                            action_btn(
+                                "ov-pano-new-session",
+                                Some("Add01Icon"),
+                                t.tr("New session", "新建会话"),
+                                false,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    let proj = this.live_projects().into_iter().next();
+                                    this.new_session(proj, window, cx);
+                                },
+                            )),
+                        ),
+                );
+            }
         } else {
             let mut list_card = col()
                 .rounded(px(10.0))
@@ -2283,9 +2955,91 @@ impl Workbench {
                 .border_color(t.c("border-subtle"))
                 .bg(t.c("bg-surface"))
                 .overflow_hidden();
-            for (pos, &s_idx) in running_indices.iter().enumerate() {
+            let mut row_pos = 0usize;
+            for (idx, task) in running_tasks.iter().enumerate() {
+                let open_id = task.id.clone();
+                let (badge_lbl, badge_bg, badge_fg) = if task.error {
+                    (t.tr("Error", "异常"), t.c("danger-tint"), t.c("danger"))
+                } else if task.needs_you {
+                    (
+                        t.tr("Needs you", "等你处理"),
+                        t.c("warning-tint"),
+                        t.c("warning"),
+                    )
+                } else {
+                    (t.tr("Running", "运行中"), t.c("info-tint"), t.c("info"))
+                };
+                let mut sub = Vec::with_capacity(3);
+                sub.push(task.project_name.clone());
+                if !task.workflow_name.is_empty() {
+                    sub.push(task.workflow_name.clone());
+                }
+                if let Some(step) = task.active_step.as_deref() {
+                    sub.push(step.to_owned());
+                }
+                list_card = list_card.child(
+                    row()
+                        .id(("ov-pano-task", idx))
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(11.0))
+                        .gap(px(12.0))
+                        .cursor_pointer()
+                        .when(row_pos > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .hover(|st| st.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_live_tasks(Some(open_id.clone()), window, cx);
+                        }))
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(10.0))
+                                .child(icon("FlowIcon", 16.0, badge_fg))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .child(task.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(sub.join(" · ")),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_none()
+                                .gap(px(6.0))
+                                .when(task.step_total > 0, |el| {
+                                    el.child(pill_badge(
+                                        format!("{}/{}", task.step_done, task.step_total),
+                                        t.c("bg-subtle"),
+                                        t.c("text-tertiary"),
+                                    ))
+                                })
+                                .child(pill_badge(badge_lbl, badge_bg, badge_fg)),
+                        ),
+                );
+                row_pos += 1;
+            }
+            for &s_idx in &running_indices {
                 let s = &self.sessions[s_idx];
-                list_card = list_card.child(self.render_pano_session_row(s_idx, s, pos > 0, cx));
+                list_card =
+                    list_card.child(self.render_pano_session_row(s_idx, s, row_pos > 0, cx));
+                row_pos += 1;
             }
             running_section = running_section.child(list_card);
         }
@@ -2799,6 +3553,37 @@ impl Workbench {
                 cx.notify();
                 true
             }
+            LiveQueueKey::Task(task_id) => {
+                if !self.focus.is_focused(window) {
+                    return false;
+                }
+                let submit = matches("Mod+Enter") || matches("Enter");
+                let cancel = matches("Esc");
+                if (submit || cancel) && event.is_held {
+                    return true;
+                }
+                if cancel {
+                    if self.pages.overview.drawer_open {
+                        self.pages.overview.drawer_open = false;
+                    } else {
+                        return false;
+                    }
+                } else if submit || matches("E") {
+                    self.open_live_tasks(Some(task_id), window, cx);
+                } else if matches("I") {
+                    if !event.is_held {
+                        self.pages.overview.drawer_open = !self.pages.overview.drawer_open;
+                    }
+                } else if matches("J") || matches("Down") {
+                    self.move_live_overview_selection(1);
+                } else if matches("K") || matches("Up") {
+                    self.move_live_overview_selection(-1);
+                } else {
+                    return false;
+                }
+                cx.notify();
+                true
+            }
             LiveQueueKey::Inbox(item_id) => {
                 let input = self.pages.overview.live.reply_input(&item_id).cloned();
                 let typing = input
@@ -2822,6 +3607,8 @@ impl Workbench {
                 if cancel {
                     if typing {
                         self.focus.focus(window, cx);
+                    } else if self.pages.overview.drawer_open {
+                        self.pages.overview.drawer_open = false;
                     } else {
                         return false;
                     }
@@ -2829,6 +3616,10 @@ impl Workbench {
                     self.submit_live_inbox_primary(&item_id, window, cx);
                 } else if typing {
                     return false;
+                } else if matches("I") {
+                    if !event.is_held {
+                        self.pages.overview.drawer_open = !self.pages.overview.drawer_open;
+                    }
                 } else if matches("J") || matches("Down") {
                     self.move_live_overview_selection(1);
                 } else if matches("K") || matches("Up") {
@@ -3006,5 +3797,59 @@ mod tests {
         assert!((compact_queue_max_h(484.0) - 203.28).abs() < 0.05);
         assert_eq!(compact_queue_max_h(200.0), 168.0);
         assert_eq!(compact_queue_max_h(900.0), 252.0);
+    }
+
+    #[test]
+    fn dedup_attention_tasks_excludes_open_inbox_covered_and_healthy_running_tasks() {
+        let mk_task = |id: &str, needs_you: bool, error: bool| OverviewTaskCard {
+            id: id.into(),
+            title: format!("Task {id}"),
+            workflow_name: "Delivery".into(),
+            project_name: "Orbit".into(),
+            branch: Some("main".into()),
+            step_done: 1,
+            step_total: 2,
+            needs_you,
+            error,
+            pinned: false,
+            unread: true,
+            updated_at: 100,
+            active_step: Some("Review".into()),
+        };
+        let running = vec![
+            mk_task("task-covered", true, false),
+            mk_task("task-need", true, false),
+            mk_task("task-err", false, true),
+            mk_task("task-plain", false, false),
+        ];
+        let mut covered_inbox =
+            make_inbox_item(InboxKind::HandOff, InboxRenderKind::Decision, false);
+        covered_inbox.task_id = Some("task-covered".into());
+
+        let deduped = dedup_attention_tasks(&running, &[covered_inbox]);
+        let ids: Vec<&str> = deduped.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["task-need", "task-err"]);
+        assert_eq!(task_filter_bucket(&deduped[0]), LiveFilter::Decision);
+        assert_eq!(task_filter_bucket(&deduped[1]), LiveFilter::Failure);
+    }
+
+    #[test]
+    fn default_overview_tab_keeps_review_visible_during_loading_error_or_pending() {
+        assert_eq!(
+            resolve_live_default_tab(0, false, false),
+            OverviewTab::Panorama
+        );
+        assert_eq!(
+            resolve_live_default_tab(1, false, false),
+            OverviewTab::Review
+        );
+        assert_eq!(
+            resolve_live_default_tab(0, true, false),
+            OverviewTab::Review
+        );
+        assert_eq!(
+            resolve_live_default_tab(0, false, true),
+            OverviewTab::Review
+        );
     }
 }

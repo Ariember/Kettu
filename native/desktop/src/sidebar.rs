@@ -357,9 +357,16 @@ fn show_top_nav_page(
     }
 }
 
-fn overview_badge_count(live: bool, approvals: usize, unread_open_inbox: usize) -> usize {
+fn overview_badge_count(
+    live: bool,
+    approvals: usize,
+    unread_open_inbox: usize,
+    uncovered_attention_tasks: usize,
+) -> usize {
     if live {
-        approvals.saturating_add(unread_open_inbox)
+        approvals
+            .saturating_add(unread_open_inbox)
+            .saturating_add(uncovered_attention_tasks)
     } else {
         approvals
     }
@@ -794,10 +801,21 @@ impl Workbench {
         let (real_indices, total_stats, approvals) = rows::visible_rows(&self.sessions);
         *self.sidebar.hierarchy.borrow_mut() =
             children::SessionHierarchy::build(&self.sessions, &real_indices);
+        let covered_task_ids: HashSet<&str> = if self.live.is_some() {
+            self.live_inbox
+                .open_items(crate::inbox_live::now_millis())
+                .into_iter()
+                .filter_map(|item| item.task_id.as_deref())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let overview_waiting = overview_badge_count(
             self.live.is_some(),
             approvals,
             self.live_inbox.unread_open_count(),
+            self.live_tasks
+                .attention_task_count_excluding(&covered_task_ids),
         );
         let has_real = !real_indices.is_empty();
         let demo_signed_in = self.demo && has_real;
@@ -3579,10 +3597,11 @@ mod tests {
     }
 
     #[test]
-    fn overview_badge_includes_live_unread_inbox_items_without_changing_demo() {
-        assert_eq!(overview_badge_count(true, 0, 0), 0);
-        assert_eq!(overview_badge_count(true, 1, 0), 1);
-        assert_eq!(overview_badge_count(true, 1, 3), 4);
-        assert_eq!(overview_badge_count(false, 2, 5), 2);
+    fn overview_badge_includes_live_unread_inbox_and_uncovered_tasks_without_changing_demo() {
+        assert_eq!(overview_badge_count(true, 0, 0, 0), 0);
+        assert_eq!(overview_badge_count(true, 1, 0, 0), 1);
+        assert_eq!(overview_badge_count(true, 1, 3, 0), 4);
+        assert_eq!(overview_badge_count(true, 1, 3, 2), 6);
+        assert_eq!(overview_badge_count(false, 2, 5, 3), 2);
     }
 }

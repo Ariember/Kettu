@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use gpui::{Entity, Subscription};
 use gpui_component::input::InputState;
@@ -601,6 +601,149 @@ impl State {
 
     pub(super) fn list_loading(&self) -> bool {
         self.pending_list.is_some()
+    }
+
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub(crate) fn is_list_loading(&self) -> bool {
+        self.list_loading()
+    }
+
+    pub(crate) fn list_error_code(&self) -> Option<&str> {
+        self.list_error.as_deref()
+    }
+
+    pub(crate) fn list_error_label(&self, t: Theme) -> Option<&'static str> {
+        self.list_error.as_deref().map(|code| error_label(code, t))
+    }
+
+    pub(crate) fn active_task_ids(&self) -> Vec<&str> {
+        let mut active: Vec<&TaskSummary> = self
+            .tasks
+            .iter()
+            .filter(|task| !task.archived && task.status == TaskStatus::Running)
+            .collect();
+        active.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.needs_you.cmp(&a.needs_you))
+                .then_with(|| b.error.cmp(&a.error))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        active.into_iter().map(|task| task.id.as_str()).collect()
+    }
+
+    pub(crate) fn attention_task_count_excluding(&self, covered_ids: &HashSet<&str>) -> usize {
+        self.tasks
+            .iter()
+            .filter(|task| {
+                !task.archived
+                    && task.status == TaskStatus::Running
+                    && (task.needs_you || task.error)
+                    && !covered_ids.contains(task.id.as_str())
+            })
+            .count()
+    }
+
+    fn summary_by_id(&self, id: &str) -> Option<&TaskSummary> {
+        self.tasks.iter().find(|task| task.id == id)
+    }
+
+    pub(crate) fn task_exists(&self, id: &str) -> bool {
+        self.summary_by_id(id).is_some()
+    }
+
+    pub(crate) fn task_is_needs_you(&self, id: &str) -> bool {
+        self.summary_by_id(id)
+            .is_some_and(|t| !t.archived && t.status == TaskStatus::Running && t.needs_you)
+    }
+
+    pub(crate) fn task_is_error(&self, id: &str) -> bool {
+        self.summary_by_id(id)
+            .is_some_and(|t| !t.archived && t.status == TaskStatus::Running && t.error)
+    }
+
+    pub(crate) fn task_is_pinned(&self, id: &str) -> bool {
+        self.summary_by_id(id).is_some_and(|t| t.pinned)
+    }
+
+    pub(crate) fn task_is_unread(&self, id: &str) -> bool {
+        self.summary_by_id(id).is_some_and(|t| t.unread)
+    }
+
+    pub(crate) fn task_title(&self, id: &str) -> Option<&str> {
+        self.summary_by_id(id).map(|t| t.title.as_str())
+    }
+
+    pub(crate) fn task_workflow_name(&self, id: &str) -> Option<&str> {
+        self.summary_by_id(id).map(|t| t.workflow_name.as_str())
+    }
+
+    pub(crate) fn task_project_name(&self, id: &str) -> Option<&str> {
+        self.summary_by_id(id)
+            .map(|t| t.project_name.as_str())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn task_branch(&self, id: &str) -> Option<&str> {
+        self.summary_by_id(id)
+            .and_then(|t| t.branch.as_deref())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn task_progress(&self, id: &str) -> Option<(usize, usize)> {
+        self.summary_by_id(id).map(|t| (t.step_done, t.step_total))
+    }
+
+    pub(crate) fn task_updated_at(&self, id: &str) -> Option<i64> {
+        self.summary_by_id(id).map(|t| t.updated_at)
+    }
+
+    pub(crate) fn task_status_label(&self, id: &str, t: Theme) -> Option<&'static str> {
+        let task = self.summary_by_id(id)?;
+        Some(match task.status {
+            TaskStatus::Running if task.error => t.tr("Error", "异常"),
+            TaskStatus::Running if task.needs_you => t.tr("Needs you", "等你处理"),
+            TaskStatus::Running => t.tr("Running", "运行中"),
+            TaskStatus::Done => t.tr("Done", "已完成"),
+            TaskStatus::Dropped => t.tr("Dropped", "已放弃"),
+            TaskStatus::Cancelled => t.tr("Cancelled", "已取消"),
+        })
+    }
+
+    pub(crate) fn task_active_step_name(&self, id: &str) -> Option<&str> {
+        let task = self.summary_by_id(id)?;
+        task.steps
+            .iter()
+            .find(|s| s.state == StepState::Error)
+            .or_else(|| task.steps.iter().find(|s| s.state == StepState::NeedsYou))
+            .or_else(|| task.steps.iter().find(|s| s.state == StepState::Running))
+            .or_else(|| task.steps.iter().rev().find(|s| s.state == StepState::Done))
+            .or_else(|| task.steps.first())
+            .map(|s| s.name.as_str())
+    }
+
+    pub(crate) fn task_steps_summary(&self, id: &str) -> Vec<(&str, &'static str, usize)> {
+        let Some(task) = self.summary_by_id(id) else {
+            return Vec::new();
+        };
+        task.steps
+            .iter()
+            .map(|s| {
+                let state = match s.state {
+                    StepState::Done => "done",
+                    StepState::NeedsYou => "needs_you",
+                    StepState::Error => "error",
+                    StepState::Running => "running",
+                    StepState::Waiting => "waiting",
+                    StepState::NotReached => "not_reached",
+                };
+                (s.name.as_str(), state, s.rounds)
+            })
+            .collect()
     }
 
     pub(super) fn detail_loading(&self) -> bool {
@@ -1739,6 +1882,70 @@ mod tests {
                 clear_inputs: false,
                 notice: Some(NoticeKind::WorkflowSavedUnapproved),
             }
+        );
+    }
+
+    #[test]
+    fn overview_readonly_summary_queries_filter_active_and_deduplicate_covered_tasks() {
+        let mut state = State::default();
+        let make_task =
+            |id: &str, status: TaskStatus, needs_you: bool, error: bool, archived: bool| {
+                TaskSummary {
+                    id: id.into(),
+                    project_name: "Orbit".into(),
+                    title: format!("Task {id}"),
+                    workflow_name: "Delivery".into(),
+                    workflow_short_name: None,
+                    status,
+                    step_total: 2,
+                    step_done: 1,
+                    needs_you,
+                    error,
+                    branch: Some("main".into()),
+                    pinned: id == "t-err",
+                    archived,
+                    unread: needs_you,
+                    updated_at: 100,
+                    steps: vec![
+                        TaskStepSummary {
+                            id: "s1".into(),
+                            name: "Build".into(),
+                            state: StepState::Done,
+                            rounds: 1,
+                        },
+                        TaskStepSummary {
+                            id: "s2".into(),
+                            name: "Review".into(),
+                            state: if error {
+                                StepState::Error
+                            } else if needs_you {
+                                StepState::NeedsYou
+                            } else {
+                                StepState::Running
+                            },
+                            rounds: 1,
+                        },
+                    ],
+                }
+            };
+        state.tasks = vec![
+            make_task("t-run", TaskStatus::Running, false, false, false),
+            make_task("t-need", TaskStatus::Running, true, false, false),
+            make_task("t-err", TaskStatus::Running, false, true, false),
+            make_task("t-done", TaskStatus::Done, true, true, false),
+            make_task("t-arch", TaskStatus::Running, true, false, true),
+        ];
+
+        assert_eq!(state.active_task_ids(), vec!["t-err", "t-need", "t-run"]);
+        let empty = HashSet::new();
+        assert_eq!(state.attention_task_count_excluding(&empty), 2);
+        let covered = HashSet::from(["t-need"]);
+        assert_eq!(state.attention_task_count_excluding(&covered), 1);
+        assert_eq!(state.task_active_step_name("t-err"), Some("Review"));
+        assert_eq!(state.task_progress("t-need"), Some((1, 2)));
+        assert_eq!(
+            state.task_steps_summary("t-need"),
+            vec![("Build", "done", 1), ("Review", "needs_you", 1)]
         );
     }
 }
