@@ -103,6 +103,7 @@ impl Workbench {
                     InputEvent::Change => {
                         if !this.live_bots.syncing_chat_input
                             && let Some(key) = this.live_bots.current_chat_draft_key()
+                            && this.live_bots.draft_target.as_ref() == Some(&key)
                         {
                             this.live_bots
                                 .save_chat_draft(key, state.read(cx).value().to_string());
@@ -147,9 +148,7 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
-        self.ensure_live_bots_inputs(window, cx);
         self.ensure_live_bots_loaded(cx);
-        self.sync_live_bot_chat_input(window, cx);
 
         let t = self.theme;
         let container_w = (width - SCROLLBAR_WIDTH).max(0.0);
@@ -169,12 +168,10 @@ impl Workbench {
             .pb(px(28.0));
 
         let host_error = self.live.as_ref().and_then(|l| l.error.as_deref());
+        let disconnected = self.host.as_ref().is_some_and(|h| h.disconnected());
         let ready = self.services_ready();
-        let loaded = self.live_bots.is_loaded_for(self.active);
 
-        if let Some(reason) = host_error
-            && !loaded
-        {
+        if let Some(reason) = host_error {
             let content = col()
                 .w_full()
                 .max_w(px(1160.0))
@@ -194,7 +191,30 @@ impl Workbench {
                 .into_any_element();
         }
 
-        if !ready && !loaded {
+        if disconnected {
+            let content = col()
+                .w_full()
+                .max_w(px(1160.0))
+                .mx_auto()
+                .gap(px(12.0))
+                .child(self.render_live_bots_top_bar(false, cx))
+                .child(self.render_live_bots_notice_card(
+                    t.tr("Host disconnected", "主机已断开"),
+                    t.tr(
+                        "Reconnect to load Bots and resume conversations.",
+                        "请重新连接主机以载入 Bot 并继续对话。",
+                    ),
+                    Some(("live-bots-reconnect", t.tr("Reconnect", "重新连接"), true)),
+                    cx,
+                ));
+            return page
+                .id("live-bots-disconnected")
+                .overflow_y_scrollbar()
+                .child(content)
+                .into_any_element();
+        }
+
+        if !ready {
             let content = col()
                 .w_full()
                 .max_w(px(1160.0))
@@ -208,6 +228,10 @@ impl Workbench {
                 .child(content)
                 .into_any_element();
         }
+
+        self.ensure_live_bots_inputs(window, cx);
+        self.sync_live_bot_chat_input(window, cx);
+        let loaded = self.live_bots.is_loaded_for(self.active);
 
         if !loaded {
             let body = if let Some(code) = self.live_bots.error.as_deref() {

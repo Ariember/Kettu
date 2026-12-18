@@ -708,7 +708,6 @@ enum PushEvent {
 enum ApplyOutcome {
     Ignored,
     Updated,
-    ReloadList,
     SentChat {
         bot_id: String,
         chat_key: String,
@@ -750,8 +749,8 @@ pub(crate) struct State {
     pub(crate) draft_target: Option<(String, String)>,
     pub(crate) syncing_chat_input: bool,
     active_row: Option<usize>,
-    loaded_row: Option<usize>,
-    failed_row: Option<usize>,
+    loaded: bool,
+    load_failed: bool,
     list_pending: Option<PendingSlot>,
     detail_pending: Option<DetailPending>,
     history_pending: Option<HistoryPending>,
@@ -765,8 +764,48 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub(crate) fn is_loaded_for(&self, row: usize) -> bool {
-        self.loaded_row == Some(row)
+    pub(crate) fn is_loaded_for(&self, _row: usize) -> bool {
+        self.loaded
+    }
+
+    pub(crate) fn has_state(&self) -> bool {
+        self.loaded
+            || self.load_failed
+            || self.active_row.is_some()
+            || !self.bots.is_empty()
+            || !self.requests.is_empty()
+            || !self.chat_drafts.is_empty()
+            || self.draft_target.is_some()
+            || self.mode != LiveBotMode::Browse
+            || self.selected_bot_id.is_some()
+            || self.selected_chat_id.is_some()
+            || self.history_session_id.is_some()
+            || !self.history_entries.is_empty()
+            || self.list_pending.is_some()
+            || self.detail_pending.is_some()
+            || self.history_pending.is_some()
+            || self.mutation_pending.is_some()
+            || self.name_input.is_some()
+            || self.handle_input.is_some()
+            || self.role_input.is_some()
+            || self.chat_input.is_some()
+            || self.rename_chat_input.is_some()
+    }
+
+    /// Wipes cached bots, transcripts, unsent drafts, form state, inputs, and pending slots
+    /// on host disconnect so private data never lingers across disconnects or reconnects.
+    pub(crate) fn clear_for_disconnect(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn is_draft_key_valid(&self, (bot_id, chat_key): &(String, String)) -> bool {
+        let Some(bot) = self.bots.iter().find(|b| &b.id == bot_id) else {
+            return false;
+        };
+        if chat_key == DEFAULT_CHAT_DRAFT_KEY {
+            return bot.active_chats().next().is_none();
+        }
+        bot.chats.iter().any(|c| &c.id == chat_key && !c.archived)
     }
 
     pub(crate) fn is_loading(&self) -> bool {
@@ -839,36 +878,21 @@ impl State {
         self.history_dirty = false;
     }
 
-    /// Invalidates row-bound read requests and cached snapshots when the user switches the
-    /// active session row so replies or data from a previous row are never reused.
+    /// Records the active sidebar session row used for host frame transport.
+    /// Bots belong to the same global local host, so switching sidebar sessions preserves
+    /// loaded Bots, selection, unsent per-chat drafts, and open create/edit forms while
+    /// scheduling a non-destructive background refresh.
     pub(crate) fn switch_row(&mut self, row: usize) {
         if self.active_row == Some(row) {
             return;
         }
         let had_prev = self.active_row.is_some();
         self.active_row = Some(row);
-        self.loaded_row = None;
-        self.failed_row = None;
-        self.list_pending = None;
-        self.detail_pending = None;
-        self.inspect_work_session_id = None;
-        self.clear_history_view();
         if had_prev {
-            self.bots.clear();
-            self.requests.clear();
-            self.selected_bot_id = None;
-            self.selected_chat_id = None;
-            self.show_archived_chats = false;
-            self.renaming_chat = None;
             self.confirm_cancel_request = None;
-            self.chat_drafts.clear();
-            self.draft_target = None;
-            self.mode = LiveBotMode::Browse;
-            self.narrow_detail_open = false;
-            self.error = None;
-            self.action_error = None;
+            self.load_failed = false;
+            self.dirty = true;
         }
-        self.dirty = true;
     }
 
     fn upsert_bot(&mut self, bot: LiveBot) {
@@ -880,7 +904,25 @@ impl State {
         self.reconcile_selection();
     }
 
+    fn remove_bot(&mut self, bot_id: &str) {
+        self.bots.retain(|b| b.id != bot_id);
+        self.requests.retain(|r| r.bot_id != bot_id);
+        if matches!(&self.mode, LiveBotMode::Edit(id) if id == bot_id) {
+            self.mode = LiveBotMode::Browse;
+            self.form = BotFormDraft::default();
+        }
+        self.reconcile_selection();
+    }
+
     fn upsert_request(&mut self, req: LiveBotRequest) {
+        if !req.can_cancel()
+            && self
+                .confirm_cancel_request
+                .as_ref()
+                .is_some_and(|(bid, rid)| bid == &req.bot_id && rid == &req.id)
+        {
+            self.confirm_cancel_request = None;
+        }
         if let Some(slot) = self.requests.iter_mut().find(|r| r.id == req.id) {
             *slot = req;
         } else {
@@ -889,11 +931,38 @@ impl State {
     }
 
     fn reconcile_selection(&mut self) {
-        if let Some(sel) = self.selected_bot_id.as_deref()
-            && !self.bots.iter().any(|b| b.id == sel)
+        // Prune unsent drafts for removed bots or deleted/archived chats so drafts never leak.
+        let valid_keys: Vec<(String, String)> = self
+            .chat_drafts
+            .keys()
+            .filter(|key| self.is_draft_key_valid(key))
+            .cloned()
+            .collect();
+        self.chat_drafts.retain(|k, _| valid_keys.contains(k));
+        if self
+            .draft_target
+            .as_ref()
+            .is_some_and(|k| !self.is_draft_key_valid(k))
+        {
+            self.draft_target = None;
+        }
+
+        if matches!(&self.mode, LiveBotMode::Edit(id) if !self.bots.iter().any(|b| &b.id == id)) {
+            self.mode = LiveBotMode::Browse;
+            self.form = BotFormDraft::default();
+            self.action_error = Some("not_found".into());
+        }
+
+        if self
+            .selected_bot_id
+            .as_deref()
+            .is_some_and(|sel| !self.bots.iter().any(|b| b.id == sel))
         {
             self.selected_bot_id = None;
             self.selected_chat_id = None;
+            self.show_archived_chats = false;
+            self.renaming_chat = None;
+            self.confirm_cancel_request = None;
             self.inspect_work_session_id = None;
             self.clear_history_view();
             self.narrow_detail_open = false;
@@ -902,6 +971,53 @@ impl State {
             && let Some(first) = self.bots.first()
         {
             self.selected_bot_id = Some(first.id.clone());
+        }
+
+        if self.selected_chat_id.as_deref().is_some_and(|cid| {
+            self.selected_bot()
+                .is_none_or(|b| !b.chats.iter().any(|c| c.id == cid))
+        }) {
+            self.selected_chat_id = None;
+            self.clear_history_view();
+        }
+
+        if self.renaming_chat.as_ref().is_some_and(|(bid, cid)| {
+            !self
+                .bots
+                .iter()
+                .any(|b| &b.id == bid && b.chats.iter().any(|c| &c.id == cid && !c.archived))
+        }) {
+            self.renaming_chat = None;
+        }
+
+        if self
+            .confirm_cancel_request
+            .as_ref()
+            .is_some_and(|(bid, rid)| {
+                !self
+                    .requests
+                    .iter()
+                    .any(|r| &r.bot_id == bid && &r.id == rid && r.can_cancel())
+            })
+        {
+            self.confirm_cancel_request = None;
+        }
+
+        if self.inspect_work_session_id.as_deref().is_some_and(|sid| {
+            self.selected_bot_id.as_deref().is_none_or(|bid| {
+                !self
+                    .requests
+                    .iter()
+                    .any(|r| r.bot_id == bid && r.session_id.as_deref() == Some(sid))
+            })
+        }) {
+            self.inspect_work_session_id = None;
+        }
+
+        if self.history_session_id.is_some()
+            && self.watched_session_id().map(|(_, s)| s) != self.history_session_id
+        {
+            self.clear_history_view();
         }
     }
 
@@ -915,12 +1031,11 @@ impl State {
                 ApplyOutcome::Updated
             }
             PushEvent::BotRemoved { bot_id } => {
-                self.bots.retain(|b| b.id != bot_id);
-                self.requests.retain(|r| r.bot_id != bot_id);
-                if matches!(&self.mode, LiveBotMode::Edit(id) if id == &bot_id) {
-                    self.mode = LiveBotMode::Browse;
+                let was_editing = matches!(&self.mode, LiveBotMode::Edit(id) if id == &bot_id);
+                self.remove_bot(&bot_id);
+                if was_editing {
+                    self.action_error = Some("not_found".into());
                 }
-                self.reconcile_selection();
                 ApplyOutcome::Updated
             }
             PushEvent::RequestChanged { request } => {
@@ -937,6 +1052,15 @@ impl State {
             } => {
                 self.requests
                     .retain(|r| !(r.bot_id == bot_id && request_ids.iter().any(|id| id == &r.id)));
+                if self
+                    .confirm_cancel_request
+                    .as_ref()
+                    .is_some_and(|(bid, rid)| {
+                        bid == &bot_id && request_ids.iter().any(|i| i == rid)
+                    })
+                {
+                    self.confirm_cancel_request = None;
+                }
                 ApplyOutcome::Updated
             }
             PushEvent::ChatUpdated {
@@ -977,12 +1101,11 @@ impl State {
     fn apply_response(
         &mut self,
         id: usize,
-        current_row: usize,
         token: u32,
         result: Result<Value, String>,
     ) -> ApplyOutcome {
         if token == 0 {
-            if id != 0 || (self.loaded_row.is_none() && self.list_pending.is_none()) {
+            if id != 0 || (!self.loaded && self.list_pending.is_none()) {
                 return ApplyOutcome::Ignored;
             }
             let Ok(value) = result else {
@@ -993,30 +1116,30 @@ impl State {
 
         if self.list_pending == Some(PendingSlot { token, id }) {
             self.list_pending = None;
-            if id != current_row {
-                self.dirty = true;
-                return ApplyOutcome::ReloadList;
-            }
             match result {
                 Ok(value) => match serde_json::from_value::<ListResponse>(value) {
                     Ok(parsed) => {
                         self.bots = parsed.bots;
                         self.requests = parsed.requests;
-                        self.loaded_row = Some(id);
-                        self.failed_row = None;
+                        self.loaded = true;
+                        self.load_failed = false;
                         self.error = None;
                         self.dirty = false;
                         self.reconcile_selection();
                         return ApplyOutcome::Updated;
                     }
                     Err(_) => {
-                        self.failed_row = Some(id);
+                        if !self.loaded {
+                            self.load_failed = true;
+                        }
                         self.error = Some("invalid_response".into());
                         return ApplyOutcome::Updated;
                     }
                 },
                 Err(code) => {
-                    self.failed_row = Some(id);
+                    if !self.loaded {
+                        self.load_failed = true;
+                    }
                     self.error = Some(code);
                     return ApplyOutcome::Updated;
                 }
@@ -1027,29 +1150,44 @@ impl State {
             .detail_pending
             .take_if(|p| p.token == token && p.id == id)
         {
-            if id != current_row {
-                self.dirty = true;
-                return ApplyOutcome::ReloadList;
+            let still_selected = self.selected_bot_id.as_deref() == Some(pending.bot_id.as_str());
+            let still_editing =
+                matches!(&self.mode, LiveBotMode::Edit(eid) if eid == &pending.bot_id);
+            match result {
+                Ok(value) => {
+                    if let Ok(parsed) = serde_json::from_value::<BotResponse>(value)
+                        && parsed.bot.id == pending.bot_id
+                        && self.bots.iter().any(|b| b.id == pending.bot_id)
+                    {
+                        self.upsert_bot(parsed.bot);
+                        if still_selected {
+                            self.action_error = None;
+                        }
+                        return ApplyOutcome::Updated;
+                    }
+                    return ApplyOutcome::Ignored;
+                }
+                Err(code) => {
+                    if code == "not_found" {
+                        self.remove_bot(&pending.bot_id);
+                        if still_selected || still_editing {
+                            self.action_error = Some(code);
+                        }
+                        return ApplyOutcome::Updated;
+                    }
+                    if still_selected {
+                        self.action_error = Some(code);
+                        return ApplyOutcome::Updated;
+                    }
+                    return ApplyOutcome::Ignored;
+                }
             }
-            if let Ok(value) = result
-                && let Ok(parsed) = serde_json::from_value::<BotResponse>(value)
-                && parsed.bot.id == pending.bot_id
-            {
-                self.upsert_bot(parsed.bot);
-                self.action_error = None;
-                return ApplyOutcome::Updated;
-            }
-            return ApplyOutcome::Updated;
         }
 
         if let Some(pending) = self
             .history_pending
             .take_if(|p| p.token == token && p.id == id)
         {
-            if id != current_row {
-                self.clear_history_view();
-                return ApplyOutcome::Ignored;
-            }
             // Discard transcript if user switched to another bot/chat/work session while loading.
             if self.watched_session_id()
                 != Some((pending.bot_id.clone(), pending.session_id.clone()))
@@ -1071,12 +1209,20 @@ impl State {
                         return ApplyOutcome::Updated;
                     }
                     _ => {
+                        self.history_session_id = None;
+                        self.history_status = None;
+                        self.history_entries.clear();
                         self.history_error = Some("invalid_response".into());
+                        self.history_dirty = false;
                         return ApplyOutcome::Updated;
                     }
                 },
                 Err(code) => {
+                    self.history_session_id = None;
+                    self.history_status = None;
+                    self.history_entries.clear();
                     self.history_error = Some(code);
+                    self.history_dirty = false;
                     return ApplyOutcome::Updated;
                 }
             }
@@ -1086,11 +1232,6 @@ impl State {
             .mutation_pending
             .take_if(|p| p.token == token && p.id == id)
         {
-            if id != current_row {
-                // Never replay a write or apply stale navigation transitions to another row.
-                self.dirty = true;
-                return ApplyOutcome::ReloadList;
-            }
             match pending.kind {
                 MutationKind::Create => match result {
                     Ok(value) => match serde_json::from_value::<BotResponse>(value) {
@@ -1101,6 +1242,7 @@ impl State {
                             self.selected_chat_id = None;
                             self.detail_tab = LiveDetailTab::Chat;
                             self.mode = LiveBotMode::Browse;
+                            self.form = BotFormDraft::default();
                             self.narrow_detail_open = true;
                             self.clear_history_view();
                             self.action_error = None;
@@ -1120,7 +1262,10 @@ impl State {
                     Ok(value) => match serde_json::from_value::<BotResponse>(value) {
                         Ok(parsed) if parsed.bot.id == bot_id => {
                             self.upsert_bot(parsed.bot);
-                            self.mode = LiveBotMode::Browse;
+                            if matches!(&self.mode, LiveBotMode::Edit(id) if id == &bot_id) {
+                                self.mode = LiveBotMode::Browse;
+                                self.form = BotFormDraft::default();
+                            }
                             self.action_error = None;
                             return ApplyOutcome::Updated;
                         }
@@ -1130,6 +1275,11 @@ impl State {
                         }
                     },
                     Err(code) => {
+                        if code == "not_found" {
+                            self.remove_bot(&bot_id);
+                        } else if code == "conflict" {
+                            self.dirty = true;
+                        }
                         self.action_error = Some(code);
                         return ApplyOutcome::Updated;
                     }
@@ -1147,6 +1297,9 @@ impl State {
                         }
                     },
                     Err(code) => {
+                        if code == "not_found" {
+                            self.remove_bot(&bot_id);
+                        }
                         self.action_error = Some(code);
                         return ApplyOutcome::Updated;
                     }
@@ -1154,12 +1307,15 @@ impl State {
                 MutationKind::NewChat(bot_id) => match result {
                     Ok(value) => match serde_json::from_value::<NewChatResponse>(value) {
                         Ok(parsed) if parsed.bot.id == bot_id => {
+                            let still_browsing_bot = self.mode == LiveBotMode::Browse
+                                && self.selected_bot_id.as_deref() == Some(bot_id.as_str());
                             self.upsert_bot(parsed.bot);
-                            self.selected_bot_id = Some(bot_id);
-                            self.selected_chat_id = Some(parsed.chat_id);
-                            self.renaming_chat = None;
-                            self.detail_tab = LiveDetailTab::Chat;
-                            self.clear_history_view();
+                            if still_browsing_bot {
+                                self.selected_chat_id = Some(parsed.chat_id);
+                                self.renaming_chat = None;
+                                self.detail_tab = LiveDetailTab::Chat;
+                                self.clear_history_view();
+                            }
                             self.action_error = None;
                             return ApplyOutcome::Updated;
                         }
@@ -1169,6 +1325,9 @@ impl State {
                         }
                     },
                     Err(code) => {
+                        if code == "not_found" {
+                            self.remove_bot(&bot_id);
+                        }
                         self.action_error = Some(code);
                         return ApplyOutcome::Updated;
                     }
@@ -1177,7 +1336,11 @@ impl State {
                     Ok(value) => match serde_json::from_value::<BotResponse>(value) {
                         Ok(parsed) if parsed.bot.id == bot_id => {
                             self.upsert_bot(parsed.bot);
-                            if self.renaming_chat.as_ref() == Some(&(bot_id, chat_id)) {
+                            if self
+                                .renaming_chat
+                                .as_ref()
+                                .is_some_and(|(b, c)| b == &bot_id && c == &chat_id)
+                            {
                                 self.renaming_chat = None;
                             }
                             self.action_error = None;
@@ -1189,6 +1352,16 @@ impl State {
                         }
                     },
                     Err(code) => {
+                        if matches!(code.as_str(), "not_found" | "conflict") {
+                            if self
+                                .renaming_chat
+                                .as_ref()
+                                .is_some_and(|(b, c)| b == &bot_id && c == &chat_id)
+                            {
+                                self.renaming_chat = None;
+                            }
+                            self.dirty = true;
+                        }
                         self.action_error = Some(code);
                         return ApplyOutcome::Updated;
                     }
@@ -1215,7 +1388,11 @@ impl State {
                                 self.selected_chat_id = None;
                                 self.clear_history_view();
                             }
-                            if self.renaming_chat.as_ref() == Some(&(bot_id, chat_id)) {
+                            if self
+                                .renaming_chat
+                                .as_ref()
+                                .is_some_and(|(b, c)| b == &bot_id && c == &chat_id)
+                            {
                                 self.renaming_chat = None;
                             }
                             self.action_error = None;
@@ -1227,6 +1404,9 @@ impl State {
                         }
                     },
                     Err(code) => {
+                        if matches!(code.as_str(), "not_found" | "conflict") {
+                            self.dirty = true;
+                        }
                         self.action_error = Some(code);
                         return ApplyOutcome::Updated;
                     }
@@ -1234,8 +1414,10 @@ impl State {
                 MutationKind::RestoreChat { bot_id, chat_id } => match result {
                     Ok(value) => match serde_json::from_value::<BotResponse>(value) {
                         Ok(parsed) if parsed.bot.id == bot_id => {
+                            let still_browsing_bot = self.mode == LiveBotMode::Browse
+                                && self.selected_bot_id.as_deref() == Some(bot_id.as_str());
                             self.upsert_bot(parsed.bot);
-                            if self.selected_bot_id.as_deref() == Some(bot_id.as_str()) {
+                            if still_browsing_bot {
                                 self.selected_chat_id = Some(chat_id);
                                 self.clear_history_view();
                             }
@@ -1248,6 +1430,9 @@ impl State {
                         }
                     },
                     Err(code) => {
+                        if matches!(code.as_str(), "not_found" | "conflict") {
+                            self.dirty = true;
+                        }
                         self.action_error = Some(code);
                         return ApplyOutcome::Updated;
                     }
@@ -1265,6 +1450,9 @@ impl State {
                         }
                     },
                     Err(code) => {
+                        if matches!(code.as_str(), "not_found" | "conflict") {
+                            self.dirty = true;
+                        }
                         self.action_error = Some(code);
                         return ApplyOutcome::Updated;
                     }
@@ -1274,8 +1462,8 @@ impl State {
                         Ok(parsed) if parsed.bot_id == bot_id && parsed.bot.id == bot_id => {
                             let session_id = parsed.session_id.clone();
                             let resolved_chat_id = parsed.chat_id.clone();
-                            let still_active = self.selected_bot_id.as_deref()
-                                == Some(bot_id.as_str())
+                            let still_active = self.mode == LiveBotMode::Browse
+                                && self.selected_bot_id.as_deref() == Some(bot_id.as_str())
                                 && (self.selected_chat_id.as_deref() == Some(chat_key.as_str())
                                     || (self.selected_chat_id.is_none()
                                         && (chat_key == DEFAULT_CHAT_DRAFT_KEY
@@ -1309,6 +1497,9 @@ impl State {
                         }
                     },
                     Err(code) => {
+                        if matches!(code.as_str(), "not_found" | "conflict") {
+                            self.dirty = true;
+                        }
                         self.action_error = Some(code);
                         return ApplyOutcome::Updated;
                     }
@@ -1333,6 +1524,16 @@ impl State {
                         }
                     },
                     Err(code) => {
+                        if matches!(code.as_str(), "not_found" | "conflict") {
+                            if self
+                                .confirm_cancel_request
+                                .as_ref()
+                                .is_some_and(|(_, rid)| rid == &request_id)
+                            {
+                                self.confirm_cancel_request = None;
+                            }
+                            self.dirty = true;
+                        }
                         self.action_error = Some(code);
                         return ApplyOutcome::Updated;
                     }
@@ -1449,6 +1650,9 @@ impl Workbench {
     /// Never runs mutations or sends prompts automatically.
     pub(crate) fn ensure_live_bots_loaded(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
+            if self.live_bots.has_state() {
+                self.live_bots.clear_for_disconnect();
+            }
             return;
         }
         let id = self.active;
@@ -1456,7 +1660,7 @@ impl Workbench {
 
         if self.live_bots.list_pending.is_none()
             && (self.live_bots.dirty
-                || (!self.live_bots.is_loaded_for(id) && self.live_bots.failed_row != Some(id)))
+                || (!self.live_bots.is_loaded_for(id) && !self.live_bots.load_failed))
         {
             self.live_bots.dirty = false;
             if let Some(token) = self.send_service("bots", id, json!({ "action": "list" }), cx) {
@@ -1484,7 +1688,7 @@ impl Workbench {
         let id = self.active;
         self.live_bots.active_row = Some(id);
         self.live_bots.dirty = false;
-        self.live_bots.failed_row = None;
+        self.live_bots.load_failed = false;
         self.live_bots.error = None;
         if let Some(token) = self.send_service("bots", id, json!({ "action": "list" }), cx) {
             self.live_bots.list_pending = Some(PendingSlot { token, id });
@@ -1499,9 +1703,18 @@ impl Workbench {
     pub(crate) fn sync_live_bot_chat_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.live_bots.current_chat_draft_key();
         if self.live_bots.draft_target == target {
+            if target.is_none()
+                && let Some(inp) = self.live_bots.chat_input.clone()
+                && !inp.read(cx).value().is_empty()
+            {
+                self.live_bots.syncing_chat_input = true;
+                inp.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                self.live_bots.syncing_chat_input = false;
+            }
             return;
         }
         if let Some(prev) = self.live_bots.draft_target.take()
+            && self.live_bots.is_draft_key_valid(&prev)
             && let Some(inp) = self.live_bots.chat_input.as_ref()
         {
             let val = inp.read(cx).value().to_string();
@@ -2033,6 +2246,12 @@ impl Workbench {
             cx.notify();
             return;
         }
+        let Some(expected_key) = self.live_bots.current_chat_draft_key() else {
+            return;
+        };
+        if self.live_bots.draft_target.as_ref() != Some(&expected_key) {
+            return;
+        }
         let text = self
             .live_bots
             .chat_input
@@ -2120,22 +2339,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() {
+        if self.live.is_none() || !self.services_ready() {
+            if self.live_bots.has_state() {
+                self.live_bots.clear_for_disconnect();
+                cx.notify();
+            }
             return;
         }
-        match self
-            .live_bots
-            .apply_response(id, self.active, token, result)
-        {
+        match self.live_bots.apply_response(id, token, result) {
             ApplyOutcome::Ignored => {}
             ApplyOutcome::Updated => {
                 self.sync_live_bot_chat_input(window, cx);
-                cx.notify();
-            }
-            ApplyOutcome::ReloadList => {
-                if self.page == Page::Bots {
-                    self.ensure_live_bots_loaded(cx);
-                }
                 cx.notify();
             }
             ApplyOutcome::SentChat {
@@ -2156,6 +2370,8 @@ impl Workbench {
                     if self.page == Page::Bots {
                         self.request_live_bot_history(bot_id, session_id, cx);
                     }
+                } else {
+                    self.sync_live_bot_chat_input(window, cx);
                 }
                 cx.notify();
             }
@@ -2259,7 +2475,6 @@ mod tests {
         assert_eq!(
             state.apply_response(
                 0,
-                0,
                 10,
                 Ok(json!({ "bots": [sample_bot_json("b1", "Alpha", false)], "requests": [] })),
             ),
@@ -2267,10 +2482,9 @@ mod tests {
         );
         assert!(state.bots.is_empty());
 
-        // Wrong row id for pending slot is ignored.
+        // Wrong transport row id for pending slot is ignored.
         assert_eq!(
             state.apply_response(
-                1,
                 1,
                 11,
                 Ok(json!({ "bots": [sample_bot_json("b1", "Alpha", false)], "requests": [] })),
@@ -2279,27 +2493,13 @@ mod tests {
         );
         assert!(state.bots.is_empty());
 
-        // Pending reply arriving after user switched to row 1 is discarded and triggers reload.
+        // Switching sidebar rows does not discard an in-flight global-host list reply matching its
+        // own (token, id) slot.
+        state.switch_row(1);
         assert_eq!(
             state.apply_response(
                 0,
-                1,
                 11,
-                Ok(json!({ "bots": [sample_bot_json("b1", "Alpha", false)], "requests": [] })),
-            ),
-            ApplyOutcome::ReloadList
-        );
-        assert!(state.bots.is_empty());
-        assert!(state.dirty);
-
-        // Matching row and token applies cleanly.
-        state.switch_row(1);
-        state.list_pending = Some(PendingSlot { token: 12, id: 1 });
-        assert_eq!(
-            state.apply_response(
-                1,
-                1,
-                12,
                 Ok(json!({
                     "bots": [sample_bot_json("b1", "Alpha", false)],
                     "requests": [sample_request_json("r1", "b1", "running")]
@@ -2311,42 +2511,51 @@ mod tests {
         assert_eq!(state.requests.len(), 1);
         assert_eq!(state.selected_bot_id.as_deref(), Some("b1"));
         assert!(state.is_loaded_for(1));
+        assert!(state.is_loaded_for(0));
     }
 
     #[test]
-    fn switching_rows_and_disconnect_do_not_reuse_stale_pending_state() {
+    fn switching_rows_preserves_global_host_state_and_disconnect_wipes_private_data() {
         let mut state = State::default();
         state.switch_row(0);
         state.list_pending = Some(PendingSlot { token: 1, id: 0 });
         assert_eq!(
             state.apply_response(
                 0,
-                0,
                 1,
                 Ok(json!({ "bots": [sample_bot_json("b1", "Alpha", false)], "requests": [] })),
             ),
             ApplyOutcome::Updated
         );
+        state.save_chat_draft(("b1".into(), "chat_main_1".into()), "Unsent note".into());
+        state.draft_target = Some(("b1".into(), "chat_main_1".into()));
+        state.mode = LiveBotMode::Create;
         state.history_pending = Some(HistoryPending {
             token: 2,
             id: 0,
             bot_id: "b1".into(),
-            session_id: "sess_main_1".into(),
+            session_id: "sess_other".into(),
         });
 
-        // Switching to row 2 drops row 0's cached data and pending history, marking row 2 unloaded.
+        // Switching sidebar rows preserves Bots, selection, unsent drafts, and open forms while
+        // scheduling a background refresh; mismatched history replies are still discarded.
         state.switch_row(2);
-        assert!(!state.is_loaded_for(2));
-        assert!(state.bots.is_empty());
-        assert!(state.history_pending.is_none());
+        assert!(state.is_loaded_for(2));
+        assert!(state.dirty);
+        assert_eq!(state.bots.len(), 1);
+        assert_eq!(state.selected_bot_id.as_deref(), Some("b1"));
+        assert_eq!(state.mode, LiveBotMode::Create);
+        assert_eq!(
+            state.draft_for(&("b1".into(), "chat_main_1".into())),
+            "Unsent note"
+        );
         assert_eq!(
             state.apply_response(
                 0,
                 2,
-                2,
                 Ok(json!({
                     "botId": "b1",
-                    "sessionId": "sess_main_1",
+                    "sessionId": "sess_other",
                     "readOnly": false,
                     "status": "ready",
                     "entries": []
@@ -2355,12 +2564,35 @@ mod tests {
             ApplyOutcome::Ignored
         );
 
-        // Disconnect resets the entire state to Default.
-        state = State::default();
+        // Disconnect wipes all bots, drafts, form state, and pending slots for privacy, and late
+        // replies or push events are ignored afterwards.
+        state.list_pending = Some(PendingSlot { token: 3, id: 2 });
+        state.clear_for_disconnect();
+        assert!(!state.has_state());
+        assert!(!state.is_loaded_for(2));
         assert!(state.bots.is_empty());
         assert!(state.requests.is_empty());
+        assert!(state.chat_drafts.is_empty());
+        assert!(state.draft_target.is_none());
+        assert_eq!(state.mode, LiveBotMode::Browse);
         assert!(state.selected_bot_id.is_none());
         assert!(state.error.is_none());
+        assert_eq!(
+            state.apply_response(
+                2,
+                3,
+                Ok(json!({ "bots": [sample_bot_json("b1", "Alpha", false)], "requests": [] })),
+            ),
+            ApplyOutcome::Ignored
+        );
+        assert_eq!(
+            state.apply_response(
+                0,
+                0,
+                Ok(json!({ "event": "botChanged", "bot": sample_bot_json("b1", "Alpha", false) })),
+            ),
+            ApplyOutcome::Ignored
+        );
     }
 
     #[test]
@@ -2371,7 +2603,6 @@ mod tests {
             state.apply_response(
                 0,
                 0,
-                0,
                 Ok(json!({ "event": "botChanged", "bot": sample_bot_json("b1", "Alpha", false) })),
             ),
             ApplyOutcome::Ignored
@@ -2380,7 +2611,6 @@ mod tests {
         state.switch_row(0);
         state.list_pending = Some(PendingSlot { token: 5, id: 0 });
         state.apply_response(
-            0,
             0,
             5,
             Ok(json!({
@@ -2398,7 +2628,6 @@ mod tests {
         assert_eq!(
             state.apply_response(
                 0,
-                0,
                 6,
                 Ok(json!({ "bot": sample_bot_json("b1", "Alpha", true) })),
             ),
@@ -2408,7 +2637,7 @@ mod tests {
 
         // Push event removing bot clears selection and its requests.
         assert_eq!(
-            state.apply_response(0, 0, 0, Ok(json!({ "event": "botRemoved", "botId": "b1" })),),
+            state.apply_response(0, 0, Ok(json!({ "event": "botRemoved", "botId": "b1" }))),
             ApplyOutcome::Updated
         );
         assert!(state.bots.is_empty());
@@ -2557,12 +2786,7 @@ mod tests {
         ]);
         bot["defaultChatId"] = json!("chat_a");
         assert_eq!(
-            state.apply_response(
-                0,
-                0,
-                1,
-                Ok(json!({ "bots": [bot.clone()], "requests": [] }))
-            ),
+            state.apply_response(0, 1, Ok(json!({ "bots": [bot.clone()], "requests": [] }))),
             ApplyOutcome::Updated
         );
 
@@ -2582,7 +2806,6 @@ mod tests {
         });
         assert_eq!(
             state.apply_response(
-                0,
                 0,
                 2,
                 Ok(json!({
@@ -2617,7 +2840,7 @@ mod tests {
             },
         });
         assert_eq!(
-            state.apply_response(0, 0, 3, Ok(json!({ "bot": archived_bot }))),
+            state.apply_response(0, 3, Ok(json!({ "bot": archived_bot }))),
             ApplyOutcome::Updated
         );
         assert_eq!(state.selected_chat_id, None);
@@ -2635,7 +2858,7 @@ mod tests {
             },
         });
         assert_eq!(
-            state.apply_response(0, 0, 4, Ok(json!({ "bot": bot }))),
+            state.apply_response(0, 4, Ok(json!({ "bot": bot }))),
             ApplyOutcome::Updated
         );
         assert_eq!(state.selected_chat_id.as_deref(), Some("chat_b"));
@@ -2657,7 +2880,6 @@ mod tests {
         state.list_pending = Some(PendingSlot { token: 1, id: 0 });
         state.apply_response(
             0,
-            0,
             1,
             Ok(json!({
                 "bots": [sample_bot_json("b1", "Alpha", false)],
@@ -2668,7 +2890,6 @@ mod tests {
         // Read-only channelStates push updates only safe connection status.
         assert_eq!(
             state.apply_response(
-                0,
                 0,
                 0,
                 Ok(json!({
@@ -2695,7 +2916,6 @@ mod tests {
         assert_eq!(
             state.apply_response(
                 0,
-                0,
                 2,
                 Ok(json!({ "request": sample_request_json("r1", "b1", "cancelled") })),
             ),
@@ -2706,5 +2926,178 @@ mod tests {
         state.confirm_cancel_request = Some(("b1".into(), "r1".into()));
         state.switch_row(1);
         assert!(state.confirm_cancel_request.is_none());
+    }
+
+    #[test]
+    fn sidebar_switch_preserves_drafts_and_form_while_isolating_deleted_and_conflicted_targets() {
+        let mut state = State::default();
+        state.switch_row(0);
+        state.list_pending = Some(PendingSlot { token: 1, id: 0 });
+        let mut b1 = sample_bot_json("b1", "Alpha", false);
+        b1["chats"][0]["id"] = json!("chat_a");
+        b1["defaultChatId"] = json!("chat_a");
+        let mut b2 = sample_bot_json("b2", "Beta", false);
+        b2["chats"][0]["id"] = json!("chat_b");
+        b2["chats"][0]["sessionId"] = json!("sess_b");
+        b2["defaultChatId"] = json!("chat_b");
+        b2["mainSessionId"] = json!("sess_b");
+
+        assert_eq!(
+            state.apply_response(
+                0,
+                1,
+                Ok(json!({ "bots": [b1.clone(), b2.clone()], "requests": [] })),
+            ),
+            ApplyOutcome::Updated
+        );
+
+        // User has unsent drafts on both bots and opens Edit on b1.
+        state.selected_bot_id = Some("b1".into());
+        state.selected_chat_id = Some("chat_a".into());
+        state.save_chat_draft(("b1".into(), "chat_a".into()), "Draft for B1".into());
+        state.save_chat_draft(("b2".into(), "chat_b".into()), "Draft for B2".into());
+        state.draft_target = Some(("b1".into(), "chat_a".into()));
+        state.mode = LiveBotMode::Edit("b1".into());
+        state.form = BotFormDraft {
+            palette: BotPalette::Indigo,
+            palette_open: false,
+            palette_touched: true,
+            handle_touched: true,
+            agent_id: "codex".into(),
+            chat_level: Some(SafeLevel::Write),
+            chat_level_touched: true,
+            project_grants: Vec::new(),
+            baseline: Some(EditBaseline {
+                name: "Alpha".into(),
+                handle: "release-shepherd".into(),
+                palette: BotPalette::Fox,
+                has_image_avatar: false,
+                agent_id: "codex".into(),
+                chat_level: Some("read".into()),
+                role_markdown: "Handle releases carefully.".into(),
+                role_hash: Some("a".repeat(64)),
+                project_grants: Vec::new(),
+            }),
+        };
+
+        // Switching sidebar rows (0 -> 3 -> 0) preserves selection, per-chat drafts, and Edit form.
+        state.switch_row(3);
+        state.switch_row(0);
+        assert!(state.is_loaded_for(0));
+        assert!(state.dirty);
+        assert_eq!(state.selected_bot_id.as_deref(), Some("b1"));
+        assert_eq!(state.selected_chat_id.as_deref(), Some("chat_a"));
+        assert_eq!(state.mode, LiveBotMode::Edit("b1".into()));
+        assert!(state.form.baseline.is_some());
+        assert_eq!(
+            state.draft_for(&("b1".into(), "chat_a".into())),
+            "Draft for B1"
+        );
+        assert_eq!(
+            state.draft_for(&("b2".into(), "chat_b".into())),
+            "Draft for B2"
+        );
+        assert_eq!(state.draft_target, Some(("b1".into(), "chat_a".into())));
+
+        // Background list refresh while b1 still exists keeps Edit form and both drafts intact.
+        state.list_pending = Some(PendingSlot { token: 2, id: 0 });
+        assert_eq!(
+            state.apply_response(
+                0,
+                2,
+                Ok(json!({ "bots": [b1.clone(), b2.clone()], "requests": [] })),
+            ),
+            ApplyOutcome::Updated
+        );
+        assert_eq!(state.mode, LiveBotMode::Edit("b1".into()));
+        assert_eq!(
+            state.draft_for(&("b1".into(), "chat_a".into())),
+            "Draft for B1"
+        );
+        assert_eq!(
+            state.draft_for(&("b2".into(), "chat_b".into())),
+            "Draft for B2"
+        );
+
+        // Conflict on Update preserves the user's Edit form and marks state dirty for refresh.
+        state.mutation_pending = Some(MutationPending {
+            token: 3,
+            id: 0,
+            kind: MutationKind::Update("b1".into()),
+        });
+        assert_eq!(
+            state.apply_response(0, 3, Err("conflict".into())),
+            ApplyOutcome::Updated
+        );
+        assert_eq!(state.mode, LiveBotMode::Edit("b1".into()));
+        assert_eq!(state.action_error.as_deref(), Some("conflict"));
+        assert!(state.dirty);
+
+        // If b1 is deleted/inaccessible on the host, Edit exits cleanly, b1's draft & draft_target
+        // are purged (never handed to b2), and b2's own draft stays intact.
+        state.detail_pending = Some(DetailPending {
+            token: 4,
+            id: 0,
+            bot_id: "b1".into(),
+        });
+        state.list_pending = Some(PendingSlot { token: 5, id: 0 });
+        assert_eq!(
+            state.apply_response(0, 5, Ok(json!({ "bots": [b2.clone()], "requests": [] }))),
+            ApplyOutcome::Updated
+        );
+        assert_eq!(state.mode, LiveBotMode::Browse);
+        assert!(state.form.baseline.is_none());
+        assert_eq!(state.action_error.as_deref(), Some("not_found"));
+        assert_eq!(state.selected_bot_id.as_deref(), Some("b2"));
+        assert_eq!(state.draft_for(&("b1".into(), "chat_a".into())), "");
+        assert_eq!(state.draft_target, None);
+        assert_eq!(
+            state.draft_for(&("b2".into(), "chat_b".into())),
+            "Draft for B2"
+        );
+
+        // A late detail response for deleted b1 is ignored and never resurrects b1.
+        assert_eq!(
+            state.apply_response(0, 4, Ok(json!({ "bot": b1 }))),
+            ApplyOutcome::Ignored
+        );
+        assert_eq!(state.bots.len(), 1);
+        assert_eq!(state.bots[0].id, "b2");
+
+        // An async NewChat reply for b2 does not yank an open Create form out of Create mode.
+        state.mode = LiveBotMode::Create;
+        state.mutation_pending = Some(MutationPending {
+            token: 6,
+            id: 0,
+            kind: MutationKind::NewChat("b2".into()),
+        });
+        assert_eq!(
+            state.apply_response(
+                0,
+                6,
+                Ok(json!({ "chatId": "chat_b_new", "bot": b2.clone() })),
+            ),
+            ApplyOutcome::Updated
+        );
+        assert_eq!(state.mode, LiveBotMode::Create);
+        assert_eq!(state.selected_chat_id, None);
+
+        // External archiving of chat_b prunes its draft and clears its draft_target.
+        state.mode = LiveBotMode::Browse;
+        state.selected_chat_id = Some("chat_b".into());
+        state.draft_target = Some(("b2".into(), "chat_b".into()));
+        let mut b2_archived = b2;
+        b2_archived["chats"][0]["archived"] = json!(true);
+        assert_eq!(
+            state.apply_response(
+                0,
+                0,
+                Ok(json!({ "event": "botChanged", "bot": b2_archived }))
+            ),
+            ApplyOutcome::Updated
+        );
+        assert_eq!(state.draft_for(&("b2".into(), "chat_b".into())), "");
+        assert_eq!(state.draft_target, None);
+        assert_eq!(state.current_chat_draft_key(), None);
     }
 }
