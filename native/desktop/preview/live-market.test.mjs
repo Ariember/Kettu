@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import path from 'node:path'
+import process from 'node:process'
 
 const SECRET = 'sk-canary-secret-token-7741'
 const BEARER = 'Bearer super-secret-header-8891'
@@ -51,9 +52,29 @@ export async function verifyLiveMarket(MarketService) {
   let installedPlugins = []
   let inspectMode = 'valid'
   let failInstall = false
+  let failInstallError = null
   let failUninstall = false
+  let failUninstallError = null
+  let failPluginsList = false
+  let failPluginsListOnUninstall = false
+  let discardMode = 'ok'
   let uninstallLeavesPlugin = false
   const discardedHostTokens = []
+
+  const captureStderr = async (fn) => {
+    const chunks = []
+    const origWrite = process.stderr.write
+    process.stderr.write = (chunk) => {
+      chunks.push(String(chunk))
+      return true
+    }
+    try {
+      await fn(chunks)
+    } finally {
+      process.stderr.write = origWrite
+    }
+    return chunks.join('')
+  }
 
   const mcpServerId = 'io.github.github/github-mcp-server'
   let mcpCheckState = { state: 'error', reason: 'timeout', detail: RAW_ERR }
@@ -583,6 +604,7 @@ export async function verifyLiveMarket(MarketService) {
               truncated: false,
             }
           case 'plugins.list':
+            if (failPluginsList) throw new Error(`${RAW_ERR} token=${HOST_PLAN_TOKEN}`)
             return { plugins: installedPlugins.map((p) => ({ ...p })) }
           case 'plugins.setEnabled': {
             assert.equal(params.pluginId, pluginId)
@@ -596,9 +618,18 @@ export async function verifyLiveMarket(MarketService) {
             return makeInspectPlan()
           case 'plugins.discard':
             discardedHostTokens.push(params.token)
+            if (discardMode === 'not_found') {
+              const err = new Error('Plan expired on host')
+              err.code = 'not_found'
+              throw err
+            }
+            if (discardMode === 'error') {
+              throw new Error(`${RAW_ERR} token=${HOST_PLAN_TOKEN}`)
+            }
             return
           case 'plugins.install': {
             assert.equal(params.token, HOST_PLAN_TOKEN)
+            if (failInstallError) throw failInstallError
             if (failInstall) throw new Error(RAW_ERR)
             const nextPlugin = {
               ...makePlugin(true),
@@ -622,6 +653,10 @@ export async function verifyLiveMarket(MarketService) {
             return nextPlugin
           }
           case 'plugins.uninstall':
+            if (failUninstallError) {
+              if (failPluginsListOnUninstall) failPluginsList = true
+              throw failUninstallError
+            }
             if (failUninstall) throw new Error(RAW_ERR)
             if (!uninstallLeavesPlugin) {
               installedPlugins = installedPlugins.filter((p) => p.id !== params.pluginId)
@@ -1326,6 +1361,39 @@ export async function verifyLiveMarket(MarketService) {
     { name: 'PreviewError', code: 'not_found' },
   )
 
+  // 10d-ii. discardHostToken treats expired/not_found as idempotent, but real host errors must fail cleanly.
+  const previewExpiredDiscard = await service.handle(0, 291, {
+    action: 'inspectPlugin',
+    listingId: pluginListingId,
+  })
+  discardMode = 'not_found'
+  const idempotentDisc = await service.handle(0, 292, {
+    action: 'discardPluginPlan',
+    handle: previewExpiredDiscard.handle,
+  })
+  assert.equal(idempotentDisc.discarded, true)
+  discardMode = 'ok'
+
+  const previewErrDiscard = await service.handle(0, 293, {
+    action: 'inspectPlugin',
+    listingId: pluginListingId,
+  })
+  discardMode = 'error'
+  await assert.rejects(
+    () =>
+      service.handle(0, 294, {
+        action: 'discardPluginPlan',
+        handle: previewErrDiscard.handle,
+      }),
+    (err) => {
+      assert.equal(err.name, 'PreviewError')
+      assert.equal(err.code, 'request_failed')
+      assertNoCanaries(err.message, 'discardPluginPlan real error')
+      return true
+    },
+  )
+  discardMode = 'ok'
+
   // 10e. Version mismatch on install rejects with conflict & discards host token.
   discardedHostTokens.length = 0
   const preview2 = await service.handle(0, 31, {
@@ -1370,6 +1438,56 @@ export async function verifyLiveMarket(MarketService) {
   )
   assert.deepEqual(discardedHostTokens, [HOST_PLAN_TOKEN])
   failInstall = false
+
+  // 10f-ii. Install failure + refreshInstalledList failure preserves primary error,
+  // invalidates knownPlugins cache, and reports refresh failure without leaking sensitive details.
+  const previewFailRefresh = await service.handle(0, 341, {
+    action: 'inspectPlugin',
+    listingId: pluginListingId,
+  })
+  emitted.length = 0
+  const primaryInstallErr = await service
+    .handle(0, 342, { action: 'inspectPlugin', listingId: 'BAD_ID!' })
+    .catch((e) => e)
+  failInstallError = new primaryInstallErr.constructor('operation_restricted')
+  failPluginsList = true
+  discardMode = 'error'
+  const installStderr = await captureStderr(async () => {
+    await assert.rejects(
+      () =>
+        service.handle(0, 343, {
+          action: 'installPlugin',
+          handle: previewFailRefresh.handle,
+          listingId: pluginListingId,
+          version: '2.1.0',
+          confirm: true,
+        }),
+      { name: 'PreviewError', code: 'operation_restricted' },
+    )
+  })
+  failInstallError = null
+  failPluginsList = false
+  discardMode = 'ok'
+  assertNoCanaries(installStderr, 'install cleanup stderr')
+  assert.ok(installStderr.includes('[market-plugins] discard failed: request_failed'))
+  assert.ok(installStderr.includes('[market-plugins] refresh_install failed: request_failed'))
+  assert.ok(
+    emitted.some(
+      (e) =>
+        e.data.event === 'changed' &&
+        e.data.scope === 'plugins' &&
+        e.data.stale === true &&
+        e.data.error === 'request_failed',
+    ),
+    'Install refresh failure must emit observable stale plugins change',
+  )
+  // Cache must be invalidated: next setPluginEnabled must re-query plugins.list from host.
+  calls.length = 0
+  await service.handle(0, 344, { action: 'setPluginEnabled', pluginId, enabled: pluginEnabled })
+  assert.ok(
+    calls.some(([m]) => m === 'plugins.list'),
+    'knownPlugins cache must be invalidated after failed install refresh',
+  )
 
   // 10g. Successful confirm install returns authoritative installed list and consumes one-shot handle.
   const previewOk = await service.handle(0, 35, {
@@ -1457,6 +1575,48 @@ export async function verifyLiveMarket(MarketService) {
   assert.equal(uninstallRes.action, 'uninstallPlugin')
   assert.equal(uninstallRes.pluginId, installedFromCommunityId)
   assert.equal(uninstallRes.installed.length, 1)
+
+  // 10h-ii. Uninstall failure + refreshInstalledList failure preserves primary error,
+  // invalidates knownPlugins cache, and emits observable stale failure with safe diagnostics.
+  emitted.length = 0
+  const primaryUninstallErr = await service
+    .handle(0, 421, { action: 'inspectPlugin', listingId: 'BAD_ID!' })
+    .catch((e) => e)
+  failUninstallError = new primaryUninstallErr.constructor('operation_restricted')
+  failPluginsListOnUninstall = true
+  const uninstallStderr = await captureStderr(async () => {
+    await assert.rejects(
+      () =>
+        service.handle(0, 422, {
+          action: 'uninstallPlugin',
+          pluginId,
+          version: '1.2.3',
+          confirm: true,
+        }),
+      { name: 'PreviewError', code: 'operation_restricted' },
+    )
+  })
+  failUninstallError = null
+  failPluginsList = false
+  failPluginsListOnUninstall = false
+  assertNoCanaries(uninstallStderr, 'uninstall cleanup stderr')
+  assert.ok(uninstallStderr.includes('[market-plugins] refresh_uninstall failed: request_failed'))
+  assert.ok(
+    emitted.some(
+      (e) =>
+        e.data.event === 'changed' &&
+        e.data.scope === 'plugins' &&
+        e.data.stale === true &&
+        e.data.error === 'request_failed',
+    ),
+    'Uninstall refresh failure must emit observable stale plugins change',
+  )
+  calls.length = 0
+  await service.handle(0, 423, { action: 'setPluginEnabled', pluginId, enabled: pluginEnabled })
+  assert.ok(
+    calls.some(([m]) => m === 'plugins.list'),
+    'knownPlugins cache must be invalidated after failed uninstall refresh',
+  )
 
   // 10i. Configured MCP management: explicit check, session reconnect, truncated diff block,
   // stale diff conflict protection, one-shot tool acceptance, and built-in retry.

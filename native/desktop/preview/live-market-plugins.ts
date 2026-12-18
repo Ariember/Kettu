@@ -2,6 +2,7 @@
 // Host plan tokens never leave Node: clients receive opaque one-shot random handles.
 // Only verified public `agent-plugin` listings fetched through community detail may be inspected.
 import { randomBytes } from 'node:crypto'
+import process from 'node:process'
 import type { MarketListing } from '@shared/market-publish'
 import { LISTING_ID } from '@shared/market-publish'
 import {
@@ -14,8 +15,9 @@ import {
   settingTitle,
   type InstalledKettuPlugin,
 } from '@shared/plugins'
+import { PortRequestError } from '@shared/port-rpc'
 import type { ServiceContext } from './live-services'
-import { PreviewError } from './protocol'
+import { PreviewError, toSafeErrorCode } from './protocol'
 
 const PLAN_HANDLE_RE = /^plan_[0-9a-f]{32}$/
 const PLAN_TTL_MS = 10 * 60_000
@@ -117,6 +119,15 @@ function extractLocalizedTitle(
   return value[locale] ?? value[short] ?? value.en ?? Object.values(value)[0] ?? ''
 }
 
+function isAlreadyDiscardedError(error: unknown): boolean {
+  if (error instanceof PreviewError) return error.code === 'not_found'
+  if (error instanceof PortRequestError) return error.code === 'not_found'
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    return (error as { code?: unknown }).code === 'not_found'
+  }
+  return false
+}
+
 export function isPlanHandle(value: unknown): value is string {
   return typeof value === 'string' && PLAN_HANDLE_RE.test(value)
 }
@@ -180,12 +191,22 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
     this.verifiedListings.clear()
   }
 
+  private reportSafeCleanupError(
+    stage: 'discard' | 'refresh_install' | 'refresh_uninstall',
+    error: unknown,
+  ): void {
+    const code = toSafeErrorCode(error, 'request_failed')
+    process.stderr.write(`[market-plugins] ${stage} failed: ${code}\n`)
+  }
+
   private async discardHostToken(hostToken: string): Promise<void> {
     if (!PLUGIN_TOKEN.test(hostToken)) return
     try {
       await this.ctx.port.request('plugins.discard', { token: hostToken })
-    } catch {
-      // Best-effort cleanup; host may already have expired or removed the staged plan.
+    } catch (error) {
+      // Naturally expired or already-removed staged plans are idempotent; real errors must fail.
+      if (isAlreadyDiscardedError(error)) return
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
     }
   }
 
@@ -200,12 +221,29 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
     if (this.stagedPlans.size === 0) return false
     const all = [...this.stagedPlans.values()]
     this.stagedPlans.clear()
-    await Promise.allSettled(all.map((plan) => this.discardHostToken(plan.hostToken)))
+    const results = await Promise.allSettled(
+      all.map((plan) => this.discardHostToken(plan.hostToken)),
+    )
+    const firstFailure = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    )
+    if (firstFailure) {
+      throw firstFailure.reason instanceof PreviewError
+        ? firstFailure.reason
+        : new PreviewError(toSafeErrorCode(firstFailure.reason, 'request_failed'))
+    }
     return true
   }
 
   private async refreshInstalledList(locale: string): Promise<TInstalled[]> {
-    const res = await this.ctx.port.request('plugins.list', undefined)
+    let res: { plugins?: InstalledKettuPlugin[] }
+    try {
+      res = await this.ctx.port.request('plugins.list', undefined)
+    } catch (error) {
+      // Invalidate cached known IDs so stale installed state is never trusted after a failed read.
+      this.helpers.setKnownPlugins([])
+      throw error
+    }
     const rawList = Array.isArray(res?.plugins) ? res.plugins : []
     const installed: TInstalled[] = []
     const ids: string[] = []
@@ -218,6 +256,25 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
     }
     this.helpers.setKnownPlugins(ids)
     return installed
+  }
+
+  private async reconcileInstalledAfterFailure(
+    locale: string,
+    stage: 'refresh_install' | 'refresh_uninstall',
+  ): Promise<void> {
+    try {
+      await this.refreshInstalledList(locale)
+    } catch (refreshError) {
+      this.helpers.setKnownPlugins([])
+      const code = toSafeErrorCode(refreshError, 'request_failed')
+      this.reportSafeCleanupError(stage, refreshError)
+      this.ctx.emit(0, {
+        event: 'changed',
+        scope: 'plugins',
+        stale: true,
+        error: code,
+      })
+    }
   }
 
   async inspectPlugin(listingId: string): Promise<WirePluginInstallPreview> {
@@ -633,7 +690,11 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
     version: string,
   ): Promise<{ action: 'installPlugin'; plugin: TInstalled; installed: TInstalled[] }> {
     if (!this.ctx.cloud()) {
-      await this.discardHandle(handle)
+      try {
+        await this.discardHandle(handle)
+      } catch (discardError) {
+        this.reportSafeCleanupError('discard', discardError)
+      }
       throw new PreviewError('operation_restricted')
     }
     const staged = this.stagedPlans.get(handle)
@@ -644,7 +705,11 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
     this.stagedPlans.delete(handle)
 
     if (Date.now() - staged.createdAt >= PLAN_TTL_MS) {
-      await this.discardHostToken(staged.hostToken)
+      try {
+        await this.discardHostToken(staged.hostToken)
+      } catch (discardError) {
+        this.reportSafeCleanupError('discard', discardError)
+      }
       throw new PreviewError('not_found')
     }
 
@@ -655,7 +720,11 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
       staged.expectedVersion !== version ||
       verified.version !== version
     ) {
-      await this.discardHostToken(staged.hostToken)
+      try {
+        await this.discardHostToken(staged.hostToken)
+      } catch (discardError) {
+        this.reportSafeCleanupError('discard', discardError)
+      }
       throw new PreviewError('conflict')
     }
 
@@ -664,8 +733,12 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
     try {
       rawInstalled = await this.ctx.port.request('plugins.install', { token: staged.hostToken })
     } catch (error) {
-      await this.discardHostToken(staged.hostToken)
-      await this.refreshInstalledList(locale).catch(() => {})
+      try {
+        await this.discardHostToken(staged.hostToken)
+      } catch (discardError) {
+        this.reportSafeCleanupError('discard', discardError)
+      }
+      await this.reconcileInstalledAfterFailure(locale, 'refresh_install')
       throw error
     }
 
@@ -695,6 +768,11 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
     const beforeList = Array.isArray(before?.plugins) ? before.plugins : []
     const target = beforeList.find((plugin) => plugin.id === pluginId)
     if (!target) {
+      this.helpers.setKnownPlugins(
+        beforeList
+          .map((p) => (typeof p?.id === 'string' && PLUGIN_ID.test(p.id) ? p.id : null))
+          .filter((id): id is string => id !== null),
+      )
       throw new PreviewError('not_found')
     }
     const actualVersion = this.helpers.safeTokenLabel(target.contents?.version, MAX_VERSION_CHARS)
@@ -705,7 +783,7 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
     try {
       await this.ctx.port.request('plugins.uninstall', { pluginId })
     } catch (error) {
-      await this.refreshInstalledList(locale).catch(() => {})
+      await this.reconcileInstalledAfterFailure(locale, 'refresh_uninstall')
       throw error
     }
 
@@ -722,6 +800,11 @@ export class MarketPluginLifecycle<TInstalled extends { id: string }> {
 
   async close(): Promise<void> {
     this.verifiedListings.clear()
-    await this.discardHandle()
+    this.helpers.setKnownPlugins([])
+    try {
+      await this.discardHandle()
+    } catch (error) {
+      this.reportSafeCleanupError('discard', error)
+    }
   }
 }
