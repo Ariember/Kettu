@@ -37,6 +37,14 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   let failList = false
   let malformedList = false
   let failComments = false
+  let failChanges = false
+  let changesResponseOverride
+  let canvasLiveVersionOverride
+  let failCanvasLive = false
+  let canvasLiveResponseOverride
+  let canvasFileOverride
+  let canvasOmitFile = false
+  let canvasOmitHtml = false
   let padActiveList = 0
   let authorizedProjects = new Set(['/workspace/kettu'])
   let saveToProjectReceiptOverride
@@ -152,7 +160,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
         project: '/workspace/kettu',
         scratch: false,
         sessionId: 'sess-1',
-        version: 1,
+        version: 2,
         pages: 2,
         canvas: true,
         files: 3,
@@ -162,7 +170,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
         deletedAt: null,
         editing: [],
         type: null,
-        seen: 1,
+        seen: 2,
       },
     ],
     [
@@ -332,7 +340,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
               return {
                 title: item.title,
                 version: ver,
-                html: `<!doctype html><html><body>${XSS_CANARY}</body></html>`,
+                html: `<!doctype html><html><head><title>Interactive App &amp; Demo</title></head><body><h1>Dashboard</h1>${XSS_CANARY}<h2>Live Metrics</h2></body></html>`,
                 type: null,
                 files: [
                   { path: 'index.html', size: 2048, type: 'text/html' },
@@ -341,15 +349,20 @@ export async function verifyLiveArtifacts(ArtifactsService) {
               }
             }
             if (params.id === CANVAS_ID) {
+              const files = canvasOmitFile
+                ? canvasOmitHtml
+                  ? []
+                  : [{ path: 'home.html', size: 1200, type: 'text/html' }]
+                : [
+                    { path: 'canvas.json', size: 300, type: 'application/json' },
+                    { path: 'home.html', size: 1200, type: 'text/html' },
+                  ]
               return {
                 title: item.title,
                 version: ver,
-                html: XSS_CANARY,
+                html: canvasOmitHtml ? '' : XSS_CANARY,
                 type: null,
-                files: [
-                  { path: 'canvas.json', size: 300, type: 'application/json' },
-                  { path: 'home.html', size: 1200, type: 'text/html' },
-                ],
+                files,
               }
             }
             if (params.id === BIG_DOC_ID) {
@@ -413,9 +426,59 @@ export async function verifyLiveArtifacts(ArtifactsService) {
               return { type: 'application/json', bytes: toBuffer(JSON.stringify(book)) }
             }
             if (params.id === CANVAS_ID && params.path === 'canvas.json') {
+              if (canvasFileOverride !== undefined) {
+                return { type: 'application/json', bytes: toBuffer(canvasFileOverride) }
+              }
+              const isV1 = params.version === 1
               const doc = {
                 format: 1,
                 canvases: [{ id: 'c1', name: 'Main Flow' }],
+                pages: [
+                  {
+                    id: 'p1',
+                    canvas: 'c1',
+                    name: isV1 ? 'Landing v1' : 'Landing (file)',
+                    file: 'home.html',
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 800,
+                    locked: false,
+                  },
+                ],
+                notes: [
+                  {
+                    id: 'n1',
+                    canvas: 'c1',
+                    kind: 'sticky',
+                    color: 'yellow',
+                    x: 40,
+                    y: 20,
+                    width: 220,
+                    text: isV1 ? 'Old note' : 'File note',
+                  },
+                ],
+              }
+              return { type: 'application/json', bytes: toBuffer(JSON.stringify(doc)) }
+            }
+            throw new Error('Unexpected artifacts.file ' + params.path)
+          }
+          case 'artifacts.canvas': {
+            if (failCanvasLive) throw new Error(SECRET)
+            if (canvasLiveResponseOverride !== undefined) return canvasLiveResponseOverride
+            if (params.id !== CANVAS_ID) {
+              return { version: 1, seq: 1, doc: null, legacy: false }
+            }
+            return {
+              version: canvasLiveVersionOverride ?? 2,
+              seq: 4,
+              legacy: false,
+              doc: {
+                format: 1,
+                canvases: [
+                  { id: 'c1', name: 'Main Flow' },
+                  { id: 'c2', name: 'Mobile' },
+                ],
                 pages: [
                   {
                     id: 'p1',
@@ -426,14 +489,67 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                     y: 0,
                     width: 1280,
                     height: 800,
+                    locked: true,
+                  },
+                  {
+                    id: 'p2',
+                    canvas: 'c2',
+                    name: 'Checkout',
+                    file: 'checkout.html',
+                    x: 100,
+                    y: 40,
+                    width: 390,
+                    height: 844,
                     locked: false,
                   },
                 ],
-                notes: [{ id: 'n1', canvas: 'c1', kind: 'text', text: 'Note' }],
-              }
-              return { type: 'application/json', bytes: toBuffer(JSON.stringify(doc)) }
+                notes: [
+                  {
+                    id: 'n1',
+                    canvas: 'c1',
+                    kind: 'sticky',
+                    color: 'yellow',
+                    x: 1320,
+                    y: 40,
+                    width: 240,
+                    text: 'Hero copy approved',
+                    done: true,
+                  },
+                  {
+                    id: 'n2',
+                    canvas: 'c2',
+                    kind: 'rect',
+                    color: 'blue',
+                    x1: 20,
+                    y1: 20,
+                    x2: 200,
+                    y2: 140,
+                    by: 'sess-1',
+                  },
+                ],
+              },
             }
-            throw new Error('Unexpected artifacts.file ' + params.path)
+          }
+          case 'artifacts.changes': {
+            if (failChanges) throw new Error(SECRET)
+            if (changesResponseOverride !== undefined) return changesResponseOverride
+            if (params.id === DOC_ID) {
+              return {
+                changes: {
+                  kind: 'sections',
+                  sections: [{ heading: 'Overview', passages: 2 }],
+                },
+              }
+            }
+            if (params.id === CANVAS_ID) {
+              return {
+                changes: {
+                  kind: 'frames',
+                  frames: [{ file: 'home.html', name: 'Landing' }],
+                },
+              }
+            }
+            return { changes: null }
           }
           case 'artifacts.versions':
             if (params.id === DOC_ID) return [...docVersions]
@@ -645,6 +761,9 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   const webSummary = listed.items.find((i) => i.id === WEB_ID)
   assert.equal(webSummary.kind, 'web')
   assert.equal(webSummary.supported, false)
+  const canvasSummary = listed.items.find((i) => i.id === CANVAS_ID)
+  assert.equal(canvasSummary.kind, 'canvas')
+  assert.equal(canvasSummary.supported, true)
 
   // 3. Ownership checks reject unknown IDs and wrong-state mutations.
   await assert.rejects(() => service.handle(0, 3, { action: 'read', id: UNKNOWN_ID }), {
@@ -676,6 +795,9 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   assert.equal(docRead.detail.content.suggestedSavePath, 'Architecture Spec.md')
   assert.equal(docRead.detail.summary.unseen, false)
   assert.equal(docRead.detail.versions.length, 2)
+  assert.equal(docRead.detail.changes?.kind, 'sections')
+  assert.deepEqual(docRead.detail.changes?.items, ['Overview (2)'])
+  assert.equal(docRead.detail.changesError, null)
   assert.equal(docRead.detail.comments.length, 1)
   assert.equal(docRead.detail.comments[0].comments.length, 2)
   assert.equal(docRead.detail.commentsError, null)
@@ -699,24 +821,177 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   assert.deepEqual(sheetRead.detail.content.sheets[0].headers, ['A', 'B'])
   assert.deepEqual(sheetRead.detail.content.sheets[0].rows[1], ['DAU', '1200'])
 
-  // 6. Web and Canvas never leak or execute HTML and clearly expose unsupported state.
+  // 6. Web returns safe static summary without scripts; Canvas returns version-verified read-only overview.
   calls.length = 0
   const webRead = assertClean(await service.handle(0, 10, { action: 'read', id: WEB_ID }))
-  assert.equal(webRead.detail.content.kind, 'unsupported')
-  assert.equal(webRead.detail.content.artifactKind, 'web')
-  assert.equal(webRead.detail.content.reason, 'webview_required')
+  assert.equal(webRead.detail.content.kind, 'web')
+  assert.equal(webRead.detail.content.entryPath, 'index.html')
+  assert.equal(webRead.detail.content.pageTitle, 'Interactive App & Demo')
+  assert.deepEqual(webRead.detail.content.headings, ['Dashboard', 'Live Metrics'])
+  assert.equal(webRead.detail.content.fileCount, 2)
   assert.equal(
     calls.some(([m]) => m === 'artifacts.file'),
     false,
     'Web artifact must not fetch arbitrary HTML/JS files',
   )
 
+  calls.length = 0
   const canvasRead = assertClean(await service.handle(0, 11, { action: 'read', id: CANVAS_ID }))
-  assert.equal(canvasRead.detail.content.kind, 'unsupported')
-  assert.equal(canvasRead.detail.content.artifactKind, 'canvas')
-  assert.equal(canvasRead.detail.content.pages.length, 1)
+  assert.equal(canvasRead.detail.content.kind, 'canvas')
+  assert.equal(canvasRead.detail.content.source, 'live')
+  assert.equal(canvasRead.detail.content.canvases.length, 2)
+  assert.equal(canvasRead.detail.content.pages.length, 2)
   assert.equal(canvasRead.detail.content.pages[0].name, 'Landing')
-  assert.equal(canvasRead.detail.content.noteCount, 1)
+  assert.equal(canvasRead.detail.content.pages[0].locked, true)
+  assert.equal(canvasRead.detail.content.notes.length, 2)
+  assert.equal(canvasRead.detail.content.notes[0].done, true)
+  assert.equal(canvasRead.detail.content.notes[1].byAgent, true)
+  assert.equal(canvasRead.detail.changes?.kind, 'frames')
+  assert.deepEqual(canvasRead.detail.changes?.items, ['Landing'])
+
+  // 6b. Mismatched live canvas version must never disguise as requested version; falls back to version file.
+  calls.length = 0
+  canvasLiveVersionOverride = 99
+  const canvasMismatch = assertClean(
+    await service.handle(0, 111, { action: 'read', id: CANVAS_ID }),
+  )
+  canvasLiveVersionOverride = undefined
+  assert.equal(canvasMismatch.detail.content.kind, 'canvas')
+  assert.equal(canvasMismatch.detail.content.source, 'version')
+  assert.equal(canvasMismatch.detail.content.pages[0].name, 'Landing (file)')
+
+  // 6c. Historical canvas version must never call artifacts.canvas and must read that exact version's file.
+  calls.length = 0
+  const canvasV1 = assertClean(
+    await service.handle(0, 112, { action: 'read', id: CANVAS_ID, version: 1 }),
+  )
+  assert.equal(
+    calls.some(([m]) => m === 'artifacts.canvas'),
+    false,
+    'Historical canvas read must not query latest artifacts.canvas',
+  )
+  assert.equal(canvasV1.detail.content.kind, 'canvas')
+  assert.equal(canvasV1.detail.content.source, 'version')
+  assert.equal(canvasV1.detail.content.pages[0].name, 'Landing v1')
+  assert.equal(canvasV1.detail.content.notes[0].text, 'Old note')
+  assert.equal(canvasV1.detail.changesError, null)
+
+  // 6d. Corrupt or malformed canvas.json must fail explicitly (request_failed), never fake empty.
+  for (const badCanvas of [
+    '{not-valid-json',
+    JSON.stringify({ broken: true }),
+    JSON.stringify({ canvases: [], pages: 'nope' }),
+    JSON.stringify({ canvases: [], pages: [], notes: 'nope' }),
+  ]) {
+    canvasFileOverride = badCanvas
+    await assert.rejects(
+      () => service.handle(0, 1121, { action: 'read', id: CANVAS_ID, version: 1 }),
+      (error) => {
+        assert.equal(error.name, 'PreviewError')
+        assert.equal(error.code, 'request_failed')
+        assert.ok(!error.message.includes(SECRET))
+        return true
+      },
+    )
+  }
+  canvasFileOverride = undefined
+
+  // 6e. Live canvas failure falls back to version file ONLY if usable content exists; empty/missing fails.
+  failCanvasLive = true
+  const fallbackCanvas = assertClean(
+    await service.handle(0, 1122, { action: 'read', id: CANVAS_ID }),
+  )
+  assert.equal(fallbackCanvas.detail.content.kind, 'canvas')
+  assert.equal(fallbackCanvas.detail.content.source, 'version')
+  assert.equal(fallbackCanvas.detail.content.pages[0].name, 'Landing (file)')
+
+  canvasFileOverride = JSON.stringify({ format: 1, canvases: [], pages: [], notes: [] })
+  await assert.rejects(
+    () => service.handle(0, 1123, { action: 'read', id: CANVAS_ID }),
+    (error) => {
+      assert.equal(error.name, 'PreviewError')
+      assert.equal(error.code, 'request_failed')
+      assert.ok(!error.message.includes(SECRET))
+      return true
+    },
+  )
+  canvasFileOverride = undefined
+  canvasOmitFile = true
+  await assert.rejects(() => service.handle(0, 1124, { action: 'read', id: CANVAS_ID }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+  failCanvasLive = false
+
+  // 6f. Genuine legacy canvas (live legacy flag or historical HTML without canvas.json) is handled separately.
+  canvasLiveResponseOverride = { version: 2, seq: 1, doc: null, legacy: true }
+  const liveLegacy = assertClean(await service.handle(0, 1125, { action: 'read', id: CANVAS_ID }))
+  canvasLiveResponseOverride = undefined
+  assert.equal(liveLegacy.detail.content.kind, 'canvas')
+  assert.equal(liveLegacy.detail.content.source, 'live')
+  assert.equal(liveLegacy.detail.content.legacy, true)
+
+  const histLegacy = assertClean(
+    await service.handle(0, 1126, { action: 'read', id: CANVAS_ID, version: 1 }),
+  )
+  assert.equal(histLegacy.detail.content.kind, 'canvas')
+  assert.equal(histLegacy.detail.content.source, 'version')
+  assert.equal(histLegacy.detail.content.legacy, true)
+
+  // Missing both canvas.json and legacy HTML must fail explicitly rather than faking legacy.
+  canvasOmitHtml = true
+  await assert.rejects(
+    () => service.handle(0, 1127, { action: 'read', id: CANVAS_ID, version: 1 }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  canvasOmitHtml = false
+  canvasOmitFile = false
+
+  // Valid empty historical canvas.json remains a legitimate empty canvas (distinct from parse errors).
+  canvasFileOverride = JSON.stringify({ format: 1, canvases: [], pages: [], notes: [] })
+  const emptyCanvas = assertClean(
+    await service.handle(0, 1128, { action: 'read', id: CANVAS_ID, version: 1 }),
+  )
+  canvasFileOverride = undefined
+  assert.equal(emptyCanvas.detail.content.kind, 'canvas')
+  assert.equal(emptyCanvas.detail.content.legacy, false)
+  assert.equal(emptyCanvas.detail.content.pages.length, 0)
+
+  // 6g. artifacts.changes distinguishes legitimate null from errors and malformed responses.
+  changesResponseOverride = { changes: null }
+  const legitNoChanges = assertClean(await service.handle(0, 1129, { action: 'read', id: DOC_ID }))
+  changesResponseOverride = undefined
+  assert.equal(legitNoChanges.detail.content.kind, 'document')
+  assert.equal(legitNoChanges.detail.changes, null)
+  assert.equal(legitNoChanges.detail.changesError, null)
+
+  failChanges = true
+  const failedChanges = assertClean(await service.handle(0, 113, { action: 'read', id: DOC_ID }))
+  failChanges = false
+  assert.equal(failedChanges.detail.content.kind, 'document')
+  assert.equal(failedChanges.detail.changes, null)
+  assert.equal(failedChanges.detail.changesError, 'request_failed')
+
+  for (const badChanges of [
+    null,
+    {},
+    { changes: 'bad' },
+    { changes: { kind: 'sections', sections: 'not-array' } },
+    { changes: { kind: 'frames', frames: ['not-record'] } },
+    { changes: { kind: 'files', paths: [42] } },
+    { changes: { kind: 'unknown_kind' } },
+  ]) {
+    changesResponseOverride = badChanges
+    const badRes = assertClean(await service.handle(0, 1131, { action: 'read', id: DOC_ID }))
+    assert.equal(badRes.detail.content.kind, 'document')
+    assert.equal(badRes.detail.changes, null)
+    assert.equal(
+      badRes.detail.changesError,
+      'request_failed',
+      `Malformed changes payload must set changesError: ${JSON.stringify(badChanges)}`,
+    )
+  }
+  changesResponseOverride = undefined
 
   // 7. Oversized document refuses transfer and reports tooLarge without calling artifacts.file.
   calls.length = 0

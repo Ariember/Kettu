@@ -24,6 +24,8 @@ use crate::{
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row},
 };
 
+mod canvas;
+
 #[derive(Clone, Copy)]
 struct PageMetrics {
     width: f32,
@@ -1696,7 +1698,7 @@ impl Workbench {
                     .child(pill_badge(item.kind.label(t), mark_bg, kind_fg))
                     .when(!item.supported, |el| {
                         el.child(pill_badge(
-                            t.tr("Needs WebView", "需 WebView 渲染"),
+                            t.tr("Static overview", "静态概览"),
                             t.c("settings-warn-bg"),
                             t.c("settings-warn-ink"),
                         ))
@@ -1879,9 +1881,15 @@ impl Workbench {
     fn render_live_artifact_detail_page(
         &mut self,
         metrics: PageMetrics,
-        _window: &mut gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        if matches!(
+            self.live_artifacts.detail.as_ref().map(|d| &d.content),
+            Some(ArtifactContent::Canvas(_))
+        ) {
+            self.ensure_live_canvas_filter_input(window, cx);
+        }
         let t = self.theme;
         let selected_id = self.live_artifacts.selected_id.clone().unwrap_or_default();
         let detail = self.live_artifacts.detail.clone();
@@ -1951,6 +1959,10 @@ impl Workbench {
                             this.live_artifacts.saving_to_project = None;
                             this.live_artifacts.saved_notice = None;
                             this.live_artifacts.new_comment = None;
+                            this.live_artifacts.selected_canvas_id = None;
+                            this.live_artifacts.selected_canvas_page_id = None;
+                            this.live_artifacts.canvas_zoom_pct = 100;
+                            this.live_artifacts.canvas_filter_input = None;
                             this.live_artifacts.reply_thread_id = None;
                             this.live_artifacts.reply_input = None;
                             cx.notify();
@@ -2280,7 +2292,18 @@ impl Workbench {
                 ));
             }
 
-            let reader = self.render_live_reader(d, cx);
+            if let Some(changes) = &d.changes {
+                page_col = page_col.child(canvas::render_version_changes_strip(changes, t));
+            } else if let Some(code) = d.changes_error.as_deref() {
+                page_col = page_col.child(canvas::render_version_changes_error_strip(code, t));
+            }
+
+            let reader_w = if narrow {
+                inner_w
+            } else {
+                (inner_w - 336.0).max(280.0)
+            };
+            let reader = self.render_live_reader(d, reader_w, cx);
             let inspector = self.render_live_inspector(d, now, cx);
             let split = if narrow {
                 col()
@@ -2364,7 +2387,12 @@ impl Workbench {
         )
     }
 
-    fn render_live_reader(&self, detail: &ArtifactDetail, cx: &mut gpui::Context<Self>) -> Div {
+    fn render_live_reader(
+        &self,
+        detail: &ArtifactDetail,
+        reader_w: f32,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
         let t = self.theme;
         let can_comment =
             detail.summary.deleted_at.is_none() && detail.version >= detail.latest_version;
@@ -2636,21 +2664,25 @@ impl Workbench {
                 }
                 out.child(top).child(render_sheet_table(active_sheet, t))
             }
+            ArtifactContent::Canvas(ov) => {
+                self.render_live_canvas_overview(ov, reader_w, can_comment, cx)
+            }
+            ArtifactContent::Web(web) => self.render_live_web_overview(web, can_comment, cx),
             ArtifactContent::TooLarge { size, max_bytes } => notice_banner(
                 "Alert02Icon",
                 t.tr(
-                    "Artifact exceeds native preview size limit",
-                    "产物超出原生预览大小限制",
+                    "Artifact exceeds preview size limit",
+                    "产物超出预览大小限制",
                 ),
                 if t.zh {
                     format!(
-                        "该版本内容大小为 {}，超过原生阅读器安全上限（{}），已跳过传输。",
+                        "该版本内容大小为 {}，超过安全预览上限（{}），已跳过加载。你仍可查看文件清单与版本记录。",
                         format_bytes_short(*size),
                         format_bytes_short(*max_bytes)
                     )
                 } else {
                     format!(
-                        "This version is {}, above the native reader cap ({}). Transfer was skipped.",
+                        "This version is {}, above the preview size limit ({}). You can still inspect its file list and versions.",
                         format_bytes_short(*size),
                         format_bytes_short(*max_bytes)
                     )
@@ -2671,96 +2703,20 @@ impl Workbench {
                 ),
                 t,
             ),
-            ArtifactContent::Unsupported {
-                artifact_kind,
-                pages,
-                note_count,
-            } => {
-                let (title, desc) = match artifact_kind.as_str() {
-                    "web" => (
-                        t.tr(
-                            "Web page preview is not supported in native GPUI",
-                            "当前原生桌面暂不支持渲染网页产物",
-                        ),
-                        t.tr(
-                            "This native build has no WebView and intentionally does not execute untrusted HTML or scripts. You can still inspect versions, files, and comments here.",
-                            "当前原生 GPUI 版本未内置 WebView，且为安全起见不会执行不可信 HTML/脚本。你仍可在此切换版本、查看文件清单与评论。",
-                        ),
-                    ),
-                    "canvas" => (
-                        t.tr(
-                            "Interactive canvas is not supported in native GPUI",
-                            "当前原生桌面暂不支持交互式画布渲染",
-                        ),
-                        t.tr(
-                            "Canvas frames contain HTML pages that require a WebView. Below is the read-only page outline.",
-                            "画布页面包含需 WebView 渲染的 HTML 帧，原生端不执行不可信脚本。下方仅展示只读页面大纲。",
-                        ),
-                    ),
-                    _ => (
-                        t.tr("Unsupported artifact type", "暂不支持的产物类型"),
-                        t.tr(
-                            "This artifact type does not have a native GPUI reader yet.",
-                            "该产物类型尚未提供原生 GPUI 阅读器。",
-                        ),
-                    ),
-                };
-                let mut out = col().w_full().min_w_0().gap(px(12.0)).child(notice_banner(
-                    "BrowserIcon",
-                    title,
-                    desc,
-                    false,
-                    t,
-                    None,
-                ));
-                if !pages.is_empty() {
-                    let mut list = surface_card(t).p(px(14.0)).gap(px(8.0)).child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("text-primary"))
-                            .child(if t.zh {
-                                format!(
-                                    "画布页面大纲（{} 页 · {} 条标注）",
-                                    pages.len(),
-                                    note_count
-                                )
-                            } else {
-                                format!(
-                                    "Canvas outline ({} pages · {} notes)",
-                                    pages.len(),
-                                    note_count
-                                )
-                            }),
-                    );
-                    for page in pages {
-                        list = list.child(
-                            row()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .py(px(4.0))
-                                .border_t_1()
-                                .border_color(t.c("border-subtle"))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .text_color(t.c("text-primary"))
-                                        .child(format!("{} · {}", page.canvas, page.name)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(11.5))
-                                        .text_color(t.c("text-tertiary"))
-                                        .child(format!("{} × {}", page.width, page.height)),
-                                ),
-                        );
-                    }
-                    out = out.child(list);
-                }
-                out
-            }
+            ArtifactContent::Unsupported {} => notice_banner(
+                "BrowserIcon",
+                t.tr(
+                    "Preview unavailable for this artifact type",
+                    "暂无法预览该类型的产物",
+                ),
+                t.tr(
+                    "You can still switch versions, inspect the file list, and leave comments on the side.",
+                    "你仍可在侧栏切换历史版本、查看文件清单并参与评论。",
+                ),
+                false,
+                t,
+                None,
+            ),
         }
     }
 

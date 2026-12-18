@@ -35,12 +35,32 @@ import {
 } from '@shared/artifact-project-file'
 import { snippet, SNIPPET_CHARS } from '@shared/artifact-runtime/page-messages'
 import { CONTENT_ENTRIES, isArtifactTypeName } from '@shared/artifact-types'
-import { CANVAS_FILE, type CanvasDoc } from '@shared/canvas-doc'
+import { CANVAS_FILE } from '@shared/canvas-doc'
 import type { Deck, Slide } from '@shared/artifact-slides'
 import type { Cell, CellInput, Workbook, WorkbookSheet } from '@shared/artifact-sheet'
 import { PortRequestError } from '@shared/port-rpc'
+import {
+  extractWebOverview,
+  readCanvasOverview,
+  readVersionChanges,
+  type WireCanvasNote,
+  type WireCanvasOverview,
+  type WireCanvasPage,
+  type WireCanvasSheet,
+  type WireVersionChanges,
+  type WireWebOverview,
+} from './live-artifact-canvas'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
+
+export type {
+  WireCanvasNote,
+  WireCanvasOverview,
+  WireCanvasPage,
+  WireCanvasSheet,
+  WireVersionChanges,
+  WireWebOverview,
+}
 
 const MAX_ARTIFACTS = 1_000
 const MAX_VERSIONS = 200
@@ -60,7 +80,6 @@ const MAX_SHEETS = 16
 const MAX_SHEET_ROWS = 60
 const MAX_SHEET_COLS = 16
 const MAX_CELL_CHARS = 200
-const MAX_CANVAS_PAGES = 64
 const MAX_PROJECT_CHARS = 32_768
 const MAX_VERSION = 1_000_000
 const MAX_OFFSET = 64 * 1024 * 1024
@@ -162,13 +181,6 @@ export interface WireSheet {
   truncated: boolean
 }
 
-export interface WireCanvasPageSummary {
-  name: string
-  canvas: string
-  width: number
-  height: number
-}
-
 export type WireArtifactContent =
   | {
       kind: 'document'
@@ -193,6 +205,8 @@ export type WireArtifactContent =
       truncated: boolean
       sheets: WireSheet[]
     }
+  | WireCanvasOverview
+  | WireWebOverview
   | {
       kind: 'tooLarge'
       size: number
@@ -204,10 +218,8 @@ export type WireArtifactContent =
     }
   | {
       kind: 'unsupported'
-      artifactKind: 'web' | 'canvas' | 'unknown'
-      reason: 'webview_required' | 'unsupported_type'
-      pages: WireCanvasPageSummary[]
-      noteCount: number
+      artifactKind: 'unknown'
+      reason: 'unsupported_type'
     }
 
 export interface WireCommentMessage {
@@ -240,6 +252,8 @@ export interface WireArtifactDetail {
   content: WireArtifactContent
   versions: WireVersionSummary[]
   versionsTruncated: boolean
+  changes: WireVersionChanges | null
+  changesError: SafeErrorCode | null
   comments: WireCommentThread[] | null
   commentsTruncated: boolean
   commentsError: SafeErrorCode | null
@@ -336,7 +350,7 @@ function classifyKind(
 }
 
 function isSupportedKind(kind: WireArtifactKind): boolean {
-  return kind === 'document' || kind === 'slides' || kind === 'sheet'
+  return kind === 'document' || kind === 'slides' || kind === 'sheet' || kind === 'canvas'
 }
 
 function parseArtifactId(value: unknown): string {
@@ -772,43 +786,6 @@ function extractSheetContent(text: string): WireArtifactContent {
   }
 }
 
-function extractCanvasOutline(text: string): {
-  pages: WireCanvasPageSummary[]
-  noteCount: number
-} {
-  try {
-    const parsed = JSON.parse(text) as Partial<CanvasDoc>
-    if (!isRecord(parsed)) return { pages: [], noteCount: 0 }
-    const canvasNames = new Map<string, string>()
-    if (Array.isArray(parsed.canvases)) {
-      for (const c of parsed.canvases) {
-        if (isRecord(c) && typeof c.id === 'string') {
-          canvasNames.set(c.id, sanitizeLine(c.name, 80) || 'Canvas')
-        }
-      }
-    }
-    const pages: WireCanvasPageSummary[] = []
-    if (Array.isArray(parsed.pages)) {
-      for (const p of parsed.pages.slice(0, MAX_CANVAS_PAGES)) {
-        if (!isRecord(p)) continue
-        pages.push({
-          name: sanitizeLine(p.name, 120) || 'Page',
-          canvas:
-            typeof p.canvas === 'string'
-              ? (canvasNames.get(p.canvas) ?? sanitizeLine(p.canvas, 64))
-              : 'Canvas',
-          width: nonNegInt(p.width),
-          height: nonNegInt(p.height),
-        })
-      }
-    }
-    const noteCount = Array.isArray(parsed.notes) ? parsed.notes.length : 0
-    return { pages, noteCount }
-  } catch {
-    return { pages: [], noteCount: 0 }
-  }
-}
-
 function decodeUtf8(bytes: ArrayBuffer): string {
   return new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(bytes))
 }
@@ -1106,6 +1083,7 @@ export class ArtifactsService {
     id: string,
     read: ArtifactContent,
     summary: WireArtifactSummary,
+    isLatest: boolean,
   ): Promise<WireArtifactContent> {
     const files = Array.isArray(read.files) ? read.files : []
     const typeName = read.type?.name
@@ -1114,8 +1092,6 @@ export class ArtifactsService {
         kind: 'unsupported',
         artifactKind: 'unknown',
         reason: 'unsupported_type',
-        pages: [],
-        noteCount: 0,
       }
     }
 
@@ -1192,40 +1168,10 @@ export class ArtifactsService {
     const canvasFile = files.find((f) => f.path === CANVAS_FILE)
     const isCanvas = summary.kind === 'canvas' || summary.canvas || canvasFile !== undefined
     if (isCanvas) {
-      let pages: WireCanvasPageSummary[] = []
-      let noteCount = 0
-      if (canvasFile && nonNegInt(canvasFile.size) <= MAX_STRUCTURED_BYTES) {
-        try {
-          const file = await this.ctx.port.request('artifacts.file', {
-            id,
-            version: read.version,
-            path: CANVAS_FILE,
-          })
-          if (file.bytes.byteLength <= MAX_STRUCTURED_BYTES) {
-            const outline = extractCanvasOutline(decodeUtf8(file.bytes))
-            pages = outline.pages
-            noteCount = outline.noteCount
-          }
-        } catch {
-          // Keep unsupported metadata card even if canvas.json outline could not be read.
-        }
-      }
-      return {
-        kind: 'unsupported',
-        artifactKind: 'canvas',
-        reason: 'webview_required',
-        pages,
-        noteCount,
-      }
+      return readCanvasOverview(this.ctx.port, id, read, isLatest, MAX_STRUCTURED_BYTES)
     }
 
-    return {
-      kind: 'unsupported',
-      artifactKind: 'web',
-      reason: 'webview_required',
-      pages: [],
-      noteCount: 0,
-    }
+    return extractWebOverview(read)
   }
 
   private async readArtifact(
@@ -1248,9 +1194,35 @@ export class ArtifactsService {
       throw new PreviewError('request_failed')
     }
 
+    const shownVersion = posInt(read.version)
+    const versionsTruncated = rawVersions.length > MAX_VERSIONS
+    const versions = rawVersions
+      .slice(0, MAX_VERSIONS)
+      .map((entry) => sanitizeVersionSummary(entry as VersionSummary))
+    const filesTruncated = read.files.length > MAX_FILES
+    const files = read.files
+      .slice(0, MAX_FILES)
+      .map(sanitizeFileInfo)
+      .filter((item): item is WireArtifactFile => item !== null)
+    const latestVersion = Math.max(
+      summary.version,
+      shownVersion,
+      versions[0]?.version ?? shownVersion,
+    )
+    const isLatest = version === undefined || shownVersion >= latestVersion
+
+    const prevVersion = versions.find((v) => v.version < shownVersion)?.version ?? null
+    const compareFrom = shownVersion < latestVersion ? shownVersion : prevVersion
+    const compareTo = shownVersion < latestVersion ? latestVersion : shownVersion
+
+    const changesPromise =
+      compareFrom !== null && compareFrom < compareTo
+        ? readVersionChanges(this.ctx.port, id, compareFrom, compareTo)
+        : Promise.resolve({ changes: null, error: null })
+
     let content: WireArtifactContent
     try {
-      content = await this.readSafeContent(id, read, summary)
+      content = await this.readSafeContent(id, read, summary, isLatest)
     } catch (error) {
       throw classifyHostError(error)
     }
@@ -1273,7 +1245,8 @@ export class ArtifactsService {
       commentsError = classifyHostError(error).code
     }
 
-    const shownVersion = posInt(read.version)
+    const changesResult = await changesPromise
+
     let updatedSummary = summary
     if (markSeen && summary.deletedAt === null && shownVersion >= summary.version) {
       try {
@@ -1290,21 +1263,6 @@ export class ArtifactsService {
       }
     }
 
-    const versionsTruncated = rawVersions.length > MAX_VERSIONS
-    const versions = rawVersions
-      .slice(0, MAX_VERSIONS)
-      .map((entry) => sanitizeVersionSummary(entry as VersionSummary))
-    const filesTruncated = read.files.length > MAX_FILES
-    const files = read.files
-      .slice(0, MAX_FILES)
-      .map(sanitizeFileInfo)
-      .filter((item): item is WireArtifactFile => item !== null)
-    const latestVersion = Math.max(
-      updatedSummary.version,
-      shownVersion,
-      versions[0]?.version ?? shownVersion,
-    )
-
     return {
       action: 'read',
       detail: {
@@ -1317,6 +1275,8 @@ export class ArtifactsService {
         content,
         versions,
         versionsTruncated,
+        changes: changesResult.changes,
+        changesError: changesResult.error,
         comments,
         commentsTruncated,
         commentsError,

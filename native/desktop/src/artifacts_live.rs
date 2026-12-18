@@ -206,11 +206,79 @@ pub(crate) struct Sheet {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CanvasPageSummary {
+pub(crate) struct CanvasSheet {
+    pub(crate) id: String,
     pub(crate) name: String,
-    pub(crate) canvas: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasPage {
+    pub(crate) id: String,
+    pub(crate) canvas_id: String,
+    pub(crate) canvas_name: String,
+    pub(crate) name: String,
+    pub(crate) file: String,
+    pub(crate) x: i64,
+    pub(crate) y: i64,
     pub(crate) width: u64,
     pub(crate) height: u64,
+    pub(crate) locked: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasNote {
+    pub(crate) canvas_id: String,
+    pub(crate) kind: String,
+    pub(crate) color: String,
+    pub(crate) text: String,
+    pub(crate) done: bool,
+    pub(crate) by_agent: bool,
+    pub(crate) x: i64,
+    pub(crate) y: i64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasOverview {
+    pub(crate) source: String,
+    pub(crate) legacy: bool,
+    #[serde(default)]
+    pub(crate) canvases: Vec<CanvasSheet>,
+    #[serde(default)]
+    pub(crate) pages: Vec<CanvasPage>,
+    #[serde(default)]
+    pub(crate) notes: Vec<CanvasNote>,
+    pub(crate) total_canvases: usize,
+    pub(crate) total_pages: usize,
+    pub(crate) total_notes: usize,
+    pub(crate) truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WebOverview {
+    pub(crate) entry_path: String,
+    pub(crate) page_title: Option<String>,
+    #[serde(default)]
+    pub(crate) headings: Vec<String>,
+    pub(crate) file_count: usize,
+    pub(crate) total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VersionChanges {
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    pub(crate) kind: String,
+    pub(crate) count: usize,
+    #[serde(default)]
+    pub(crate) items: Vec<String>,
+    pub(crate) truncated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -240,20 +308,15 @@ pub(crate) enum ArtifactContent {
         truncated: bool,
         sheets: Vec<Sheet>,
     },
+    Canvas(Box<CanvasOverview>),
+    Web(Box<WebOverview>),
     TooLarge {
         size: u64,
         #[serde(rename = "maxBytes")]
         max_bytes: u64,
     },
     Empty {},
-    Unsupported {
-        #[serde(rename = "artifactKind")]
-        artifact_kind: String,
-        #[serde(default)]
-        pages: Vec<CanvasPageSummary>,
-        #[serde(default, rename = "noteCount")]
-        note_count: usize,
-    },
+    Unsupported {},
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -294,6 +357,10 @@ pub(crate) struct ArtifactDetail {
     pub(crate) versions: Vec<VersionSummary>,
     #[serde(default)]
     pub(crate) versions_truncated: bool,
+    #[serde(default)]
+    pub(crate) changes: Option<VersionChanges>,
+    #[serde(default)]
+    pub(crate) changes_error: Option<String>,
     pub(crate) comments: Option<Vec<CommentThread>>,
     #[serde(default)]
     pub(crate) comments_truncated: bool,
@@ -698,6 +765,10 @@ pub(crate) struct State {
     pub(crate) comments_in_flight: Option<PendingRequest>,
     pub(crate) selected_slide: usize,
     pub(crate) selected_sheet: usize,
+    pub(crate) selected_canvas_id: Option<String>,
+    pub(crate) selected_canvas_page_id: Option<String>,
+    pub(crate) canvas_zoom_pct: u16,
+    pub(crate) canvas_filter_input: Option<Entity<InputState>>,
     pub(crate) side_tab: DetailTab,
 
     pub(crate) renaming: Option<RenameDraft>,
@@ -730,6 +801,14 @@ impl State {
         self.list_in_flight.is_none() && ((!self.loaded && self.list_error.is_none()) || self.dirty)
     }
 
+    pub(crate) fn canvas_zoom(&self) -> u16 {
+        if self.canvas_zoom_pct == 0 {
+            100
+        } else {
+            self.canvas_zoom_pct.clamp(75, 150)
+        }
+    }
+
     fn set_detail(&mut self, detail: ArtifactDetail) {
         self.markdown_cache = match &detail.content {
             ArtifactContent::Document { markdown, .. } => {
@@ -737,6 +816,32 @@ impl State {
             }
             _ => None,
         };
+        if let ArtifactContent::Canvas(ov) = &detail.content {
+            let keep_canvas = self
+                .selected_canvas_id
+                .as_ref()
+                .is_some_and(|id| ov.canvases.iter().any(|c| &c.id == id));
+            if !keep_canvas {
+                self.selected_canvas_id = ov.canvases.first().map(|c| c.id.clone());
+            }
+            let keep_page = self
+                .selected_canvas_page_id
+                .as_ref()
+                .is_some_and(|id| ov.pages.iter().any(|p| &p.id == id));
+            if !keep_page {
+                let active_c = self.selected_canvas_id.as_deref();
+                self.selected_canvas_page_id = ov
+                    .pages
+                    .iter()
+                    .find(|p| active_c.is_none_or(|cid| p.canvas_id == cid))
+                    .or_else(|| ov.pages.first())
+                    .map(|p| p.id.clone());
+            }
+        } else {
+            self.selected_canvas_id = None;
+            self.selected_canvas_page_id = None;
+            self.canvas_zoom_pct = 100;
+        }
         if let Some(item) = self
             .items
             .iter_mut()
@@ -1166,6 +1271,10 @@ impl Workbench {
         {
             self.live_artifacts.detail = None;
             self.live_artifacts.markdown_cache = None;
+            self.live_artifacts.selected_canvas_id = None;
+            self.live_artifacts.selected_canvas_page_id = None;
+            self.live_artifacts.canvas_zoom_pct = 100;
+            self.live_artifacts.canvas_filter_input = None;
         }
         self.request_live_artifact_read(artifact_id, None, true, cx);
     }
@@ -1987,5 +2096,118 @@ mod tests {
         state.loaded = true;
         assert!(state.apply_response(0, 0, 0, Ok(json!({ "event": "changed" }))));
         assert!(state.dirty);
+    }
+
+    #[test]
+    fn canvas_web_and_changes_deserialize_and_select_initial_page() {
+        let id = "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D7";
+        let mut state = State {
+            selected_id: Some(id.into()),
+            read_in_flight: Some(PendingRead {
+                token: 21,
+                row_id: 0,
+                artifact_id: id.into(),
+            }),
+            ..Default::default()
+        };
+        assert!(state.apply_response(
+            0,
+            21,
+            0,
+            Ok(json!({
+                "detail": {
+                    "summary": sample_summary(id, "Flow Canvas", 2, None),
+                    "version": 2,
+                    "latestVersion": 2,
+                    "title": "Flow Canvas",
+                    "files": [],
+                    "content": {
+                        "kind": "canvas",
+                        "source": "live",
+                        "legacy": false,
+                        "canvases": [{ "id": "c1", "name": "Main Flow" }],
+                        "pages": [{
+                            "id": "p1",
+                            "canvasId": "c1",
+                            "canvasName": "Main Flow",
+                            "name": "Landing",
+                            "file": "home.html",
+                            "x": 0,
+                            "y": 0,
+                            "width": 1280,
+                            "height": 800,
+                            "locked": true
+                        }],
+                        "notes": [{
+                            "id": "n1",
+                            "canvasId": "c1",
+                            "kind": "sticky",
+                            "color": "yellow",
+                            "text": "Hero copy",
+                            "done": false,
+                            "byAgent": false,
+                            "x": 1300,
+                            "y": 40,
+                            "width": 200,
+                            "height": 140
+                        }],
+                        "totalCanvases": 1,
+                        "totalPages": 1,
+                        "totalNotes": 1,
+                        "truncated": false
+                    },
+                    "versions": [],
+                    "changes": {
+                        "from": 1,
+                        "to": 2,
+                        "kind": "frames",
+                        "count": 1,
+                        "items": ["Landing"],
+                        "truncated": false
+                    },
+                    "changesError": null,
+                    "comments": [],
+                    "commentsError": null
+                }
+            }))
+        ));
+        assert_eq!(state.selected_canvas_id.as_deref(), Some("c1"));
+        assert_eq!(state.selected_canvas_page_id.as_deref(), Some("p1"));
+        assert_eq!(state.canvas_zoom(), 100);
+        let detail = state.detail.as_ref().unwrap();
+        assert_eq!(detail.changes.as_ref().unwrap().kind, "frames");
+        assert!(detail.changes_error.is_none());
+        assert!(matches!(detail.content, ArtifactContent::Canvas(_)));
+
+        let web: ArtifactContent = serde_json::from_value(json!({
+            "kind": "web",
+            "entryPath": "index.html",
+            "pageTitle": "Demo",
+            "headings": ["Overview"],
+            "fileCount": 2,
+            "totalBytes": 3072
+        }))
+        .unwrap();
+        assert!(matches!(web, ArtifactContent::Web(_)));
+
+        let failed_changes_detail: ArtifactDetail = serde_json::from_value(json!({
+            "summary": sample_summary(id, "Flow Canvas", 2, None),
+            "version": 2,
+            "latestVersion": 2,
+            "title": "Flow Canvas",
+            "files": [],
+            "content": { "kind": "web", "entryPath": "index.html", "pageTitle": null, "headings": [], "fileCount": 1, "totalBytes": 128 },
+            "versions": [],
+            "changes": null,
+            "changesError": "request_failed",
+            "comments": [],
+            "commentsError": null
+        }))
+        .unwrap();
+        assert!(failed_changes_detail.changes.is_none());
+        assert_eq!(
+            failed_changes_detail.changes_error.as_deref(),
+            Some("request_failed")
+        );
     }
 }
