@@ -333,9 +333,6 @@ impl Session {
             return Some(error);
         }
         if self.live.is_draft() {
-            if self.project.is_empty() {
-                return Some("select_project");
-            }
             if self.live.checking.is_some() {
                 return Some("checking");
             }
@@ -390,7 +387,6 @@ impl Workbench {
         if self.page == Page::Chat
             && self.composer.open_menu == Some(crate::composer::ComposerMenu::Model)
             && row.is_draft()
-            && !row.project.is_empty()
             && row.live.agent_id.is_empty()
             && row.live.preview.is_none()
             && let Some(agent) = self.live.as_ref().and_then(Live::initial_agent)
@@ -458,10 +454,6 @@ impl Workbench {
         {
             return;
         }
-        if session.project.is_empty() {
-            self.notice(label("select_project", self.theme), cx);
-            return;
-        }
         let token = live.token();
         let request = Request::CheckAgent {
             agent: agent.clone(),
@@ -501,6 +493,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let remembered = (!path.is_empty()).then(|| path.clone());
+        self.remember_live_project(remembered, cx);
         if !self.sessions[self.active].is_draft() || self.page != Page::Chat {
             self.new_session(Some(path), window, cx);
             return;
@@ -511,6 +505,9 @@ impl Workbench {
             session.live.disconnect();
             session.live.agent_id.clear();
             session.agent = mark("");
+            if session.project.is_empty() {
+                self.composer.reset_launch_mode();
+            }
         }
         self.composer.focus(window, cx);
         cx.notify();
@@ -698,6 +695,8 @@ impl Workbench {
                 live.add_project(project)?;
                 if id == self.active {
                     self.select_live_project(path, window, cx);
+                } else {
+                    self.remember_live_project(Some(path), cx);
                 }
             }
             Update::Agent { id, token, agent } => {
@@ -1101,7 +1100,7 @@ mod tests {
     #[test]
     fn a_draft_requires_a_checked_agent_and_creation_blocks_a_second_prompt() {
         let mut row = draft();
-        assert_eq!(row.live_blocker(), Some("select_project"));
+        assert_eq!(row.live_blocker(), Some("select_agent"));
         row.project = "/project".into();
         assert_eq!(row.live_blocker(), Some("select_agent"));
         row.live.checking = Some(7);

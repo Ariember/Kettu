@@ -70,7 +70,10 @@ export type LiveRequest =
       mode?: string
     })
 
-type LiveProject = Pick<Project, 'path' | 'name' | 'missing' | 'pinnedAt'> & { handle?: string }
+type LiveProject = Pick<Project, 'path' | 'name' | 'missing' | 'pinnedAt'> & {
+  handle?: string
+  git?: boolean
+}
 type LiveSummary = Pick<
   SessionSummary,
   | 'id'
@@ -84,7 +87,7 @@ type LiveSummary = Pick<
   | 'pinnedAt'
   | 'pinScope'
   | 'archivedAt'
-> & { child: boolean; background: boolean; handle?: string }
+> & { child: boolean; background: boolean; scratch?: true; handle?: string }
 
 export type LiveResponse =
   | (Omit<ServiceRequest, 'data'> & { v: 1 } & ({ data: unknown } | { error: SafeErrorCode }))
@@ -111,16 +114,35 @@ export type LiveResponse =
   | (Extract<AdapterResponse, { op: 'queued' }> & { entry?: string })
   | Extract<AdapterResponse, { op: 'error' | 'removed' }>
 
-export function liveProject({ path, name, missing, pinnedAt, handle }: LiveProject): LiveProject {
-  return { path, name, missing, ...(pinnedAt !== undefined && { pinnedAt, handle }) }
+export function liveProject(
+  project: Pick<Project, 'path' | 'name' | 'missing' | 'pinnedAt' | 'repositories'> & {
+    handle?: string
+    git?: boolean
+  },
+): LiveProject {
+  const { path, name, missing, pinnedAt, handle } = project
+  const git =
+    project.git !== undefined
+      ? project.git
+      : project.repositories
+        ? project.repositories.some((repo) => repo.git)
+        : undefined
+  return {
+    path,
+    name,
+    missing,
+    ...(pinnedAt !== undefined && { pinnedAt, handle }),
+    ...(git !== undefined && { git }),
+  }
 }
 
 export function liveSummary(session: SessionSummary): LiveSummary {
   const { id, agentId, projectPath, title, status, createdAt, updatedAt, permissionCount } = session
+  const scratch = session.scratch === true
   return {
     id,
     agentId,
-    projectPath,
+    projectPath: scratch ? '' : projectPath,
     title,
     status,
     createdAt,
@@ -131,7 +153,12 @@ export function liveSummary(session: SessionSummary): LiveSummary {
     archivedAt: session.archivedAt,
     child: session.parentId != null,
     background: hasActiveBackgroundWork(session) || session.workPending === true,
+    ...(scratch && { scratch: true as const }),
   }
+}
+
+function optionalProjectPath(value: unknown): string {
+  return value === '' ? '' : projectPath(value)
 }
 
 export function projectPath(value: unknown): string {
@@ -212,7 +239,7 @@ export function parseLiveRequest(line: string): LiveRequest {
         op,
         id,
         token: numberKey(data.token),
-        project: projectPath(data.project),
+        project: optionalProjectPath(data.project),
         agent: identifier(data.agent),
         ...(data.preview === true && { preview: true }),
         ...(data.accept === undefined ? {} : { accept: numberKey(data.accept) }),
@@ -231,7 +258,7 @@ export function parseLiveRequest(line: string): LiveRequest {
         op,
         id,
         epoch: numberKey(data.epoch),
-        project: projectPath(data.project),
+        project: optionalProjectPath(data.project),
         agent: identifier(data.agent),
         ...(data.model === undefined ? {} : { model: identifier(data.model) }),
         ...(data.mode === undefined ? {} : { mode: identifier(data.mode) }),

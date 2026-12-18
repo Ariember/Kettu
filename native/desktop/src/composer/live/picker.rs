@@ -1562,10 +1562,6 @@ impl Workbench {
                                 }
                             }
                             StateCardAction::ReloadOptions => this.load_options(cx),
-                            StateCardAction::ChooseProject => {
-                                this.composer.open_menu = Some(ComposerMenu::Project);
-                                cx.notify();
-                            }
                             StateCardAction::OpenSettings => {
                                 this.composer.open_menu = None;
                                 this.settings.open_section(SectionId::Agents);

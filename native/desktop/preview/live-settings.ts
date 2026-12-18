@@ -107,6 +107,7 @@ export class LiveSettings {
   private readonly file: string
   private current: SettingsFile
   private lastSession: string | null = null
+  private lastProject: string | null = null
   private apply?: (settings: HostSettings) => Promise<void>
   private unavailable = false
   private detected?: HarnessId[]
@@ -147,8 +148,19 @@ export class LiveSettings {
     delete patch.lastSession
     if (last != null && (typeof last !== 'string' || !last || last.length > 512))
       throw new PreviewError('host_start_failed')
+    const lastProject = patch.lastProject
+    delete patch.lastProject
+    if (
+      lastProject != null &&
+      (typeof lastProject !== 'string' ||
+        !lastProject ||
+        lastProject.length > 32_768 ||
+        /[\p{Cc}\ud800-\udfff]/u.test(lastProject))
+    )
+      throw new PreviewError('host_start_failed')
     this.current = mergeSettings(this.current, checked(patch))
     if (this.current.general.restoreLastSession) this.lastSession = last ?? null
+    this.lastProject = lastProject ?? null
   }
 
   locale(): Locale {
@@ -197,16 +209,26 @@ export class LiveSettings {
     this.apply = apply
   }
 
-  private async save(settings: SettingsFile, lastSession: string | null): Promise<void> {
+  private async save(
+    settings: SettingsFile,
+    lastSession: string | null,
+    lastProject = this.lastProject,
+  ): Promise<void> {
     await checkFile(this.file)
     await checkFile(`${this.file}.tmp`)
     await writeFileAtomic(
       this.file,
-      JSON.stringify({ version: 1, lastSession, detected: this.detected, ...project(settings) }) +
-        '\n',
+      JSON.stringify({
+        version: 1,
+        lastSession,
+        lastProject,
+        detected: this.detected,
+        ...project(settings),
+      }) + '\n',
       0o600,
     )
     this.lastSession = lastSession
+    this.lastProject = lastProject
   }
 
   async remember(session: string | null): Promise<void> {
@@ -215,11 +237,21 @@ export class LiveSettings {
     if (session !== this.lastSession) await this.save(this.current, session)
   }
 
+  async rememberProject(projectPath: string | null): Promise<void> {
+    if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+    if (projectPath !== this.lastProject)
+      await this.save(this.current, this.lastSession, projectPath)
+  }
+
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
     if (!object(data)) throw new PreviewError('invalid_request')
     if (this.unavailable) throw new PreviewError('request_failed')
     if (data.action === 'get' && Object.keys(data).length === 1)
-      return { ...project(this.current), lastSession: this.lastSession }
+      return {
+        ...project(this.current),
+        lastSession: this.lastSession,
+        lastProject: this.lastProject,
+      }
     if (data.action !== 'patch' || Object.keys(data).length !== 2 || !Object.hasOwn(data, 'patch'))
       throw new PreviewError('invalid_request')
     if (!this.apply) throw new PreviewError('operation_restricted')
@@ -264,7 +296,8 @@ export class SettingsService {
     if (!object(data)) throw new PreviewError('invalid_request')
     const { action } = data
     // Registration installs settings.apply. Reads can restore the workspace while it runs.
-    if (action === 'remember' || action === 'patch') await this.agentsReady()
+    if (action === 'remember' || action === 'rememberProject' || action === 'patch')
+      await this.agentsReady()
     if (action === 'remember') {
       const session = data.session
       if (
@@ -277,6 +310,14 @@ export class SettingsService {
       )
         throw new PreviewError('invalid_request')
       await this.settings.remember(session)
+      return { remembered: true }
+    }
+    if (action === 'rememberProject') {
+      const project = data.project
+      if (Object.keys(data).length !== 2 || (project !== null && typeof project !== 'string'))
+        throw new PreviewError('invalid_request')
+      const resolved = project === null ? null : this.ctx.project(project)
+      await this.settings.rememberProject(resolved)
       return { remembered: true }
     }
     if (action !== 'today' && action !== 'sync' && action !== 'clearRecord')

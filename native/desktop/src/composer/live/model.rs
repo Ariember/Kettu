@@ -339,7 +339,6 @@ impl<'a> OptionsView<'a> {
 pub(super) struct SessionSnapshot<'a> {
     pub is_draft: bool,
     pub running: bool,
-    pub project: &'a str,
     pub agent_id: &'a str,
     pub session_mark: &'static str,
     pub checked: Option<&'a Agent>,
@@ -362,7 +361,6 @@ impl<'a> SessionSnapshot<'a> {
         Self {
             is_draft: session.is_draft(),
             running: session.running,
-            project: session.project.as_str(),
             agent_id: session.live.agent_id.as_str(),
             session_mark: session.agent,
             checked: session.live.checked.as_deref(),
@@ -769,7 +767,7 @@ pub(super) fn build_header(
             tag_tone: HeaderTagTone::Attention,
             quota_tag: None,
             locked_session: false,
-            can_retry_agent: !snap.project.is_empty(),
+            can_retry_agent: true,
         };
     }
     if snap.slot_error.is_some() {
@@ -779,7 +777,7 @@ pub(super) fn build_header(
             tag_tone: HeaderTagTone::Danger,
             quota_tag: None,
             locked_session: false,
-            can_retry_agent: !snap.project.is_empty(),
+            can_retry_agent: true,
         };
     }
     let (subtitle, tag_tone) = match availability {
@@ -799,7 +797,7 @@ pub(super) fn build_header(
         tag_tone,
         quota_tag,
         locked_session: false,
-        can_retry_agent: !snap.project.is_empty(),
+        can_retry_agent: true,
     }
 }
 
@@ -819,7 +817,6 @@ pub(super) enum StateCardAction {
     RetryAgent,
     CheckAgent,
     ReloadOptions,
-    ChooseProject,
     OpenSettings,
 }
 
@@ -955,20 +952,6 @@ pub(super) fn classify_body<'a>(snap: &SessionSnapshot<'a>, t: Theme) -> BodyVie
             primary_action: Some((
                 StateCardAction::OpenSettings,
                 t.tr("Manage agents…", "管理智能体…"),
-            )),
-            show_settings: false,
-        });
-    }
-    if snap.project.is_empty() {
-        return BodyView::State(StateCard {
-            icon: "FolderMark",
-            tinted_mark: false,
-            danger_icon: false,
-            title: t.tr("Choose a project first", "请先选择项目").into(),
-            desc: label("select_project", t).into(),
-            primary_action: Some((
-                StateCardAction::ChooseProject,
-                t.tr("Choose a project", "选择项目"),
             )),
             show_settings: false,
         });
@@ -1317,7 +1300,6 @@ mod tests {
         SessionSnapshot {
             is_draft: true,
             running: false,
-            project: "/work/app",
             agent_id: "",
             session_mark: "ComputerTerminal01Icon",
             checked: None,
@@ -1417,17 +1399,14 @@ mod tests {
             BodyView::Skeleton
         ));
 
-        // Missing project prompts project selection before checking agents.
-        let mut no_project = base_draft(Some(&agents));
-        no_project.project = "";
-        match classify_body(&no_project, theme(true)) {
+        // Ready agents without an active selection invite choosing an agent even with No project.
+        let choose_agent = base_draft(Some(&agents));
+        match classify_body(&choose_agent, theme(true)) {
             BodyView::State(card) => {
-                assert_eq!(
-                    card.primary_action,
-                    Some((StateCardAction::ChooseProject, "选择项目"))
-                );
+                assert_eq!(card.title, "选择智能体");
+                assert_eq!(card.primary_action, None);
             }
-            _ => panic!("expected project state card"),
+            _ => panic!("expected choose-agent state card"),
         }
 
         // Checking selected agent shows skeleton rows.

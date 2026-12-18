@@ -93,7 +93,9 @@ pub(super) async fn exercise(
                         let saved = crate::settings_live::capture(&app.settings);
                         app.receive_settings(id,token,Ok(saved),window,cx);
                     }
-                    ("settings","remember") => app.receive_settings(id,token,Ok(json!({"remembered":true})),window,cx),
+                    ("settings","remember" | "rememberProject") => {
+                        app.receive_settings(id, token, Ok(json!({"remembered": true})), window, cx)
+                    }
                     ("settings","today") => app.receive_settings(id,token,Ok(json!({
                         "total":48320,"cost":1.84,"unpriced":0,"recorded":true,"logs":[],"scanning":false
                     })),window,cx),

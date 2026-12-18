@@ -783,7 +783,8 @@ impl Workbench {
                 cx.listener(|this, _, window, cx| {
                     this.sidebar.close_popups();
                     this.hide_archives();
-                    this.new_session(None, window, cx);
+                    let project = this.default_draft_project();
+                    this.new_session(project, window, cx);
                 }),
             ),
         );
@@ -1585,14 +1586,15 @@ impl Workbench {
 
         let stats = self.project_folder_stats(project_key, real_indices, include_pinned);
         let is_scratch = project_key.trim().is_empty();
-        let display_name = self
-            .live
-            .as_ref()
-            .map_or_else(
+        let display_name = if is_scratch {
+            t.tr("No project", "无项目")
+        } else {
+            self.live.as_ref().map_or_else(
                 || project_display_name(project_key, t),
                 |live| live.project_name(project_key),
             )
-            .to_string();
+        }
+        .to_string();
         let row_fg = if show_tools {
             t.c("shell-ink")
         } else {
@@ -1714,6 +1716,7 @@ impl Workbench {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.sidebar.close_popups();
                                     let arg = (!p_add.trim().is_empty()).then(|| p_add.clone());
+                                    this.remember_live_project(arg.clone(), cx);
                                     this.new_session(arg, window, cx);
                                 })),
                             ),
@@ -2737,11 +2740,9 @@ impl Workbench {
                                 None,
                                 cx.listener(move |this, _, window, cx| {
                                     this.sidebar.close_popups();
-                                    this.new_session(
-                                        (!p_new.trim().is_empty()).then(|| p_new.clone()),
-                                        window,
-                                        cx,
-                                    );
+                                    let arg = (!p_new.trim().is_empty()).then(|| p_new.clone());
+                                    this.remember_live_project(arg.clone(), cx);
+                                    this.new_session(arg, window, cx);
                                 }),
                             ))
                             .children(pin)

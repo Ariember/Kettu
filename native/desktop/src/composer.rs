@@ -20,8 +20,8 @@ use gpui::{
 use gpui_component::{
     Sizable as _,
     input::{
-        Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, OutdentInline, Rope,
-        Textarea, TextareaState,
+        Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp,
+        OutdentInline, Rope, Textarea, TextareaState,
     },
     tooltip::Tooltip,
 };
@@ -369,6 +369,53 @@ struct OpenedLocalProject {
     name: String,
     path: PathBuf,
     files: Vec<String>,
+    git: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectChoice {
+    key: String,
+    label: String,
+    git: bool,
+}
+
+fn project_folder_mark(git: bool, t: Theme) -> Div {
+    row().size(px(16.)).justify_center().flex_shrink_0().child(
+        div()
+            .relative()
+            .size(px(16.))
+            .flex_shrink_0()
+            .child(icon("FolderMark", 16., t.c("project-folder-tab")))
+            .child(
+                row()
+                    .absolute()
+                    .left(px(1.35))
+                    .top(px(6.0))
+                    .w(px(13.3))
+                    .h(px(7.35))
+                    .rounded_t(px(1.75))
+                    .rounded_b(px(2.4))
+                    .bg(t.c("project-folder-body"))
+                    .justify_center()
+                    .when(git, |body| {
+                        body.child(icon("GitBranchIcon", 7.5, t.c("primary-foreground")))
+                    }),
+            ),
+    )
+}
+
+fn filter_project_choices(choices: Vec<ProjectChoice>, query: &str) -> Vec<ProjectChoice> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return choices;
+    }
+    choices
+        .into_iter()
+        .filter(|choice| {
+            let haystack = format!("{} {}", choice.label, choice.key).to_lowercase();
+            words.iter().all(|word| haystack.contains(word))
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -682,6 +729,9 @@ pub(crate) struct Composer {
     committed: Rope,
     editor_rows: usize,
     wf_search: Entity<InputState>,
+    project_search: Entity<InputState>,
+    project_search_reset: bool,
+    last_project: Option<String>,
     model_picker: models::Picker,
     drafts: panes::Drafts,
     local_projects: Vec<OpenedLocalProject>,
@@ -708,6 +758,7 @@ impl Composer {
                 .indent_with_tab(false)
         });
         let wf_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search workflows…"));
+        let project_search = cx.new(|cx| InputState::new(window, cx));
         let model_picker = models::Picker::new(window, cx);
 
         let input_sub = cx.subscribe_in(
@@ -748,11 +799,31 @@ impl Composer {
                 }
             });
 
+        let project_search_sub = cx.subscribe_in(
+            &project_search,
+            window,
+            |this: &mut Workbench, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change if this.composer.open_menu == Some(ComposerMenu::Project) => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. }
+                    if this.composer.open_menu == Some(ComposerMenu::Project)
+                        && !input.read(cx).is_composing() =>
+                {
+                    this.accept_project_search(window, cx);
+                }
+                _ => {}
+            },
+        );
+
         Self {
             input,
             committed: Rope::default(),
             editor_rows: 8,
             wf_search,
+            project_search,
+            project_search_reset: false,
+            last_project: None,
             model_picker,
             drafts: panes::Drafts::default(),
             local_projects: Vec::new(),
@@ -767,7 +838,7 @@ impl Composer {
             highlight: completions::Highlight::default(),
             mention_target: None,
             dismissed_at: None,
-            _subscriptions: vec![input_sub, wf_search_sub],
+            _subscriptions: vec![input_sub, wf_search_sub, project_search_sub],
         }
     }
 
@@ -816,6 +887,18 @@ impl Composer {
 
     pub(crate) fn is_composing(&self, cx: &App) -> bool {
         self.input.read(cx).is_composing()
+    }
+
+    pub(crate) fn reset_launch_mode(&mut self) {
+        self.drafts.current.launch_mode = LaunchMode::Chat;
+    }
+
+    pub(crate) fn remembered_project(&self) -> Option<String> {
+        self.last_project.clone()
+    }
+
+    pub(crate) fn set_remembered_project(&mut self, project: Option<String>) {
+        self.last_project = project;
     }
 
     pub(crate) fn set_value(
@@ -964,27 +1047,120 @@ impl Workbench {
         true
     }
 
-    fn known_projects(&self) -> Vec<String> {
+    fn project_choices(&self) -> Vec<ProjectChoice> {
         if let Some(live) = &self.live {
             return live
                 .projects
                 .iter()
                 .filter(|p| !p.missing)
-                .map(|p| p.path.clone())
+                .map(|p| ProjectChoice {
+                    key: p.path.clone(),
+                    label: p.name.clone(),
+                    git: p.git,
+                })
                 .collect();
         }
-        let mut out = Vec::new();
+        let mut out: Vec<ProjectChoice> = Vec::new();
         for session in &self.sessions {
-            if !session.project.is_empty() && !out.contains(&session.project) {
-                out.push(session.project.clone());
+            if !session.project.is_empty() && !out.iter().any(|p| p.key == session.project) {
+                let git = self
+                    .composer
+                    .local_projects
+                    .iter()
+                    .find(|p| p.name == session.project)
+                    .map_or(self.demo, |p| p.git);
+                out.push(ProjectChoice {
+                    key: session.project.clone(),
+                    label: session.project.clone(),
+                    git,
+                });
             }
         }
         for local in &self.composer.local_projects {
-            if !local.name.is_empty() && !out.contains(&local.name) {
-                out.push(local.name.clone());
+            if !local.name.is_empty() && !out.iter().any(|p| p.key == local.name) {
+                out.push(ProjectChoice {
+                    key: local.name.clone(),
+                    label: local.name.clone(),
+                    git: local.git,
+                });
             }
         }
         out
+    }
+
+    fn project_is_git(&self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if let Some(live) = &self.live {
+            return live.project(key).is_some_and(|p| p.git);
+        }
+        self.composer
+            .local_projects
+            .iter()
+            .find(|p| p.name == key)
+            .map_or(self.demo, |p| p.git)
+    }
+
+    fn project_search_composing(&self, cx: &App) -> bool {
+        self.composer.open_menu == Some(ComposerMenu::Project)
+            && self.composer.project_search.read(cx).is_composing()
+    }
+
+    fn prepare_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer.project_search_reset {
+            return;
+        }
+        self.composer.project_search_reset = false;
+        let placeholder = self.theme.tr("Search projects…", "搜索项目…");
+        self.composer.project_search.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
+            if state.text().len() > 0 {
+                state.set_value("", window, cx);
+            }
+            state.focus(window, cx);
+        });
+    }
+
+    fn apply_project_choice(
+        &mut self,
+        chosen: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.open_menu = None;
+        if self.live.is_some() {
+            self.select_live_project(chosen.unwrap_or_default(), window, cx);
+            return;
+        }
+        let chosen = chosen.filter(|p| !p.trim().is_empty());
+        self.remember_live_project(chosen.clone(), cx);
+        if let Some(session) = self.sessions.get_mut(self.active)
+            && session.messages.is_empty()
+        {
+            match chosen {
+                Some(project) => session.project = project,
+                None => {
+                    session.project.clear();
+                    self.composer.drafts.current.launch_mode = LaunchMode::Chat;
+                }
+            }
+            self.composer.focus(window, cx);
+            cx.notify();
+        } else {
+            self.new_session(chosen, window, cx);
+        }
+    }
+
+    fn accept_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.composer.project_search.read(cx).text().to_string();
+        if query.trim().is_empty() {
+            return;
+        }
+        let matches = filter_project_choices(self.project_choices(), &query);
+        if let Some(first) = matches.into_iter().next() {
+            self.apply_project_choice(Some(first.key), window, cx);
+        }
     }
 
     fn preview_mention_candidates(&self) -> Vec<(String, String)> {
@@ -1045,6 +1221,9 @@ impl Workbench {
             }
         }
         self.composer.open_menu = (self.composer.open_menu != Some(kind)).then_some(kind);
+        if self.composer.open_menu == Some(ComposerMenu::Project) {
+            self.composer.project_search_reset = true;
+        }
         if kind == ComposerMenu::Model && self.live.is_some() {
             self.sessions[self.active].live.preview = None;
             self.composer.model_picker.reset();
@@ -1277,13 +1456,14 @@ impl Workbench {
                         .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().trim().to_owned())
                         .filter(|n| !n.is_empty());
-                    Some((canonical, base_name, parent_name, entries))
+                    let git = canonical.join(".git").exists();
+                    Some((canonical, base_name, parent_name, entries, git))
                 })
                 .await;
 
             _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
-                    let Some((folder, base_name, parent_name, entries)) = inspected else {
+                    let Some((folder, base_name, parent_name, entries, git)) = inspected else {
                         this.notice(
                             this.theme.tr(
                                 "Could not read the selected project folder.",
@@ -1314,14 +1494,17 @@ impl Workbench {
                         slot.name = name.clone();
                         slot.path = folder.clone();
                         slot.files = entries;
+                        slot.git = git;
                     } else {
                         this.composer.local_projects.push(OpenedLocalProject {
                             name: name.clone(),
                             path: folder.clone(),
                             files: entries,
+                            git,
                         });
                     }
                     this.register_local_project(name.clone(), folder, cx);
+                    this.remember_live_project(Some(name.clone()), cx);
 
                     if this.page == Page::Chat
                         && this.overlay.is_none()
@@ -1619,7 +1802,10 @@ impl Workbench {
         let surface = content
             .id(id)
             .w(px(width_px))
-            .when(kind != ComposerMenu::Context, |d| d.p(px(4.)))
+            .when(
+                !matches!(kind, ComposerMenu::Context | ComposerMenu::Project),
+                |d| d.p(px(4.)),
+            )
             .rounded(px(12.))
             .border_1()
             .border_color(t.c("composer-line-strong"))
@@ -1642,17 +1828,15 @@ impl Workbench {
                 }
             }));
 
+        let y_offset = match anchor {
+            Anchor::TopLeft | Anchor::TopRight => 6.,
+            _ if kind == ComposerMenu::Context => -8.,
+            _ => -6.,
+        };
         deferred(
             anchored()
                 .anchor(anchor)
-                .offset(point(
-                    px(0.),
-                    px(if kind == ComposerMenu::Context {
-                        -8.
-                    } else {
-                        -6.
-                    }),
-                ))
+                .offset(point(px(0.), px(y_offset)))
                 .snap_to_window_with_margin(px(8.))
                 .child(surface),
         )
@@ -2237,137 +2421,215 @@ impl Workbench {
             .get(self.active)
             .map_or("", |s| s.project.as_str())
             .to_owned();
-        let projects = self.known_projects();
-        let pop_w = (width - 16.).clamp(210., 256.);
+        let query = self.composer.project_search.read(cx).text().to_string();
+        let projects = filter_project_choices(self.project_choices(), &query);
+        let pop_w = (width - 16.).clamp(240., 296.);
+        let no_project_selected = current.is_empty();
+        let open_shortcut = self.settings.shortcuts.label("openProject");
 
-        let mut panel = col().gap(px(2.)).child(
-            div()
+        let search_bar = row()
+            .h(px(38.))
+            .px(px(12.))
+            .gap(px(8.))
+            .child(icon("Search01Icon", 15., t.c("text-tertiary")))
+            .child(
+                Input::new(&self.composer.project_search)
+                    .xsmall()
+                    .appearance(false)
+                    .bordered(false)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(t.ui))
+                    .text_color(t.c("text-primary")),
+            );
+
+        let no_project_row = div().px(px(6.)).py(px(5.)).child(
+            row()
+                .id("composer-proj-none")
+                .h(px(34.))
                 .px(px(8.))
-                .py(px(4.))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("text-tertiary"))
-                .child(t.tr("Project", "项目")),
+                .gap(px(10.))
+                .rounded(px(8.))
+                .justify_between()
+                .cursor_pointer()
+                .role(gpui::Role::Button)
+                .aria_label(t.tr("No project", "无项目"))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                .when(no_project_selected, |d| d.bg(t.c("bg-selected")))
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.apply_project_choice(None, window, cx);
+                }))
+                .child(
+                    row()
+                        .gap(px(10.))
+                        .min_w_0()
+                        .child(icon(
+                            "NoProjectMark",
+                            16.,
+                            t.c(if no_project_selected {
+                                "text-primary"
+                            } else {
+                                "text-secondary"
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(t.ui))
+                                .when(no_project_selected, |d| d.font_weight(FontWeight::MEDIUM))
+                                .text_color(t.c(if no_project_selected {
+                                    "text-primary"
+                                } else {
+                                    "text-secondary"
+                                }))
+                                .child(t.tr("No project", "无项目")),
+                        ),
+                )
+                .when(no_project_selected, |d| {
+                    d.child(icon("Tick02Icon", 14., t.c("text-primary")))
+                }),
         );
 
         let mut items = col()
             .id("composer-projects")
+            .px(px(6.))
+            .pb(px(6.))
             .gap(px(2.))
-            .max_h(px(232.))
+            .max_h(px(280.))
             .overflow_y_scroll();
-        for (idx, project) in projects.into_iter().enumerate() {
-            let selected = project == current;
-            let chosen = project.clone();
-            let label = self
-                .live
-                .as_ref()
-                .map_or(&*project, |live| live.project_name(&project))
-                .to_owned();
+
+        if projects.is_empty() {
             items = items.child(
-                row()
-                    .id(("composer-proj-item", idx))
-                    .h(px(32.))
-                    .flex_shrink_0()
+                div()
                     .px(px(8.))
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .justify_between()
-                    .cursor_pointer()
-                    .role(gpui::Role::Button)
-                    .aria_label(SharedString::new(project.clone()))
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                    .tooltip(move |window, cx| Tooltip::new(project.clone()).build(window, cx))
-                    .when(selected, |d| d.bg(t.c("bg-selected")))
-                    .hover(|s| s.bg(t.c("bg-hover")))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.composer.open_menu = None;
-                        if this.live.is_some() {
-                            this.select_live_project(chosen.clone(), window, cx);
-                            return;
-                        }
-                        if let Some(session) = this.sessions.get_mut(this.active)
-                            && session.messages.is_empty()
-                        {
-                            session.project = chosen.clone();
-                            this.composer.focus(window, cx);
-                            cx.notify();
-                        } else {
-                            this.new_session(Some(chosen.clone()), window, cx);
-                        }
-                    }))
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .min_w_0()
-                            .child(icon("FolderMark", 16., t.c("project-folder-body")))
-                            .child(div().text_size(px(t.ui)).truncate().child(label)),
-                    )
-                    .when(selected, |d| {
-                        d.child(icon("Tick02Icon", 14., t.c("text-primary")))
+                    .py(px(8.))
+                    .text_size(px(12.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(if query.trim().is_empty() {
+                        t.tr("No recent projects", "暂无最近项目")
+                    } else {
+                        t.tr("No matching projects", "未找到匹配项目")
                     }),
             );
-        }
-
-        let no_project_selected = current.is_empty();
-        panel = panel
-            .child(items)
-            .when(self.live.is_none(), |panel| {
-                panel.child(
+        } else {
+            for (idx, project) in projects.into_iter().enumerate() {
+                let selected = project.key == current;
+                let chosen = project.key.clone();
+                let tip = project.key.clone();
+                items = items.child(
                     row()
-                        .id("composer-proj-none")
+                        .id(("composer-proj-item", idx))
                         .h(px(32.))
+                        .flex_shrink_0()
                         .px(px(8.))
-                        .gap(px(8.))
+                        .gap(px(10.))
                         .rounded(px(8.))
                         .justify_between()
                         .cursor_pointer()
-                        .when(no_project_selected, |d| d.bg(t.c("bg-selected")))
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::new(project.label.clone()))
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .when(selected, |d| d.bg(t.c("bg-selected")))
                         .hover(|s| s.bg(t.c("bg-hover")))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.composer.open_menu = None;
-                            if let Some(session) = this.sessions.get_mut(this.active)
-                                && session.messages.is_empty()
-                            {
-                                session.project.clear();
-                                this.composer.drafts.current.launch_mode = LaunchMode::Chat;
-                                this.composer.focus(window, cx);
-                                cx.notify();
-                            } else {
-                                this.new_session(None, window, cx);
-                            }
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_project_choice(Some(chosen.clone()), window, cx);
                         }))
+                        .child(
+                            row()
+                                .gap(px(10.))
+                                .min_w_0()
+                                .child(project_folder_mark(project.git, t))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(t.ui))
+                                        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                                        .text_color(t.c(if selected {
+                                            "text-primary"
+                                        } else {
+                                            "text-secondary"
+                                        }))
+                                        .truncate()
+                                        .child(project.label),
+                                ),
+                        )
+                        .when(selected, |d| {
+                            d.child(icon("Tick02Icon", 14., t.c("text-primary")))
+                        }),
+                );
+            }
+        }
+
+        let open_row = div().p(px(6.)).child(
+            row()
+                .id("composer-proj-open")
+                .h(px(34.))
+                .px(px(8.))
+                .gap(px(10.))
+                .rounded(px(8.))
+                .justify_between()
+                .cursor_pointer()
+                .role(gpui::Role::Button)
+                .aria_label(t.tr("Open project…", "打开项目…"))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.prompt_open_project(window, cx);
+                }))
+                .child(
+                    row()
+                        .gap(px(10.))
+                        .min_w_0()
+                        .child(icon("FolderOpenIcon", 15.5, t.c("text-secondary")))
                         .child(
                             div()
                                 .text_size(px(t.ui))
-                                .text_color(t.c("text-secondary"))
-                                .child(t.tr("No project", "无项目")),
-                        )
-                        .when(no_project_selected, |d| {
-                            d.child(icon("Tick02Icon", 14., t.c("text-primary")))
-                        }),
+                                .text_color(t.c("text-primary"))
+                                .truncate()
+                                .child(t.tr("Open project…", "打开项目…")),
+                        ),
                 )
-            })
-            .child(div().my(px(3.)).h(px(1.)).bg(t.c("border-subtle")))
+                .when(!open_shortcut.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(t.c("text-tertiary"))
+                            .child(open_shortcut),
+                    )
+                }),
+        );
+
+        let panel = col()
+            .child(search_bar)
+            .child(div().h(px(1.)).w_full().bg(t.c("border-subtle")))
+            .child(no_project_row)
+            .child(div().mx(px(10.)).h(px(1.)).bg(t.c("border-subtle")))
             .child(
-                menu_item(
-                    "composer-proj-open",
-                    "FolderOpenIcon",
-                    t.tr("Open project…", "打开项目…"),
-                    None,
-                    true,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.prompt_open_project(window, cx);
-                })),
-            );
+                div()
+                    .px(px(12.))
+                    .pt(px(8.))
+                    .pb(px(4.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("Recent", "最近")),
+            )
+            .child(items)
+            .child(div().h(px(1.)).w_full().bg(t.c("border-subtle")))
+            .child(open_row);
 
         self.render_popup_surface(
             ComposerMenu::Project,
             "composer-menu-project",
-            Anchor::BottomLeft,
+            Anchor::TopLeft,
             pop_w,
             panel,
             cx,
@@ -2793,6 +3055,9 @@ impl Workbench {
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Model) {
             self.prepare_model_picker(window, cx);
         }
+        if focused && self.composer.open_menu == Some(ComposerMenu::Project) {
+            self.prepare_project_picker(window, cx);
+        }
         let session = &self.sessions[index];
         let context = usage::Tray::for_session(session, self.settings.usage_composer_pills);
         if focused && context.is_none() && self.composer.open_menu == Some(ComposerMenu::Context) {
@@ -3113,9 +3378,10 @@ impl Workbench {
                     .as_ref()
                     .map_or(project, |live| live.project_name(project))
             } else {
-                t.tr("Choose a project", "选择项目")
+                t.tr("No project", "无项目")
             };
             let proj_open = open_menu == Some(ComposerMenu::Project);
+            let proj_git = self.project_is_git(project);
 
             row()
                 .w_full()
@@ -3138,7 +3404,7 @@ impl Workbench {
                                     row()
                                         .id("composer-tray-project-new")
                                         .h(px(26.))
-                                        .px(px(7.))
+                                        .px(px(8.))
                                         .gap(px(6.))
                                         .min_w_0()
                                         .rounded_full()
@@ -3158,14 +3424,23 @@ impl Workbench {
                                                 }),
                                             )
                                         })
-                                        .child(icon("FolderMark", 16., t.c("project-folder-body")))
+                                        .child(if has_project {
+                                            project_folder_mark(proj_git, t).into_any_element()
+                                        } else {
+                                            icon("NoProjectMark", 14.5, t.c("composer-muted"))
+                                                .into_any_element()
+                                        })
                                         .when(fold.show_project_label, |d| {
                                             d.child(
                                                 div()
                                                     .min_w_0()
                                                     .text_size(px(12.))
                                                     .line_height(px(16.))
-                                                    .text_color(t.c("composer-muted"))
+                                                    .text_color(t.c(if has_project || proj_open {
+                                                        "text-primary"
+                                                    } else {
+                                                        "composer-muted"
+                                                    }))
                                                     .truncate()
                                                     .child(project_text.to_owned()),
                                             )
@@ -3175,7 +3450,7 @@ impl Workbench {
                                     d.child(
                                         div()
                                             .absolute()
-                                            .top_0()
+                                            .top_full()
                                             .left_0()
                                             .child(self.render_project_popover(width, cx)),
                                     )
@@ -3273,9 +3548,11 @@ impl Workbench {
                                     },
                                 )
                                 .child(if has_project {
-                                    icon("FolderMark", 17., t.c("project-folder-body"))
+                                    project_folder_mark(self.project_is_git(project), t)
+                                        .into_any_element()
                                 } else {
                                     icon("NoProjectMark", 14., t.c("composer-muted"))
+                                        .into_any_element()
                                 })
                                 .when(fold.show_project_label, |d| {
                                     d.child(
@@ -3460,7 +3737,10 @@ impl Workbench {
                     }
                 }))
                 .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                    if this.composer.is_composing(cx) || this.model_composing(cx) {
+                    if this.composer.is_composing(cx)
+                        || this.model_composing(cx)
+                        || this.project_search_composing(cx)
+                    {
                         return;
                     }
                     if this.close_more_models(window, cx) {
@@ -4105,6 +4385,7 @@ mod tests {
             name: name1.clone(),
             path: p1.clone(),
             files: vec!["Cargo.toml".to_owned()],
+            git: true,
         }];
         let reused = resolve_local_project_name(
             &p1,
@@ -4130,5 +4411,26 @@ mod tests {
             true,
         );
         assert_eq!(name2, "work/habit-tracker (2)");
+    }
+
+    #[test]
+    fn filter_project_choices_matches_name_and_path_case_insensitively() {
+        let choices = vec![
+            ProjectChoice {
+                key: "/code/Kettu".into(),
+                label: "Kettu".into(),
+                git: true,
+            },
+            ProjectChoice {
+                key: "/code/random_signal".into(),
+                label: "random_signal".into(),
+                git: false,
+            },
+        ];
+        assert_eq!(filter_project_choices(choices.clone(), "").len(), 2);
+        let filtered = filter_project_choices(choices, "sig");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label, "random_signal");
+        assert!(!filtered[0].git);
     }
 }

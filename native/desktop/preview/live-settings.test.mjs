@@ -17,11 +17,13 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
   let gate
   const registration = Promise.withResolvers()
   let rejectHost = false
+  const knownProject = join(profile, 'demo-project')
   const port = {
     async request(method, params) {
       calls.push([method, params])
       switch (method) {
         case 'projects.list':
+          return [{ path: knownProject, name: 'Demo', missing: false }]
         case 'agents.list':
           return []
         case 'sessions.list':
@@ -106,6 +108,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(initial.general.sessionTitles, false)
     assert.equal(initial.cloud.enabled, true)
     assert.equal(initial.lastSession, null)
+    assert.equal(initial.lastProject, null)
     // Restoring the workspace can read preferences during discovery, but writes
     // must wait until the host accepts updates for the registered agents.
     send({ action: 'patch', patch: { general: { language: 'en' } } })
@@ -134,6 +137,20 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       (await invoke({ action: 'remember', session: 'local-session' })).error,
       'operation_restricted',
     )
+    // Last selected project stays persisted even when restoreLastSession is off.
+    assert.equal(
+      (await invoke({ action: 'rememberProject', project: join(profile, 'untracked') })).error,
+      'project_unavailable',
+    )
+    assert.equal(
+      (await invoke({ action: 'rememberProject', project: knownProject })).data.remembered,
+      true,
+    )
+    const reopenedProject = new LiveSettings(profile, 'en')
+    await reopenedProject.load()
+    assert.equal((await reopenedProject.handle(0, 1, get)).lastProject, knownProject)
+    assert.equal((await invoke({ action: 'rememberProject', project: null })).data.remembered, true)
+    assert.equal((await invoke(get)).data.lastProject, null)
     assert(!('agents' in initial || 'proxy' in initial || 'mcp' in initial))
     assert.equal((await invoke(get, { token: 0 })).error, 'invalid_token')
     assert.equal((await invoke(get, { service: 'sessions.create' })).error, 'unsupported_op')
