@@ -420,6 +420,32 @@ pub(super) fn sideagents_list() -> Value {
     })
 }
 
+// Fixed minimal response for automatic `rewind/status` queries on live sessions.
+pub(super) fn rewind_status() -> Value {
+    json!({
+        "kind": "status",
+        "rewound": null,
+        "canPutBack": false,
+        "putBackReason": null
+    })
+}
+
+// Fixed minimal response for composer `git/workspace` on the synthetic Orbit repo.
+pub(super) fn git_workspace(data: &Value) -> Value {
+    assert_eq!(data["project"], PROJECT);
+    json!({
+        "kind": "repo",
+        "branch": "main",
+        "oid": "a".repeat(40),
+        "detached": false,
+        "defaultBranch": "main",
+        "uncommitted": 2,
+        "branchTemplate": "",
+        "defaultWorkspace": "local",
+        "templateFailed": false
+    })
+}
+
 pub(super) async fn exercise(
     path: &Path,
     view: &Entity<Workbench>,
@@ -553,6 +579,21 @@ pub(super) async fn exercise(
             assert_eq!(app.sessions[app.active].project, PROJECT);
         })
     })?;
+    // Capture the restored live new-session composer (workflow toggle + worktree chip)
+    // using only the isolated synthetic Orbit host/project state.
+    wait_for("live composer worktree workspace", view, cx, |app| {
+        app.page == Page::Chat
+            && app.pane.is_none()
+            && app.overlay.is_none()
+            && app.composer_worktree_eligible(app.active)
+            && app
+                .composer
+                .worktree
+                .repo(PROJECT)
+                .is_some_and(|repo| repo.branch.as_deref() == Some("main"))
+    })
+    .await?;
+    frame(path, "live-composer", cx).await?;
     Ok(())
 }
 
@@ -623,5 +664,16 @@ mod tests {
             serde_json::from_value(side["agents"].clone()).expect("valid sideagent options");
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].agent_id, "claude-code");
+
+        let rewind = rewind_status();
+        assert_eq!(rewind["kind"], "status");
+        assert!(rewind["rewound"].is_null());
+        assert_eq!(rewind["canPutBack"], false);
+        assert!(rewind["putBackReason"].is_null());
+
+        let ws = git_workspace(&json!({ "project": PROJECT }));
+        assert_eq!(ws["kind"], "repo");
+        assert_eq!(ws["branch"], "main");
+        assert_eq!(ws["defaultWorkspace"], "local");
     }
 }

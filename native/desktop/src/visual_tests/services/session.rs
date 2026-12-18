@@ -24,7 +24,7 @@ pub(super) fn catalog() -> Value {
         })
     };
     json!({
-        "op": "catalog", "projects": [{"path":PROJECT,"name":"Orbit","missing":false}],
+        "op": "catalog", "projects": [{"path":PROJECT,"name":"Orbit","missing":false,"git":true}],
         "sessions":[row("release","Prepare the release",false),row("build","Build settings",true)]
     })
 }

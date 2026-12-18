@@ -67,7 +67,7 @@ pub(super) async fn exercise(
             assert_eq!(app.active, open.id);
             assert!(app.sessions[open.id].is_draft());
             app.fixture_update(
-                json!({"op":"project","id":open.id,"project":{"path":PROJECT,"name":"Orbit","missing":false}}),
+                json!({"op":"project","id":open.id,"project":{"path":PROJECT,"name":"Orbit","missing":false,"git":true}}),
                 window,
                 cx,
             );
@@ -143,6 +143,10 @@ pub(super) async fn exercise(
                            {"path":"README.md","status":"untracked","insertions":11,"deletions":0}
                         ],"omitted":0,"commits":[{"subject":"Add project shell","oid":"a".repeat(40),"pushed":false}]
                     })),window,cx),
+                    // Fixed minimal response for composer `git/workspace` on the synthetic Orbit repo.
+                    ("git","workspace") => {
+                        app.receive_git(id,token,Ok(pages::git_workspace(&data)),window,cx)
+                    }
                     ("terminal","list"|"resize") => {
                         let mut screen = terminal(&data);
                         let reply = if action=="list" {json!({"project":PROJECT,"session":null,"action":"list","tabs":[screen]})}
@@ -172,6 +176,10 @@ pub(super) async fn exercise(
                     // Fixed mock for side-chat target agent list loaded by Pane::SideChat.
                     ("sideagents","list") => {
                         app.receive_sideagents(id,token,Ok(pages::sideagents_list()),window,cx)
+                    }
+                    // Fixed minimal response for automatic `rewind/status` queries on live sessions.
+                    ("rewind","status") => {
+                        app.receive_rewind(id,token,Ok(pages::rewind_status()),window,cx)
                     }
                     ("routines","list") => app.receive_routines(id,token,Ok(json!({
                         "routines":[],
