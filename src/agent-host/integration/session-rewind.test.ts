@@ -3078,3 +3078,80 @@ it('computes rewindForkAnchor accurately for first turn, post-takeover first tur
     previousForkPoint: null,
   })
 })
+
+it('refuses sessions.putBack with textDraftOnly when saved draft cannot round-trip as plain text without mutating state', async () => {
+  const { server, window, id } = await session(['one', 'two'])
+  const before = window.entries(id)
+  const two = entryOf(window, id, 'two')
+
+  // 1) Non-text ref in saved draft: textDraftOnly rejects before unstage/restore, leaving session intact.
+  const richDraft = [
+    { type: 'text' as const, text: '  keep draft  ' },
+    { type: 'ref' as const, ref: { kind: 'image' as const, mimeType: 'image/png', data: 'AAAA' } },
+  ]
+  await window.request('sessions.rewind', { sessionId: id, entryId: two.id, draft: richDraft })
+  await window.until(() => !said(window.entries(id)).includes('two'))
+  expect(window.thread(id).session.rewound).toEqual({ turns: 1 })
+
+  await expect(
+    window.request('sessions.putBack', { sessionId: id, textDraftOnly: true }),
+  ).rejects.toMatchObject({ code: 'restricted', data: { reason: 'non_text_draft' } })
+  expect(window.thread(id).session.rewound).toEqual({ turns: 1 })
+  expect(said(window.entries(id))).toEqual(['one'])
+  expect(server.sent('thread/revert')).toEqual([])
+
+  // Legacy caller omitting textDraftOnly still restores the full rich draft losslessly.
+  expect(await window.request('sessions.putBack', { sessionId: id })).toEqual({ draft: richDraft })
+  await window.until(() => said(window.entries(id)).includes('two'))
+  expect(window.entries(id)).toEqual(before)
+  expect(window.thread(id).session.rewound).toBeNull()
+
+  // 2) Oversized or legacy-bot-context drafts also refuse without mutating state.
+  const hugeDraft = [{ type: 'text' as const, text: 'x'.repeat(256 * 1024 + 1) }]
+  await window.request('sessions.rewind', { sessionId: id, entryId: two.id, draft: hugeDraft })
+  await window.until(() => !said(window.entries(id)).includes('two'))
+  await expect(
+    window.request('sessions.putBack', { sessionId: id, textDraftOnly: true }),
+  ).rejects.toMatchObject({ code: 'restricted', data: { reason: 'draft_too_long' } })
+  expect(window.thread(id).session.rewound).toEqual({ turns: 1 })
+  expect(await window.request('sessions.putBack', { sessionId: id })).toEqual({ draft: hugeDraft })
+  await window.until(() => said(window.entries(id)).includes('two'))
+
+  const legacyDraft = [
+    { type: 'text' as const, text: '<kettu-bot-context>sys</kettu-bot-context>\nhello' },
+  ]
+  await window.request('sessions.rewind', { sessionId: id, entryId: two.id, draft: legacyDraft })
+  await window.until(() => !said(window.entries(id)).includes('two'))
+  await expect(
+    window.request('sessions.putBack', { sessionId: id, textDraftOnly: true }),
+  ).rejects.toMatchObject({ code: 'restricted', data: { reason: 'non_text_draft' } })
+  expect(window.thread(id).session.rewound).toEqual({ turns: 1 })
+  expect(await window.request('sessions.putBack', { sessionId: id })).toEqual({
+    draft: legacyDraft,
+  })
+  await window.until(() => said(window.entries(id)).includes('two'))
+
+  // 3) Empty draft and multi-part plain text preserving whitespace succeed with textDraftOnly: true.
+  await window.request('sessions.rewind', { sessionId: id, entryId: two.id, draft: [] })
+  await window.until(() => !said(window.entries(id)).includes('two'))
+  expect(await window.request('sessions.putBack', { sessionId: id, textDraftOnly: true })).toEqual({
+    draft: [],
+  })
+  await window.until(() => said(window.entries(id)).includes('two'))
+
+  const multiTextDraft = [
+    { type: 'text' as const, text: '  lead space  ' },
+    { type: 'text' as const, text: '\tsecond line  ' },
+  ]
+  await window.request('sessions.rewind', {
+    sessionId: id,
+    entryId: two.id,
+    draft: multiTextDraft,
+  })
+  await window.until(() => !said(window.entries(id)).includes('two'))
+  expect(await window.request('sessions.putBack', { sessionId: id, textDraftOnly: true })).toEqual({
+    draft: multiTextDraft,
+  })
+  await window.until(() => said(window.entries(id)).includes('two'))
+  expect(window.thread(id).session.rewound).toBeNull()
+})

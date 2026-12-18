@@ -10047,9 +10047,12 @@ export class AgentHost {
         sessions.assertUserWritable(sessionId)
         return sessions.rewind(sessionId, entryId, draft)
       },
-      'sessions.putBack': ({ sessionId }) => {
+      'sessions.putBack': ({ sessionId, textDraftOnly }) => {
         sessions.assertUserWritable(sessionId)
-        return sessions.putBack(sessionId)
+        return sessions.putBack(
+          sessionId,
+          textDraftOnly !== undefined ? { textDraftOnly } : undefined,
+        )
       },
       'sessions.previewUndoTurn': ({ sessionId, toolIds }) => {
         sessions.assertUserWritable(sessionId)

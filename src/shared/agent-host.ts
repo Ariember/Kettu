@@ -3257,7 +3257,12 @@ export interface HostContract {
     result: { content: UserContent[] }
   }
   // Brings back the turns an edit set aside, with the draft the composer held before it.
-  'sessions.putBack': { params: { sessionId: string }; result: { draft: UserContent[] } }
+  // When `textDraftOnly` is true, refuses before unstaging if the saved draft cannot be
+  // restored losslessly as plain text within the plain-text composer limit.
+  'sessions.putBack': {
+    params: { sessionId: string; textDraftOnly?: boolean }
+    result: { draft: UserContent[] }
+  }
   // Previews undoing the file changes of one turn without writing to disk.
   'sessions.previewUndoTurn': {
     params: { sessionId: string; toolIds: string[] }

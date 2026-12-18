@@ -4521,7 +4521,14 @@ export function createValidators(platform: Platform): Validators {
       const draft = Array.isArray(o.draft) && o.draft.length === 0 ? [] : promptContent(o.draft)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ACP_ID_CHARS), draft }
     },
-    'sessions.putBack': session,
+    'sessions.putBack': (params) => {
+      const o = fields(params)
+      const textDraftOnly = optionalFlag(o, 'textDraftOnly')
+      return {
+        sessionId: sessionId(o),
+        ...(textDraftOnly !== undefined ? { textDraftOnly } : {}),
+      }
+    },
     'sessions.previewUndoTurn': (params) => {
       const o = fields(params)
       if (!Array.isArray(o.toolIds) || o.toolIds.length === 0) {

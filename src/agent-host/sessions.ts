@@ -34194,7 +34194,10 @@ export class SessionManager {
    * Put back: the turns an edit set aside return where they were, with the context and the last
    * turn's ending they had; what the composer held before is handed back.
    */
-  async putBack(sessionId: string): Promise<{ draft: UserContent[] }> {
+  async putBack(
+    sessionId: string,
+    options?: { textDraftOnly?: boolean },
+  ): Promise<{ draft: UserContent[] }> {
     this.assertRegistered(sessionId)
     const record = this.recordOf(sessionId)
     if (this.isArchived(record)) throw new HostError('restricted', t('rewind.archived'))
@@ -34237,6 +34240,21 @@ export class SessionManager {
       ) {
         throw busyError(live.thread.session.status)
       }
+      if (options?.textDraftOnly === true) {
+        const problem = this.checkPlainTextDraftForPutBack(rewound.draft)
+        if (problem === 'draft_too_long') {
+          throw new HostError('restricted', 'Saved draft exceeds the plain-text length limit.', {
+            reason: 'draft_too_long',
+          })
+        }
+        if (problem !== null) {
+          throw new HostError(
+            'restricted',
+            'Saved draft contains non-text content and cannot be restored in plain-text mode.',
+            { reason: 'non_text_draft' },
+          )
+        }
+      }
       await this.unstageRewind(live)
       if (!this.isLiveCurrent(sessionId, live) || this.isArchived(live.record)) {
         throw this.rewindAbortedError(sessionId, live)
@@ -34258,6 +34276,36 @@ export class SessionManager {
         this.resumeDeferredDispatch(live)
       }
     }
+  }
+
+  private checkPlainTextDraftForPutBack(
+    draft: readonly UserContent[],
+  ): 'non_text_draft' | 'draft_too_long' | null {
+    const MAX_PLAIN_TEXT_DRAFT_UNITS = 256 * 1024
+    if (!Array.isArray(draft)) return 'non_text_draft'
+    if (draft.length === 0) return null
+    let units = 0
+    for (let i = 0; i < draft.length; i++) {
+      const item = draft[i]
+      if (
+        !item ||
+        typeof item !== 'object' ||
+        item.type !== 'text' ||
+        typeof item.text !== 'string' ||
+        item.command !== undefined
+      ) {
+        return 'non_text_draft'
+      }
+      if (stripLegacyBotContext(item.text) !== item.text) {
+        return 'non_text_draft'
+      }
+      if (i > 0) units += 1
+      units += item.text.length
+      if (units > MAX_PLAIN_TEXT_DRAFT_UNITS) {
+        return 'draft_too_long'
+      }
+    }
+    return null
   }
 
   /**
