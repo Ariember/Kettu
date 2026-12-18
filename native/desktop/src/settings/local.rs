@@ -12,7 +12,8 @@ use crate::{
     host::live::Availability,
     ui::{col, row},
 };
-use gpui::{Context, Div, div, prelude::*, px};
+use gpui::{Context, Div, Entity, Window, div, prelude::*, px};
+use gpui_component::input::InputState;
 
 pub(super) fn connection(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
@@ -51,7 +52,12 @@ pub(super) fn connection(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     )
 }
 
-pub(super) fn section(this: &mut Workbench, cx: &mut Context<Workbench>) -> Option<Div> {
+pub(super) fn section(
+    this: &mut Workbench,
+    title_input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
     use SectionId::*;
     let t = this.theme;
     let section = this.settings.section;
@@ -60,7 +66,8 @@ pub(super) fn section(this: &mut Workbench, cx: &mut Context<Workbench>) -> Opti
         Account => this.render_live_account(cx),
         Devtools => developer_tools(this, cx),
         Usage => usage(this, cx),
-        Agents | Harnesses => agents(this, cx),
+        Agents => super::agents_page::render_live_agents_page(this, title_input, window, cx),
+        Harnesses => harnesses(this),
         Permissions => col()
             .child(page_header(
                 t,
@@ -133,7 +140,7 @@ pub(super) fn section(this: &mut Workbench, cx: &mut Context<Workbench>) -> Opti
     })
 }
 
-fn agents(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+fn harnesses(this: &Workbench) -> Div {
     let t = this.theme;
     let s = &this.settings;
     let list = this.live.as_ref().map_or(&[][..], |live| live.agents());
@@ -146,9 +153,10 @@ fn agents(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             Availability::Missing => (PillTone::Neutral, t.tr("Not installed", "未安装")),
             Availability::Unavailable => (PillTone::Warning, t.tr("Unavailable", "不可用")),
         };
+        let mark_name = crate::host::live::mark(&agent.id);
         rows = rows.child(
             row()
-                .id(("local-agent", n))
+                .id(("local-harness", n))
                 .px(px(16.))
                 .py(px(12.))
                 .gap(px(10.))
@@ -156,9 +164,9 @@ fn agents(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     el.border_t_1().border_color(t.c("border-subtle"))
                 })
                 .child(crate::ui::icon(
-                    crate::host::live::mark(&agent.id),
+                    mark_name,
                     18.,
-                    t.c("shell-ink"),
+                    crate::sidebar::agent_mark_color(mark_name, t),
                 ))
                 .child(
                     div()
@@ -173,91 +181,29 @@ fn agents(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     if list.is_empty() {
         rows = rows.child(div().p(px(16.)).child(
             if this.live.as_ref().is_some_and(|live| live.agents.is_none()) {
-                t.tr("Detecting agents…", "正在检测智能体…")
+                t.tr("Detecting harnesses…", "正在检测 Harness…")
             } else {
-                t.tr("No local agents detected.", "未检测到本机智能体。")
+                t.tr("No local harnesses detected.", "未检测到本机 Harness。")
             },
         ));
     }
-    let content = col()
+    col()
         .child(page_header(
             t,
             s.section.title(t),
-            t.tr("Agents installed on this computer.", "本机安装的智能体。"),
+            t.tr(
+                "Harnesses installed on this computer.",
+                "本机安装的 Harness。",
+            ),
         ))
         .child(first_group_head(
             t,
-            t.tr("Local agents", "本机智能体"),
+            t.tr("Installed", "已安装"),
             Some(list.len()),
             None,
             None,
         ))
-        .child(rows);
-    if s.section == SectionId::Harnesses {
-        return content;
-    }
-    content
-        .child(group_head(t, t.tr("Sessions", "会话"), None, None, None))
-        .child(
-            card(t, false)
-                .child(setting_row(
-                    t,
-                    "agents-titles",
-                    s.row_state(),
-                    true,
-                    t.tr("Generate session titles", "自动生成会话标题"),
-                    Some(t.tr("Uses the configured model.", "使用已配置的模型生成标题。")),
-                    switch_btn(
-                        t,
-                        "sw-live-titles",
-                        s.auto_session_titles,
-                        false,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.auto_session_titles = !this.settings.auto_session_titles;
-                            cx.notify();
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "agents-suggestions",
-                    s.row_state(),
-                    false,
-                    t.tr("Prompt suggestions", "提示词建议"),
-                    None,
-                    switch_btn(
-                        t,
-                        "sw-live-suggest",
-                        s.prompt_suggestions,
-                        false,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.prompt_suggestions = !this.settings.prompt_suggestions;
-                            cx.notify();
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "agents-continue",
-                    s.row_state(),
-                    false,
-                    t.tr("Continue after rate limit reset", "额度恢复后继续"),
-                    None,
-                    switch_btn(
-                        t,
-                        "sw-live-continue",
-                        s.plan_limit_fallback,
-                        false,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.plan_limit_fallback = !this.settings.plan_limit_fallback;
-                            cx.notify();
-                        },
-                    ),
-                )),
-        )
+        .child(rows)
 }
 
 fn developer_tools(this: &Workbench, cx: &mut Context<Workbench>) -> Div {

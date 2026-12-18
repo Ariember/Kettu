@@ -24,6 +24,16 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         case 'projects.list':
         case 'agents.list':
           return []
+        case 'agents.options':
+          return []
+        case 'agents.lightAgents':
+          return { agents: [] }
+        case 'sessions.idleRelease':
+          return {
+            memory: 'plenty',
+            rule: { now: false, outOfView: 5, inView: 30, limit: null },
+            fallback: [],
+          }
         case 'sessions.list':
           return [{ origin: 'user', id: 'local-session', agentId: 'codex' }]
         case 'usage.status':
@@ -231,6 +241,53 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(failedWrite.error, 'request_failed')
     assert.equal(applied.at(-1).usage.fromComputer, true)
     assert.equal((await invoke(get)).data.usage.fromComputer, true)
+    await rm(file, { recursive: true, force: true })
+    rejectHost = false
+    const patchedAgentsPrefs = await invoke({
+      action: 'patch',
+      patch: {
+        general: {
+          defaultAgent: 'codex',
+          localizeUpstreamTitles: true,
+          sessionTitleConstraints: 'Always zh-CN',
+          autoSwitchAccountOnLimit: true,
+          autoArchiveFinishedSessions: false,
+          lightModel: { mode: 'session' },
+          thinkingTranslationModel: { mode: 'follow' },
+        },
+        idleSessions: { release: 'custom', outOfView: 15, inView: 60, limit: 3 },
+        startedSessions: { working: 4, reports: 12, unarchived: null },
+      },
+    })
+    assert.equal(patchedAgentsPrefs.data.general.defaultAgent, 'codex')
+    assert.equal(patchedAgentsPrefs.data.general.localizeUpstreamTitles, true)
+    assert.equal(patchedAgentsPrefs.data.general.sessionTitleConstraints, 'Always zh-CN')
+    assert.equal(patchedAgentsPrefs.data.general.autoSwitchAccountOnLimit, true)
+    assert.equal(patchedAgentsPrefs.data.general.autoArchiveFinishedSessions, false)
+    assert.deepEqual(patchedAgentsPrefs.data.idleSessions, {
+      release: 'custom',
+      outOfView: 15,
+      inView: 60,
+      limit: 3,
+    })
+    assert.deepEqual(patchedAgentsPrefs.data.startedSessions, {
+      working: 4,
+      reports: 12,
+      unarchived: null,
+    })
+    const overview = (await invoke({ action: 'agentsOverview' })).data
+    assert.deepEqual(overview.agents, [])
+    assert.equal(overview.idleRelease.memory, 'plenty')
+    const toggled = await invoke({ action: 'agentToggle', agentId: 'codex', enabled: false })
+    assert.equal(toggled.error, undefined)
+    assert.deepEqual(applied.at(-1).disabledAgents, ['codex'])
+    const startModeRes = await invoke({
+      action: 'agentStartMode',
+      agentId: 'codex',
+      mode: 'read-only',
+    })
+    assert.equal(startModeRes.error, undefined)
+    assert.equal(applied.at(-1).startModes.codex, 'read-only')
   } finally {
     await client.close()
     await rm(profile, { recursive: true, force: true, maxRetries: 3 })

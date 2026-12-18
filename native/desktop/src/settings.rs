@@ -1,3 +1,4 @@
+mod agents_page;
 mod catalog;
 mod client_pages;
 mod controls;
@@ -16,11 +17,10 @@ use crate::{
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar},
 };
 
-pub(crate) use catalog::SectionId;
 use catalog::{
-    ALL_SECTIONS, APP_SECTIONS, CLIENT_SECTIONS, HOST_SECTIONS, SearchResults, SubPage,
-    search_catalog,
+    ALL_SECTIONS, APP_SECTIONS, CLIENT_SECTIONS, HOST_SECTIONS, SearchResults, search_catalog,
 };
+pub(crate) use catalog::{SectionId, SubPage};
 use controls::{RowState, card, empty_state_card, ghost_btn, page_header};
 pub(crate) use shortcuts_page::{SHORTCUT_DEFS, combo_to_caps};
 use shortcuts_page::{ShortcutsState, render_shortcuts_page};
@@ -123,6 +123,97 @@ pub(crate) enum ProxyMode {
     Custom,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum LightModelPref {
+    #[default]
+    Small,
+    Session,
+    Pinned {
+        agent_id: String,
+        model: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ThinkingModelPref {
+    #[default]
+    Follow,
+    Pinned {
+        agent_id: String,
+        model: String,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum IdleReleaseMode {
+    #[default]
+    Auto,
+    Custom,
+    Never,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreviewAgentProfile {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) harness_id: &'static str,
+    pub(crate) harness_name: &'static str,
+    pub(crate) version: &'static str,
+    pub(crate) is_default: bool,
+    pub(crate) disabled: bool,
+    pub(crate) color: Option<&'static str>,
+    pub(crate) account_email: Option<&'static str>,
+    pub(crate) account_label: Option<&'static str>,
+    pub(crate) account_tier: Option<&'static str>,
+    pub(crate) account_kind: &'static str,
+    pub(crate) reports_limits: bool,
+    pub(crate) primary_window: Option<(&'static str, f64, u8)>,
+    pub(crate) model_idx: usize,
+    pub(crate) start_mode: Option<String>,
+    pub(crate) autocompact_pct: u8,
+}
+
+pub(crate) fn normalize_title_constraints(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let mapped = if matches!(ch, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') {
+            ' '
+        } else if ch.is_control() {
+            continue;
+        } else {
+            ch
+        };
+        if mapped.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            if out.chars().count() >= 500 {
+                break;
+            }
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+pub(crate) fn parse_started_limit(raw: &str) -> Result<Option<u16>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err(());
+    }
+    match trimmed.parse::<u16>() {
+        Ok(v) if (1..=100).contains(&v) => Ok(Some(v)),
+        _ => Err(()),
+    }
+}
+
 pub(crate) struct Settings {
     pub(crate) section: SectionId,
     pub(crate) subpage: Option<SubPage>,
@@ -140,7 +231,23 @@ pub(crate) struct Settings {
     search_text: String,
     active_nav_focus: Option<FocusHandle>,
     host_picker_focus: Option<FocusHandle>,
-    title_rule_input: Option<Entity<InputState>>,
+    pub(crate) title_rule_input: Option<Entity<InputState>>,
+    _title_rule_sub: Option<Subscription>,
+    pub(crate) started_working_input: Option<Entity<InputState>>,
+    _started_working_sub: Option<Subscription>,
+    pub(crate) started_reports_input: Option<Entity<InputState>>,
+    _started_reports_sub: Option<Subscription>,
+    pub(crate) started_unarchived_input: Option<Entity<InputState>>,
+    _started_unarchived_sub: Option<Subscription>,
+    pub(crate) started_invalid: [bool; 3],
+    pub(crate) agent_name_input: Option<Entity<InputState>>,
+    pub(crate) add_agent_open: bool,
+    pub(crate) add_agent_harness_idx: usize,
+    pub(crate) add_agent_use_default: bool,
+    pub(crate) add_agent_color: &'static str,
+    pub(crate) add_agent_error: Option<String>,
+    pub(crate) rename_agent_open: bool,
+    pub(crate) confirm_remove_agent: bool,
     proxy_url_input: Option<Entity<InputState>>,
     proxy_bypass_input: Option<Entity<InputState>>,
     inputs_locale_zh: Option<bool>,
@@ -203,12 +310,24 @@ pub(crate) struct Settings {
     pub(crate) confirm_clear_browser: bool,
 
     pub(crate) remote_access: bool,
-    pub(crate) default_agent_idx: usize,
-    pub(crate) agent_model_idx: [usize; 3],
-    pub(crate) agent_autocompact_pct: [u8; 3],
+    pub(crate) default_agent_id: Option<String>,
+    pub(crate) preview_agents: Vec<PreviewAgentProfile>,
     pub(crate) auto_session_titles: bool,
     pub(crate) prompt_suggestions: bool,
+    pub(crate) light_model: LightModelPref,
+    pub(crate) localize_upstream_titles: bool,
+    pub(crate) session_title_constraints: String,
+    pub(crate) thinking_translation_model: ThinkingModelPref,
     pub(crate) plan_limit_fallback: bool,
+    pub(crate) auto_switch_account_on_limit: bool,
+    pub(crate) auto_archive_finished_sessions: bool,
+    pub(crate) idle_release: IdleReleaseMode,
+    pub(crate) idle_out_of_view: u16,
+    pub(crate) idle_in_view: u16,
+    pub(crate) idle_limit: Option<u8>,
+    pub(crate) started_working: Option<u16>,
+    pub(crate) started_reports: Option<u16>,
+    pub(crate) started_unarchived: Option<u16>,
     pub(crate) custom_roles: Vec<(String, String, String, String)>,
     pub(crate) harness_enabled: [bool; 6],
     pub(crate) memory_enabled: bool,
@@ -267,6 +386,22 @@ impl Default for Settings {
             active_nav_focus: None,
             host_picker_focus: None,
             title_rule_input: None,
+            _title_rule_sub: None,
+            started_working_input: None,
+            _started_working_sub: None,
+            started_reports_input: None,
+            _started_reports_sub: None,
+            started_unarchived_input: None,
+            _started_unarchived_sub: None,
+            started_invalid: [false; 3],
+            agent_name_input: None,
+            add_agent_open: false,
+            add_agent_harness_idx: 0,
+            add_agent_use_default: false,
+            add_agent_color: "teal",
+            add_agent_error: None,
+            rename_agent_open: false,
+            confirm_remove_agent: false,
             proxy_url_input: None,
             proxy_bypass_input: None,
             inputs_locale_zh: None,
@@ -329,12 +464,82 @@ impl Default for Settings {
             confirm_clear_browser: false,
 
             remote_access: false,
-            default_agent_idx: 0,
-            agent_model_idx: [0, 0, 0],
-            agent_autocompact_pct: [85, 85, 85],
+            default_agent_id: Some("codex".into()),
+            preview_agents: vec![
+                PreviewAgentProfile {
+                    id: "claude-code".into(),
+                    name: "Claude Code".into(),
+                    harness_id: "claude-code",
+                    harness_name: "Claude Code",
+                    version: "2.1.12",
+                    is_default: true,
+                    disabled: false,
+                    color: None,
+                    account_email: None,
+                    account_label: Some("Custom model gateway"),
+                    account_tier: None,
+                    account_kind: "gateway",
+                    reports_limits: true,
+                    primary_window: None,
+                    model_idx: 0,
+                    start_mode: None,
+                    autocompact_pct: 85,
+                },
+                PreviewAgentProfile {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                    harness_id: "codex",
+                    harness_name: "Codex",
+                    version: "0.42.0",
+                    is_default: true,
+                    disabled: false,
+                    color: None,
+                    account_email: Some("alex@example.com"),
+                    account_label: Some("ChatGPT Pro"),
+                    account_tier: Some("100"),
+                    account_kind: "account",
+                    reports_limits: true,
+                    primary_window: Some(("seven_day", 92.0, 2)),
+                    model_idx: 0,
+                    start_mode: None,
+                    autocompact_pct: 85,
+                },
+                PreviewAgentProfile {
+                    id: "antigravity".into(),
+                    name: "Google Antigravity".into(),
+                    harness_id: "antigravity",
+                    harness_name: "Google Antigravity",
+                    version: "1.6.2",
+                    is_default: true,
+                    disabled: false,
+                    color: None,
+                    account_email: Some("dev@example.com"),
+                    account_label: Some("Google AI Ultra"),
+                    account_tier: None,
+                    account_kind: "account",
+                    reports_limits: true,
+                    primary_window: Some(("five_hour", 1.0, 0)),
+                    model_idx: 0,
+                    start_mode: None,
+                    autocompact_pct: 85,
+                },
+            ],
             auto_session_titles: true,
             prompt_suggestions: true,
+            light_model: LightModelPref::Small,
+            localize_upstream_titles: true,
+            session_title_constraints: String::new(),
+            thinking_translation_model: ThinkingModelPref::Follow,
             plan_limit_fallback: false,
+            auto_switch_account_on_limit: false,
+            auto_archive_finished_sessions: true,
+            idle_release: IdleReleaseMode::Auto,
+            idle_out_of_view: 5,
+            idle_in_view: 30,
+            idle_limit: None,
+            started_working: None,
+            started_reports: None,
+            started_unarchived: None,
             custom_roles: Vec::new(),
             harness_enabled: [true, true, true, true, true, true],
             memory_enabled: true,
@@ -389,6 +594,10 @@ impl Settings {
         [
             &self.search_input,
             &self.title_rule_input,
+            &self.started_working_input,
+            &self.started_reports_input,
+            &self.started_unarchived_input,
+            &self.agent_name_input,
             &self.proxy_url_input,
             &self.proxy_bypass_input,
         ]
@@ -445,6 +654,13 @@ impl Settings {
         if self.open_menu.take().is_some() {
             return SettingsEscape::Consumed;
         }
+        if self.add_agent_open || self.rename_agent_open || self.confirm_remove_agent {
+            self.add_agent_open = false;
+            self.add_agent_error = None;
+            self.rename_agent_open = false;
+            self.confirm_remove_agent = false;
+            return SettingsEscape::Consumed;
+        }
         if self.confirm_clear_usage || self.confirm_clear_browser {
             self.confirm_clear_usage = false;
             self.confirm_clear_browser = false;
@@ -481,6 +697,10 @@ impl Settings {
         self.subpage = None;
         self.open_menu = None;
         self.host_picker_open = false;
+        self.add_agent_open = false;
+        self.add_agent_error = None;
+        self.rename_agent_open = false;
+        self.confirm_remove_agent = false;
         self.flashed_row = None;
         self.shortcuts.cancel_recording();
         self.scroll_epoch += 1;
@@ -912,8 +1132,129 @@ impl Workbench {
             self.settings._search_sub = Some(sub);
         }
         if self.settings.title_rule_input.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(title_ph));
+            let initial = self.settings.session_title_constraints.clone();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(title_ph)
+                    .default_value(initial)
+            });
+            let sub = cx.subscribe_in(&input, window, |this, inp, ev: &InputEvent, window, cx| {
+                let commit = match ev {
+                    InputEvent::Blur => true,
+                    InputEvent::PressEnter { .. } => !inp.read(cx).is_composing(),
+                    _ => false,
+                };
+                if commit {
+                    let normalized = normalize_title_constraints(&inp.read(cx).value());
+                    if inp.read(cx).value().as_str() != normalized {
+                        let val = normalized.clone();
+                        inp.update(cx, |state, cx| state.set_value(val, window, cx));
+                    }
+                    if this.settings.session_title_constraints != normalized {
+                        this.settings.session_title_constraints = normalized;
+                        cx.notify();
+                    }
+                }
+            });
             self.settings.title_rule_input = Some(input);
+            self.settings._title_rule_sub = Some(sub);
+        }
+        let unlimited_ph = t.tr("Unlimited", "无限制");
+        let make_started_input = |slot: &mut Option<Entity<InputState>>,
+                                  sub_slot: &mut Option<Subscription>,
+                                  initial: Option<u16>,
+                                  idx: usize,
+                                  window: &mut Window,
+                                  cx: &mut Context<Self>| {
+            if slot.is_none() {
+                let val = initial.map(|v| v.to_string()).unwrap_or_default();
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(unlimited_ph)
+                        .default_value(val)
+                });
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this, inp, ev: &InputEvent, window, cx| {
+                        let raw = inp.read(cx).value().to_string();
+                        match ev {
+                            InputEvent::Change => {
+                                let invalid = parse_started_limit(&raw).is_err();
+                                if this.settings.started_invalid[idx] != invalid {
+                                    this.settings.started_invalid[idx] = invalid;
+                                    cx.notify();
+                                }
+                            }
+                            InputEvent::Blur => {
+                                if let Ok(parsed) = parse_started_limit(&raw) {
+                                    this.settings.started_invalid[idx] = false;
+                                    let shown = parsed.map(|v| v.to_string()).unwrap_or_default();
+                                    if raw != shown {
+                                        inp.update(cx, |s, cx| s.set_value(shown, window, cx));
+                                    }
+                                    match idx {
+                                        0 => this.settings.started_working = parsed,
+                                        1 => this.settings.started_reports = parsed,
+                                        _ => this.settings.started_unarchived = parsed,
+                                    }
+                                    cx.notify();
+                                }
+                            }
+                            InputEvent::PressEnter { .. } if !inp.read(cx).is_composing() => {
+                                if let Ok(parsed) = parse_started_limit(&raw) {
+                                    this.settings.started_invalid[idx] = false;
+                                    let shown = parsed.map(|v| v.to_string()).unwrap_or_default();
+                                    if raw != shown {
+                                        inp.update(cx, |s, cx| s.set_value(shown, window, cx));
+                                    }
+                                    match idx {
+                                        0 => this.settings.started_working = parsed,
+                                        1 => this.settings.started_reports = parsed,
+                                        _ => this.settings.started_unarchived = parsed,
+                                    }
+                                    cx.notify();
+                                }
+                            }
+                            _ => {}
+                        }
+                    },
+                );
+                *slot = Some(input);
+                *sub_slot = Some(sub);
+            }
+        };
+        let working_val = self.settings.started_working;
+        let reports_val = self.settings.started_reports;
+        let unarchived_val = self.settings.started_unarchived;
+        make_started_input(
+            &mut self.settings.started_working_input,
+            &mut self.settings._started_working_sub,
+            working_val,
+            0,
+            window,
+            cx,
+        );
+        make_started_input(
+            &mut self.settings.started_reports_input,
+            &mut self.settings._started_reports_sub,
+            reports_val,
+            1,
+            window,
+            cx,
+        );
+        make_started_input(
+            &mut self.settings.started_unarchived_input,
+            &mut self.settings._started_unarchived_sub,
+            unarchived_val,
+            2,
+            window,
+            cx,
+        );
+        let name_ph = t.tr("Such as Work or Backup", "如：工作号、备用号");
+        if self.settings.agent_name_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(name_ph));
+            self.settings.agent_name_input = Some(input);
         }
         if self.settings.proxy_url_input.is_none() {
             let input = cx.new(|cx| {
@@ -939,6 +1280,21 @@ impl Workbench {
             }
             if let Some(inp) = &self.settings.title_rule_input {
                 inp.update(cx, |state, cx| state.set_placeholder(title_ph, window, cx));
+            }
+            for inp in [
+                &self.settings.started_working_input,
+                &self.settings.started_reports_input,
+                &self.settings.started_unarchived_input,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                inp.update(cx, |state, cx| {
+                    state.set_placeholder(unlimited_ph, window, cx)
+                });
+            }
+            if let Some(inp) = &self.settings.agent_name_input {
+                inp.update(cx, |state, cx| state.set_placeholder(name_ph, window, cx));
             }
         }
 
@@ -1539,7 +1895,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         if self.live.is_some()
-            && let Some(page) = local::section(self, cx)
+            && let Some(page) = local::section(self, title_input, window, cx)
         {
             return page;
         }
@@ -1552,7 +1908,9 @@ impl Workbench {
             SectionId::Account => client_pages::render_account_page(self, cx),
             SectionId::Browser => client_pages::render_browser_page(self, cx),
             SectionId::Remote => host_pages::render_remote_page(self, cx),
-            SectionId::Agents => host_pages::render_agents_page(self, title_input, cx),
+            SectionId::Agents => {
+                agents_page::render_preview_agents_page(self, title_input, window, cx)
+            }
             SectionId::Roles => host_pages::render_roles_page(self, cx),
             SectionId::Harnesses => host_pages::render_harnesses_page(self, cx),
             SectionId::Providers => host_pages::render_providers_page(self, cx),

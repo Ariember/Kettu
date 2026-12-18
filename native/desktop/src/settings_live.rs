@@ -3,13 +3,14 @@
 use crate::{
     Options, Page, Theme, Workbench,
     settings::{
-        ColorMode, EffortStyle, FontScale, LanguagePref, SHORTCUT_DEFS, Settings, TokenUnit,
+        ColorMode, EffortStyle, FontScale, IdleReleaseMode, LanguagePref, LightModelPref,
+        SHORTCUT_DEFS, Settings, ThinkingModelPref, TokenUnit,
     },
 };
 use gpui::{Context, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 mod close;
 
@@ -34,18 +35,91 @@ pub(crate) fn step_zoom(percent: u16, up: bool) -> u16 {
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+enum WireLightModel {
+    Small,
+    Session,
+    Pinned {
+        #[serde(rename = "agentId")]
+        agent_id: String,
+        model: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+enum WireThinkingModel {
+    Follow,
+    Pinned {
+        #[serde(rename = "agentId")]
+        agent_id: String,
+        model: String,
+    },
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct General {
     language: LanguagePref,
+    #[serde(default)]
+    default_agent: Option<String>,
     send_key: String,
     running_send: String,
     restore_last_session: bool,
     confirm_quit_while_running: bool,
     session_titles: bool,
     prompt_suggestions: bool,
+    #[serde(default)]
+    light_model: Option<WireLightModel>,
+    #[serde(default)]
+    localize_upstream_titles: bool,
+    #[serde(default)]
+    session_title_constraints: String,
+    #[serde(default)]
+    thinking_translation_model: Option<WireThinkingModel>,
     continue_after_limit: bool,
+    #[serde(default)]
+    auto_switch_account_on_limit: bool,
+    #[serde(default = "default_true")]
+    auto_archive_finished_sessions: bool,
     auto_resume_after_update: bool,
     strict_permissions: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct IdleSessions {
+    #[serde(default)]
+    release: String,
+    #[serde(default = "default_out_of_view")]
+    out_of_view: u16,
+    #[serde(default = "default_in_view")]
+    in_view: u16,
+    #[serde(default)]
+    limit: Option<u8>,
+}
+
+fn default_out_of_view() -> u16 {
+    5
+}
+
+fn default_in_view() -> u16 {
+    30
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StartedSessions {
+    #[serde(default)]
+    working: Option<u16>,
+    #[serde(default)]
+    reports: Option<u16>,
+    #[serde(default)]
+    unarchived: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +202,10 @@ struct Snapshot {
     #[serde(rename = "lastSession")]
     last_session: Option<String>,
     general: General,
+    #[serde(rename = "idleSessions", default)]
+    idle_sessions: IdleSessions,
+    #[serde(rename = "startedSessions", default)]
+    started_sessions: StartedSessions,
     appearance: Appearance,
     thread: Thread,
     notifications: Notifications,
@@ -142,15 +220,46 @@ impl Snapshot {
     fn install(&self, s: &mut Settings) {
         let g = &self.general;
         s.language = g.language;
+        s.default_agent_id = g.default_agent.clone();
         s.send_with_enter = g.send_key == "enter";
         s.queue_while_running = g.running_send == "queue";
         s.restore_last_session = g.restore_last_session;
         s.confirm_quit = g.confirm_quit_while_running;
         s.auto_session_titles = g.session_titles;
         s.prompt_suggestions = g.prompt_suggestions;
+        s.light_model = match &g.light_model {
+            Some(WireLightModel::Session) => LightModelPref::Session,
+            Some(WireLightModel::Pinned { agent_id, model }) => LightModelPref::Pinned {
+                agent_id: agent_id.clone(),
+                model: model.clone(),
+            },
+            _ => LightModelPref::Small,
+        };
+        s.localize_upstream_titles = g.localize_upstream_titles;
+        s.session_title_constraints = g.session_title_constraints.clone();
+        s.thinking_translation_model = match &g.thinking_translation_model {
+            Some(WireThinkingModel::Pinned { agent_id, model }) => ThinkingModelPref::Pinned {
+                agent_id: agent_id.clone(),
+                model: model.clone(),
+            },
+            _ => ThinkingModelPref::Follow,
+        };
         s.plan_limit_fallback = g.continue_after_limit;
+        s.auto_switch_account_on_limit = g.auto_switch_account_on_limit;
+        s.auto_archive_finished_sessions = g.auto_archive_finished_sessions;
         s.auto_resume_after_update = g.auto_resume_after_update;
         s.strict_command_guard = g.strict_permissions;
+        s.idle_release = match self.idle_sessions.release.as_str() {
+            "custom" => IdleReleaseMode::Custom,
+            "never" => IdleReleaseMode::Never,
+            _ => IdleReleaseMode::Auto,
+        };
+        s.idle_out_of_view = self.idle_sessions.out_of_view;
+        s.idle_in_view = self.idle_sessions.in_view;
+        s.idle_limit = self.idle_sessions.limit;
+        s.started_working = self.started_sessions.working;
+        s.started_reports = self.started_sessions.reports;
+        s.started_unarchived = self.started_sessions.unarchived;
         let a = &self.appearance;
         s.color_mode = a.theme;
         s.text_scale = a.text_size;
@@ -244,14 +353,51 @@ pub(crate) fn capture(s: &Settings) -> Value {
         .filter(|(def, key)| def.default_combo != *key)
         .map(|(def, key)| (def.row_id, key))
         .collect::<BTreeMap<_, _>>();
+    let light_model = match &s.light_model {
+        LightModelPref::Small => json!({"mode": "small"}),
+        LightModelPref::Session => json!({"mode": "session"}),
+        LightModelPref::Pinned { agent_id, model } => {
+            json!({"mode": "pinned", "agentId": agent_id, "model": model})
+        }
+    };
+    let thinking_translation_model = match &s.thinking_translation_model {
+        ThinkingModelPref::Follow => json!({"mode": "follow"}),
+        ThinkingModelPref::Pinned { agent_id, model } => {
+            json!({"mode": "pinned", "agentId": agent_id, "model": model})
+        }
+    };
     json!({
         "general": {
-            "language": s.language, "sendKey": if s.send_with_enter {"enter"} else {"mod-enter"},
+            "language": s.language,
+            "defaultAgent": s.default_agent_id,
+            "sendKey": if s.send_with_enter {"enter"} else {"mod-enter"},
             "runningSend": if s.queue_while_running {"queue"} else {"steer"},
             "restoreLastSession": s.restore_last_session, "confirmQuitWhileRunning": s.confirm_quit,
             "sessionTitles": s.auto_session_titles, "promptSuggestions": s.prompt_suggestions,
-            "continueAfterLimit": s.plan_limit_fallback, "autoResumeAfterUpdate": s.auto_resume_after_update,
+            "lightModel": light_model,
+            "localizeUpstreamTitles": s.localize_upstream_titles,
+            "sessionTitleConstraints": s.session_title_constraints,
+            "thinkingTranslationModel": thinking_translation_model,
+            "continueAfterLimit": s.plan_limit_fallback,
+            "autoSwitchAccountOnLimit": s.auto_switch_account_on_limit,
+            "autoArchiveFinishedSessions": s.auto_archive_finished_sessions,
+            "autoResumeAfterUpdate": s.auto_resume_after_update,
             "strictPermissions": s.strict_command_guard
+        },
+        "idleSessions": {
+            "release": match s.idle_release {
+                IdleReleaseMode::Auto => "auto",
+                IdleReleaseMode::Custom => "custom",
+                IdleReleaseMode::Never => "never",
+            },
+            "outOfView": s.idle_out_of_view,
+            "inView": s.idle_in_view,
+            "limit": s.idle_limit
+        },
+        "startedSessions": {
+            "working": s.started_working,
+            "reports": s.started_reports,
+            "unarchived": s.started_unarchived
         },
         "appearance": {
             "theme": s.color_mode, "textSize": s.text_scale, "codeSize": s.code_scale,
@@ -332,6 +478,119 @@ pub(crate) struct Today {
     pub(crate) logs: Vec<LogStatus>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveSettingsChoice {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) full_access: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveSettingsLimit {
+    pub(crate) window: String,
+    pub(crate) label: String,
+    pub(crate) used_percent: Option<f64>,
+    pub(crate) level: String,
+    pub(crate) resets_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveSettingsAgent {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) harness_id: String,
+    pub(crate) harness_name: String,
+    pub(crate) is_default: bool,
+    pub(crate) disabled: bool,
+    pub(crate) color: Option<String>,
+    pub(crate) state: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) account_kind: String,
+    pub(crate) account_email: Option<String>,
+    pub(crate) account_label: Option<String>,
+    pub(crate) account_tier: Option<String>,
+    pub(crate) reports_limits: bool,
+    pub(crate) limits_reason: Option<String>,
+    pub(crate) limits_error: Option<String>,
+    pub(crate) observed_at: Option<i64>,
+    pub(crate) primary_limit: Option<LiveSettingsLimit>,
+    #[serde(default)]
+    pub(crate) limits: Vec<LiveSettingsLimit>,
+    #[serde(default)]
+    pub(crate) exhausted_secondary: Vec<String>,
+    pub(crate) api_key_set: Option<bool>,
+    pub(crate) can_logout: bool,
+    pub(crate) signed_in: bool,
+    pub(crate) isolation_mode: Option<String>,
+    pub(crate) takes_start_mode: bool,
+    pub(crate) start_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) modes: Vec<LiveSettingsChoice>,
+    #[serde(default)]
+    pub(crate) models: Vec<LiveSettingsChoice>,
+    #[serde(default)]
+    pub(crate) can_be_light_task: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveAddableHarness {
+    pub(crate) harness_id: String,
+    pub(crate) harness_name: String,
+    pub(crate) version: Option<String>,
+    pub(crate) can_use_default: bool,
+    pub(crate) multi_agent: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveIdleReleaseRule {
+    pub(crate) now: bool,
+    pub(crate) out_of_view: u16,
+    pub(crate) in_view: u16,
+    pub(crate) limit: Option<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveIdleReleaseState {
+    pub(crate) memory: String,
+    pub(crate) rule: Option<LiveIdleReleaseRule>,
+    #[serde(default)]
+    pub(crate) fallback: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveAgentsOverview {
+    pub(crate) agents: Vec<LiveSettingsAgent>,
+    #[serde(default)]
+    pub(crate) addable: Vec<LiveAddableHarness>,
+    pub(crate) idle_release: Option<LiveIdleReleaseState>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveAgentConfigPlace {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) exists: bool,
+    pub(crate) env_var: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveAgentDetails {
+    pub(crate) agent_id: String,
+    #[serde(default)]
+    pub(crate) config: Vec<LiveAgentConfigPlace>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     startup: bool,
@@ -349,6 +608,14 @@ pub(crate) struct State {
     pub(crate) maintenance: Option<u32>,
     today_token: Option<u32>,
     refresh_again: bool,
+    pub(crate) agents_overview: Option<LiveAgentsOverview>,
+    pub(crate) agents_overview_failed: bool,
+    pub(crate) agents_overview_token: Option<u32>,
+    agents_refresh_again: bool,
+    pub(crate) agents_action_token: Option<u32>,
+    agents_action_kind: Option<&'static str>,
+    pub(crate) agent_details: HashMap<String, Vec<LiveAgentConfigPlace>>,
+    agent_details_token: Option<u32>,
 }
 
 impl State {
@@ -405,6 +672,14 @@ impl State {
         self.today_token = None;
         self.refresh_again = false;
         self.maintenance = None;
+        self.agents_overview = None;
+        self.agents_overview_failed = false;
+        self.agents_overview_token = None;
+        self.agents_refresh_again = false;
+        self.agents_action_token = None;
+        self.agents_action_kind = None;
+        self.agent_details.clear();
+        self.agent_details_token = None;
     }
 
     pub(crate) fn loaded(&self) -> bool {
@@ -525,6 +800,53 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn refresh_live_agents_overview(&mut self, cx: &mut Context<Self>) {
+        if self.live_settings.agents_overview_token.is_some() {
+            self.live_settings.agents_refresh_again = true;
+            return;
+        }
+        self.live_settings.agents_overview_token = self.send_service(
+            "settings",
+            self.active,
+            json!({"action": "agentsOverview"}),
+            cx,
+        );
+        self.live_settings.agents_overview_failed =
+            self.live_settings.agents_overview_token.is_none();
+        cx.notify();
+    }
+
+    pub(crate) fn load_live_agent_details(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        self.live_settings.agent_details_token = self.send_service(
+            "settings",
+            self.active,
+            json!({"action": "agentDetails", "agentId": agent_id}),
+            cx,
+        );
+    }
+
+    pub(crate) fn run_live_agent_action(
+        &mut self,
+        kind: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_settings.agents_action_token.is_some() {
+            return;
+        }
+        if let Some(token) = self.send_service("settings", self.active, payload, cx) {
+            self.live_settings.agents_action_token = Some(token);
+            self.live_settings.agents_action_kind = Some(kind);
+            cx.notify();
+        } else {
+            self.notice(
+                self.theme
+                    .tr("Local service request failed.", "本机服务请求失败。"),
+                cx,
+            );
+        }
+    }
+
     pub(crate) fn load_live_settings(&mut self, cx: &mut Context<Self>) {
         if self.live_settings.pending.is_some() {
             return;
@@ -589,8 +911,40 @@ impl Workbench {
         s.last_theme_dark = Some(self.theme.dark);
         s.last_theme_zh = Some(self.theme.zh);
         s.sync_typography_to_theme(&mut self.theme);
-        self.composer.set_submit_on_enter(s.send_with_enter, cx);
-        let left = s.usage_show_left;
+        if let Some(inp) = self.settings.title_rule_input.clone() {
+            let val = self.settings.session_title_constraints.clone();
+            inp.update(cx, |state, cx| {
+                if state.value().as_str() != val {
+                    state.set_value(val, window, cx);
+                }
+            });
+        }
+        for (inp_opt, val_opt) in [
+            (
+                self.settings.started_working_input.clone(),
+                self.settings.started_working,
+            ),
+            (
+                self.settings.started_reports_input.clone(),
+                self.settings.started_reports,
+            ),
+            (
+                self.settings.started_unarchived_input.clone(),
+                self.settings.started_unarchived,
+            ),
+        ] {
+            if let Some(inp) = inp_opt {
+                let text = val_opt.map(|v| v.to_string()).unwrap_or_default();
+                inp.update(cx, |state, cx| {
+                    if state.value().as_str() != text {
+                        state.set_value(text, window, cx);
+                    }
+                });
+            }
+        }
+        self.composer
+            .set_submit_on_enter(self.settings.send_with_enter, cx);
+        let left = self.settings.usage_show_left;
         self.set_limit_display(left);
         self.apply_theme(window, cx);
     }
@@ -604,8 +958,14 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if token == 0 {
-            if result.is_ok_and(|data| data["event"] == "usage") && self.live_settings.loaded() {
-                self.refresh_today(cx);
+            if let Ok(data) = result
+                && self.live_settings.loaded()
+            {
+                if data["event"] == "usage" {
+                    self.refresh_today(cx);
+                } else if data["event"] == "agents" {
+                    self.refresh_live_agents_overview(cx);
+                }
             }
             return;
         }
@@ -653,6 +1013,85 @@ impl Workbench {
             self.refresh_today(cx);
             return;
         }
+        if self.live_settings.agents_overview_token == Some(token) {
+            self.live_settings.agents_overview_token = None;
+            let parsed = result
+                .ok()
+                .and_then(|v| serde_json::from_value::<LiveAgentsOverview>(v).ok());
+            if let Some(overview) = parsed {
+                self.live_settings.agents_overview = Some(overview);
+                self.live_settings.agents_overview_failed = false;
+            } else {
+                self.live_settings.agents_overview_failed = true;
+            }
+            if std::mem::take(&mut self.live_settings.agents_refresh_again) {
+                self.refresh_live_agents_overview(cx);
+            }
+            cx.notify();
+            return;
+        }
+        if self.live_settings.agent_details_token == Some(token) {
+            self.live_settings.agent_details_token = None;
+            if let Ok(v) = result
+                && let Ok(details) = serde_json::from_value::<LiveAgentDetails>(v)
+            {
+                self.live_settings
+                    .agent_details
+                    .insert(details.agent_id, details.config);
+                cx.notify();
+            }
+            return;
+        }
+        if self.live_settings.agents_action_token == Some(token) {
+            self.live_settings.agents_action_token = None;
+            let kind = self.live_settings.agents_action_kind.take();
+            match result {
+                Ok(data) => {
+                    if kind == Some("add") {
+                        if let Some(overview_val) = data.get("overview").cloned()
+                            && let Ok(overview) =
+                                serde_json::from_value::<LiveAgentsOverview>(overview_val)
+                        {
+                            self.live_settings.agents_overview = Some(overview);
+                            self.live_settings.agents_overview_failed = false;
+                        }
+                        self.settings.add_agent_open = false;
+                        self.settings.add_agent_error = None;
+                        if let Some(id) = data.get("agentId").and_then(Value::as_str) {
+                            self.settings.subpage =
+                                Some(crate::settings::SubPage::AgentDetail(id.to_owned()));
+                            self.settings.scroll_epoch += 1;
+                            self.load_live_agent_details(id, cx);
+                        }
+                    } else if let Ok(overview) = serde_json::from_value::<LiveAgentsOverview>(data)
+                    {
+                        self.live_settings.agents_overview = Some(overview);
+                        self.live_settings.agents_overview_failed = false;
+                        if kind == Some("remove") {
+                            self.settings.confirm_remove_agent = false;
+                            self.settings.subpage = None;
+                            self.settings.scroll_epoch += 1;
+                        } else if kind == Some("rename") {
+                            self.settings.rename_agent_open = false;
+                        }
+                    }
+                    cx.notify();
+                }
+                Err(_) => {
+                    let msg = self.theme.tr(
+                        "Could not complete the agent action.",
+                        "智能体操作未能完成。",
+                    );
+                    if kind == Some("add") {
+                        self.settings.add_agent_error = Some(msg.to_owned());
+                    } else {
+                        self.notice(msg, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let Some(pending) = self.live_settings.pending.take_if(|p| p.token == token) else {
             return;
         };
@@ -666,6 +1105,7 @@ impl Workbench {
                 self.restore_live_selection(&saved, window, cx);
                 self.load_live_account(cx);
                 self.refresh_today(cx);
+                self.refresh_live_agents_overview(cx);
             }
             (Some(sent), Some(saved)) => {
                 self.live_settings.failed = false;
