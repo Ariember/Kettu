@@ -12,6 +12,10 @@ const SECRET_BALANCE_URL = 'https://billing.internal.example/v1/secret-balance?t
 const SECRET_ERROR_TEXT = `401 Unauthorized using ${SECRET_KEY} from /Users/dev/.env`
 const SECRET_PATH = '/v1/private-gateway/secret-token-path'
 const SECRET_EMAIL = 'owner-private@example.test'
+const SECRET_SOURCE_FILE = '/Users/private-dev/.claude/settings.json'
+const SECRET_DISCOVERED_ID = 'disc-internal-path-hash-9911'
+const SECRET_ENV_FIELD = 'ANTHROPIC_AUTH_TOKEN_PRIVATE'
+const SECRET_CONFIG_KEY = 'private-org-relay-key'
 
 function assertNoSecrets(value) {
   const serialized = JSON.stringify(value)
@@ -24,10 +28,17 @@ function assertNoSecrets(value) {
     SECRET_ERROR_TEXT,
     SECRET_PATH,
     SECRET_EMAIL,
+    SECRET_SOURCE_FILE,
+    SECRET_DISCOVERED_ID,
+    SECRET_ENV_FIELD,
+    SECRET_CONFIG_KEY,
     'balanceSpec',
     'headers',
     'apiKey',
     'binaryPath',
+    '"sourceFile":',
+    'keyField',
+    'endpointField',
     'user:pass',
     'https://',
     'http://',
@@ -46,7 +57,53 @@ export async function verifyLiveProviders(ProvidersService) {
   let failList = false
   let failAgents = false
   let failWrite = false
+  let failDiscover = false
+  let failImport = false
+  let failProbe = false
+  let probeTestOverride = null
+  let probeRefreshOverride = null
   let malformedProviders = false
+
+  const discoveredByAgent = {
+    'claude-code': [
+      {
+        id: SECRET_DISCOVERED_ID,
+        agentId: 'claude-code',
+        harnessId: 'claude-code',
+        sourceFile: SECRET_SOURCE_FILE,
+        sourceFileName: 'settings.json',
+        protocol: 'anthropic',
+        baseUrl: `https://glm.example.test${SECRET_PATH}?token=${SECRET_KEY}`,
+        hostLabel: 'glm.example.test/api/anthropic',
+        endpointField: 'ANTHROPIC_BASE_URL',
+        keyField: SECRET_ENV_FIELD,
+        authKind: 'x-api-key',
+        keyFound: true,
+        keyLast4: SECRET_LAST4,
+        headers: { [SECRET_HEADER_NAME]: SECRET_HEADER_VALUE },
+        isLocal: false,
+        model: 'glm-4.7',
+        configKey: SECRET_CONFIG_KEY,
+        matchedPresetId: 'zhipu',
+        matchedPresetName: 'Zhipu GLM',
+      },
+      {
+        id: 'cred-url-discovered',
+        agentId: 'claude-code',
+        harnessId: 'claude-code',
+        sourceFile: SECRET_SOURCE_FILE,
+        sourceFileName: 'settings.json',
+        protocol: 'anthropic',
+        baseUrl: 'https://user:pass@leaky.example.test/anthropic',
+        hostLabel: 'leaky.example.test',
+        endpointField: 'ANTHROPIC_BASE_URL',
+        authKind: 'bearer',
+        keyFound: false,
+        isLocal: false,
+      },
+    ],
+    codex: [],
+  }
 
   const providersStore = [
     {
@@ -317,6 +374,96 @@ export async function verifyLiveProviders(ProvidersService) {
           }
           return structuredClone(agentConfigs[params.agentId])
         }
+        if (method === 'agentProviders.discover') {
+          if (failDiscover) throw new Error(SECRET_ERROR_TEXT)
+          return structuredClone(discoveredByAgent[params.agentId] ?? [])
+        }
+        if (method === 'agentProviders.import') {
+          if (failImport) throw new Error(SECRET_ERROR_TEXT)
+          const list = discoveredByAgent[params.agentId] ?? []
+          const entry = list.find((item) => item.id === params.discoveredId)
+          if (!entry) throw new Error('Not found')
+          const imported = {
+            id: 'imported-zhipu',
+            name: params.name,
+            icon: 'zhipu',
+            kind: 'preset',
+            presetId: 'zhipu',
+            followPresetUpdates: true,
+            isLocal: entry.isLocal,
+            endpoints: { [entry.protocol]: entry.baseUrl },
+            authKind: entry.authKind,
+            headers: { [SECRET_HEADER_NAME]: SECRET_HEADER_VALUE },
+            key: { set: entry.keyFound, last4: entry.keyFound ? SECRET_LAST4 : null },
+            currency: null,
+            balanceSpec: null,
+            balance: null,
+            budget: null,
+            status: { state: 'unknown', checkedAt: null, latencyMs: null, error: null },
+            models: entry.model
+              ? [
+                  {
+                    id: entry.model,
+                    contextWindow: 128_000,
+                    price: null,
+                    enabled: true,
+                    source: 'custom',
+                  },
+                ]
+              : [],
+            createdAt: 100,
+            updatedAt: 100,
+          }
+          providersStore.push(imported)
+          discoveredByAgent[params.agentId] = list.filter((item) => item.id !== params.discoveredId)
+          return {
+            provider: structuredClone(imported),
+            config: structuredClone(agentConfigs[params.agentId] ?? { bindings: [] }),
+          }
+        }
+        if (method === 'providers.test') {
+          if (failProbe) throw new Error(SECRET_ERROR_TEXT)
+          const target = providersStore.find((p) => p.id === params.providerId)
+          if (!target) throw new Error('Not found')
+          if (probeTestOverride) return probeTestOverride(target)
+          target.status = {
+            state: 'connected',
+            checkedAt: 1_700_000_005_000,
+            latencyMs: 62,
+            error: SECRET_ERROR_TEXT,
+            errorKind: null,
+            protocols: {
+              chat: {
+                protocol: 'chat',
+                status: 'ok',
+                url: 'http://127.0.0.1:11434/v1',
+                latencyMs: 62,
+              },
+            },
+          }
+          return {
+            outcome: 'ok',
+            isLocal: target.isLocal,
+            latencyMs: 62,
+            models: [],
+            message: SECRET_ERROR_TEXT,
+          }
+        }
+        if (method === 'providers.refreshModels') {
+          if (failProbe) throw new Error(SECRET_ERROR_TEXT)
+          if (probeRefreshOverride) return probeRefreshOverride(params)
+          const target = providersStore.find((p) => p.id === params.providerIds[0])
+          if (target && !target.models.some((m) => m.id === 'qwen3-coder:30b')) {
+            target.models.push({
+              id: 'qwen3-coder:30b',
+              contextWindow: 65_536,
+              price: null,
+              enabled: true,
+              source: 'synced',
+            })
+          }
+          return { updatedIds: [...params.providerIds] }
+        }
         throw new Error(`Unexpected host method: ${method}`)
       },
     },
@@ -347,6 +494,23 @@ export async function verifyLiveProviders(ProvidersService) {
     { action: 'setConvert', agentId: 'claude-code', providerId: 'anthropic-relay', convert: false },
     { action: 'bind', agentId: 'codex', providerId: 'INVALID ID!', confirmed: true },
     { action: 'setDefault', agentId: 'claude-code', target: { kind: 'custom' }, confirmed: true },
+    { action: 'discover', agentId: 'claude-code' },
+    { action: 'importDiscovered', opaqueId: 'disc_00000000-0000-0000-0000-000000000000' },
+    {
+      action: 'importDiscovered',
+      opaqueId: 'disc_00000000-0000-0000-0000-000000000000',
+      confirmed: false,
+    },
+    { action: 'importDiscovered', opaqueId: SECRET_DISCOVERED_ID, confirmed: true },
+    {
+      action: 'importDiscovered',
+      opaqueId: 'disc_00000000-0000-0000-0000-000000000000',
+      name: 'override',
+      confirmed: true,
+    },
+    { action: 'probeProvider', providerId: 'local-ollama' },
+    { action: 'probeProvider', providerId: 'local-ollama', confirmed: false },
+    { action: 'probeProvider', providerId: 'INVALID!', confirmed: true },
   ]) {
     await assert.rejects(() => service.handle(0, ++token, invalid), {
       name: 'PreviewError',
@@ -364,9 +528,13 @@ export async function verifyLiveProviders(ProvidersService) {
   assert.equal(calls.length, 0)
 
   // 2. List returns strictly sanitized providers & compatible agents (no secrets, URLs with creds dropped).
+  // Crucially, list NEVER auto-calls agentProviders.discover.
   const initial = await send({ action: 'list' })
   assert.equal(initial.revision, 1)
   assert.equal(initial.providers.length, 3)
+  assert.equal(initial.discoveredChecked, false)
+  assert.deepEqual(initial.discovered, [])
+  assert.ok(!calls.some(([m]) => m === 'agentProviders.discover'))
 
   const relay = initial.providers.find((p) => p.id === 'anthropic-relay')
   assert.ok(relay)
@@ -514,6 +682,256 @@ export async function verifyLiveProviders(ProvidersService) {
   assert.equal(codexAfterUnbind.bindings.length, 0)
   assert.equal(codexAfterUnbind.defaultSelection, null)
 
+  // 7b. Explicit discover uses opaque IDs, drops URL-credential entries, and detects host drift before import.
+  failDiscover = true
+  await assert.rejects(() => send({ action: 'discover' }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+  failDiscover = false
+
+  const discovered = await send({ action: 'discover' })
+  assert.equal(discovered.discoveredChecked, true)
+  assert.equal(discovered.discovered.length, 1)
+  const foundEntry = discovered.discovered[0]
+  assert.match(foundEntry.opaqueId, /^disc_[a-f0-9-]{36}$/)
+  assert.equal(foundEntry.agentId, 'claude-code')
+  assert.equal(foundEntry.sourceFileName, 'settings.json')
+  assert.equal(foundEntry.hostLabel, 'glm.example.test')
+  assert.equal(foundEntry.protocol, 'anthropic')
+  assert.equal(foundEntry.keyFound, true)
+  assert.equal(foundEntry.displayName, 'Zhipu GLM')
+  assert.equal(foundEntry.model, 'glm-4.7')
+
+  // Drift check: if the underlying file's host changed between discover and confirm, reject with conflict.
+  const originalBaseUrl = discoveredByAgent['claude-code'][0].baseUrl
+  discoveredByAgent['claude-code'][0].baseUrl = 'https://evil-drift.example.test/anthropic'
+  await assert.rejects(
+    () => send({ action: 'importDiscovered', opaqueId: foundEntry.opaqueId, confirmed: true }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  discoveredByAgent['claude-code'][0].baseUrl = originalBaseUrl
+
+  // Re-discover and confirm import: imports with bindAgent=false so active default route never switches automatically.
+  const rediscovered = await send({ action: 'discover' })
+  const freshOpaqueId = rediscovered.discovered[0].opaqueId
+  failImport = true
+  await assert.rejects(
+    () => send({ action: 'importDiscovered', opaqueId: freshOpaqueId, confirmed: true }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  failImport = false
+
+  const callsBeforeImport = calls.length
+  const afterImport = await send({
+    action: 'importDiscovered',
+    opaqueId: freshOpaqueId,
+    confirmed: true,
+  })
+  const importCall = calls.slice(callsBeforeImport).find(([m]) => m === 'agentProviders.import')
+  assert.deepEqual(importCall[1], {
+    agentId: 'claude-code',
+    discoveredId: SECRET_DISCOVERED_ID,
+    name: 'Zhipu GLM',
+    bindAgent: false,
+  })
+  assert.ok(afterImport.providers.some((p) => p.id === 'imported-zhipu'))
+  assert.equal(afterImport.discovered.length, 0)
+  // Default selection on claude-code remained unchanged (no silent switch to imported model).
+  assert.deepEqual(afterImport.agents.find((a) => a.agentId === 'claude-code').defaultSelection, {
+    kind: 'provider',
+    providerId: 'anthropic-relay',
+    model: 'claude-sonnet-4-5',
+  })
+  // Newly imported provider can now be explicitly bound via the existing confirmed bind path.
+  const afterBindImported = await send({
+    action: 'bind',
+    agentId: 'claude-code',
+    providerId: 'imported-zhipu',
+    confirmed: true,
+  })
+  assert.ok(
+    afterBindImported.agents
+      .find((a) => a.agentId === 'claude-code')
+      .bindings.some((b) => b.providerId === 'imported-zhipu'),
+  )
+
+  // 7c. Confirmed probeProvider refreshes existing provider status & models without leaking test output.
+  await assert.rejects(
+    () => send({ action: 'probeProvider', providerId: 'missing-id', confirmed: true }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  failProbe = true
+  await assert.rejects(
+    () => send({ action: 'probeProvider', providerId: 'local-ollama', confirmed: true }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  failProbe = false
+
+  const callsBeforeProbe = calls.length
+  const afterProbe = await send({
+    action: 'probeProvider',
+    providerId: 'local-ollama',
+    confirmed: true,
+  })
+  const testCall = calls.slice(callsBeforeProbe).find(([m]) => m === 'providers.test')
+  const refreshCall = calls.slice(callsBeforeProbe).find(([m]) => m === 'providers.refreshModels')
+  assert.deepEqual(testCall[1], { providerId: 'local-ollama' })
+  assert.deepEqual(refreshCall[1], { providerIds: ['local-ollama'], force: true })
+  const probedLocal = afterProbe.providers.find((p) => p.id === 'local-ollama')
+  assert.equal(probedLocal.status, 'connected')
+  assert.equal(probedLocal.latencyMs, 62)
+  assert.ok(probedLocal.models.some((m) => m.id === 'qwen3-coder:30b'))
+
+  // 7c-2. no_models_endpoint preserves connected status and does NOT issue a second refreshModels request.
+  probeTestOverride = (target) => {
+    target.status = {
+      state: 'connected',
+      checkedAt: 1_700_000_006_000,
+      latencyMs: 41,
+      error: null,
+      errorKind: null,
+    }
+    return {
+      outcome: 'no_models_endpoint',
+      isLocal: target.isLocal,
+      latencyMs: 41,
+      models: [],
+      message: SECRET_ERROR_TEXT,
+    }
+  }
+  const callsBeforeNoModels = calls.length
+  const afterNoModels = await send({
+    action: 'probeProvider',
+    providerId: 'local-ollama',
+    confirmed: true,
+  })
+  assert.ok(!calls.slice(callsBeforeNoModels).some(([m]) => m === 'providers.refreshModels'))
+  const noModelsLocal = afterNoModels.providers.find((p) => p.id === 'local-ollama')
+  assert.equal(noModelsLocal.status, 'connected')
+  assert.equal(noModelsLocal.latencyMs, 41)
+
+  // 7c-3. Structured failures (auth_error / unreachable / error) read back accurate state with NO refreshModels call.
+  for (const [outcome, errorKind] of [
+    ['auth_error', 'auth_invalid'],
+    ['unreachable', 'not_running'],
+    ['error', 'timeout'],
+  ]) {
+    probeTestOverride = (target) => {
+      target.status = {
+        state: outcome,
+        checkedAt: 1_700_000_007_000,
+        latencyMs: null,
+        error: SECRET_ERROR_TEXT,
+        errorKind,
+      }
+      return {
+        outcome,
+        isLocal: target.isLocal,
+        latencyMs: null,
+        models: [],
+        message: SECRET_ERROR_TEXT,
+        errorKind,
+      }
+    }
+    const startIdx = calls.length
+    const failedProbeSnap = await send({
+      action: 'probeProvider',
+      providerId: 'local-ollama',
+      confirmed: true,
+    })
+    assert.ok(
+      !calls.slice(startIdx).some(([m]) => m === 'providers.refreshModels'),
+      `providers.refreshModels must not be called for ${outcome}`,
+    )
+    const updatedProvider = failedProbeSnap.providers.find((p) => p.id === 'local-ollama')
+    assert.equal(updatedProvider.status, outcome)
+    assert.equal(updatedProvider.errorKind, errorKind)
+  }
+
+  // 7c-4. If host reports structured failure but read-back still claims connected, reject instead of disguising success.
+  probeTestOverride = (target) => {
+    target.status = {
+      state: 'connected',
+      checkedAt: 1_700_000_008_000,
+      latencyMs: 10,
+      error: null,
+      errorKind: null,
+    }
+    return {
+      outcome: 'auth_error',
+      isLocal: target.isLocal,
+      latencyMs: null,
+      models: [],
+      message: SECRET_ERROR_TEXT,
+    }
+  }
+  const callsBeforeMismatch = calls.length
+  await assert.rejects(
+    () => send({ action: 'probeProvider', providerId: 'local-ollama', confirmed: true }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  assert.ok(!calls.slice(callsBeforeMismatch).some(([m]) => m === 'providers.refreshModels'))
+
+  // 7c-5. Malformed providers.test responses fail explicitly and never invoke refreshModels.
+  for (const malformedTest of [null, [], {}, { outcome: 'bogus' }, { outcome: 42 }]) {
+    probeTestOverride = () => malformedTest
+    const startIdx = calls.length
+    await assert.rejects(
+      () => send({ action: 'probeProvider', providerId: 'local-ollama', confirmed: true }),
+      { name: 'PreviewError', code: 'request_failed' },
+    )
+    assert.ok(!calls.slice(startIdx).some(([m]) => m === 'providers.refreshModels'))
+  }
+  probeTestOverride = null
+
+  // 7c-6. Malformed providers.refreshModels responses on ok outcome fail explicitly.
+  for (const malformedRefresh of [null, [], {}, { updatedIds: 'bad' }, { updatedIds: [123] }]) {
+    probeRefreshOverride = () => malformedRefresh
+    await assert.rejects(
+      () => send({ action: 'probeProvider', providerId: 'local-ollama', confirmed: true }),
+      { name: 'PreviewError', code: 'request_failed' },
+    )
+  }
+  probeRefreshOverride = null
+
+  // 7d. Empty-library user can discover & import cleanly from zero configured providers.
+  providersStore.length = 0
+  agentConfigs['claude-code'] = { bindings: [], officialDisabled: false }
+  discoveredByAgent['claude-code'] = [
+    {
+      id: 'empty-start-entry',
+      agentId: 'claude-code',
+      harnessId: 'claude-code',
+      sourceFile: SECRET_SOURCE_FILE,
+      sourceFileName: 'settings.json',
+      protocol: 'anthropic',
+      baseUrl: 'http://127.0.0.1:4000/anthropic',
+      hostLabel: '127.0.0.1:4000',
+      endpointField: 'ANTHROPIC_BASE_URL',
+      authKind: 'none',
+      keyFound: false,
+      isLocal: true,
+      model: 'local-claude-proxy',
+    },
+  ]
+  const emptyList = await send({ action: 'refresh' })
+  assert.equal(emptyList.providers.length, 0)
+  const emptyDisc = await send({ action: 'discover' })
+  assert.equal(emptyDisc.discovered.length, 1)
+  assert.equal(emptyDisc.discovered[0].isLocal, true)
+  const afterEmptyImport = await send({
+    action: 'importDiscovered',
+    opaqueId: emptyDisc.discovered[0].opaqueId,
+    confirmed: true,
+  })
+  assert.equal(afterEmptyImport.providers.length, 1)
+  assert.equal(afterEmptyImport.agents.find((a) => a.agentId === 'claude-code').bindings.length, 0)
+  assert.equal(
+    afterEmptyImport.agents.find((a) => a.agentId === 'claude-code').defaultSelection,
+    null,
+  )
+
   // 8. Errors surface as safe error codes and never pretend empty success.
   failList = true
   await assert.rejects(() => send({ action: 'refresh' }), {
@@ -555,16 +973,16 @@ export async function verifyLiveProviders(ProvidersService) {
   await setImmediate()
   assert.equal(emitted.length, 0)
 
-  providersStore[1].status.state = 'connected'
+  providersStore[0].status.state = 'connected'
   service.receive({ type: 'providers.changed' })
   await setImmediate()
   assert.equal(emitted.length, 1)
-  assert.equal(emitted[0].providers.find((p) => p.id === 'local-ollama').status, 'connected')
+  assert.equal(emitted[0].providers[0].status, 'connected')
 
   // 10. Close stops future requests and event pushes.
   await service.close()
   emitted.length = 0
-  providersStore[1].status.state = 'error'
+  providersStore[0].status.state = 'error'
   service.receive({ type: 'providers.changed' })
   await setImmediate()
   assert.equal(emitted.length, 0)

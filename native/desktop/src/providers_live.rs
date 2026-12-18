@@ -239,6 +239,24 @@ pub(crate) struct AgentProviders {
     pub(crate) compatible_providers: Vec<AgentProviderOption>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiscoveredProvider {
+    pub(crate) opaque_id: String,
+    pub(crate) agent_name: String,
+    pub(crate) source_file_name: String,
+    pub(crate) protocol: Protocol,
+    pub(crate) host_label: String,
+    pub(crate) is_local: bool,
+    pub(crate) key_found: bool,
+    pub(crate) auth_kind: AuthKind,
+    pub(crate) display_name: String,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) matched_provider_id: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
@@ -247,6 +265,10 @@ pub(crate) struct Snapshot {
     pub(crate) providers: Vec<ProviderItem>,
     #[serde(default)]
     pub(crate) agents: Vec<AgentProviders>,
+    #[serde(default)]
+    pub(crate) discovered_checked: bool,
+    #[serde(default)]
+    pub(crate) discovered: Vec<DiscoveredProvider>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -278,6 +300,12 @@ pub(crate) enum Mutation {
         agent_id: String,
         provider_id: String,
         convert: bool,
+    },
+    ImportDiscovered {
+        opaque_id: String,
+    },
+    ProbeProvider {
+        provider_id: String,
     },
 }
 
@@ -335,16 +363,27 @@ impl Mutation {
                 "convert": convert,
                 "confirmed": true,
             }),
+            Self::ImportDiscovered { opaque_id } => json!({
+                "action": "importDiscovered",
+                "opaqueId": opaque_id,
+                "confirmed": true,
+            }),
+            Self::ProbeProvider { provider_id } => json!({
+                "action": "probeProvider",
+                "providerId": provider_id,
+                "confirmed": true,
+            }),
         }
     }
 
-    pub(crate) fn agent_id(&self) -> &str {
+    pub(crate) fn agent_id(&self) -> Option<&str> {
         match self {
             Self::Bind { agent_id, .. }
             | Self::Unbind { agent_id, .. }
             | Self::SetDefaultOfficial { agent_id }
             | Self::SetDefaultProvider { agent_id, .. }
-            | Self::SetConvert { agent_id, .. } => agent_id,
+            | Self::SetConvert { agent_id, .. } => Some(agent_id),
+            Self::ImportDiscovered { .. } | Self::ProbeProvider { .. } => None,
         }
     }
 
@@ -353,45 +392,58 @@ impl Mutation {
             Self::Bind { provider_id, .. }
             | Self::Unbind { provider_id, .. }
             | Self::SetDefaultProvider { provider_id, .. }
-            | Self::SetConvert { provider_id, .. } => Some(provider_id),
-            Self::SetDefaultOfficial { .. } => None,
+            | Self::SetConvert { provider_id, .. }
+            | Self::ProbeProvider { provider_id } => Some(provider_id),
+            Self::SetDefaultOfficial { .. } | Self::ImportDiscovered { .. } => None,
         }
     }
 
     fn still_valid_for(&self, snapshot: &Snapshot) -> bool {
-        let Some(agent) = snapshot
-            .agents
-            .iter()
-            .find(|a| a.agent_id == self.agent_id())
-        else {
-            return false;
-        };
         match self {
-            Self::Bind { provider_id, .. } => {
+            Self::ImportDiscovered { opaque_id } => snapshot
+                .discovered
+                .iter()
+                .any(|d| d.opaque_id == *opaque_id && d.matched_provider_id.is_none()),
+            Self::ProbeProvider { provider_id } => {
                 snapshot.providers.iter().any(|p| p.id == *provider_id)
-                    && !agent.bindings.iter().any(|b| b.provider_id == *provider_id)
             }
-            Self::Unbind { provider_id, .. } | Self::SetConvert { provider_id, .. } => {
-                snapshot.providers.iter().any(|p| p.id == *provider_id)
-                    && agent.bindings.iter().any(|b| b.provider_id == *provider_id)
-            }
-            Self::SetDefaultOfficial { .. } => !agent.official_disabled,
-            Self::SetDefaultProvider {
-                provider_id, model, ..
-            } => {
-                let Some(provider) = snapshot.providers.iter().find(|p| p.id == *provider_id)
-                else {
+            _ => {
+                let Some(agent_id) = self.agent_id() else {
                     return false;
                 };
-                if !agent.bindings.iter().any(|b| b.provider_id == *provider_id) {
+                let Some(agent) = snapshot.agents.iter().find(|a| a.agent_id == agent_id) else {
                     return false;
-                }
-                match model {
-                    Some(m) => provider
-                        .models
-                        .iter()
-                        .any(|item| item.id == *m && !item.missing_upstream),
-                    None => true,
+                };
+                match self {
+                    Self::Bind { provider_id, .. } => {
+                        snapshot.providers.iter().any(|p| p.id == *provider_id)
+                            && !agent.bindings.iter().any(|b| b.provider_id == *provider_id)
+                    }
+                    Self::Unbind { provider_id, .. } | Self::SetConvert { provider_id, .. } => {
+                        snapshot.providers.iter().any(|p| p.id == *provider_id)
+                            && agent.bindings.iter().any(|b| b.provider_id == *provider_id)
+                    }
+                    Self::SetDefaultOfficial { .. } => !agent.official_disabled,
+                    Self::SetDefaultProvider {
+                        provider_id, model, ..
+                    } => {
+                        let Some(provider) =
+                            snapshot.providers.iter().find(|p| p.id == *provider_id)
+                        else {
+                            return false;
+                        };
+                        if !agent.bindings.iter().any(|b| b.provider_id == *provider_id) {
+                            return false;
+                        }
+                        match model {
+                            Some(m) => provider
+                                .models
+                                .iter()
+                                .any(|item| item.id == *m && !item.missing_upstream),
+                            None => true,
+                        }
+                    }
+                    Self::ImportDiscovered { .. } | Self::ProbeProvider { .. } => false,
                 }
             }
         }
@@ -401,6 +453,7 @@ impl Mutation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingKind {
     Load,
+    Discover,
     Mutation,
 }
 
@@ -425,6 +478,12 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn is_busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(crate) fn is_discovering(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.kind == PendingKind::Discover)
     }
 
     pub(crate) fn is_mutating(&self) -> bool {
@@ -531,6 +590,10 @@ pub(crate) fn safe_error_message(t: Theme, code: &str) -> &'static str {
             "The provider request was rejected by host validation.",
             "模型 API 请求未通过宿主参数校验。",
         ),
+        "conflict" => t.tr(
+            "That discovered configuration changed on disk or is already imported. Scan again before importing.",
+            "发现的配置在磁盘上已变动或已导入库中，请重新扫描后再确认。",
+        ),
         "session_busy" => t.tr(
             "Another provider update is still running. Please wait a moment.",
             "另一项模型 API 更改仍在执行中，请稍候。",
@@ -555,6 +618,14 @@ impl Workbench {
         }
         self.live_providers.confirm = None;
         self.request_providers(json!({ "action": "refresh" }), PendingKind::Load, cx);
+    }
+
+    pub(crate) fn discover_live_providers(&mut self, cx: &mut Context<Self>) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        self.live_providers.confirm = None;
+        self.request_providers(json!({ "action": "discover" }), PendingKind::Discover, cx);
     }
 
     pub(crate) fn stage_provider_mutation(&mut self, mutation: Mutation, cx: &mut Context<Self>) {
@@ -888,6 +959,14 @@ mod tests {
                 convert: false,
             }
             .payload(),
+            Mutation::ImportDiscovered {
+                opaque_id: "disc_00000000-0000-0000-0000-000000000001".to_owned(),
+            }
+            .payload(),
+            Mutation::ProbeProvider {
+                provider_id: "local-ollama".to_owned(),
+            }
+            .payload(),
         ];
 
         for payload in payloads {
@@ -896,6 +975,57 @@ mod tests {
             assert!(!serialized.contains("apiKey"));
             assert!(!serialized.contains("terminal"));
             assert!(!serialized.contains("headers"));
+            assert!(!serialized.contains("sourceFile"));
+            assert!(!serialized.contains("baseUrl"));
         }
+    }
+
+    #[test]
+    fn discovered_import_and_probe_confirmations_track_live_snapshot_validity() {
+        let mut raw = sample_snapshot_json(1);
+        raw["discoveredChecked"] = json!(true);
+        raw["discovered"] = json!([
+            {
+                "opaqueId": "disc_00000000-0000-0000-0000-000000000001",
+                "agentId": "claude-code",
+                "agentName": "Claude Code",
+                "sourceFileName": "settings.json",
+                "protocol": "anthropic",
+                "hostLabel": "glm.example.test",
+                "isLocal": false,
+                "keyFound": true,
+                "authKind": "x-api-key",
+                "displayName": "Zhipu GLM",
+                "model": "glm-4.7"
+            }
+        ]);
+
+        let mut state = State {
+            pending: Some(Pending {
+                id: 0,
+                project: "/proj/a".to_owned(),
+                token: 1,
+                kind: PendingKind::Discover,
+            }),
+            ..State::default()
+        };
+        assert!(state.receive(0, 1, Some("/proj/a"), Ok(raw)));
+        let snapshot = state.snapshot.as_ref().unwrap();
+        assert!(snapshot.discovered_checked);
+        assert_eq!(snapshot.discovered.len(), 1);
+
+        let import_mut = Mutation::ImportDiscovered {
+            opaque_id: "disc_00000000-0000-0000-0000-000000000001".to_owned(),
+        };
+        let probe_mut = Mutation::ProbeProvider {
+            provider_id: "local-ollama".to_owned(),
+        };
+        assert!(import_mut.still_valid_for(snapshot));
+        assert!(probe_mut.still_valid_for(snapshot));
+
+        // When a newer snapshot drops the discovered entry, the staged import confirmation clears.
+        state.confirm = Some(import_mut);
+        assert!(state.receive(0, 0, Some("/proj/a"), Ok(sample_snapshot_json(2))));
+        assert!(state.confirm.is_none());
     }
 }

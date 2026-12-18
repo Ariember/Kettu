@@ -20,6 +20,13 @@ use crate::{
 
 const MAX_VISIBLE_MODELS: usize = 40;
 
+#[derive(Clone, Copy)]
+struct ViewCtx {
+    t: Theme,
+    narrow: bool,
+    busy: bool,
+}
+
 fn format_context_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
         format!("{}M", tokens / 1_000_000)
@@ -297,16 +304,16 @@ fn render_confirmation_card(
     mutation: &Mutation,
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
-    let agent = snapshot
-        .agents
-        .iter()
-        .find(|a| a.agent_id == mutation.agent_id())?;
+    let agent = mutation
+        .agent_id()
+        .and_then(|aid| snapshot.agents.iter().find(|a| a.agent_id == aid));
     let provider = mutation
         .provider_id()
         .and_then(|pid| snapshot.providers.iter().find(|p| p.id == pid));
 
     let (heading, summary, warning, destructive) = match mutation {
         Mutation::Bind { provider_id, .. } => {
+            let agent = agent?;
             let p = provider?;
             let host = destination_label(t, p);
             let route_text = agent
@@ -351,6 +358,7 @@ fn render_confirmation_card(
             (heading, summary, warning, false)
         }
         Mutation::Unbind { .. } => {
+            let agent = agent?;
             let p = provider?;
             let host = destination_label(t, p);
             let heading = if t.zh {
@@ -379,6 +387,7 @@ fn render_confirmation_card(
             (heading, summary, warning, true)
         }
         Mutation::SetDefaultOfficial { .. } => {
+            let agent = agent?;
             let heading = if t.zh {
                 format!("确认将 {} 的默认来源切回官方账号", agent.name)
             } else {
@@ -403,6 +412,7 @@ fn render_confirmation_card(
             (heading, summary, warning, false)
         }
         Mutation::SetDefaultProvider { model, .. } => {
+            let agent = agent?;
             let p = provider?;
             let host = destination_label(t, p);
             let model_note = match model.as_deref() {
@@ -454,6 +464,7 @@ fn render_confirmation_card(
             (heading, summary, warning, false)
         }
         Mutation::SetConvert { convert, .. } => {
+            let agent = agent?;
             let p = provider?;
             let host = destination_label(t, p);
             let heading = if *convert {
@@ -490,6 +501,109 @@ fn render_confirmation_card(
             } else {
                 "When disabled, this binding cannot route messages unless the agent and provider share a native protocol."
                     .to_owned()
+            };
+            (heading, summary, warning, false)
+        }
+        Mutation::ImportDiscovered { opaque_id } => {
+            let discovered = snapshot
+                .discovered
+                .iter()
+                .find(|item| item.opaque_id == *opaque_id)?;
+            let model_note = match discovered.model.as_deref() {
+                Some(m) => format!(" · {m}"),
+                None => String::new(),
+            };
+            let heading = if t.zh {
+                format!(
+                    "确认从 {} 导入「{}」",
+                    discovered.agent_name, discovered.display_name
+                )
+            } else {
+                format!(
+                    "Confirm importing \"{}\" from {}",
+                    discovered.display_name, discovered.agent_name
+                )
+            };
+            let summary = if t.zh {
+                format!(
+                    "来源：{} · 目标主机：{} · 协议：{}{model_note}",
+                    discovered.source_file_name,
+                    discovered.host_label,
+                    discovered.protocol.label()
+                )
+            } else {
+                format!(
+                    "Source: {} · Target host: {} · Protocol: {}{model_note}",
+                    discovered.source_file_name,
+                    discovered.host_label,
+                    discovered.protocol.label()
+                )
+            };
+            let key_note = if discovered.key_found {
+                t.tr(
+                    "Detected credentials stay on the local host only.",
+                    "检测到的凭据仅保留在本机宿主内，不会透传到界面。",
+                )
+            } else {
+                t.tr(
+                    "No API key was detected in that file.",
+                    "该配置文件中未检测到密钥。",
+                )
+            };
+            let dest_note = if discovered.is_local {
+                t.tr("local endpoint", "本机地址")
+            } else {
+                t.tr("external host", "外部主机")
+            };
+            let warning = if t.zh {
+                format!(
+                    "仅导入到本机服务商库（{dest_note}），不修改原配置文件，也不会自动绑定或切换默认模型。{key_note}"
+                )
+            } else {
+                format!(
+                    "Imports read-only into Kettu’s provider library ({dest_note}) without modifying the source file or switching active routes/models. {key_note}"
+                )
+            };
+            (heading, summary, warning, false)
+        }
+        Mutation::ProbeProvider { .. } => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let protocols = format_protocols_line(&p.protocols);
+            let heading = if t.zh {
+                format!("确认探测「{}」的状态与模型列表", p.name)
+            } else {
+                format!("Confirm probing \"{}\" status and models", p.name)
+            };
+            let summary = if protocols.is_empty() {
+                if t.zh {
+                    format!("目标主机：{host}")
+                } else {
+                    format!("Target host: {host}")
+                }
+            } else if t.zh {
+                format!("目标主机：{host} · 协议：{protocols}")
+            } else {
+                format!("Target host: {host} · Protocols: {protocols}")
+            };
+            let warning = if p.is_local {
+                if t.zh {
+                    format!(
+                        "本机宿主将向本机地址 {host} 发起连通性与模型列表探测以更新状态，不会改动当前智能体绑定或默认路由。"
+                    )
+                } else {
+                    format!(
+                        "The local host will probe local host {host} to refresh connection status and available models without changing agent bindings."
+                    )
+                }
+            } else if t.zh {
+                format!(
+                    "本机宿主将使用已有配置向外部主机 {host} 发起连通性与模型列表探测；密钥不会离开宿主，也不会改动当前智能体绑定。"
+                )
+            } else {
+                format!(
+                    "The local host will probe external host {host} using host-stored configuration to refresh status and models. Credentials stay on the host and agent bindings remain unchanged."
+                )
             };
             (heading, summary, warning, false)
         }
@@ -665,12 +779,14 @@ fn render_model_row(t: Theme, first: bool, model: &ProviderModel) -> Div {
 }
 
 fn render_provider_detail(
-    t: Theme,
-    narrow: bool,
+    view: ViewCtx,
+    provider_idx: usize,
     provider: &ProviderItem,
     filter: ModelFilter,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let t = view.t;
+    let narrow = view.narrow;
     let mut detail = col()
         .px(px(16.))
         .py(px(12.))
@@ -715,7 +831,39 @@ fn render_provider_detail(
             &format_balance(t, balance),
         ));
     }
-    detail = detail.child(meta_pills);
+    let probe_action = (!view.busy).then(|| {
+        let provider_id = provider.id.clone();
+        secondary_btn(
+            t,
+            ("live-provider-probe", provider_idx),
+            t.tr("Refresh status & models", "刷新状态与模型"),
+            Some("RefreshIcon"),
+            cx,
+            move |this, _, cx| {
+                this.stage_provider_mutation(
+                    Mutation::ProbeProvider {
+                        provider_id: provider_id.clone(),
+                    },
+                    cx,
+                );
+            },
+        )
+    });
+    let meta_header = if narrow {
+        col()
+            .gap(px(8.))
+            .child(meta_pills)
+            .when_some(probe_action, |el, btn| el.child(btn))
+    } else {
+        row()
+            .justify_between()
+            .gap(px(12.))
+            .child(div().flex_1().min_w_0().child(meta_pills))
+            .when_some(probe_action, |el, btn| {
+                el.child(div().flex_shrink_0().child(btn))
+            })
+    };
+    detail = detail.child(meta_header);
 
     if let Some(err_kind) = provider.error_kind {
         detail = detail.child(
@@ -882,13 +1030,14 @@ fn render_provider_detail(
 }
 
 fn render_providers_library(
-    t: Theme,
-    narrow: bool,
+    view: ViewCtx,
     snapshot: &Snapshot,
     selected_id: Option<&str>,
     filter: ModelFilter,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let t = view.t;
+    let narrow = view.narrow;
     let mut list_card = card(t, false);
     for (idx, provider) in snapshot.providers.iter().enumerate() {
         let expanded = selected_id == Some(provider.id.as_str());
@@ -1031,7 +1180,7 @@ fn render_providers_library(
 
         list_card = list_card.child(trigger);
         if expanded {
-            list_card = list_card.child(render_provider_detail(t, narrow, provider, filter, cx));
+            list_card = list_card.child(render_provider_detail(view, idx, provider, filter, cx));
         }
     }
 
@@ -1047,6 +1196,191 @@ fn render_providers_library(
             )),
         ))
         .child(list_card)
+}
+
+fn render_discovered_section(
+    view: ViewCtx,
+    snapshot: &Snapshot,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = view.t;
+    let narrow = view.narrow;
+    let scan_action = (!view.busy).then(|| {
+        secondary_btn(
+            t,
+            "live-providers-scan-configs",
+            if snapshot.discovered_checked {
+                t.tr("Scan again", "重新扫描")
+            } else {
+                t.tr("Scan configs", "扫描已有配置")
+            },
+            Some("Search01Icon"),
+            cx,
+            |this, _, cx| this.discover_live_providers(cx),
+        )
+        .into_any_element()
+    });
+    let count = snapshot
+        .discovered_checked
+        .then_some(snapshot.discovered.len());
+    let head = group_head(
+        t,
+        t.tr("Import from local agent configs", "从已有智能体配置导入"),
+        count,
+        scan_action,
+        Some(t.tr(
+            "Scans local agent config files only when you click. Source files stay read-only and importing never changes active agent defaults.",
+            "仅在你点击后按需扫描本机已有智能体配置。原配置文件保持只读，导入后不会自动切换默认路由或模型。",
+        )),
+    );
+
+    let mut list_card = card(t, false);
+    if !snapshot.discovered_checked {
+        list_card = list_card.child(
+            div()
+                .px(px(16.))
+                .py(px(12.))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("shell-muted"))
+                .child(t.tr(
+                    "Not scanned yet. Click \"Scan configs\" to inspect existing local agent configs on demand.",
+                    "尚未扫描。点击「扫描已有配置」按需探测本机智能体已有配置。",
+                )),
+        );
+    } else if snapshot.discovered.is_empty() {
+        list_card = list_card.child(
+            div()
+                .px(px(16.))
+                .py(px(12.))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("shell-muted"))
+                .child(t.tr(
+                    "No importable provider entries were found in local agent config files.",
+                    "未在已有本机智能体配置文件中发现可导入的模型 API。",
+                )),
+        );
+    } else {
+        for (idx, item) in snapshot.discovered.iter().enumerate() {
+            let mut meta = format!(
+                "{} · {} → {}",
+                item.agent_name, item.source_file_name, item.host_label
+            );
+            if let Some(model) = item.model.as_deref() {
+                meta.push_str(" · ");
+                meta.push_str(model);
+            }
+            let mut pills = row()
+                .gap(px(6.))
+                .flex_wrap()
+                .child(status_pill(
+                    t,
+                    PillTone::Neutral,
+                    item.protocol.short_label(),
+                ))
+                .child(status_pill(
+                    t,
+                    PillTone::Neutral,
+                    auth_kind_label(t, item.auth_kind),
+                ))
+                .child(status_pill(
+                    t,
+                    if item.key_found {
+                        PillTone::Success
+                    } else {
+                        PillTone::Neutral
+                    },
+                    if item.key_found {
+                        t.tr("Key found", "已检测到密钥")
+                    } else {
+                        t.tr("No key", "无密钥")
+                    },
+                ));
+            if item.is_local {
+                pills = pills.child(status_pill(t, PillTone::Neutral, t.tr("Local", "本机")));
+            }
+
+            let action = if item.matched_provider_id.is_some() {
+                Some(
+                    status_pill(t, PillTone::Success, t.tr("Already in library", "已在库中"))
+                        .into_any_element(),
+                )
+            } else if !view.busy {
+                let opaque_id = item.opaque_id.clone();
+                Some(
+                    secondary_btn(
+                        t,
+                        ("live-provider-import", idx),
+                        t.tr("Import", "导入"),
+                        Some("Download01Icon"),
+                        cx,
+                        move |this, _, cx| {
+                            this.stage_provider_mutation(
+                                Mutation::ImportDiscovered {
+                                    opaque_id: opaque_id.clone(),
+                                },
+                                cx,
+                            );
+                        },
+                    )
+                    .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+            let info = col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_size(px(t.ui - 0.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("shell-strong"))
+                                .child(SharedString::from(item.display_name.clone())),
+                        )
+                        .child(pills),
+                )
+                .child(
+                    div()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(t.ui - 1.5))
+                        .text_color(t.c("shell-muted"))
+                        .truncate()
+                        .child(SharedString::from(meta)),
+                );
+
+            let entry_row = if narrow {
+                col()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .gap(px(8.))
+                    .when(idx > 0, |el| {
+                        el.border_t_1().border_color(t.c("border-subtle"))
+                    })
+                    .child(info)
+                    .when_some(action, |el, act| el.child(act))
+            } else {
+                row()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .gap(px(12.))
+                    .justify_between()
+                    .when(idx > 0, |el| {
+                        el.border_t_1().border_color(t.c("border-subtle"))
+                    })
+                    .child(info)
+                    .when_some(action, |el, act| el.child(div().flex_shrink_0().child(act)))
+            };
+            list_card = list_card.child(entry_row);
+        }
+    }
+
+    col().child(head).child(list_card)
 }
 
 fn render_agent_card(
@@ -1399,7 +1733,9 @@ impl Workbench {
         let narrow = self.settings.narrow_page;
         let ready = self.services_ready();
         let busy = self.live_providers.is_busy();
+        let discovering = self.live_providers.is_discovering();
         let mutating = self.live_providers.is_mutating();
+        let view = ViewCtx { t, narrow, busy };
 
         let header_right = if !ready {
             status_pill(t, PillTone::Warning, t.tr("Disconnected", "已断开")).into_any_element()
@@ -1407,8 +1743,10 @@ impl Workbench {
             status_pill(
                 t,
                 PillTone::Neutral,
-                if mutating {
-                    t.tr("Saving…", "保存中…")
+                if discovering {
+                    t.tr("Scanning…", "扫描中…")
+                } else if mutating {
+                    t.tr("Working…", "执行中…")
                 } else {
                     t.tr("Refreshing…", "刷新中…")
                 },
@@ -1529,36 +1867,53 @@ impl Workbench {
         }
 
         if snapshot.providers.is_empty() {
-            return page.child(empty_state_card(
-                t,
-                "PlugSocketIcon",
-                t.tr("No model providers configured", "尚未配置模型 API"),
-                t.tr(
-                    "No model providers are configured on this host yet. Only already-configured host providers can be bound here.",
-                    "当前本机宿主中尚未配置模型 API。此处仅管理宿主已存在的服务商配置，不会在此采集或保存密钥。",
-                ),
-                Some(
-                    secondary_btn(
+            let empty_actions = (!busy).then(|| {
+                row()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(primary_btn(
+                        t,
+                        "live-providers-scan-empty",
+                        t.tr("Scan agent configs", "扫描已有智能体配置"),
+                        Some("Search01Icon"),
+                        cx,
+                        |this, _, cx| this.discover_live_providers(cx),
+                    ))
+                    .child(secondary_btn(
                         t,
                         "live-providers-refresh-empty",
                         t.tr("Refresh", "刷新"),
                         Some("RefreshIcon"),
                         cx,
                         |this, _, cx| this.refresh_live_providers(cx),
-                    )
-                    .into_any_element(),
+                    ))
+                    .into_any_element()
+            });
+            page = page.child(empty_state_card(
+                t,
+                "PlugSocketIcon",
+                t.tr("No model providers configured", "尚未配置模型 API"),
+                t.tr(
+                    "No model providers are configured on this host yet. Scan existing local agent config files to import safely without entering keys here.",
+                    "当前本机宿主中尚未配置模型 API。可按需扫描已有本机智能体配置文件安全导入，无需在此输入密钥。",
                 ),
+                empty_actions,
             ));
+            if snapshot.discovered_checked {
+                page = page.child(render_discovered_section(view, &snapshot, cx));
+            }
+            return page;
         }
 
         page = page.child(render_providers_library(
-            t,
-            narrow,
+            view,
             &snapshot,
             selected_id.as_deref(),
             model_filter,
             cx,
         ));
+
+        page = page.child(render_discovered_section(view, &snapshot, cx));
 
         page = page.child(group_head(
             t,

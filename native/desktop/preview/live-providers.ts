@@ -1,6 +1,7 @@
 // Live model providers service for GPUI --live mode (`providers.*`, `agentProviders.*`).
 // Projects only safe, credential-free metadata and requires explicit confirmation on all
-// binding and default-route mutations, operating strictly on already-configured providers.
+// binding, default-route, discovery-import, and probe mutations.
+import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { AgentStatus, HostEvent } from '@shared/agent-host'
 import {
@@ -11,6 +12,7 @@ import {
   type AgentProviderBinding,
   type AgentProviderSelectionInput,
   type AgentProvidersConfig,
+  type DiscoveredConfigProvider,
   type ProviderRoute,
 } from '@shared/agent-providers'
 import { harnessOf, isAgentId, sortAgentIds, type AgentId, type HarnessId } from '@shared/agents'
@@ -22,6 +24,7 @@ import {
   PROVIDER_MAX_URL_CHARS,
   PROVIDER_PROTOCOLS,
   isLocalEndpoints,
+  isLoopbackUrl,
   isProviderAuthKind,
   isProviderProtocol,
   providerProtocols,
@@ -35,6 +38,7 @@ import {
   type ProviderModelSource,
   type ProviderProtocol,
   type ProviderProtocolProbeStatus,
+  type ProviderTestOutcome,
 } from '@shared/providers'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
@@ -44,12 +48,17 @@ const BIND_KEYS = new Set(['action', 'agentId', 'providerId', 'confirmed', 'conv
 const UNBIND_KEYS = new Set(['action', 'agentId', 'providerId', 'confirmed'])
 const SET_DEFAULT_KEYS = new Set(['action', 'agentId', 'target', 'confirmed'])
 const SET_CONVERT_KEYS = new Set(['action', 'agentId', 'providerId', 'convert', 'confirmed'])
+const IMPORT_DISCOVERED_KEYS = new Set(['action', 'opaqueId', 'confirmed'])
+const PROBE_PROVIDER_KEYS = new Set(['action', 'providerId', 'confirmed'])
 const DEFAULT_OFFICIAL_KEYS = new Set(['kind'])
 const DEFAULT_PROVIDER_KEYS = new Set(['kind', 'providerId', 'model'])
 
 const MAX_PROVIDERS = 128
 const MAX_AGENTS = 64
+const MAX_DISCOVERED = 64
+const MAX_FILENAME_CHARS = 128
 const CURRENCY_RE = /^[A-Z]{3}$/
+const OPAQUE_DISCOVERED_ID_RE = /^disc_[a-f0-9-]{36}$/
 
 const PROVIDER_KINDS: ReadonlySet<string> = new Set<ProviderKind>([
   'preset',
@@ -85,16 +94,25 @@ const MODEL_SOURCES: ReadonlySet<string> = new Set<ProviderModelSource>([
   'synced',
   'custom',
 ])
+const TEST_OUTCOMES: ReadonlySet<string> = new Set<ProviderTestOutcome>([
+  'ok',
+  'no_models_endpoint',
+  'auth_error',
+  'unreachable',
+  'error',
+])
 
 type ParsedDefaultTarget =
   { kind: 'official' } | { kind: 'provider'; providerId: string; model?: string } | null
 
 type ParsedRequest =
-  | { action: 'list' | 'refresh' }
+  | { action: 'list' | 'refresh' | 'discover' }
   | { action: 'bind'; agentId: AgentId; providerId: string; convert?: boolean }
   | { action: 'unbind'; agentId: AgentId; providerId: string }
   | { action: 'setDefault'; agentId: AgentId; target: ParsedDefaultTarget }
   | { action: 'setConvert'; agentId: AgentId; providerId: string; convert: boolean }
+  | { action: 'importDiscovered'; opaqueId: string }
+  | { action: 'probeProvider'; providerId: string }
 
 export interface WireProviderModel {
   id: string
@@ -182,10 +200,40 @@ export interface WireAgentProviders {
   compatibleProviders: WireAgentProviderOption[]
 }
 
+export interface WireDiscoveredProvider {
+  opaqueId: string
+  agentId: AgentId
+  agentName: string
+  sourceFileName: string
+  protocol: ProviderProtocol
+  hostLabel: string
+  isLocal: boolean
+  keyFound: boolean
+  authKind: ProviderAuthKind
+  displayName: string
+  model?: string
+  matchedProviderId?: string
+  matchedProviderName?: string
+}
+
 export interface WireProvidersSnapshot {
   revision: number
   providers: WireProvider[]
   agents: WireAgentProviders[]
+  discoveredChecked: boolean
+  discovered: WireDiscoveredProvider[]
+}
+
+interface StoredDiscoveredEntry {
+  opaqueId: string
+  agentId: AgentId
+  discoveredId: string
+  protocol: ProviderProtocol
+  hostLabel: string
+  isLocal: boolean
+  sourceFileName: string
+  defaultName: string
+  wire: WireDiscoveredProvider
 }
 
 type SnapshotBody = Omit<WireProvidersSnapshot, 'revision'>
@@ -228,6 +276,13 @@ function parseProviderIdParam(value: unknown): string {
   return value
 }
 
+function parseOpaqueDiscoveredIdParam(value: unknown): string {
+  if (typeof value !== 'string' || !OPAQUE_DISCOVERED_ID_RE.test(value)) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
 function parseOptionalModelParam(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined
   if (typeof value !== 'string') throw new PreviewError('invalid_request')
@@ -265,6 +320,7 @@ function parseRequest(data: unknown): ParsedRequest {
   switch (data.action) {
     case 'list':
     case 'refresh':
+    case 'discover':
       checkAllowedKeys(data, LIST_KEYS)
       return { action: data.action }
     case 'bind': {
@@ -314,6 +370,22 @@ function parseRequest(data: unknown): ParsedRequest {
         convert: data.convert,
       }
     }
+    case 'importDiscovered': {
+      checkAllowedKeys(data, IMPORT_DISCOVERED_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'importDiscovered',
+        opaqueId: parseOpaqueDiscoveredIdParam(data.opaqueId),
+      }
+    }
+    case 'probeProvider': {
+      checkAllowedKeys(data, PROBE_PROVIDER_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'probeProvider',
+        providerId: parseProviderIdParam(data.providerId),
+      }
+    }
     default:
       throw new PreviewError('invalid_request')
   }
@@ -334,27 +406,109 @@ function safePositiveInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
 }
 
+function safeHostLabelFromUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > PROVIDER_MAX_URL_CHARS || hasControlOrSurrogate(trimmed)) {
+    return null
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (parsed.username !== '' || parsed.password !== '') return null
+    const hostname = parsed.hostname.trim().toLowerCase()
+    if (!hostname || hasControlOrSurrogate(hostname)) return null
+    return parsed.port ? `${hostname}:${parsed.port}` : hostname
+  } catch {
+    return null
+  }
+}
+
+function hasUrlCredentials(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false
+  try {
+    const parsed = new URL(raw.trim())
+    return parsed.username !== '' || parsed.password !== ''
+  } catch {
+    return false
+  }
+}
+
+function safeSourceFileName(raw: unknown): string {
+  if (typeof raw !== 'string') return 'config'
+  const trimmed = raw.trim()
+  if (!trimmed) return 'config'
+  const base = trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1)
+  const clean = sanitizeLine(base, MAX_FILENAME_CHARS)
+  return clean && clean !== '.' && clean !== '..' ? clean : 'config'
+}
+
 // Extract only host[:port] from HTTP(S) endpoints without credentials, paths, or query params.
 function safeHostLabel(endpoints: ProviderEndpoints): string | null {
   for (const proto of PROVIDER_PROTOCOLS) {
-    const raw = endpoints[proto]
-    if (typeof raw !== 'string') continue
-    const trimmed = raw.trim()
-    if (!trimmed || trimmed.length > PROVIDER_MAX_URL_CHARS || hasControlOrSurrogate(trimmed)) {
-      continue
-    }
-    try {
-      const parsed = new URL(trimmed)
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue
-      if (parsed.username !== '' || parsed.password !== '') continue
-      const hostname = parsed.hostname.trim().toLowerCase()
-      if (!hostname || hasControlOrSurrogate(hostname)) continue
-      return parsed.port ? `${hostname}:${parsed.port}` : hostname
-    } catch {
-      continue
-    }
+    const label = safeHostLabelFromUrl(endpoints[proto])
+    if (label) return label
   }
   return null
+}
+
+function projectDiscoveredEntry(
+  raw: DiscoveredConfigProvider,
+  agentId: AgentId,
+  agentName: string,
+  rawProviders: ReadonlyMap<string, ModelProvider>,
+): StoredDiscoveredEntry | null {
+  if (!isRecord(raw) || raw.agentId !== agentId) return null
+  const discoveredId = sanitizeLine(raw.id, 256)
+  if (!discoveredId) return null
+  if (!isProviderProtocol(raw.protocol)) return null
+  if (hasUrlCredentials(raw.baseUrl)) return null
+  const hostLabel = safeHostLabelFromUrl(raw.baseUrl)
+  if (!hostLabel) return null
+  const sourceFileName = safeSourceFileName(raw.sourceFileName)
+  const isLocal =
+    raw.isLocal === true || (typeof raw.baseUrl === 'string' && isLoopbackUrl(raw.baseUrl))
+  const authKind: ProviderAuthKind = isProviderAuthKind(raw.authKind) ? raw.authKind : 'bearer'
+  const keyFound = raw.keyFound === true
+  const model = sanitizeLine(raw.model, PROVIDER_MAX_MODEL_ID_CHARS)
+
+  const matchedProvider =
+    typeof raw.matchedProviderId === 'string' && rawProviders.has(raw.matchedProviderId)
+      ? rawProviders.get(raw.matchedProviderId)
+      : undefined
+  const matchedProviderName = matchedProvider
+    ? (sanitizeLine(matchedProvider.name, PROVIDER_MAX_NAME_CHARS) ?? matchedProvider.id)
+    : undefined
+  const matchedPresetName = sanitizeLine(raw.matchedPresetName, PROVIDER_MAX_NAME_CHARS)
+  const displayName = matchedProviderName ?? matchedPresetName ?? hostLabel
+  const opaqueId = `disc_${randomUUID()}`
+
+  const wire: WireDiscoveredProvider = {
+    opaqueId,
+    agentId,
+    agentName,
+    sourceFileName,
+    protocol: raw.protocol,
+    hostLabel,
+    isLocal,
+    keyFound,
+    authKind,
+    displayName,
+    ...(model ? { model } : {}),
+    ...(matchedProvider ? { matchedProviderId: matchedProvider.id, matchedProviderName } : {}),
+  }
+
+  return {
+    opaqueId,
+    agentId,
+    discoveredId,
+    protocol: raw.protocol,
+    hostLabel,
+    isLocal,
+    sourceFileName,
+    defaultName: displayName,
+    wire,
+  }
 }
 
 function projectRoute(route: ProviderRoute): WireProviderRoute {
@@ -578,10 +732,39 @@ export class ProvidersService {
   private loaded = false
   private revision = 0
   private lastBody: SnapshotBody | null = null
+  private discoveredChecked = false
+  private discoveredTokens = new Map<string, StoredDiscoveredEntry>()
   private syncing?: Promise<void>
   private dirty = false
 
   constructor(private readonly ctx: ServiceContext) {}
+
+  private currentDiscoveredWire(
+    rawProviders: ReadonlyMap<string, ModelProvider>,
+  ): WireDiscoveredProvider[] {
+    const out: WireDiscoveredProvider[] = []
+    for (const entry of this.discoveredTokens.values()) {
+      const matchedId = entry.wire.matchedProviderId
+      if (matchedId && !rawProviders.has(matchedId)) {
+        const cleaned: WireDiscoveredProvider = {
+          opaqueId: entry.wire.opaqueId,
+          agentId: entry.wire.agentId,
+          agentName: entry.wire.agentName,
+          sourceFileName: entry.wire.sourceFileName,
+          protocol: entry.wire.protocol,
+          hostLabel: entry.wire.hostLabel,
+          isLocal: entry.wire.isLocal,
+          keyFound: entry.wire.keyFound,
+          authKind: entry.wire.authKind,
+          displayName: entry.wire.displayName,
+          ...(entry.wire.model ? { model: entry.wire.model } : {}),
+        }
+        entry.wire = cleaned
+      }
+      out.push(entry.wire)
+    }
+    return out
+  }
 
   private async readSnapshotBody(): Promise<{
     body: SnapshotBody
@@ -675,7 +858,16 @@ export class ProvidersService {
       })
     }
 
-    return { body: { providers, agents }, rawProviders, visibleAgents }
+    return {
+      body: {
+        providers,
+        agents,
+        discoveredChecked: this.discoveredChecked,
+        discovered: this.currentDiscoveredWire(rawProviders),
+      },
+      rawProviders,
+      visibleAgents,
+    }
   }
 
   private commitSnapshot(body: SnapshotBody): WireProvidersSnapshot {
@@ -823,6 +1015,157 @@ export class ProvidersService {
     return this.commitSnapshot(updated.body)
   }
 
+  private async handleDiscover(): Promise<WireProvidersSnapshot> {
+    const { body, rawProviders, visibleAgents } = await this.readSnapshotBody()
+    const agentIds = sortAgentIds(visibleAgents.keys()).slice(0, MAX_AGENTS)
+    let perAgent: DiscoveredConfigProvider[][]
+    try {
+      perAgent = await Promise.all(
+        agentIds.map((agentId) => this.ctx.port.request('agentProviders.discover', { agentId })),
+      )
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+
+    const nextTokens = new Map<string, StoredDiscoveredEntry>()
+    const seen = new Set<string>()
+    for (let i = 0; i < agentIds.length; i++) {
+      const agentId = agentIds[i]!
+      const list = perAgent[i]
+      if (!Array.isArray(list)) throw new PreviewError('request_failed')
+      const status = visibleAgents.get(agentId)!
+      const agentName = sanitizeLine(status.name, PROVIDER_MAX_NAME_CHARS) ?? agentId
+      for (const raw of list) {
+        if (nextTokens.size >= MAX_DISCOVERED) break
+        const projected = projectDiscoveredEntry(raw, agentId, agentName, rawProviders)
+        if (!projected) continue
+        const dedupKey = `${agentId}\0${projected.discoveredId}`
+        if (seen.has(dedupKey)) continue
+        seen.add(dedupKey)
+        nextTokens.set(projected.opaqueId, projected)
+      }
+    }
+
+    this.discoveredTokens = nextTokens
+    this.discoveredChecked = true
+    return this.commitSnapshot({
+      ...body,
+      discoveredChecked: true,
+      discovered: this.currentDiscoveredWire(rawProviders),
+    })
+  }
+
+  private async handleImportDiscovered(opaqueId: string): Promise<WireProvidersSnapshot> {
+    const stored = this.discoveredTokens.get(opaqueId)
+    if (!stored) throw new PreviewError('not_found')
+
+    const { rawProviders, visibleAgents } = await this.readSnapshotBody()
+    if (!visibleAgents.has(stored.agentId)) throw new PreviewError('agent_unavailable')
+
+    let liveList: DiscoveredConfigProvider[]
+    try {
+      liveList = await this.ctx.port.request('agentProviders.discover', { agentId: stored.agentId })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (!Array.isArray(liveList)) throw new PreviewError('request_failed')
+
+    const live = liveList.find((item) => isRecord(item) && item.id === stored.discoveredId)
+    if (!live) {
+      this.discoveredTokens.delete(opaqueId)
+      throw new PreviewError('not_found')
+    }
+
+    const liveHost = safeHostLabelFromUrl(live.baseUrl)
+    const liveLocal =
+      live.isLocal === true || (typeof live.baseUrl === 'string' && isLoopbackUrl(live.baseUrl))
+    const liveFile = safeSourceFileName(live.sourceFileName)
+    if (
+      live.agentId !== stored.agentId ||
+      live.protocol !== stored.protocol ||
+      hasUrlCredentials(live.baseUrl) ||
+      liveHost !== stored.hostLabel ||
+      liveLocal !== stored.isLocal ||
+      liveFile !== stored.sourceFileName
+    ) {
+      this.discoveredTokens.delete(opaqueId)
+      throw new PreviewError('conflict')
+    }
+
+    if (typeof live.matchedProviderId === 'string' && rawProviders.has(live.matchedProviderId)) {
+      this.discoveredTokens.delete(opaqueId)
+      throw new PreviewError('conflict')
+    }
+
+    try {
+      // Import into library only (`bindAgent: false`) so existing agent routing and defaults
+      // never switch automatically to an unconfirmed provider or model.
+      await this.ctx.port.request('agentProviders.import', {
+        agentId: stored.agentId,
+        discoveredId: stored.discoveredId,
+        name: stored.defaultName,
+        bindAgent: false,
+      })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+
+    this.discoveredTokens.delete(opaqueId)
+    const updated = await this.readSnapshotBody()
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleProbeProvider(providerId: string): Promise<WireProvidersSnapshot> {
+    const { rawProviders } = await this.readSnapshotBody()
+    if (!rawProviders.has(providerId)) throw new PreviewError('not_found')
+
+    let rawTestResult: unknown
+    try {
+      rawTestResult = await this.ctx.port.request('providers.test', { providerId })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+
+    if (
+      !isRecord(rawTestResult) ||
+      typeof rawTestResult.outcome !== 'string' ||
+      !TEST_OUTCOMES.has(rawTestResult.outcome)
+    ) {
+      throw new PreviewError('request_failed')
+    }
+    const outcome = rawTestResult.outcome as ProviderTestOutcome
+
+    if (outcome === 'ok') {
+      let rawRefreshResult: unknown
+      try {
+        rawRefreshResult = await this.ctx.port.request('providers.refreshModels', {
+          providerIds: [providerId],
+          force: true,
+        })
+      } catch (error: unknown) {
+        throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      }
+      if (
+        !isRecord(rawRefreshResult) ||
+        !Array.isArray(rawRefreshResult.updatedIds) ||
+        !rawRefreshResult.updatedIds.every((item) => typeof item === 'string')
+      ) {
+        throw new PreviewError('request_failed')
+      }
+    }
+
+    const updated = await this.readSnapshotBody()
+    const probed = updated.body.providers.find((item) => item.id === providerId)
+    if (!probed) throw new PreviewError('not_found')
+    if (
+      (outcome === 'auth_error' || outcome === 'unreachable' || outcome === 'error') &&
+      probed.status !== outcome
+    ) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
   receive(event: HostEvent): void {
     if (this.closed || !this.loaded) return
     if (
@@ -862,6 +1205,8 @@ export class ProvidersService {
         const { body } = await this.readSnapshotBody()
         return this.commitSnapshot(body)
       }
+      case 'discover':
+        return this.handleDiscover()
       case 'bind':
         return this.handleBind(req.agentId, req.providerId, req.convert)
       case 'unbind':
@@ -870,11 +1215,16 @@ export class ProvidersService {
         return this.handleSetDefault(req.agentId, req.target)
       case 'setConvert':
         return this.handleSetConvert(req.agentId, req.providerId, req.convert)
+      case 'importDiscovered':
+        return this.handleImportDiscovered(req.opaqueId)
+      case 'probeProvider':
+        return this.handleProbeProvider(req.providerId)
     }
   }
 
   async close(): Promise<void> {
     this.closed = true
+    this.discoveredTokens.clear()
     await this.syncing
   }
 }
