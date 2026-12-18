@@ -62,6 +62,8 @@ export async function verifyLiveProviders(ProvidersService) {
   let failProbe = false
   let probeTestOverride = null
   let probeRefreshOverride = null
+  let syncModelsOverride = null
+  let applySyncOverride = null
   let malformedProviders = false
 
   const discoveredByAgent = {
@@ -464,6 +466,45 @@ export async function verifyLiveProviders(ProvidersService) {
           }
           return { updatedIds: [...params.providerIds] }
         }
+        if (method === 'providers.syncModels') {
+          const target = providersStore.find((p) => p.id === params.providerId)
+          if (!target) throw new Error('Not found')
+          if (syncModelsOverride) return syncModelsOverride(target)
+          target.updatedAt += 1
+          return {
+            providerId: target.id,
+            upstreamCount: 3,
+            added: [
+              {
+                id: 'claude-opus-4-1',
+                name: 'Claude Opus 4.1',
+                contextWindow: 200_000,
+                reasoning: true,
+                protocols: ['anthropic'],
+              },
+              {
+                id: 'gemini-only-model',
+                contextWindow: 1_000_000,
+                protocols: ['gemini'],
+              },
+            ],
+            missing: ['claude-sonnet-4-5', 'claude-legacy'],
+            unchanged: ['claude-haiku-3-5'],
+          }
+        }
+        if (method === 'providers.applyModelSync') {
+          const target = providersStore.find((p) => p.id === params.providerId)
+          if (!target) throw new Error('Not found')
+          if (applySyncOverride) return applySyncOverride(target, params)
+          const removeSet = new Set(params.remove ?? [])
+          const next = target.models.filter((m) => !removeSet.has(m.id))
+          for (const added of params.add ?? []) {
+            if (!next.some((m) => m.id === added.id)) next.push(structuredClone(added))
+          }
+          target.models = next
+          target.updatedAt += 1
+          return structuredClone(target)
+        }
         throw new Error(`Unexpected host method: ${method}`)
       },
     },
@@ -511,6 +552,39 @@ export async function verifyLiveProviders(ProvidersService) {
     { action: 'probeProvider', providerId: 'local-ollama' },
     { action: 'probeProvider', providerId: 'local-ollama', confirmed: false },
     { action: 'probeProvider', providerId: 'INVALID!', confirmed: true },
+    { action: 'syncModels', providerId: 'anthropic-relay' },
+    { action: 'syncModels', providerId: 'anthropic-relay', confirmed: false },
+    {
+      action: 'applyModelSync',
+      providerId: 'anthropic-relay',
+      syncToken: 'sync_00000000-0000-0000-0000-000000000000',
+      addIds: ['claude-opus-4-1'],
+      removeIds: [],
+    },
+    {
+      action: 'applyModelSync',
+      providerId: 'anthropic-relay',
+      syncToken: 'sync_00000000-0000-0000-0000-000000000000',
+      addIds: [],
+      removeIds: [],
+      confirmed: true,
+    },
+    {
+      action: 'applyModelSync',
+      providerId: 'anthropic-relay',
+      syncToken: 'sync_00000000-0000-0000-0000-000000000000',
+      addIds: ['m1'],
+      removeIds: ['m1'],
+      confirmed: true,
+    },
+    {
+      action: 'applyModelSync',
+      providerId: 'anthropic-relay',
+      syncToken: 'bad-token',
+      addIds: ['m1'],
+      removeIds: [],
+      confirmed: true,
+    },
   ]) {
     await assert.rejects(() => service.handle(0, ++token, invalid), {
       name: 'PreviewError',
@@ -894,6 +968,211 @@ export async function verifyLiveProviders(ProvidersService) {
     )
   }
   probeRefreshOverride = null
+
+  // 7c-7. Model sync preview (providers.syncModels) + explicit apply (providers.applyModelSync):
+  // malformed preview rejected, protected default/bound models blocked, protocol mismatch blocked,
+  // cross-target and version drift rejected, and valid apply updates models + clears preview.
+  for (const malformedSync of [
+    null,
+    { providerId: 'other-provider', upstreamCount: 0, added: [], missing: [], unchanged: [] },
+    { providerId: 'anthropic-relay', upstreamCount: -1, added: [], missing: [], unchanged: [] },
+    { providerId: 'anthropic-relay', upstreamCount: 1, added: [{}], missing: [], unchanged: [] },
+  ]) {
+    syncModelsOverride = () => malformedSync
+    await assert.rejects(
+      () => send({ action: 'syncModels', providerId: 'anthropic-relay', confirmed: true }),
+      { name: 'PreviewError', code: 'request_failed' },
+    )
+  }
+  syncModelsOverride = () => {
+    throw new Error(SECRET_ERROR_TEXT)
+  }
+  await assert.rejects(
+    () => send({ action: 'syncModels', providerId: 'anthropic-relay', confirmed: true }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  syncModelsOverride = null
+
+  const syncSnap = await send({
+    action: 'syncModels',
+    providerId: 'anthropic-relay',
+    confirmed: true,
+  })
+  assert.ok(syncSnap.syncPreview)
+  assert.equal(syncSnap.syncPreview.providerId, 'anthropic-relay')
+  assert.match(syncSnap.syncPreview.syncToken, /^sync_[a-f0-9-]{36}$/)
+  assert.equal(syncSnap.syncPreview.upstreamCount, 3)
+  assert.equal(syncSnap.syncPreview.added.length, 2)
+  assert.equal(syncSnap.syncPreview.unchangedCount, 1)
+  const missingBound = syncSnap.syncPreview.missing.find((m) => m.id === 'claude-sonnet-4-5')
+  const missingUnbound = syncSnap.syncPreview.missing.find((m) => m.id === 'claude-legacy')
+  assert.deepEqual(missingBound.protectedBy, ['Claude Code'])
+  assert.deepEqual(missingUnbound.protectedBy, [])
+
+  const syncToken = syncSnap.syncPreview.syncToken
+  const callsBeforeBlockedApply = calls.length
+  // Cross-target rejected.
+  await assert.rejects(
+    () =>
+      send({
+        action: 'applyModelSync',
+        providerId: 'local-ollama',
+        syncToken,
+        addIds: ['claude-opus-4-1'],
+        removeIds: [],
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  // Removing protected default/bound model blocked.
+  await assert.rejects(
+    () =>
+      send({
+        action: 'applyModelSync',
+        providerId: 'anthropic-relay',
+        syncToken,
+        addIds: [],
+        removeIds: ['claude-sonnet-4-5'],
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  // Adding model whose protocols do not match provider's configured protocols blocked.
+  await assert.rejects(
+    () =>
+      send({
+        action: 'applyModelSync',
+        providerId: 'anthropic-relay',
+        syncToken,
+        addIds: ['gemini-only-model'],
+        removeIds: [],
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  assert.ok(!calls.slice(callsBeforeBlockedApply).some(([m]) => m === 'providers.applyModelSync'))
+
+  // Stale provider version drift rejected and clears preview.
+  const relayRecord = providersStore.find((p) => p.id === 'anthropic-relay')
+  relayRecord.updatedAt += 99
+  await assert.rejects(
+    () =>
+      send({
+        action: 'applyModelSync',
+        providerId: 'anthropic-relay',
+        syncToken,
+        addIds: ['claude-opus-4-1'],
+        removeIds: ['claude-legacy'],
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Re-preview and verify malformed / stale / protected-dropping / readback-inconsistent applyModelSync fail without retry.
+  const runApplyWithBadHost = async (override) => {
+    const previewSnap = await send({
+      action: 'syncModels',
+      providerId: 'anthropic-relay',
+      confirmed: true,
+    })
+    applySyncOverride = override
+    const startIdx = calls.length
+    await assert.rejects(
+      () =>
+        send({
+          action: 'applyModelSync',
+          providerId: 'anthropic-relay',
+          syncToken: previewSnap.syncPreview.syncToken,
+          addIds: ['claude-opus-4-1'],
+          removeIds: ['claude-legacy'],
+          confirmed: true,
+        }),
+      { name: 'PreviewError', code: 'request_failed' },
+    )
+    const applyCalls = calls.slice(startIdx).filter(([m]) => m === 'providers.applyModelSync')
+    assert.equal(applyCalls.length, 1)
+    applySyncOverride = null
+  }
+
+  // 1) Wrong provider id in response.
+  await runApplyWithBadHost(() => ({ id: 'wrong-provider' }))
+  // 2) Stale/unchanged model list returned (missing added model & still containing removed model).
+  await runApplyWithBadHost((target) => structuredClone(target))
+  // 3) Response drops a protected default/bound model.
+  await runApplyWithBadHost((target) => ({
+    ...structuredClone(target),
+    models: [
+      {
+        id: 'claude-opus-4-1',
+        contextWindow: 200_000,
+        price: null,
+        enabled: true,
+        source: 'synced',
+      },
+    ],
+  }))
+  // 4) Response matches applied changes, but subsequent providers.list read-back is stale/inconsistent.
+  await runApplyWithBadHost((target, params) => ({
+    ...structuredClone(target),
+    models: [
+      ...target.models.filter((m) => !(params.remove ?? []).includes(m.id)),
+      ...(params.add ?? []),
+    ],
+  }))
+
+  // Valid confirmed apply adds compatible model, removes unprotected missing model, tolerates unrelated concurrent model, and keeps bound default intact.
+  const freshSync = await send({
+    action: 'syncModels',
+    providerId: 'anthropic-relay',
+    confirmed: true,
+  })
+  const freshSyncToken = freshSync.syncPreview.syncToken
+  applySyncOverride = (target, params) => {
+    const removeSet = new Set(params.remove ?? [])
+    const next = target.models.filter((m) => !removeSet.has(m.id))
+    for (const added of params.add ?? []) {
+      if (!next.some((m) => m.id === added.id)) next.push(structuredClone(added))
+    }
+    next.push({
+      id: 'concurrent-unrelated-model',
+      contextWindow: 128_000,
+      price: null,
+      enabled: true,
+      source: 'custom',
+    })
+    target.models = next
+    target.updatedAt += 1
+    return structuredClone(target)
+  }
+  const callsBeforeApply = calls.length
+  const afterApply = await send({
+    action: 'applyModelSync',
+    providerId: 'anthropic-relay',
+    syncToken: freshSyncToken,
+    addIds: ['claude-opus-4-1'],
+    removeIds: ['claude-legacy'],
+    confirmed: true,
+  })
+  applySyncOverride = null
+  const applyCall = calls.slice(callsBeforeApply).find(([m]) => m === 'providers.applyModelSync')
+  assert.ok(applyCall)
+  assert.equal(applyCall[1].providerId, 'anthropic-relay')
+  assert.deepEqual(
+    applyCall[1].add.map((m) => m.id),
+    ['claude-opus-4-1'],
+  )
+  assert.deepEqual(applyCall[1].remove, ['claude-legacy'])
+  assert.equal(afterApply.syncPreview, null)
+  const syncedRelay = afterApply.providers.find((p) => p.id === 'anthropic-relay')
+  assert.ok(syncedRelay.models.some((m) => m.id === 'claude-opus-4-1'))
+  assert.ok(syncedRelay.models.some((m) => m.id === 'claude-sonnet-4-5'))
+  assert.ok(syncedRelay.models.some((m) => m.id === 'concurrent-unrelated-model'))
+  assert.ok(!syncedRelay.models.some((m) => m.id === 'claude-legacy'))
+  assert.deepEqual(afterApply.agents.find((a) => a.agentId === 'claude-code').defaultSelection, {
+    kind: 'provider',
+    providerId: 'anthropic-relay',
+    model: 'claude-sonnet-4-5',
+  })
 
   // 7d. Empty-library user can discover & import cleanly from zero configured providers.
   providersStore.length = 0

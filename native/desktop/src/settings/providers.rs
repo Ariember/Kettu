@@ -11,20 +11,30 @@ use crate::{
     Workbench,
     host::live::mark,
     providers_live::{
-        AgentBinding, AuthKind, ConnectionState, DefaultSelection, ErrorKind, ModelFilter,
-        ModelSource, Mutation, ProbeStatus, Protocol, ProviderBalance, ProviderItem, ProviderKind,
-        ProviderModel, ProviderRoute, RouteUnavailableReason, Snapshot, safe_error_message,
+        AgentBinding, ApplySyncMutation, AuthKind, ConnectionState, DefaultSelection, ErrorKind,
+        ModelFilter, ModelSource, ModelSyncPreview, Mutation, ProbeStatus, Protocol,
+        ProviderBalance, ProviderItem, ProviderKind, ProviderModel, ProviderRoute,
+        RouteUnavailableReason, Snapshot, SyncSelection, safe_error_message,
     },
     ui::{Theme, col, icon, row},
 };
 
 const MAX_VISIBLE_MODELS: usize = 40;
+const MAX_VISIBLE_SYNC_ROWS: usize = 24;
 
 #[derive(Clone, Copy)]
 struct ViewCtx {
     t: Theme,
     narrow: bool,
     busy: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LibraryUi<'a> {
+    selected_id: Option<&'a str>,
+    filter: ModelFilter,
+    sync_selection: Option<&'a SyncSelection>,
+    dismissed_sync_token: Option<&'a str>,
 }
 
 fn format_context_tokens(tokens: u64) -> String {
@@ -607,6 +617,61 @@ fn render_confirmation_card(
             };
             (heading, summary, warning, false)
         }
+        Mutation::SyncModels { .. } => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let protocols = format_protocols_line(&p.protocols);
+            let heading = if t.zh {
+                format!("确认同步预览「{}」的上游模型列表", p.name)
+            } else {
+                format!("Confirm syncing model list preview for \"{}\"", p.name)
+            };
+            let summary = if t.zh {
+                format!("目标主机：{host} · 协议：{protocols}")
+            } else {
+                format!("Target host: {host} · Protocols: {protocols}")
+            };
+            let warning = if t.zh {
+                format!(
+                    "本机宿主将向 {host} 请求模型列表以预览新增、失效与保留项；密钥仅留在宿主，在你确认应用前不会增删模型或改动智能体绑定。"
+                )
+            } else {
+                format!(
+                    "The local host will query {host} for its upstream model list to preview added, missing, and unchanged models. Credentials stay on the host and nothing is applied until you confirm."
+                )
+            };
+            (heading, summary, warning, false)
+        }
+        Mutation::ApplyModelSync(apply) => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let heading = if t.zh {
+                format!("确认应用「{}」的模型同步变更", p.name)
+            } else {
+                format!("Confirm applying model sync for \"{}\"", p.name)
+            };
+            let summary = if t.zh {
+                format!(
+                    "目标主机：{host} · 新增 {} 个 · 移除 {} 个",
+                    apply.add_ids.len(),
+                    apply.remove_ids.len()
+                )
+            } else {
+                format!(
+                    "Target host: {host} · Add {} · Remove {}",
+                    apply.add_ids.len(),
+                    apply.remove_ids.len()
+                )
+            };
+            let warning = if t.zh {
+                "应用前宿主会按当前服务商版本复核并回读；已被智能体默认路由或绑定引用的模型受保护，不会被移除。"
+                    .to_owned()
+            } else {
+                "The host re-verifies the provider version before applying and reading back. Models referenced by any agent default or binding stay protected."
+                    .to_owned()
+            };
+            (heading, summary, warning, false)
+        }
     };
 
     let confirm_btn = if destructive {
@@ -778,13 +843,406 @@ fn render_model_row(t: Theme, first: bool, model: &ProviderModel) -> Div {
         .child(div().flex_shrink_0().child(tags))
 }
 
+fn render_sync_preview_panel(
+    view: ViewCtx,
+    provider: &ProviderItem,
+    preview: &ModelSyncPreview,
+    selection: Option<&SyncSelection>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = view.t;
+    let selected_add = selection
+        .filter(|s| s.sync_token == preview.sync_token)
+        .map_or(&[][..], |s| s.add_ids.as_slice());
+    let selected_remove = selection
+        .filter(|s| s.sync_token == preview.sync_token)
+        .map_or(&[][..], |s| s.remove_ids.as_slice());
+
+    let summary_line = if t.zh {
+        format!(
+            "上游共 {} 个 · 新增 {} · 失效 {} · 保留 {}",
+            preview.upstream_count,
+            preview.added.len(),
+            preview.missing.len(),
+            preview.unchanged_count
+        )
+    } else {
+        format!(
+            "Upstream {} · +{} added · -{} missing · {} unchanged",
+            preview.upstream_count,
+            preview.added.len(),
+            preview.missing.len(),
+            preview.unchanged_count
+        )
+    };
+
+    let mut panel = col()
+        .p(px(12.))
+        .gap(px(8.))
+        .rounded(px(9.))
+        .bg(t.c("shell-card"))
+        .border_1()
+        .border_color(t.c("border-default"))
+        .child(
+            row()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(t.ui - 0.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("shell-strong"))
+                                .child(t.tr("Model sync preview", "模型同步预览")),
+                        )
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(t.ui - 2.))
+                                .text_color(t.c("shell-muted"))
+                                .child(SharedString::from(summary_line)),
+                        ),
+                )
+                .child(ghost_btn(
+                    t,
+                    "live-sync-dismiss",
+                    t.tr("Dismiss", "关闭"),
+                    cx,
+                    |this, _, cx| this.dismiss_live_sync_preview(cx),
+                )),
+        );
+
+    if !preview.added.is_empty() {
+        let mut list = col()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .overflow_hidden();
+        for (idx, item) in preview.added.iter().take(MAX_VISIBLE_SYNC_ROWS).enumerate() {
+            let compatible = item.protocols.is_empty()
+                || item
+                    .protocols
+                    .iter()
+                    .any(|proto| provider.protocols.contains(proto));
+            let checked = compatible && selected_add.iter().any(|id| id == &item.id);
+            let title = item.name.as_deref().unwrap_or(&item.id);
+            let mut meta = vec![item.id.clone()];
+            if let Some(ctx) = item.context_window {
+                meta.push(format_context_tokens(ctx));
+            }
+            if !item.protocols.is_empty() {
+                meta.push(
+                    item.protocols
+                        .iter()
+                        .map(|p| p.short_label())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                );
+            }
+            let mut badges = row().gap(px(6.)).flex_wrap();
+            if item.reasoning == Some(true) {
+                badges = badges.child(status_pill(t, PillTone::Neutral, t.tr("Reasoning", "推理")));
+            }
+            badges = badges.child(if !compatible {
+                status_pill(
+                    t,
+                    PillTone::Warning,
+                    t.tr("Protocol unsupported", "协议不兼容"),
+                )
+            } else if checked {
+                status_pill(t, PillTone::Success, t.tr("Add", "新增"))
+            } else {
+                status_pill(t, PillTone::Neutral, t.tr("Skip", "跳过"))
+            });
+
+            let row_content = row()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(t.ui - 0.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("shell-ink"))
+                                .truncate()
+                                .child(SharedString::from(title.to_owned())),
+                        )
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(t.ui - 2.))
+                                .text_color(t.c("shell-muted"))
+                                .truncate()
+                                .child(SharedString::from(meta.join(" · "))),
+                        ),
+                )
+                .child(div().flex_shrink_0().child(badges));
+
+            if compatible && !view.busy {
+                let model_id = item.id.clone();
+                list = list.child(
+                    row()
+                        .id(("live-sync-add", idx))
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::from(item.id.clone()))
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| {
+                            s.shadow(vec![
+                                BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                                    .spread_radius(px(1.5))
+                                    .inset(),
+                            ])
+                        })
+                        .cursor_pointer()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .gap(px(8.))
+                        .when(idx > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .hover(|s| s.bg(t.c("shell-hover")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_live_sync_add_model(model_id.clone(), cx);
+                        }))
+                        .child(if checked {
+                            icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
+                        } else {
+                            div().size(px(14.)).into_any_element()
+                        })
+                        .child(row_content),
+                );
+            } else {
+                list = list.child(
+                    row()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .gap(px(8.))
+                        .when(idx > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .child(div().size(px(14.)))
+                        .child(row_content),
+                );
+            }
+        }
+        panel = panel.child(list);
+    }
+
+    if !preview.missing.is_empty() {
+        let mut list = col()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .overflow_hidden();
+        for (idx, item) in preview
+            .missing
+            .iter()
+            .take(MAX_VISIBLE_SYNC_ROWS)
+            .enumerate()
+        {
+            let protected = !item.protected_by.is_empty();
+            let checked = !protected && selected_remove.iter().any(|id| id == &item.id);
+            let sub = if protected {
+                if t.zh {
+                    format!("受默认/绑定保护：{}", item.protected_by.join("、"))
+                } else {
+                    format!(
+                        "Protected by binding/default: {}",
+                        item.protected_by.join(", ")
+                    )
+                }
+            } else {
+                t.tr("No longer listed upstream", "上游模型列表已不再包含")
+                    .to_owned()
+            };
+            let badge = if protected {
+                status_pill(t, PillTone::Warning, t.tr("Protected", "受保护"))
+            } else if checked {
+                status_pill(t, PillTone::Warning, t.tr("Remove", "移除"))
+            } else {
+                status_pill(t, PillTone::Neutral, t.tr("Keep", "保留"))
+            };
+            let row_content = row()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(t.ui - 1.))
+                                .text_color(t.c("shell-ink"))
+                                .truncate()
+                                .child(SharedString::from(item.id.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(t.ui - 1.5))
+                                .text_color(if protected {
+                                    t.c("settings-warn-ink")
+                                } else {
+                                    t.c("shell-muted")
+                                })
+                                .truncate()
+                                .child(SharedString::from(sub)),
+                        ),
+                )
+                .child(div().flex_shrink_0().child(badge));
+
+            if !protected && !view.busy {
+                let model_id = item.id.clone();
+                list = list.child(
+                    row()
+                        .id(("live-sync-remove", idx))
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::from(item.id.clone()))
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| {
+                            s.shadow(vec![
+                                BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                                    .spread_radius(px(1.5))
+                                    .inset(),
+                            ])
+                        })
+                        .cursor_pointer()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .gap(px(8.))
+                        .when(idx > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .hover(|s| s.bg(t.c("shell-hover")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_live_sync_remove_model(model_id.clone(), cx);
+                        }))
+                        .child(if checked {
+                            icon("Tick02Icon", 14., t.c("settings-warn-ink")).into_any_element()
+                        } else {
+                            div().size(px(14.)).into_any_element()
+                        })
+                        .child(row_content),
+                );
+            } else {
+                list = list.child(
+                    row()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .gap(px(8.))
+                        .when(idx > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .child(icon("Shield01Icon", 14., t.c("settings-warn-ink")))
+                        .child(row_content),
+                );
+            }
+        }
+        panel = panel.child(list);
+    }
+
+    if preview.unchanged_count > 0 {
+        let sample = preview.unchanged_sample.join(", ");
+        let line = if sample.is_empty() {
+            if t.zh {
+                format!("保留未变：{} 个模型", preview.unchanged_count)
+            } else {
+                format!("Unchanged: {} models", preview.unchanged_count)
+            }
+        } else if t.zh {
+            format!("保留未变（{}）：{sample}", preview.unchanged_count)
+        } else {
+            format!("Unchanged ({}): {sample}", preview.unchanged_count)
+        };
+        panel = panel.child(
+            div()
+                .text_size(px(t.ui - 1.5))
+                .text_color(t.c("shell-muted"))
+                .truncate()
+                .child(SharedString::from(line)),
+        );
+    }
+
+    let has_selection = !selected_add.is_empty() || !selected_remove.is_empty();
+    let footer_text = if preview.added.is_empty() && preview.missing.is_empty() {
+        t.tr(
+            "Model list is already up to date.",
+            "模型列表已是最新，无需应用。",
+        )
+        .to_owned()
+    } else if t.zh {
+        format!(
+            "已选：新增 {} 个 · 移除 {} 个",
+            selected_add.len(),
+            selected_remove.len()
+        )
+    } else {
+        format!(
+            "Selected: +{} add · -{} remove",
+            selected_add.len(),
+            selected_remove.len()
+        )
+    };
+    let apply_btn = (!view.busy && has_selection).then(|| {
+        let provider_id = provider.id.clone();
+        let sync_token = preview.sync_token.clone();
+        let add_ids = selected_add.to_vec();
+        let remove_ids = selected_remove.to_vec();
+        primary_btn(
+            t,
+            "live-sync-apply",
+            t.tr("Apply selected", "应用选中项"),
+            Some("CheckmarkCircle02Icon"),
+            cx,
+            move |this, _, cx| {
+                this.stage_provider_mutation(
+                    Mutation::ApplyModelSync(Box::new(ApplySyncMutation {
+                        provider_id: provider_id.clone(),
+                        sync_token: sync_token.clone(),
+                        add_ids: add_ids.clone(),
+                        remove_ids: remove_ids.clone(),
+                    })),
+                    cx,
+                );
+            },
+        )
+    });
+
+    panel.child(
+        row()
+            .justify_between()
+            .gap(px(8.))
+            .flex_wrap()
+            .child(
+                div()
+                    .text_size(px(t.ui - 1.5))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(footer_text)),
+            )
+            .when_some(apply_btn, |el, btn| el.child(btn)),
+    )
+}
+
 fn render_provider_detail(
     view: ViewCtx,
     provider_idx: usize,
-    provider: &ProviderItem,
-    filter: ModelFilter,
+    snapshot: &Snapshot,
+    ui: LibraryUi<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let provider = &snapshot.providers[provider_idx];
+    let filter = ui.filter;
     let t = view.t;
     let narrow = view.narrow;
     let mut detail = col()
@@ -831,9 +1289,28 @@ fn render_provider_detail(
             &format_balance(t, balance),
         ));
     }
-    let probe_action = (!view.busy).then(|| {
-        let provider_id = provider.id.clone();
-        secondary_btn(
+    let detail_actions = (!view.busy).then(|| {
+        let mut btns = row().gap(px(6.)).flex_wrap();
+        if !provider.protocols.is_empty() {
+            let sync_id = provider.id.clone();
+            btns = btns.child(secondary_btn(
+                t,
+                ("live-provider-sync", provider_idx),
+                t.tr("Sync models", "同步模型"),
+                Some("ArrowUpDownIcon"),
+                cx,
+                move |this, _, cx| {
+                    this.stage_provider_mutation(
+                        Mutation::SyncModels {
+                            provider_id: sync_id.clone(),
+                        },
+                        cx,
+                    );
+                },
+            ));
+        }
+        let probe_id = provider.id.clone();
+        btns.child(secondary_btn(
             t,
             ("live-provider-probe", provider_idx),
             t.tr("Refresh status & models", "刷新状态与模型"),
@@ -842,28 +1319,41 @@ fn render_provider_detail(
             move |this, _, cx| {
                 this.stage_provider_mutation(
                     Mutation::ProbeProvider {
-                        provider_id: provider_id.clone(),
+                        provider_id: probe_id.clone(),
                     },
                     cx,
                 );
             },
-        )
+        ))
     });
     let meta_header = if narrow {
         col()
             .gap(px(8.))
             .child(meta_pills)
-            .when_some(probe_action, |el, btn| el.child(btn))
+            .when_some(detail_actions, |el, btns| el.child(btns))
     } else {
         row()
             .justify_between()
             .gap(px(12.))
             .child(div().flex_1().min_w_0().child(meta_pills))
-            .when_some(probe_action, |el, btn| {
-                el.child(div().flex_shrink_0().child(btn))
+            .when_some(detail_actions, |el, btns| {
+                el.child(div().flex_shrink_0().child(btns))
             })
     };
     detail = detail.child(meta_header);
+
+    if let Some(preview) = snapshot.sync_preview.as_ref()
+        && preview.provider_id == provider.id
+        && ui.dismissed_sync_token != Some(preview.sync_token.as_str())
+    {
+        detail = detail.child(render_sync_preview_panel(
+            view,
+            provider,
+            preview,
+            ui.sync_selection,
+            cx,
+        ));
+    }
 
     if let Some(err_kind) = provider.error_kind {
         detail = detail.child(
@@ -1032,15 +1522,14 @@ fn render_provider_detail(
 fn render_providers_library(
     view: ViewCtx,
     snapshot: &Snapshot,
-    selected_id: Option<&str>,
-    filter: ModelFilter,
+    ui: LibraryUi<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = view.t;
     let narrow = view.narrow;
     let mut list_card = card(t, false);
     for (idx, provider) in snapshot.providers.iter().enumerate() {
-        let expanded = selected_id == Some(provider.id.as_str());
+        let expanded = ui.selected_id == Some(provider.id.as_str());
         let provider_id = provider.id.clone();
         let host = destination_label(t, provider);
         let protocols = format_protocols_line(&provider.protocols);
@@ -1180,7 +1669,7 @@ fn render_providers_library(
 
         list_card = list_card.child(trigger);
         if expanded {
-            list_card = list_card.child(render_provider_detail(view, idx, provider, filter, cx));
+            list_card = list_card.child(render_provider_detail(view, idx, snapshot, ui, cx));
         }
     }
 
@@ -1814,6 +2303,8 @@ impl Workbench {
         let selected_id = self.live_providers.selected_provider_id.clone();
         let model_filter = self.live_providers.model_filter;
         let confirm = self.live_providers.confirm.clone();
+        let sync_selection = self.live_providers.sync_selection.clone();
+        let dismissed_sync_token = self.live_providers.dismissed_sync_token.clone();
 
         let Some(snapshot) = snapshot else {
             if failed {
@@ -1908,8 +2399,12 @@ impl Workbench {
         page = page.child(render_providers_library(
             view,
             &snapshot,
-            selected_id.as_deref(),
-            model_filter,
+            LibraryUi {
+                selected_id: selected_id.as_deref(),
+                filter: model_filter,
+                sync_selection: sync_selection.as_ref(),
+                dismissed_sync_token: dismissed_sync_token.as_deref(),
+            },
             cx,
         ));
 

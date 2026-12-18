@@ -257,6 +257,59 @@ pub(crate) struct DiscoveredProvider {
     pub(crate) matched_provider_id: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SyncAddedModel {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) context_window: Option<u64>,
+    #[serde(default)]
+    pub(crate) reasoning: Option<bool>,
+    #[serde(default)]
+    pub(crate) protocols: Vec<Protocol>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SyncMissingModel {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) protected_by: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelSyncPreview {
+    pub(crate) sync_token: String,
+    pub(crate) provider_id: String,
+    pub(crate) upstream_count: usize,
+    #[serde(default)]
+    pub(crate) added: Vec<SyncAddedModel>,
+    #[serde(default)]
+    pub(crate) missing: Vec<SyncMissingModel>,
+    #[serde(default)]
+    pub(crate) unchanged_count: usize,
+    #[serde(default)]
+    pub(crate) unchanged_sample: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SyncSelection {
+    pub(crate) sync_token: String,
+    pub(crate) add_ids: Vec<String>,
+    pub(crate) remove_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApplySyncMutation {
+    pub(crate) provider_id: String,
+    pub(crate) sync_token: String,
+    pub(crate) add_ids: Vec<String>,
+    pub(crate) remove_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
@@ -269,6 +322,8 @@ pub(crate) struct Snapshot {
     pub(crate) discovered_checked: bool,
     #[serde(default)]
     pub(crate) discovered: Vec<DiscoveredProvider>,
+    #[serde(default)]
+    pub(crate) sync_preview: Option<ModelSyncPreview>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -307,6 +362,10 @@ pub(crate) enum Mutation {
     ProbeProvider {
         provider_id: String,
     },
+    SyncModels {
+        provider_id: String,
+    },
+    ApplyModelSync(Box<ApplySyncMutation>),
 }
 
 impl Mutation {
@@ -373,6 +432,19 @@ impl Mutation {
                 "providerId": provider_id,
                 "confirmed": true,
             }),
+            Self::SyncModels { provider_id } => json!({
+                "action": "syncModels",
+                "providerId": provider_id,
+                "confirmed": true,
+            }),
+            Self::ApplyModelSync(apply) => json!({
+                "action": "applyModelSync",
+                "providerId": apply.provider_id,
+                "syncToken": apply.sync_token,
+                "addIds": apply.add_ids,
+                "removeIds": apply.remove_ids,
+                "confirmed": true,
+            }),
         }
     }
 
@@ -383,7 +455,10 @@ impl Mutation {
             | Self::SetDefaultOfficial { agent_id }
             | Self::SetDefaultProvider { agent_id, .. }
             | Self::SetConvert { agent_id, .. } => Some(agent_id),
-            Self::ImportDiscovered { .. } | Self::ProbeProvider { .. } => None,
+            Self::ImportDiscovered { .. }
+            | Self::ProbeProvider { .. }
+            | Self::SyncModels { .. }
+            | Self::ApplyModelSync(_) => None,
         }
     }
 
@@ -393,7 +468,9 @@ impl Mutation {
             | Self::Unbind { provider_id, .. }
             | Self::SetDefaultProvider { provider_id, .. }
             | Self::SetConvert { provider_id, .. }
-            | Self::ProbeProvider { provider_id } => Some(provider_id),
+            | Self::ProbeProvider { provider_id }
+            | Self::SyncModels { provider_id } => Some(provider_id),
+            Self::ApplyModelSync(apply) => Some(&apply.provider_id),
             Self::SetDefaultOfficial { .. } | Self::ImportDiscovered { .. } => None,
         }
     }
@@ -406,6 +483,47 @@ impl Mutation {
                 .any(|d| d.opaque_id == *opaque_id && d.matched_provider_id.is_none()),
             Self::ProbeProvider { provider_id } => {
                 snapshot.providers.iter().any(|p| p.id == *provider_id)
+            }
+            Self::SyncModels { provider_id } => snapshot
+                .providers
+                .iter()
+                .any(|p| p.id == *provider_id && !p.protocols.is_empty()),
+            Self::ApplyModelSync(apply) => {
+                if apply.add_ids.is_empty() && apply.remove_ids.is_empty() {
+                    return false;
+                }
+                let Some(preview) = snapshot.sync_preview.as_ref() else {
+                    return false;
+                };
+                if preview.sync_token != apply.sync_token
+                    || preview.provider_id != apply.provider_id
+                {
+                    return false;
+                }
+                let Some(provider) = snapshot
+                    .providers
+                    .iter()
+                    .find(|p| p.id == apply.provider_id)
+                else {
+                    return false;
+                };
+                if provider.protocols.is_empty() {
+                    return false;
+                }
+                let add_ok = apply.add_ids.iter().all(|id| {
+                    preview.added.iter().any(|m| {
+                        m.id == *id
+                            && (m.protocols.is_empty()
+                                || m.protocols.iter().any(|p| provider.protocols.contains(p)))
+                    })
+                });
+                let remove_ok = apply.remove_ids.iter().all(|id| {
+                    preview
+                        .missing
+                        .iter()
+                        .any(|m| m.id == *id && m.protected_by.is_empty())
+                });
+                add_ok && remove_ok
             }
             _ => {
                 let Some(agent_id) = self.agent_id() else {
@@ -443,7 +561,10 @@ impl Mutation {
                             None => true,
                         }
                     }
-                    Self::ImportDiscovered { .. } | Self::ProbeProvider { .. } => false,
+                    Self::ImportDiscovered { .. }
+                    | Self::ProbeProvider { .. }
+                    | Self::SyncModels { .. }
+                    | Self::ApplyModelSync(_) => false,
                 }
             }
         }
@@ -473,6 +594,8 @@ pub(crate) struct State {
     pub(crate) selected_provider_id: Option<String>,
     pub(crate) model_filter: ModelFilter,
     pub(crate) confirm: Option<Mutation>,
+    pub(crate) sync_selection: Option<SyncSelection>,
+    pub(crate) dismissed_sync_token: Option<String>,
 }
 
 impl State {
@@ -518,6 +641,8 @@ impl State {
                 self.failed = false;
                 self.last_error = None;
                 self.confirm = None;
+                self.sync_selection = None;
+                self.dismissed_sync_token = None;
                 return true;
             }
         }
@@ -561,6 +686,56 @@ impl State {
         {
             self.selected_provider_id = None;
         }
+        match &snapshot.sync_preview {
+            Some(preview) => {
+                let provider = snapshot
+                    .providers
+                    .iter()
+                    .find(|p| p.id == preview.provider_id);
+                let token_changed = self
+                    .sync_selection
+                    .as_ref()
+                    .is_none_or(|sel| sel.sync_token != preview.sync_token);
+                if token_changed {
+                    let add_ids = preview
+                        .added
+                        .iter()
+                        .filter(|m| {
+                            m.protocols.is_empty()
+                                || provider.is_some_and(|p| {
+                                    m.protocols.iter().any(|proto| p.protocols.contains(proto))
+                                })
+                        })
+                        .map(|m| m.id.clone())
+                        .collect();
+                    let remove_ids = preview
+                        .missing
+                        .iter()
+                        .filter(|m| m.protected_by.is_empty())
+                        .map(|m| m.id.clone())
+                        .collect();
+                    self.sync_selection = Some(SyncSelection {
+                        sync_token: preview.sync_token.clone(),
+                        add_ids,
+                        remove_ids,
+                    });
+                    if self.dismissed_sync_token.as_deref() != Some(preview.sync_token.as_str()) {
+                        self.dismissed_sync_token = None;
+                    }
+                } else if let Some(sel) = self.sync_selection.as_mut() {
+                    sel.remove_ids.retain(|id| {
+                        preview
+                            .missing
+                            .iter()
+                            .any(|m| m.id == *id && m.protected_by.is_empty())
+                    });
+                }
+            }
+            None => {
+                self.sync_selection = None;
+                self.dismissed_sync_token = None;
+            }
+        }
         if let Some(confirm) = &self.confirm
             && !confirm.still_valid_for(&snapshot)
         {
@@ -591,8 +766,8 @@ pub(crate) fn safe_error_message(t: Theme, code: &str) -> &'static str {
             "模型 API 请求未通过宿主参数校验。",
         ),
         "conflict" => t.tr(
-            "That discovered configuration changed on disk or is already imported. Scan again before importing.",
-            "发现的配置在磁盘上已变动或已导入库中，请重新扫描后再确认。",
+            "The provider configuration changed on the host. Refresh or preview again before applying.",
+            "本机宿主中的服务商配置已变动，请刷新或重新预览后再确认应用。",
         ),
         "session_busy" => t.tr(
             "Another provider update is still running. Please wait a moment.",
@@ -692,6 +867,87 @@ impl Workbench {
     ) {
         if self.live_providers.model_filter != filter {
             self.live_providers.model_filter = filter;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_live_sync_add_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        let Some(preview) = self
+            .live_providers
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.sync_preview.as_ref())
+        else {
+            return;
+        };
+        if !preview.added.iter().any(|m| m.id == model_id) {
+            return;
+        }
+        if let Some(sel) = self.live_providers.sync_selection.as_mut()
+            && sel.sync_token == preview.sync_token
+        {
+            if let Some(pos) = sel.add_ids.iter().position(|id| id == &model_id) {
+                sel.add_ids.remove(pos);
+            } else {
+                sel.add_ids.push(model_id);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_live_sync_remove_model(
+        &mut self,
+        model_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        let Some(preview) = self
+            .live_providers
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.sync_preview.as_ref())
+        else {
+            return;
+        };
+        let removable = preview
+            .missing
+            .iter()
+            .any(|m| m.id == model_id && m.protected_by.is_empty());
+        if !removable {
+            return;
+        }
+        if let Some(sel) = self.live_providers.sync_selection.as_mut()
+            && sel.sync_token == preview.sync_token
+        {
+            if let Some(pos) = sel.remove_ids.iter().position(|id| id == &model_id) {
+                sel.remove_ids.remove(pos);
+            } else {
+                sel.remove_ids.push(model_id);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_live_sync_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(token) = self
+            .live_providers
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.sync_preview.as_ref())
+            .map(|p| p.sync_token.clone())
+        {
+            self.live_providers.dismissed_sync_token = Some(token);
+            if matches!(
+                self.live_providers.confirm,
+                Some(Mutation::ApplyModelSync(_))
+            ) {
+                self.live_providers.confirm = None;
+            }
             cx.notify();
         }
     }
@@ -967,6 +1223,17 @@ mod tests {
                 provider_id: "local-ollama".to_owned(),
             }
             .payload(),
+            Mutation::SyncModels {
+                provider_id: "anthropic-relay".to_owned(),
+            }
+            .payload(),
+            Mutation::ApplyModelSync(Box::new(ApplySyncMutation {
+                provider_id: "anthropic-relay".to_owned(),
+                sync_token: "sync_00000000-0000-0000-0000-000000000001".to_owned(),
+                add_ids: vec!["claude-opus-4-1".to_owned()],
+                remove_ids: vec!["claude-legacy".to_owned()],
+            }))
+            .payload(),
         ];
 
         for payload in payloads {
@@ -978,6 +1245,82 @@ mod tests {
             assert!(!serialized.contains("sourceFile"));
             assert!(!serialized.contains("baseUrl"));
         }
+    }
+
+    #[test]
+    fn sync_preview_selection_protects_bound_models_and_rejects_cross_target_apply() {
+        let mut raw = sample_snapshot_json(1);
+        raw["syncPreview"] = json!({
+            "syncToken": "sync_00000000-0000-0000-0000-000000000001",
+            "providerId": "anthropic-relay",
+            "upstreamCount": 3,
+            "added": [
+                {
+                    "id": "claude-opus-4-1",
+                    "name": "Claude Opus 4.1",
+                    "contextWindow": 200000,
+                    "reasoning": true,
+                    "protocols": ["anthropic"]
+                },
+                {
+                    "id": "gemini-only",
+                    "contextWindow": 1000000,
+                    "protocols": ["gemini"]
+                }
+            ],
+            "missing": [
+                { "id": "claude-sonnet-4-5", "protectedBy": ["Claude Code"] },
+                { "id": "claude-legacy", "protectedBy": [] }
+            ],
+            "unchangedCount": 1,
+            "unchangedSample": ["claude-haiku-3-5"]
+        });
+
+        let mut state = State {
+            pending: Some(Pending {
+                id: 0,
+                project: "/proj/a".to_owned(),
+                token: 2,
+                kind: PendingKind::Mutation,
+            }),
+            ..State::default()
+        };
+        assert!(state.receive(0, 2, Some("/proj/a"), Ok(raw)));
+        let snapshot = state.snapshot.as_ref().unwrap();
+        let sel = state.sync_selection.as_ref().unwrap();
+        // Default selection excludes incompatible protocol models and protected missing models.
+        assert_eq!(sel.add_ids, vec!["claude-opus-4-1".to_owned()]);
+        assert_eq!(sel.remove_ids, vec!["claude-legacy".to_owned()]);
+
+        let protected_remove = Mutation::ApplyModelSync(Box::new(ApplySyncMutation {
+            provider_id: "anthropic-relay".to_owned(),
+            sync_token: "sync_00000000-0000-0000-0000-000000000001".to_owned(),
+            add_ids: vec![],
+            remove_ids: vec!["claude-sonnet-4-5".to_owned()],
+        }));
+        assert!(!protected_remove.still_valid_for(snapshot));
+
+        let cross_target = Mutation::ApplyModelSync(Box::new(ApplySyncMutation {
+            provider_id: "local-ollama".to_owned(),
+            sync_token: "sync_00000000-0000-0000-0000-000000000001".to_owned(),
+            add_ids: vec!["claude-opus-4-1".to_owned()],
+            remove_ids: vec![],
+        }));
+        assert!(!cross_target.still_valid_for(snapshot));
+
+        let valid_apply = Mutation::ApplyModelSync(Box::new(ApplySyncMutation {
+            provider_id: "anthropic-relay".to_owned(),
+            sync_token: "sync_00000000-0000-0000-0000-000000000001".to_owned(),
+            add_ids: vec!["claude-opus-4-1".to_owned()],
+            remove_ids: vec!["claude-legacy".to_owned()],
+        }));
+        assert!(valid_apply.still_valid_for(snapshot));
+
+        // Newer snapshot without syncPreview clears staged apply confirmation and selection.
+        state.confirm = Some(valid_apply);
+        assert!(state.receive(0, 0, Some("/proj/a"), Ok(sample_snapshot_json(2))));
+        assert!(state.confirm.is_none());
+        assert!(state.sync_selection.is_none());
     }
 
     #[test]

@@ -25,10 +25,12 @@ import {
   PROVIDER_PROTOCOLS,
   isLocalEndpoints,
   isLoopbackUrl,
+  isModelReasoningLevel,
   isProviderAuthKind,
   isProviderProtocol,
   providerProtocols,
   type ModelProvider,
+  type ModelReasoningLevel,
   type ProviderAuthKind,
   type ProviderConnectionState,
   type ProviderEndpoints,
@@ -50,6 +52,15 @@ const SET_DEFAULT_KEYS = new Set(['action', 'agentId', 'target', 'confirmed'])
 const SET_CONVERT_KEYS = new Set(['action', 'agentId', 'providerId', 'convert', 'confirmed'])
 const IMPORT_DISCOVERED_KEYS = new Set(['action', 'opaqueId', 'confirmed'])
 const PROBE_PROVIDER_KEYS = new Set(['action', 'providerId', 'confirmed'])
+const SYNC_MODELS_KEYS = new Set(['action', 'providerId', 'confirmed'])
+const APPLY_MODEL_SYNC_KEYS = new Set([
+  'action',
+  'providerId',
+  'syncToken',
+  'addIds',
+  'removeIds',
+  'confirmed',
+])
 const DEFAULT_OFFICIAL_KEYS = new Set(['kind'])
 const DEFAULT_PROVIDER_KEYS = new Set(['kind', 'providerId', 'model'])
 
@@ -57,8 +68,10 @@ const MAX_PROVIDERS = 128
 const MAX_AGENTS = 64
 const MAX_DISCOVERED = 64
 const MAX_FILENAME_CHARS = 128
+const MAX_SYNC_UNCHANGED_SAMPLE = 8
 const CURRENCY_RE = /^[A-Z]{3}$/
 const OPAQUE_DISCOVERED_ID_RE = /^disc_[a-f0-9-]{36}$/
+const OPAQUE_SYNC_TOKEN_RE = /^sync_[a-f0-9-]{36}$/
 
 const PROVIDER_KINDS: ReadonlySet<string> = new Set<ProviderKind>([
   'preset',
@@ -113,6 +126,14 @@ type ParsedRequest =
   | { action: 'setConvert'; agentId: AgentId; providerId: string; convert: boolean }
   | { action: 'importDiscovered'; opaqueId: string }
   | { action: 'probeProvider'; providerId: string }
+  | { action: 'syncModels'; providerId: string }
+  | {
+      action: 'applyModelSync'
+      providerId: string
+      syncToken: string
+      addIds: string[]
+      removeIds: string[]
+    }
 
 export interface WireProviderModel {
   id: string
@@ -216,12 +237,46 @@ export interface WireDiscoveredProvider {
   matchedProviderName?: string
 }
 
+export interface WireSyncAddedModel {
+  id: string
+  name?: string
+  contextWindow: number | null
+  reasoning?: boolean
+  protocols?: ProviderProtocol[]
+}
+
+export interface WireSyncMissingModel {
+  id: string
+  protectedBy: string[]
+}
+
+export interface WireModelSyncPreview {
+  syncToken: string
+  providerId: string
+  upstreamCount: number
+  added: WireSyncAddedModel[]
+  missing: WireSyncMissingModel[]
+  unchangedCount: number
+  unchangedSample: string[]
+}
+
 export interface WireProvidersSnapshot {
   revision: number
   providers: WireProvider[]
   agents: WireAgentProviders[]
   discoveredChecked: boolean
   discovered: WireDiscoveredProvider[]
+  syncPreview: WireModelSyncPreview | null
+}
+
+interface StoredSyncPreview {
+  syncToken: string
+  providerId: string
+  providerUpdatedAt: number
+  fingerprint: string
+  addedById: Map<string, ProviderModel>
+  missingIds: Set<string>
+  wire: WireModelSyncPreview
 }
 
 interface StoredDiscoveredEntry {
@@ -281,6 +336,37 @@ function parseOpaqueDiscoveredIdParam(value: unknown): string {
     throw new PreviewError('invalid_request')
   }
   return value
+}
+
+function parseSyncTokenParam(value: unknown): string {
+  if (typeof value !== 'string' || !OPAQUE_SYNC_TOKEN_RE.test(value)) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
+function parseModelIdArrayParam(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > PROVIDER_MAX_MODELS) {
+    throw new PreviewError('invalid_request')
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string') throw new PreviewError('invalid_request')
+    const trimmed = item.trim()
+    if (
+      !trimmed ||
+      trimmed.length > PROVIDER_MAX_MODEL_ID_CHARS ||
+      hasControlOrSurrogate(trimmed) ||
+      /\s/.test(trimmed) ||
+      seen.has(trimmed)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
 }
 
 function parseOptionalModelParam(value: unknown): string | undefined {
@@ -384,6 +470,34 @@ function parseRequest(data: unknown): ParsedRequest {
       return {
         action: 'probeProvider',
         providerId: parseProviderIdParam(data.providerId),
+      }
+    }
+    case 'syncModels': {
+      checkAllowedKeys(data, SYNC_MODELS_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'syncModels',
+        providerId: parseProviderIdParam(data.providerId),
+      }
+    }
+    case 'applyModelSync': {
+      checkAllowedKeys(data, APPLY_MODEL_SYNC_KEYS)
+      requireConfirmed(data)
+      const addIds = parseModelIdArrayParam(data.addIds)
+      const removeIds = parseModelIdArrayParam(data.removeIds)
+      if (addIds.length === 0 && removeIds.length === 0) {
+        throw new PreviewError('invalid_request')
+      }
+      const addSet = new Set(addIds)
+      if (removeIds.some((id) => addSet.has(id))) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'applyModelSync',
+        providerId: parseProviderIdParam(data.providerId),
+        syncToken: parseSyncTokenParam(data.syncToken),
+        addIds,
+        removeIds,
       }
     }
     default:
@@ -727,6 +841,132 @@ function toSelectionInputs(
   }))
 }
 
+function modelsFingerprint(provider: ModelProvider): string {
+  if (!Array.isArray(provider.models)) return ''
+  return provider.models
+    .map(
+      (m) =>
+        `${m.id}\x1f${m.enabled === true ? '1' : '0'}\x1f${m.missingUpstream === true ? '1' : '0'}`,
+    )
+    .join('\x1e')
+}
+
+function extractModelIdSet(models: unknown): Set<string> | null {
+  if (!Array.isArray(models)) return null
+  const ids = new Set<string>()
+  for (const item of models) {
+    if (!isRecord(item)) return null
+    const id = sanitizeLine(item.id, PROVIDER_MAX_MODEL_ID_CHARS)
+    if (!id) return null
+    ids.add(id)
+  }
+  return ids
+}
+
+function matchesAppliedModels(
+  modelIds: ReadonlySet<string>,
+  addIds: readonly string[],
+  removeIds: readonly string[],
+  requiredProtectedIds: ReadonlySet<string>,
+): boolean {
+  for (const id of addIds) {
+    if (!modelIds.has(id)) return false
+  }
+  for (const id of removeIds) {
+    if (modelIds.has(id)) return false
+  }
+  for (const id of requiredProtectedIds) {
+    if (!modelIds.has(id)) return false
+  }
+  return true
+}
+
+function protectedModelsForProvider(
+  providerId: string,
+  rawConfigs: Partial<Record<AgentId, AgentProvidersConfig>>,
+  visibleAgents: ReadonlyMap<AgentId, AgentStatus>,
+): { protectedByModel: Map<string, string[]>; providerReferenced: boolean } {
+  const protectedByModel = new Map<string, string[]>()
+  let providerReferenced = false
+
+  const mark = (modelId: unknown, label: string): void => {
+    const clean = sanitizeLine(modelId, PROVIDER_MAX_MODEL_ID_CHARS)
+    if (!clean) return
+    const list = protectedByModel.get(clean) ?? []
+    if (!list.includes(label)) {
+      list.push(label)
+      protectedByModel.set(clean, list)
+    }
+  }
+
+  for (const [agentId, cfg] of Object.entries(rawConfigs)) {
+    if (!isRecord(cfg)) continue
+    const status = isAgentId(agentId) ? visibleAgents.get(agentId) : undefined
+    const label = sanitizeLine(status?.name, PROVIDER_MAX_NAME_CHARS) ?? agentId
+    if (
+      isRecord(cfg.defaultSelection) &&
+      cfg.defaultSelection.kind === 'provider' &&
+      cfg.defaultSelection.providerId === providerId
+    ) {
+      providerReferenced = true
+      mark(cfg.defaultSelection.model, label)
+    }
+    if (Array.isArray(cfg.bindings)) {
+      for (const binding of cfg.bindings) {
+        if (!isRecord(binding) || binding.providerId !== providerId) continue
+        providerReferenced = true
+        mark(binding.mainModel, label)
+        mark(binding.fastModel, label)
+        mark(binding.subagentModel, label)
+      }
+    }
+  }
+
+  return { protectedByModel, providerReferenced }
+}
+
+function projectSyncAddedModel(
+  raw: unknown,
+): { wire: WireSyncAddedModel; model: ProviderModel } | null {
+  if (!isRecord(raw)) return null
+  const id = sanitizeLine(raw.id, PROVIDER_MAX_MODEL_ID_CHARS)
+  if (!id || /\s/.test(id)) return null
+  const name = sanitizeLine(raw.name, PROVIDER_MAX_NAME_CHARS)
+  const contextWindow = safePositiveInt(raw.contextWindow) ?? null
+  const maxOutputTokens = safePositiveInt(raw.maxOutputTokens)
+  const reasoning = typeof raw.reasoning === 'boolean' ? raw.reasoning : undefined
+  const reasoningLevels = Array.isArray(raw.reasoningLevels)
+    ? raw.reasoningLevels.filter((item): item is ModelReasoningLevel => isModelReasoningLevel(item))
+    : undefined
+  const protocols = Array.isArray(raw.protocols)
+    ? raw.protocols.filter((item): item is ProviderProtocol => isProviderProtocol(item))
+    : undefined
+
+  const wire: WireSyncAddedModel = {
+    id,
+    ...(name && name !== id ? { name } : {}),
+    contextWindow,
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(protocols && protocols.length > 0 ? { protocols } : {}),
+  }
+
+  const model: ProviderModel = {
+    id,
+    ...(name ? { name } : {}),
+    contextWindow,
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(reasoningLevels && reasoningLevels.length > 0 ? { reasoningLevels } : {}),
+    ...(protocols && protocols.length > 0 ? { protocols } : {}),
+    price: null,
+    enabled: true,
+    isNew: true,
+    source: 'synced',
+  }
+
+  return { wire, model }
+}
+
 export class ProvidersService {
   private closed = false
   private loaded = false
@@ -734,10 +974,40 @@ export class ProvidersService {
   private lastBody: SnapshotBody | null = null
   private discoveredChecked = false
   private discoveredTokens = new Map<string, StoredDiscoveredEntry>()
+  private activeSyncPreview: StoredSyncPreview | null = null
   private syncing?: Promise<void>
   private dirty = false
 
   constructor(private readonly ctx: ServiceContext) {}
+
+  private currentSyncPreviewWire(
+    rawProviders: ReadonlyMap<string, ModelProvider>,
+    rawConfigs: Partial<Record<AgentId, AgentProvidersConfig>>,
+    visibleAgents: ReadonlyMap<AgentId, AgentStatus>,
+  ): WireModelSyncPreview | null {
+    const stored = this.activeSyncPreview
+    if (!stored) return null
+    const live = rawProviders.get(stored.providerId)
+    if (
+      !live ||
+      live.updatedAt !== stored.providerUpdatedAt ||
+      modelsFingerprint(live) !== stored.fingerprint
+    ) {
+      this.activeSyncPreview = null
+      return null
+    }
+    const { protectedByModel } = protectedModelsForProvider(
+      stored.providerId,
+      rawConfigs,
+      visibleAgents,
+    )
+    const missing: WireSyncMissingModel[] = stored.wire.missing.map((item) => ({
+      id: item.id,
+      protectedBy: [...(protectedByModel.get(item.id) ?? [])],
+    }))
+    stored.wire = { ...stored.wire, missing }
+    return stored.wire
+  }
 
   private currentDiscoveredWire(
     rawProviders: ReadonlyMap<string, ModelProvider>,
@@ -769,6 +1039,7 @@ export class ProvidersService {
   private async readSnapshotBody(): Promise<{
     body: SnapshotBody
     rawProviders: Map<string, ModelProvider>
+    rawConfigs: Partial<Record<AgentId, AgentProvidersConfig>>
     visibleAgents: Map<AgentId, AgentStatus>
   }> {
     let rawProvidersList: ModelProvider[]
@@ -864,8 +1135,10 @@ export class ProvidersService {
         agents,
         discoveredChecked: this.discoveredChecked,
         discovered: this.currentDiscoveredWire(rawProviders),
+        syncPreview: this.currentSyncPreviewWire(rawProviders, rawConfigs, visibleAgents),
       },
       rawProviders,
+      rawConfigs,
       visibleAgents,
     }
   }
@@ -1166,6 +1439,222 @@ export class ProvidersService {
     return this.commitSnapshot(updated.body)
   }
 
+  private async handleSyncModels(providerId: string): Promise<WireProvidersSnapshot> {
+    const { rawProviders } = await this.readSnapshotBody()
+    const provider = rawProviders.get(providerId)
+    if (!provider) throw new PreviewError('not_found')
+    if (providerProtocols(provider).length === 0) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    let rawSync: unknown
+    try {
+      rawSync = await this.ctx.port.request('providers.syncModels', { providerId })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+
+    if (
+      !isRecord(rawSync) ||
+      rawSync.providerId !== providerId ||
+      typeof rawSync.upstreamCount !== 'number' ||
+      !Number.isSafeInteger(rawSync.upstreamCount) ||
+      rawSync.upstreamCount < 0 ||
+      !Array.isArray(rawSync.added) ||
+      !Array.isArray(rawSync.missing) ||
+      !Array.isArray(rawSync.unchanged)
+    ) {
+      throw new PreviewError('request_failed')
+    }
+
+    const addedById = new Map<string, ProviderModel>()
+    const addedWire: WireSyncAddedModel[] = []
+    for (const item of rawSync.added.slice(0, PROVIDER_MAX_MODELS)) {
+      const projected = projectSyncAddedModel(item)
+      if (!projected) throw new PreviewError('request_failed')
+      if (addedById.has(projected.wire.id)) continue
+      addedById.set(projected.wire.id, projected.model)
+      addedWire.push(projected.wire)
+    }
+
+    const missingIds = new Set<string>()
+    for (const item of rawSync.missing.slice(0, PROVIDER_MAX_MODELS)) {
+      const clean = sanitizeLine(item, PROVIDER_MAX_MODEL_ID_CHARS)
+      if (!clean || /\s/.test(clean)) throw new PreviewError('request_failed')
+      missingIds.add(clean)
+    }
+
+    const unchangedIds: string[] = []
+    for (const item of rawSync.unchanged.slice(0, PROVIDER_MAX_MODELS)) {
+      const clean = sanitizeLine(item, PROVIDER_MAX_MODEL_ID_CHARS)
+      if (!clean || /\s/.test(clean)) throw new PreviewError('request_failed')
+      unchangedIds.push(clean)
+    }
+
+    const updated = await this.readSnapshotBody()
+    const liveProvider = updated.rawProviders.get(providerId)
+    if (!liveProvider) throw new PreviewError('not_found')
+
+    const { protectedByModel } = protectedModelsForProvider(
+      providerId,
+      updated.rawConfigs,
+      updated.visibleAgents,
+    )
+    const missingWire: WireSyncMissingModel[] = [...missingIds].map((id) => ({
+      id,
+      protectedBy: [...(protectedByModel.get(id) ?? [])],
+    }))
+
+    const syncToken = `sync_${randomUUID()}`
+    const wire: WireModelSyncPreview = {
+      syncToken,
+      providerId,
+      upstreamCount: rawSync.upstreamCount,
+      added: addedWire,
+      missing: missingWire,
+      unchangedCount: unchangedIds.length,
+      unchangedSample: unchangedIds.slice(0, MAX_SYNC_UNCHANGED_SAMPLE),
+    }
+
+    this.activeSyncPreview = {
+      syncToken,
+      providerId,
+      providerUpdatedAt: liveProvider.updatedAt,
+      fingerprint: modelsFingerprint(liveProvider),
+      addedById,
+      missingIds,
+      wire,
+    }
+
+    return this.commitSnapshot({
+      ...updated.body,
+      syncPreview: wire,
+    })
+  }
+
+  private async handleApplyModelSync(
+    providerId: string,
+    syncToken: string,
+    addIds: string[],
+    removeIds: string[],
+  ): Promise<WireProvidersSnapshot> {
+    const stored = this.activeSyncPreview
+    if (!stored || stored.syncToken !== syncToken) {
+      throw new PreviewError('not_found')
+    }
+    if (stored.providerId !== providerId) {
+      throw new PreviewError('conflict')
+    }
+
+    const current = await this.readSnapshotBody()
+    const liveProvider = current.rawProviders.get(providerId)
+    if (!liveProvider) {
+      this.activeSyncPreview = null
+      throw new PreviewError('not_found')
+    }
+    if (
+      liveProvider.updatedAt !== stored.providerUpdatedAt ||
+      modelsFingerprint(liveProvider) !== stored.fingerprint
+    ) {
+      this.activeSyncPreview = null
+      throw new PreviewError('conflict')
+    }
+
+    const configuredProtocols = providerProtocols(liveProvider)
+    if (configuredProtocols.length === 0) {
+      throw new PreviewError('operation_restricted')
+    }
+    const configuredSet = new Set(configuredProtocols)
+    const liveModelIds = new Set(liveProvider.models.map((m) => m.id))
+
+    const addModels: ProviderModel[] = []
+    for (const id of addIds) {
+      const model = stored.addedById.get(id)
+      if (!model || liveModelIds.has(id)) {
+        throw new PreviewError('conflict')
+      }
+      if (model.protocols && model.protocols.length > 0) {
+        const compatible = model.protocols.some((proto) => configuredSet.has(proto))
+        if (!compatible) throw new PreviewError('operation_restricted')
+      }
+      addModels.push(model)
+    }
+
+    for (const id of removeIds) {
+      if (!stored.missingIds.has(id) || !liveModelIds.has(id)) {
+        throw new PreviewError('conflict')
+      }
+    }
+
+    const { protectedByModel, providerReferenced } = protectedModelsForProvider(
+      providerId,
+      current.rawConfigs,
+      current.visibleAgents,
+    )
+    if (removeIds.some((id) => protectedByModel.has(id))) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (
+      providerReferenced &&
+      liveProvider.models.length - removeIds.length + addModels.length <= 0
+    ) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    const requiredProtectedIds = new Set<string>()
+    for (const id of protectedByModel.keys()) {
+      if (liveModelIds.has(id)) requiredProtectedIds.add(id)
+    }
+
+    let rawApplied: unknown
+    try {
+      rawApplied = await this.ctx.port.request('providers.applyModelSync', {
+        providerId,
+        ...(addModels.length > 0 ? { add: addModels } : {}),
+        ...(removeIds.length > 0 ? { remove: removeIds } : {}),
+      })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+
+    this.activeSyncPreview = null
+    if (!isRecord(rawApplied) || rawApplied.id !== providerId) {
+      throw new PreviewError('request_failed')
+    }
+    const appliedModelIds = extractModelIdSet(rawApplied.models)
+    if (
+      !appliedModelIds ||
+      !matchesAppliedModels(appliedModelIds, addIds, removeIds, requiredProtectedIds)
+    ) {
+      throw new PreviewError('request_failed')
+    }
+
+    const updated = await this.readSnapshotBody()
+    const updatedProvider = updated.rawProviders.get(providerId)
+    if (!updatedProvider) {
+      throw new PreviewError('not_found')
+    }
+    const readbackModelIds = extractModelIdSet(updatedProvider.models)
+    const { protectedByModel: updatedProtected } = protectedModelsForProvider(
+      providerId,
+      updated.rawConfigs,
+      updated.visibleAgents,
+    )
+    const readbackProtectedIds = new Set<string>(requiredProtectedIds)
+    for (const id of updatedProtected.keys()) {
+      if (liveModelIds.has(id) && !removeIds.includes(id)) {
+        readbackProtectedIds.add(id)
+      }
+    }
+    if (
+      !readbackModelIds ||
+      !matchesAppliedModels(readbackModelIds, addIds, removeIds, readbackProtectedIds)
+    ) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
   receive(event: HostEvent): void {
     if (this.closed || !this.loaded) return
     if (
@@ -1219,12 +1708,17 @@ export class ProvidersService {
         return this.handleImportDiscovered(req.opaqueId)
       case 'probeProvider':
         return this.handleProbeProvider(req.providerId)
+      case 'syncModels':
+        return this.handleSyncModels(req.providerId)
+      case 'applyModelSync':
+        return this.handleApplyModelSync(req.providerId, req.syncToken, req.addIds, req.removeIds)
     }
   }
 
   async close(): Promise<void> {
     this.closed = true
     this.discoveredTokens.clear()
+    this.activeSyncPreview = null
     await this.syncing
   }
 }
