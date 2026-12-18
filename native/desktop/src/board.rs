@@ -1,3 +1,4 @@
+mod live;
 mod logs;
 mod model;
 mod project;
@@ -65,11 +66,18 @@ impl Workbench {
             self.board.sync_background(&[], |_| None);
             None
         };
+        if self.live.is_some() {
+            self.sync_live_board_git(active, window, cx);
+        } else {
+            let session = &self.sessions[active];
+            self.board.live_project = None;
+            self.board.git_query_key = None;
+            self.board.project = self
+                .panes
+                .board_project(&session.project)
+                .unwrap_or_default();
+        }
         let session = &self.sessions[active];
-        self.board.project = self
-            .panes
-            .board_project(&session.project)
-            .unwrap_or_default();
         self.board.demo = self.board_demo_artifacts();
         self.board.prepare_rows(session.progress);
         if self.board.logs.is_some() {
@@ -83,6 +91,7 @@ impl Workbench {
             .min_h_0()
             .overflow_hidden();
         if !session.project.is_empty()
+            || session.worktree.is_some()
             || !session.messages.is_empty()
             || session.context_percent.is_some()
         {

@@ -126,6 +126,8 @@ pub(crate) struct BoardState {
     pub(super) bg_failed: bool,
     pub(super) claimed_msg_ix: BTreeSet<usize>,
     pub(super) project: ProjectInfo,
+    pub(super) live_project: Option<super::live::LiveProjectView>,
+    pub(super) git_query_key: Option<(usize, String)>,
     pub(super) demo: Vec<DemoArtifact>,
     pub(super) plan: Option<PlanProgress>,
     pub(super) expanded: Option<usize>,
@@ -154,6 +156,8 @@ impl Default for BoardState {
             bg_failed: false,
             claimed_msg_ix: BTreeSet::new(),
             project: ProjectInfo::default(),
+            live_project: None,
+            git_query_key: None,
             demo: Vec::new(),
             plan: None,
             expanded: None,
@@ -183,6 +187,8 @@ impl BoardState {
             self.bg_history.clear();
             self.bg_failed = false;
             self.claimed_msg_ix.clear();
+            self.live_project = None;
+            self.git_query_key = None;
             self.groups = Default::default();
             self.plan = None;
         }
@@ -268,7 +274,20 @@ impl BoardState {
     }
 
     pub(super) fn section_failed(&self, id: Section) -> bool {
-        self.groups[id.index()].failed || (id == Section::Terminals && self.bg_failed)
+        self.groups[id.index()].failed
+            || (id == Section::Terminals && self.bg_failed)
+            || (id == Section::Git
+                && self
+                    .live_project
+                    .as_ref()
+                    .is_some_and(|view| view.git_section_failed()))
+    }
+
+    pub(super) fn has_git_section(&self) -> bool {
+        match &self.live_project {
+            Some(view) => view.show_git_section(),
+            None => self.project.branch.is_some(),
+        }
     }
 
     pub(super) fn sync(&mut self, id: usize, s: &Session, cx: &mut Context<Workbench>) {
@@ -516,7 +535,7 @@ impl BoardState {
         self.visible.clear();
         for &id in &self.order {
             let group = &self.groups[id.index()];
-            let git = id == Section::Git && self.project.branch.is_some();
+            let git = id == Section::Git && self.has_git_section();
             let demo = id == Section::Artifacts && !self.demo.is_empty();
             let shown_len = self.section_shown_len(id);
             let history_len = self.section_history_len(id);
@@ -790,5 +809,74 @@ mod tests {
                 Row::Item(1),
             ]
         );
+    }
+
+    #[test]
+    fn live_project_git_states_control_git_row_failure_dot_and_reset_on_session_switch() {
+        use super::super::live::{
+            LiveGitState, LiveProjectView, LiveRepoSummary, LiveWorkspace, WorktreeIssue,
+        };
+
+        let mut board = snapshot(&[]);
+        board.toggle_project();
+        assert!(board.project_open());
+
+        // Non-repo hides Git section completely.
+        board.live_project = Some(LiveProjectView {
+            project_name: Some("Docs".into()),
+            workspace: LiveWorkspace::MainReady {
+                folder: "/docs".into(),
+            },
+            git: LiveGitState::NotARepo,
+        });
+        board.prepare_rows(None);
+        assert!(board.rows.is_empty());
+        assert!(!board.section_failed(Section::Git));
+
+        // Worktree setup failure shows Git section with failure dot.
+        board.live_project = Some(LiveProjectView {
+            project_name: Some("App".into()),
+            workspace: LiveWorkspace::WorktreeUnavailable {
+                issue: WorktreeIssue::SetupFailed,
+                branch: Some("feat/wt".into()),
+                inspectable: true,
+            },
+            git: LiveGitState::WorkspaceBlocked,
+        });
+        board.prepare_rows(None);
+        assert_eq!(board.rows, [Row::Header(Section::Git), Row::Git]);
+        assert!(board.section_failed(Section::Git));
+
+        // Clean live repo clears failure dot and keeps Git section visible.
+        board.live_project = Some(LiveProjectView {
+            project_name: Some("App".into()),
+            workspace: LiveWorkspace::MainReady {
+                folder: "/app".into(),
+            },
+            git: LiveGitState::Repo(LiveRepoSummary {
+                branch: Some("main".into()),
+                short_oid: Some("12345678".into()),
+                detached: false,
+                ahead: 0,
+                behind: 0,
+                changed: 0,
+                conflicts: 0,
+                operation: None,
+                insertions: 0,
+                deletions: 0,
+            }),
+        });
+        board.git_query_key = Some((0, "/app".into()));
+        board.prepare_rows(None);
+        assert_eq!(board.rows, [Row::Header(Section::Git), Row::Git]);
+        assert!(!board.section_failed(Section::Git));
+
+        // Switching sessions clears live_project and git_query_key while retaining W18 preferences.
+        board.select_session(1);
+        assert!(board.live_project.is_none());
+        assert!(board.git_query_key.is_none());
+        assert!(!board.project_open());
+        board.select_session(0);
+        assert!(board.project_open());
     }
 }

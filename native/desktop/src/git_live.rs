@@ -429,6 +429,95 @@ impl State {
         &self.workspace
     }
 
+    pub(crate) fn matches_target(&self, id: usize, workspace: &str) -> bool {
+        !workspace.is_empty() && self.id == id && self.workspace == workspace
+    }
+
+    pub(crate) fn pending_status(&self) -> bool {
+        matches!(self.pending, Some((_, Request::Status)))
+    }
+
+    pub(crate) fn has_protected_other_state(&self, id: usize, workspace: &str) -> bool {
+        if self.writing() {
+            return true;
+        }
+        if self.workspace.is_empty() || (self.id == id && self.workspace == workspace) {
+            return false;
+        }
+        if self.confirmation.is_some()
+            || self.pending.is_some()
+            || self.page != Page::Changes
+            || self.expanded.is_some()
+            || self.diff.is_some()
+            || self.diff_target.is_some()
+            || self.reopen.is_some()
+            || self.branches.is_some()
+            || self.graph.is_some()
+            || self.stashes.is_some()
+            || self.pr.is_some()
+            || self.details.is_some()
+            || self.draft.stash_open
+            || self.draft.stash_composing
+            || self.draft.pr.verify_pending
+            || self.draft.pr.draft_pr
+            || self.draft.pr.base.is_some()
+        {
+            return true;
+        }
+        if self.draft.initialized {
+            if let Some(repo) = self.repo() {
+                let default_selected: BTreeSet<&str> = repo.selectable().collect();
+                if self.draft.selected.len() != default_selected.len()
+                    || self
+                        .draft
+                        .selected
+                        .iter()
+                        .any(|path| !default_selected.contains(path.as_str()))
+                {
+                    return true;
+                }
+            } else if !self.draft.selected.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn has_protected_other_work(
+        &self,
+        id: usize,
+        workspace: &str,
+        cx: &gpui::App,
+    ) -> bool {
+        if self.has_protected_other_state(id, workspace) {
+            return true;
+        }
+        if self.workspace.is_empty() || (self.id == id && self.workspace == workspace) {
+            return false;
+        }
+        self.draft
+            .input
+            .as_ref()
+            .is_some_and(|input| !input.read(cx).value().trim().is_empty())
+            || self
+                .draft
+                .stash_input
+                .as_ref()
+                .is_some_and(|input| !input.read(cx).value().trim().is_empty())
+            || self
+                .draft
+                .pr
+                .title_input
+                .as_ref()
+                .is_some_and(|input| !input.read(cx).value().trim().is_empty())
+            || self
+                .draft
+                .pr
+                .body_input
+                .as_ref()
+                .is_some_and(|input| !input.read(cx).value().trim().is_empty())
+    }
+
     pub fn repo(&self) -> Option<&Repo> {
         match self.status.as_ref()? {
             Snapshot::Repo(repo) => Some(repo),
@@ -2358,5 +2447,58 @@ mod tests {
         state.refresh_pr();
         assert!(!state.draft.pr.verify_pending);
         assert_eq!(state.read().unwrap().0, Request::Status);
+    }
+
+    #[test]
+    fn board_readonly_getters_match_session_workspace_and_protect_other_git_work() {
+        let mut state = State::default();
+        assert!(!state.matches_target(0, "/work"));
+        assert!(!state.pending_status());
+        assert!(!state.has_protected_other_state(1, "/other"));
+
+        state.bind(0, "/work");
+        state.pending = Some((7, Request::Status));
+        assert!(state.matches_target(0, "/work"));
+        assert!(!state.matches_target(1, "/work"));
+        assert!(!state.matches_target(0, "/other"));
+        assert!(state.pending_status());
+        assert!(state.has_protected_other_state(1, "/other"));
+
+        // Idle loaded status with default selection does not block another session's board read.
+        load(&mut state, 7, &["a", "b"]);
+        assert!(!state.pending_status());
+        assert!(!state.has_protected_other_state(1, "/other"));
+
+        // Customizing staged/selected files protects session 0 from being disturbed.
+        state.select(Some(0));
+        assert!(state.has_protected_other_state(1, "/other"));
+        assert!(!state.has_protected_other_state(0, "/work"));
+        state.select(Some(0));
+        assert!(!state.has_protected_other_state(1, "/other"));
+
+        // Open confirmation, diff inspection, sub-page, stash drawer, and active writes all protect.
+        state.review_commit("ship");
+        assert!(state.has_protected_other_state(1, "/other"));
+        state.confirmation = None;
+        assert!(!state.has_protected_other_state(1, "/other"));
+
+        state.toggle_diff(0);
+        assert!(state.has_protected_other_state(1, "/other"));
+        state.toggle_diff(0);
+        assert!(!state.has_protected_other_state(1, "/other"));
+
+        state.navigate(Page::Graph);
+        assert!(state.has_protected_other_state(1, "/other"));
+        state.navigate(Page::Changes);
+        assert!(!state.has_protected_other_state(1, "/other"));
+
+        state.toggle_stash_open();
+        assert!(state.has_protected_other_state(1, "/other"));
+        state.toggle_stash_open();
+        assert!(!state.has_protected_other_state(1, "/other"));
+
+        state.begin_write(9, Request::Commit);
+        assert!(state.has_protected_other_state(1, "/other"));
+        assert!(state.has_protected_other_state(0, "/work"));
     }
 }
