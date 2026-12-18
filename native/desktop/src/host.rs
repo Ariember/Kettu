@@ -91,6 +91,8 @@ pub(crate) enum Request {
         question: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         quote: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     SideStop {
         token: u32,
@@ -1100,10 +1102,21 @@ mod tests {
             token: 8,
             question: "Why?".into(),
             quote: None,
+            agent: None,
         });
         assert_eq!(
             ask,
             serde_json::json!({"v":1, "id":2, "token":8, "op":"sideask", "question":"Why?"})
+        );
+        let ask_agent = wire(Request::SideAsk {
+            token: 8,
+            question: "Why?".into(),
+            quote: None,
+            agent: Some("claude-code".into()),
+        });
+        assert_eq!(
+            ask_agent,
+            serde_json::json!({"v":1, "id":2, "token":8, "op":"sideask", "question":"Why?", "agent":"claude-code"})
         );
         assert_eq!(
             wire(Request::SideClear {

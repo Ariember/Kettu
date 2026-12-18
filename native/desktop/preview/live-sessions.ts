@@ -52,15 +52,20 @@ export function userSession(s: SessionSummary): boolean {
   )
 }
 
-function sameSession(known: Summary, s: SessionSummary): boolean {
+function sameSessionIdentity(entry: Entry, s: SessionSummary): boolean {
+  const known = entry.summary
   return (
     userSession(s) &&
     s.id === known.id &&
-    s.agentId === known.agentId &&
     Boolean(s.scratch) === Boolean(known.scratch) &&
+    s.projectPath === entry.hostProjectPath &&
     (s.scratch ? '' : s.projectPath) === known.projectPath &&
     s.createdAt === known.createdAt
   )
+}
+
+function sameSessionAgent(entry: Entry, s: SessionSummary): boolean {
+  return sameSessionIdentity(entry, s) && s.agentId === entry.summary.agentId
 }
 
 // A missing timestamp must not count as a successful unpin or restore.
@@ -115,14 +120,31 @@ export class SessionDirectory {
   }
 
   matches(s: SessionSummary): boolean {
-    const known = this.get(s.id)
-    return !!known && sameSession(known, s)
+    const known = this.entries.get(s.id)
+    if (!known || !sameSessionIdentity(known, s)) return false
+    // Archived sessions cannot hand off to another agent, and an archive event must not swap agent.
+    if (
+      s.agentId !== known.summary.agentId &&
+      (known.summary.archivedAt != null || s.archivedAt != null)
+    )
+      return false
+    return true
+  }
+
+  matchesAgent(s: SessionSummary): boolean {
+    const known = this.entries.get(s.id)
+    return !!known && sameSessionAgent(known, s)
   }
 
   track(s: SessionSummary): Summary {
     const known = this.entries.get(s.id)
     if (known) {
-      if (!sameSession(known.summary, s)) throw new PreviewError('invalid_session_id')
+      if (
+        !sameSessionIdentity(known, s) ||
+        (s.agentId !== known.summary.agentId &&
+          (known.summary.archivedAt != null || s.archivedAt != null))
+      )
+        throw new PreviewError('invalid_session_id')
       known.summary = projectSummary(s, known.summary.handle)
       return known.summary
     }
@@ -287,7 +309,7 @@ export class SessionsService {
     for (const row of rows) {
       validateRecord(row)
       const known = this.ctx.sessionDirectory.get(row.id)
-      if (seen.has(row.id) || (known && !sameSession(known, row)))
+      if (seen.has(row.id) || (known && !this.ctx.sessionDirectory.matchesAgent(row)))
         throw new PreviewError('invalid_session_id')
       seen.add(row.id)
     }
@@ -304,7 +326,7 @@ export class SessionsService {
     })
     if (!summary || this.ctx.sessionDirectory.get(known.id)?.handle !== known.handle)
       throw new PreviewError('not_found')
-    if (!sameSession(known, summary) || related?.some((parent) => parent.archivedAt != null))
+    if (!sameSessionAgent(entry, summary) || related?.some((parent) => parent.archivedAt != null))
       throw new PreviewError('operation_restricted')
     validateRecord(summary)
     return summary

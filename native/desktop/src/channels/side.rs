@@ -4,7 +4,9 @@ use super::{
 };
 use crate::{
     Page, Pane, Workbench,
+    host::live,
     session::{FAKE_AGENT, Message},
+    sideagents_live::{self, LoadStatus, RowState as SideAgentsRow},
     sidechat::{Command, Entry, Queued, Route, Status},
     ui::{Theme, col, icon, row, test_target},
 };
@@ -201,6 +203,13 @@ fn action(
         .when(show, |b| b.child(label))
 }
 
+fn side_agent_label(agent_id: &str, sideagents: Option<&SideAgentsRow>) -> String {
+    sideagents
+        .and_then(|row| row.agent_name(agent_id))
+        .unwrap_or(agent_id)
+        .to_owned()
+}
+
 fn empty(agent: &'static str, route: Route, unavailable: Option<&'static str>, t: Theme) -> Div {
     let mut body = col()
         .flex_none()
@@ -304,6 +313,433 @@ fn quote_block(text: &str, t: Theme) -> Div {
         .child(text.to_owned())
 }
 
+fn pick_agent_empty(
+    id: usize,
+    own_agent: &'static str,
+    sideagents: Option<&SideAgentsRow>,
+    ready: bool,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let mut body = col()
+        .flex_none()
+        .my_auto()
+        .px(px(4.))
+        .pb(px(24.))
+        .gap(px(12.))
+        .child(
+            row()
+                .gap(px(8.))
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("text-primary"))
+                .child(icon(own_agent, 16., t.c("text-primary")))
+                .child(t.tr("Choose a local agent for side chat", "选择侧聊本机智能体")),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .line_height(px(18.))
+                .text_color(t.c("text-secondary"))
+                .child(t.tr(
+                    "This session’s agent cannot answer side questions directly. Pick another local agent to answer in a temporary session.",
+                    "当前会话的智能体无法直接回答侧聊，请选择另一个本机智能体在临时会话中回答。",
+                )),
+        );
+    if !ready {
+        return body.child(
+            div()
+                .text_size(px(12.))
+                .text_color(t.c("danger"))
+                .child(sideagents_live::error_label("disconnected", t)),
+        );
+    }
+    let status = sideagents.map_or(LoadStatus::Idle, |row| row.status);
+    match status {
+        LoadStatus::Idle | LoadStatus::Loading => {
+            body = body.child(
+                row()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(icon("Loading03Icon", 13., t.c("text-tertiary")))
+                    .child(t.tr("Loading available local agents…", "正在加载可用本机智能体…")),
+            );
+        }
+        LoadStatus::Failed => {
+            let code = sideagents
+                .and_then(|row| row.list_error.as_deref())
+                .unwrap_or("request_failed");
+            body = body.child(
+                col()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .items_start()
+                            .text_size(px(12.))
+                            .text_color(t.c("danger"))
+                            .child(icon("AlertCircleIcon", 13., t.c("danger")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(sideagents_live::error_label(code, t)),
+                            ),
+                    )
+                    .child(
+                        action(
+                            "side-agents-retry",
+                            "RefreshIcon",
+                            t.tr("Retry", "重试"),
+                            true,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_sideagents(id, cx);
+                        })),
+                    ),
+            );
+        }
+        LoadStatus::Loaded => {
+            let agents = sideagents.map_or(&[][..], |row| row.agents.as_slice());
+            if agents.is_empty() {
+                body = body.child(
+                    col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(t.c("text-tertiary"))
+                                .child(t.tr(
+                                    "No other local agents are available to answer side questions.",
+                                    "暂无其他可用的本机智能体可回答侧聊。",
+                                )),
+                        )
+                        .child(
+                            action(
+                                "side-agents-refresh-empty",
+                                "RefreshIcon",
+                                t.tr("Refresh", "刷新"),
+                                true,
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.refresh_sideagents(id, cx);
+                                },
+                            )),
+                        ),
+                );
+            } else {
+                let mut list = col().w_full().gap(px(4.));
+                for (index, agent) in agents.iter().enumerate() {
+                    let target_id = agent.agent_id.clone();
+                    let label = agent.name.clone();
+                    let mark = live::mark(&agent.agent_id);
+                    list = list.child(
+                        test_target(row(), &format!("side-pick-agent-{index}"))
+                            .id(("side-pick-agent", index))
+                            .role(gpui::Role::Button)
+                            .aria_label(label.clone())
+                            .focusable()
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .w_full()
+                            .min_w_0()
+                            .h(px(32.))
+                            .px(px(10.))
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .bg(t.c("thread-card"))
+                            .shadow(card_ring_shadow(t))
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .active(|s| s.bg(t.c("bg-selected")))
+                            .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_side_agent(id, Some(target_id.clone()), cx);
+                            }))
+                            .child(icon(mark, 14., t.c("text-primary")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .child(label),
+                            ),
+                    );
+                }
+                body = body.child(list);
+            }
+        }
+    }
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agent_picker_card(
+    id: usize,
+    route: Route,
+    own_agent: &'static str,
+    own_model: String,
+    sideagents: Option<&SideAgentsRow>,
+    selected_agent: Option<&str>,
+    ready: bool,
+    height: f32,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let status = sideagents.map_or(LoadStatus::Idle, |row| row.status);
+    let loading = status == LoadStatus::Loading;
+    let mut list = col()
+        .id(("side-agent-picker-scroll", id))
+        .w_full()
+        .gap(px(2.))
+        .max_h(px((height * 0.32).clamp(96., 210.)))
+        .overflow_y_scroll();
+
+    if route != Route::None {
+        let is_own = selected_agent.is_none();
+        let follow_label = t.tr("Follow session", "跟随当前会话");
+        list = list.child(
+            test_target(row(), "side-agent-follow")
+                .id("side-agent-follow")
+                .role(gpui::Role::Button)
+                .aria_label(follow_label)
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .w_full()
+                .min_w_0()
+                .h(px(30.))
+                .px(px(6.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .when(is_own, |d| d.bg(t.c("bg-selected")))
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_side_agent(id, None, cx);
+                }))
+                .child(div().w(px(14.)).flex_none().when(is_own, |d| {
+                    d.child(icon("Tick02Icon", 13., t.c("control-on")))
+                }))
+                .child(icon(own_agent, 14., t.c("text-secondary")))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-primary"))
+                        .child(follow_label),
+                )
+                .child(
+                    div()
+                        .max_w(px(110.))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(own_model),
+                ),
+        );
+        list = list.child(div().w_full().h(px(1.)).my(px(2.)).bg(t.c("border-subtle")));
+    }
+
+    list = list.child(
+        div()
+            .px(px(6.))
+            .py(px(2.))
+            .text_size(px(11.))
+            .text_color(t.c("text-tertiary"))
+            .child(t.tr("Other local agents", "其他本机智能体")),
+    );
+
+    if !ready {
+        list = list.child(
+            div()
+                .px(px(6.))
+                .py(px(4.))
+                .text_size(px(11.5))
+                .text_color(t.c("danger"))
+                .child(sideagents_live::error_label("disconnected", t)),
+        );
+    } else {
+        match status {
+            LoadStatus::Idle | LoadStatus::Loading => {
+                list = list.child(
+                    row()
+                        .px(px(6.))
+                        .py(px(6.))
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(icon("Loading03Icon", 13., t.c("text-tertiary")))
+                        .child(t.tr("Loading available agents…", "正在加载可用智能体…")),
+                );
+            }
+            LoadStatus::Failed => {
+                let code = sideagents
+                    .and_then(|row| row.list_error.as_deref())
+                    .unwrap_or("request_failed");
+                list = list.child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(6.))
+                        .py(px(4.))
+                        .gap(px(6.))
+                        .child(icon("AlertCircleIcon", 13., t.c("danger")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(t.c("danger"))
+                                .child(sideagents_live::error_label(code, t)),
+                        )
+                        .child(
+                            action(
+                                "side-picker-retry",
+                                "RefreshIcon",
+                                t.tr("Retry", "重试"),
+                                true,
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.refresh_sideagents(id, cx);
+                                },
+                            )),
+                        ),
+                );
+            }
+            LoadStatus::Loaded => {
+                let agents = sideagents.map_or(&[][..], |row| row.agents.as_slice());
+                if agents.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(6.))
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr(
+                                "No other local agents available.",
+                                "暂无其他可用本机智能体。",
+                            )),
+                    );
+                } else {
+                    for (index, agent) in agents.iter().enumerate() {
+                        let chosen = selected_agent == Some(agent.agent_id.as_str());
+                        let target_id = agent.agent_id.clone();
+                        let label = agent.name.clone();
+                        let mark = live::mark(&agent.agent_id);
+                        list = list.child(
+                            test_target(row(), &format!("side-agent-option-{index}"))
+                                .id(("side-agent-option", index))
+                                .role(gpui::Role::Button)
+                                .aria_label(label.clone())
+                                .focusable()
+                                .tab_stop(true)
+                                .cursor_pointer()
+                                .w_full()
+                                .min_w_0()
+                                .h(px(30.))
+                                .px(px(6.))
+                                .gap(px(6.))
+                                .rounded(px(6.))
+                                .when(chosen, |d| d.bg(t.c("bg-selected")))
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_side_agent(id, Some(target_id.clone()), cx);
+                                }))
+                                .child(div().w(px(14.)).flex_none().when(chosen, |d| {
+                                    d.child(icon("Tick02Icon", 13., t.c("control-on")))
+                                }))
+                                .child(icon(mark, 14., t.c("text-secondary")))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                        .child(label),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    col()
+        .w_full()
+        .flex_none()
+        .gap(px(4.))
+        .p(px(6.))
+        .rounded(px(10.))
+        .bg(t.c("thread-card"))
+        .shadow(card_ring_shadow(t))
+        .child(
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(4.))
+                .px(px(4.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-secondary"))
+                        .child(t.tr("Side chat agent", "侧聊目标智能体")),
+                )
+                .child(
+                    action(
+                        "side-picker-refresh",
+                        "RefreshIcon",
+                        t.tr("Refresh agents", "刷新智能体列表"),
+                        ready && !loading,
+                        false,
+                        t,
+                    )
+                    .when(ready && !loading, |b| {
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_sideagents(id, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    action(
+                        "side-picker-close",
+                        "Cancel01Icon",
+                        t.tr("Close", "关闭"),
+                        true,
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_side_agent_picker(id, cx);
+                    })),
+                ),
+        )
+        .child(list)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn composer(
     id: usize,
@@ -313,14 +749,19 @@ fn composer(
     agent: &'static str,
     model: String,
     effort: Option<String>,
-    enabled: bool,
+    route: Route,
+    live_mode: bool,
+    selected_agent: Option<&str>,
+    selected_name: Option<&str>,
+    picker_open: bool,
+    can_ask: bool,
     answering: bool,
     pending: bool,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let input_state = side.input.read(cx);
-    let can_send = enabled && !input_state.is_composing() && !input_state.value().trim().is_empty();
+    let can_send = can_ask && !input_state.is_composing() && !input_state.value().trim().is_empty();
     let label = if pending {
         t.tr("Waiting for the host", "等待主机确认")
     } else if answering {
@@ -373,6 +814,90 @@ fn composer(
         "Side chat follows the main conversation’s settings.",
         "侧聊沿用主会话设置。",
     );
+    let show_effort = selected_agent.is_none() && route != Route::None;
+    let model_control = if live_mode {
+        let trigger_mark = selected_agent.map(live::mark).unwrap_or(agent);
+        let trigger_label = if let Some(name) = selected_name {
+            name.to_owned()
+        } else if route == Route::None {
+            t.tr("Choose agent", "选择智能体").to_owned()
+        } else {
+            model
+        };
+        let trigger_tip = if let Some(name) = selected_name {
+            if t.zh {
+                format!("侧聊由 {name} 回答（点击切换）")
+            } else {
+                format!("Answered by {name} (click to switch)")
+            }
+        } else {
+            t.tr(
+                "Choose which local agent answers side questions.",
+                "选择回答侧聊的本机智能体。",
+            )
+            .to_owned()
+        };
+        test_target(row(), "side-agent-picker")
+            .id("side-agent-picker")
+            .role(gpui::Role::Button)
+            .aria_label(trigger_label.clone())
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .h(px(24.))
+            .gap(px(5.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .min_w_0()
+            .when(picker_open || selected_agent.is_some(), |d| {
+                d.bg(t.c("bg-subtle"))
+            })
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .active(|s| s.bg(t.c("bg-selected")))
+            .focus_visible(|s| s.bg(t.c("control-on-tint")))
+            .tooltip(move |window, cx| Tooltip::new(trigger_tip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_side_agent_picker(id, cx);
+            }))
+            .child(icon(trigger_mark, 14., t.c("text-secondary")))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if selected_agent.is_some() {
+                        t.c("text-primary")
+                    } else {
+                        t.c("text-secondary")
+                    })
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(trigger_label),
+            )
+            .child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
+            .into_any_element()
+    } else {
+        row()
+            .id("side-model-fixed")
+            .gap(px(5.))
+            .px(px(6.))
+            .opacity(0.76)
+            .min_w_0()
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .child(icon(agent, 14., t.c("text-secondary")))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.c("text-secondary"))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(model),
+            )
+            .when(agent == FAKE_AGENT, |el| {
+                el.child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
+            })
+            .into_any_element()
+    };
     let controls = row()
         .w_full()
         .min_w_0()
@@ -389,52 +914,34 @@ fn composer(
                 t,
             ))
         })
-        .child(
-            row()
-                .id("side-model-fixed")
-                .gap(px(5.))
-                .px(px(6.))
-                .opacity(0.76)
-                .min_w_0()
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                .child(icon(agent, 14., t.c("text-secondary")))
-                .child(
-                    div()
+        .child(model_control)
+        .when_some(
+            effort.filter(|_| show_effort && width >= 318.),
+            |d, label| {
+                d.child(
+                    row()
+                        .id("side-effort-fixed")
                         .min_w_0()
-                        .truncate()
-                        .text_color(t.c("text-secondary"))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(model),
+                        .px(px(6.))
+                        .gap(px(5.))
+                        .opacity(0.76)
+                        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                        .child(icon("AiBrain01Icon", 13., t.c("text-secondary")))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("text-secondary"))
+                                .child(label),
+                        )
+                        .when(agent == FAKE_AGENT, |el| {
+                            el.child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
+                        }),
                 )
-                .when(agent == FAKE_AGENT, |el| {
-                    el.child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
-                }),
+            },
         )
-        .when_some(effort.filter(|_| width >= 318.), |d, label| {
-            d.child(
-                row()
-                    .id("side-effort-fixed")
-                    .min_w_0()
-                    .px(px(6.))
-                    .gap(px(5.))
-                    .opacity(0.76)
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child(icon("AiBrain01Icon", 13., t.c("text-secondary")))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("text-secondary"))
-                            .child(label),
-                    )
-                    .when(agent == FAKE_AGENT, |el| {
-                        el.child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
-                    }),
-            )
-        })
         .when(agent == FAKE_AGENT && width >= 400., |d| {
             d.child(
                 row()
@@ -496,11 +1003,18 @@ fn composer(
         .child(controls)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn queue(
     id: usize,
     items: &[Queued],
     enabled: bool,
     can_edit: bool,
+    live_mode: bool,
+    can_steer: bool,
+    answering: bool,
+    steering_entry: Option<&str>,
+    steer_error: Option<&str>,
+    sideagents: Option<&SideAgentsRow>,
     height: f32,
     t: Theme,
     cx: &mut Context<Workbench>,
@@ -518,10 +1032,14 @@ fn queue(
         .max_h(px((height * 0.2).clamp(30., 152.)))
         .overflow_y_scroll();
     for (index, item) in items.iter().enumerate() {
-        let tip = match &item.quote {
+        let mut tip = match &item.quote {
             Some(quote) => format!("> {quote}\n\n{}", item.question),
             None => item.question.clone(),
         };
+        if let Some(agent_id) = item.agent_id.as_deref() {
+            let name = side_agent_label(agent_id, sideagents);
+            tip = format!("[{name}]\n{tip}");
+        }
         let mut line = row()
             .w_full()
             .flex_none()
@@ -540,6 +1058,9 @@ fn queue(
                     })
                     .child((index + 1).to_string()),
             )
+            .when_some(item.agent_id.as_deref(), |d, agent_id| {
+                d.child(icon(live::mark(agent_id), 12., t.c("text-tertiary")))
+            })
             .child(
                 div()
                     .id(("side-queued", index))
@@ -551,6 +1072,36 @@ fn queue(
                     .child(item.question.clone())
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
             );
+        if live_mode && answering && (can_steer || index > 0) {
+            let steer_id = item.id.clone();
+            let this_steering = steering_entry == Some(item.id.as_str());
+            let steer_usable = enabled && steering_entry.is_none();
+            let steer_glyph = if this_steering {
+                "Loading03Icon"
+            } else {
+                "ArrowTurnBackwardIcon"
+            };
+            let steer_label = if can_steer {
+                t.tr("Steer now", "立即插队发送")
+            } else {
+                t.tr("Move to front", "移到队首")
+            };
+            line = line.child(
+                action(
+                    &format!("side-steer-{index}"),
+                    steer_glyph,
+                    steer_label,
+                    steer_usable,
+                    false,
+                    t,
+                )
+                .when(steer_usable, |b| {
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.steer_side_queue(id, &steer_id, cx);
+                    }))
+                }),
+            );
+        }
         for edit in [true, false] {
             let entry = item.id.clone();
             let (target, glyph, label) = if edit {
@@ -566,7 +1117,7 @@ fn queue(
                     t.tr("Remove from queue", "移出队列"),
                 )
             };
-            let usable = enabled && (!edit || can_edit);
+            let usable = enabled && steering_entry.is_none() && (!edit || can_edit);
             line = line.child(
                 action(&target, glyph, label, usable, false, t).when(usable, |b| {
                     b.on_click(cx.listener(move |this, _, _, cx| {
@@ -577,7 +1128,7 @@ fn queue(
         }
         list = list.child(line);
     }
-    col()
+    let mut card = col()
         .w_full()
         .flex_none()
         .gap(px(4.))
@@ -606,13 +1157,47 @@ fn queue(
                         .child(t.tr("Sent after this answer", "本轮答完后依次发出")),
                 ),
         )
-        .child(list)
+        .child(list);
+    if let Some(code) = steer_error {
+        card = card.child(
+            row()
+                .w_full()
+                .min_w_0()
+                .px(px(4.))
+                .gap(px(6.))
+                .child(icon("AlertCircleIcon", 12., t.c("danger")))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(t.c("danger"))
+                        .child(sideagents_live::error_label(code, t)),
+                )
+                .child(
+                    action(
+                        "side-steer-error-close",
+                        "Cancel01Icon",
+                        t.tr("Dismiss", "关闭提示"),
+                        true,
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.clear_side_steer_error(id, cx);
+                    })),
+                ),
+        );
+    }
+    card
 }
 
+#[allow(clippy::too_many_arguments)]
 fn entry_row(
     id: usize,
     index: usize,
     entry: &Entry,
+    sideagents: Option<&SideAgentsRow>,
     enabled: bool,
     answering: bool,
     t: Theme,
@@ -643,6 +1228,30 @@ fn entry_row(
                 .justify_end()
                 .child(bubble.child(entry.question.clone())),
         );
+    if let Some(agent_id) = entry.agent_id.as_deref() {
+        let name = side_agent_label(agent_id, sideagents);
+        let label = if t.zh {
+            format!("由 {name} 回答")
+        } else {
+            format!("Answered by {name}")
+        };
+        block = block.child(
+            row()
+                .gap(px(6.))
+                .min_w_0()
+                .child(icon(live::mark(agent_id), 12., t.c("text-tertiary")))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(label),
+                ),
+        );
+    }
     if entry.saw_fork && entry.status != Status::Failed {
         block = block.child(
             row()
@@ -798,9 +1407,17 @@ impl Workbench {
         else {
             return;
         };
+        let question = row.question.clone();
+        let quote = row.quote.clone();
+        let entry_agent = row.agent_id.clone();
+        let agent = self.resolve_retry_side_agent(id, entry_agent.as_deref());
+        if self.sessions[id].side_chat.chat.route == Route::None && agent.is_none() {
+            return;
+        }
         let command = Command::Ask {
-            question: row.question.clone(),
-            quote: row.quote.clone(),
+            question,
+            quote,
+            agent,
         };
         if let Some(side) = self.channels.side_sessions.get_mut(&id) {
             side.live.edited();
@@ -861,20 +1478,38 @@ impl Workbench {
     }
 
     fn can_use_side(&self, id: usize) -> bool {
-        self.active == id
-            && self.page == Page::Chat
-            && self.pane == Some(Pane::SideChat)
-            && self.sessions.get(id).is_some_and(|s| {
-                !s.messages.is_empty()
-                    && s.side_chat.chat.route != Route::None
-                    && !s.side_chat.pending()
-            })
+        if self.active != id || self.page != Page::Chat || self.pane != Some(Pane::SideChat) {
+            return false;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        if session.messages.is_empty() || session.side_chat.pending() {
+            return false;
+        }
+        if session.side_chat.chat.route != Route::None {
+            return true;
+        }
+        self.live_side_session_key(id).is_some()
+            && (self.effective_side_ask_agent(id).is_some()
+                || !session.side_chat.chat.entries.is_empty()
+                || !session.side_chat.chat.queue.is_empty()
+                || session.side_chat.can_undo)
+    }
+
+    fn can_ask_side(&self, id: usize) -> bool {
+        if !self.can_use_side(id) {
+            return false;
+        }
+        self.sessions[id].side_chat.chat.route != Route::None
+            || self.effective_side_ask_agent(id).is_some()
     }
 
     pub(super) fn submit_host_side(&mut self, id: usize, cx: &mut Context<Self>) {
-        if !self.can_use_side(id) {
+        if !self.can_ask_side(id) {
             return;
         }
+        let agent = self.effective_side_ask_agent(id);
         let Some(side) = self.channels.side_sessions.get(&id) else {
             return;
         };
@@ -885,7 +1520,9 @@ impl Workbench {
         let command = Command::Ask {
             question: input.value().to_string(),
             quote: side.quote.clone(),
+            agent,
         };
+        self.close_side_agent_picker(id, cx);
         let submitted = self.send_side(id, command, cx);
         if let Some(side) = self.channels.side_sessions.get_mut(&id) {
             side.live.submitted = submitted;
@@ -1010,16 +1647,35 @@ impl Workbench {
     ) -> AnyElement {
         let id = self.active;
         let t = self.theme;
+        self.ensure_sideagents_loaded(id, cx);
+        let live_mode = self.live_side_session_key(id).is_some();
+        let services_ready = self.services_ready();
+        let sideagents = self.sideagents_row(id).cloned();
         let session = &self.sessions[id];
         let state = &session.side_chat;
         let chat = &state.chat;
+        let selected_agent = if live_mode {
+            sideagents.as_ref().and_then(|row| {
+                row.effective_selected_agent(chat.route, chat.answer_agent.as_deref())
+            })
+        } else {
+            None
+        };
+        let selected_name = selected_agent
+            .as_deref()
+            .map(|agent_id| side_agent_label(agent_id, sideagents.as_ref()));
+        let needs_agent_pick = live_mode
+            && !session.messages.is_empty()
+            && self.host.is_some()
+            && chat.route == Route::None
+            && selected_agent.is_none();
         let answering = chat.entries.iter().any(|e| e.status == Status::Answering);
         let unavailable = if session.messages.is_empty() {
             Some(t.tr(
                 "Send a message in the main conversation first.",
                 "请先在主会话发送一条消息。",
             ))
-        } else if chat.route == Route::None || self.host.is_none() {
+        } else if self.host.is_none() || (chat.route == Route::None && !live_mode) {
             Some(t.tr(
                 "Side chat is unavailable for this session.",
                 "此会话暂不支持侧聊。",
@@ -1027,7 +1683,14 @@ impl Workbench {
         } else {
             None
         };
-        let enabled = unavailable.is_none() && !state.pending();
+        let can_ask = unavailable.is_none() && !needs_agent_pick && !state.pending();
+        let enabled = unavailable.is_none()
+            && !state.pending()
+            && (chat.route != Route::None
+                || selected_agent.is_some()
+                || !chat.entries.is_empty()
+                || !chat.queue.is_empty()
+                || state.can_undo);
         let side = self
             .channels
             .side_sessions
@@ -1068,7 +1731,27 @@ impl Workbench {
             .overflow_y_scroll()
             .track_scroll(scroll);
         if chat.entries.is_empty() {
-            body = body.child(empty(session.agent, chat.route, unavailable, t));
+            if needs_agent_pick {
+                body = body.child(pick_agent_empty(
+                    id,
+                    session.agent,
+                    sideagents.as_ref(),
+                    services_ready,
+                    t,
+                    cx,
+                ));
+            } else {
+                let empty_mark = selected_agent
+                    .as_deref()
+                    .map(live::mark)
+                    .unwrap_or(session.agent);
+                let empty_route = if selected_agent.is_some() {
+                    Route::Hidden
+                } else {
+                    chat.route
+                };
+                body = body.child(empty(empty_mark, empty_route, unavailable, t));
+            }
         } else {
             let mut history = col().w_full().flex_none().mt_auto().gap(px(20.));
             if chat.omitted > 0 {
@@ -1085,7 +1768,16 @@ impl Workbench {
                 );
             }
             for (index, entry) in chat.entries.iter().enumerate() {
-                history = history.child(entry_row(id, index, entry, enabled, answering, t, cx));
+                history = history.child(entry_row(
+                    id,
+                    index,
+                    entry,
+                    sideagents.as_ref(),
+                    enabled,
+                    answering,
+                    t,
+                    cx,
+                ));
             }
             body = body.child(history);
         }
@@ -1093,7 +1785,24 @@ impl Workbench {
         let latest = latest_answer(&session.messages);
         let can_quote = latest.is_some() && latest != side.quote;
         let can_clear = enabled && (!chat.entries.is_empty() || !chat.queue.is_empty());
-        let note = unavailable.unwrap_or_else(|| route_note(chat.route, t));
+        let note = if let Some(reason) = unavailable {
+            reason.to_owned()
+        } else if let Some(name) = selected_name.as_deref() {
+            if t.zh {
+                format!("由 {name} 回答 · 临时会话")
+            } else {
+                format!("Answered by {name} · temporary session")
+            }
+        } else if needs_agent_pick {
+            t.tr(
+                "Choose a local agent for side chat",
+                "选择用于侧聊的本机智能体",
+            )
+            .to_owned()
+        } else {
+            route_note(chat.route, t).to_owned()
+        };
+        let note_tip = note.clone();
         let mut header = row()
             .w_full()
             .h(px(32.))
@@ -1112,7 +1821,7 @@ impl Workbench {
                     .text_size(px(12.))
                     .text_color(t.c("text-tertiary"))
                     .child(note)
-                    .tooltip(move |window, cx| Tooltip::new(note).build(window, cx)),
+                    .tooltip(move |window, cx| Tooltip::new(note_tip.clone()).build(window, cx)),
             )
             .child(
                 test_target(row(), "side-quote").child(
@@ -1180,12 +1889,24 @@ impl Workbench {
             .gap(px(8.))
             .px(px(12.))
             .pb(px(12.));
+        let steering_entry = sideagents
+            .as_ref()
+            .and_then(|row| row.steering.as_ref().map(|(_, entry)| entry.as_str()));
+        let steer_error = sideagents
+            .as_ref()
+            .and_then(|row| row.steer_error.as_deref());
         if !chat.queue.is_empty() {
             foot = foot.child(queue(
                 id,
                 &chat.queue,
                 enabled,
                 side.live.restored.is_none(),
+                live_mode,
+                chat.can_steer,
+                answering,
+                steering_entry,
+                steer_error,
+                sideagents.as_ref(),
                 height,
                 t,
                 cx,
@@ -1212,6 +1933,21 @@ impl Workbench {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| t.tr("Follow session", "跟随会话").to_owned());
+        let picker_open = live_mode && sideagents.as_ref().is_some_and(|row| row.picker_open);
+        if picker_open {
+            foot = foot.child(agent_picker_card(
+                id,
+                chat.route,
+                session.agent,
+                model.clone(),
+                sideagents.as_ref(),
+                selected_agent.as_deref(),
+                services_ready,
+                height,
+                t,
+                cx,
+            ));
+        }
         foot = foot.child(composer(
             id,
             side,
@@ -1224,7 +1960,12 @@ impl Workbench {
                 .effort
                 .clone()
                 .filter(|s| !s.trim().is_empty()),
-            enabled,
+            chat.route,
+            live_mode,
+            selected_agent.as_deref(),
+            selected_name.as_deref(),
+            picker_open,
+            can_ask,
             answering,
             state.pending(),
             t,
@@ -1246,6 +1987,14 @@ impl Workbench {
             None
         } else if let Some(reason) = unavailable {
             Some(reason.to_owned())
+        } else if needs_agent_pick {
+            Some(
+                t.tr(
+                    "Pick a local agent above to ask a side question.",
+                    "请先在上方选择一个本机智能体再提问。",
+                )
+                .to_owned(),
+            )
         } else {
             Some(format!(
                 "{key} {verb} · {}",
@@ -1328,6 +2077,7 @@ mod tests {
             id: "item".into(),
             question: "What changed?".into(),
             quote: Some("first\nsecond".into()),
+            agent_id: None,
         };
         assert_eq!(
             restore_question(&queued, "", None),
@@ -1379,6 +2129,7 @@ mod tests {
             id: "q0".into(),
             question: "  ".into(),
             quote: Some("\n".into()),
+            agent_id: None,
         };
         live.editing = Some(blank.clone());
         live.restored = Some(blank);
@@ -1388,6 +2139,7 @@ mod tests {
             id: "q1".into(),
             question: "re-edit".into(),
             quote: None,
+            agent_id: None,
         });
         live.restored = None;
         assert!(side_draft_has_content("", None, &live));
@@ -1397,6 +2149,7 @@ mod tests {
             id: "q2".into(),
             question: " ".into(),
             quote: Some("kept quote".into()),
+            agent_id: None,
         });
         assert!(side_draft_has_content("", None, &live));
     }

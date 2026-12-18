@@ -26,6 +26,7 @@ enum Command {
     Read,
     Fork,
     ForkSame,
+    Handoff,
     NewSession,
     Split,
     Right,
@@ -209,6 +210,42 @@ impl Menu {
             )
             .disabled(fork_disabled)
         });
+        let handoff_disabled = if !place.is_live {
+            unavailable
+        } else {
+            place
+                .change_blocked
+                .or_else(|| {
+                    session.archived.then_some(t.tr(
+                        "Restore this session before handing off.",
+                        "请先恢复归档会话后再交接或切换。",
+                    ))
+                })
+                .or_else(|| {
+                    (running
+                        || place.sending
+                        || session.queue.has_messages()
+                        || matches!(
+                            session.host_info.status,
+                            Some(
+                                crate::host::live::Status::Starting
+                                    | crate::host::live::Status::Running
+                                    | crate::host::live::Status::AwaitingPermission
+                            )
+                        ))
+                    .then_some(t.tr(
+                        "Wait for the session to become idle first.",
+                        "请等待当前会话静止后再交接或切换分支。",
+                    ))
+                })
+        };
+        let handoff = Item::new(
+            Handoff,
+            "GitCompareIcon",
+            t.tr("Handoff & branches…", "交接与分支…"),
+            None,
+        )
+        .disabled(handoff_disabled);
         let copy_disabled = if place.is_live {
             if session.live.is_unlisted() {
                 Some(crate::host::live::label("not_found", t))
@@ -236,6 +273,7 @@ impl Menu {
             if let Some(same) = fork_same {
                 items.push(same);
             }
+            items.push(handoff);
             items.extend([
                 Item::new(
                     Terminal,
@@ -271,6 +309,7 @@ impl Menu {
             if let Some(same) = fork_same {
                 items.push(same);
             }
+            items.push(handoff);
             items.push(Item::new(
                 NewSession,
                 "Add01Icon",
@@ -510,6 +549,7 @@ impl Workbench {
                     self.dismiss(window, cx);
                 }
             }
+            Command::Handoff => self.open_handoff(id, window, cx),
             Command::NewSession | Command::Leave => {
                 let project = self.sessions[id].project.clone();
                 self.new_session(Some(project), window, cx);
@@ -1009,7 +1049,25 @@ mod tests {
         );
         assert_eq!(command(&saved_row, "f"), Some(Command::Fork));
         assert_eq!(command(&saved_row, "u"), Some(Command::Read));
+        assert_eq!(find(&saved_row, Command::Handoff).unwrap().disabled, None);
         assert!(find(&saved_row, Command::ForkSame).is_none());
+
+        session.running = true;
+        let busy_row = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                is_live: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            find(&busy_row, Command::Handoff)
+                .unwrap()
+                .disabled
+                .is_some()
+        );
+        session.running = false;
 
         session.worktree = Some(crate::composer::worktree::SessionWorktree {
             branch: "kettu/feat".into(),

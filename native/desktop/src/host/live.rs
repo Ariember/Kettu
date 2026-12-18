@@ -104,6 +104,8 @@ pub(super) struct Summary {
     #[serde(default)]
     background: bool,
     #[serde(default)]
+    scratch: bool,
+    #[serde(default)]
     pub(super) unread: Option<bool>,
     #[serde(default)]
     worktree: Option<crate::composer::worktree::SessionWorktree>,
@@ -194,6 +196,7 @@ pub(crate) struct Slot {
     pub(crate) project_pinned_at: Option<i64>,
     handle: Option<String>,
     created_at: i64,
+    scratch: bool,
     child: bool,
     summary_busy: bool,
     unlisted: bool,
@@ -270,6 +273,11 @@ impl Session {
     }
 
     fn apply_summary(&mut self, summary: Summary, untitled: &'static str) {
+        let agent_changed =
+            !self.live.agent_id.is_empty() && self.live.agent_id != summary.agent_id;
+        if agent_changed {
+            self.live.clear_options();
+        }
         self.agent = mark(&summary.agent_id);
         self.live.agent_id = summary.agent_id;
         self.live.preview = None;
@@ -277,6 +285,7 @@ impl Session {
         self.live.checked = None;
         self.live.handle = summary.handle;
         self.live.created_at = summary.created_at;
+        self.live.scratch = summary.scratch;
         self.live.unlisted = false;
         self.live.child = summary.child;
         self.live.summary_busy = summary.background

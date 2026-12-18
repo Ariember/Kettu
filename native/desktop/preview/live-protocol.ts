@@ -46,6 +46,9 @@ const services = [
   'worktrees',
   'recovery',
   'review',
+  'handoff',
+  'turnundo',
+  'sideagents',
 ] as const
 export type ServiceName = (typeof services)[number]
 
@@ -354,7 +357,7 @@ export function parseLiveRequest(line: string): LiveRequest {
       return { v, op, id, token, now: data.now, ...liveMessage(id, data) }
     }
     default: {
-      const parsed = parseAdapterObject(data, op === 'choose')
+      const parsed = parseAdapterObject(data, op === 'choose' || op === 'sideask')
       if (!parsed.ok) throw new PreviewError(parsed.error)
       const req = parsed.request
       switch (req.op) {

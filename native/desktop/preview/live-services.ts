@@ -9,6 +9,7 @@ import { ArtifactsService } from './live-artifacts'
 import { BotsService } from './live-bots'
 import { FilesService } from './live-files'
 import { GitService } from './live-git'
+import { HandoffService } from './live-handoff'
 import { InboxService } from './live-inbox'
 import { MarketService } from './live-market'
 import { MemoryService } from './live-memory'
@@ -23,8 +24,10 @@ import { RoutinesService } from './live-routines'
 import { SearchService } from './live-search'
 import { SessionsService } from './live-sessions'
 import { SettingsService, type LiveSettings } from './live-settings'
+import { SideagentsService } from './live-sideagents'
 import { TasksService } from './live-tasks'
 import { TerminalService } from './live-terminal'
+import { TurnundoService } from './live-turnundo'
 import { UsageService } from './live-usage'
 import { WorkflowsService } from './live-workflows'
 import { WorktreesService } from './live-worktrees'
@@ -49,6 +52,7 @@ interface Bindings {
   session(id: number): string
   reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
   recoverySession?(id: number): SessionView | undefined
+  turnTools?(id: number, anchor: string): { sessionId: string; toolIds: string[] } | undefined
 }
 
 export interface ServiceContext extends Bindings {
@@ -134,6 +138,12 @@ export class LiveServices {
         return new RecoveryService(context)
       case 'review':
         return new ReviewService(context)
+      case 'handoff':
+        return new HandoffService(context)
+      case 'turnundo':
+        return new TurnundoService(context)
+      case 'sideagents':
+        return new SideagentsService(context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings, runtime.agentsReady)

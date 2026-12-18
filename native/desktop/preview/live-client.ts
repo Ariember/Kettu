@@ -133,6 +133,10 @@ export class LiveClient {
           const sessionId = this.boundSession(id)
           return sessionId ? this.replicas.recoverySession(id, sessionId) : undefined
         },
+        turnTools: (id, anchor) => {
+          const sessionId = this.boundSession(id)
+          return sessionId ? this.replicas.turnTools(id, sessionId, anchor) : undefined
+        },
       },
       emit,
       runtime,

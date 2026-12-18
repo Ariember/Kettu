@@ -20,6 +20,7 @@ use crate::{
 
 mod diff;
 mod review;
+mod undo;
 pub(super) mod working;
 
 use diff::preview;
@@ -419,8 +420,15 @@ impl Turn {
 
 fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
     let mut buttons = row().gap(px(4.)).ml_auto().flex_none();
-    let choices = if live {
-        [
+    let choices: &[_] = if live {
+        &[
+            (
+                "changes-undo",
+                t.tr("Undo", "撤销更改"),
+                "ArrowTurnBackwardIcon",
+                false,
+                None,
+            ),
             (
                 "changes-open",
                 t.tr("Open file", "打开文件"),
@@ -444,11 +452,11 @@ fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Wor
             ),
         ]
     } else {
-        [
+        &[
             (
                 "changes-undo",
                 t.tr("Undo", "撤销更改"),
-                "Undo02Icon",
+                "ArrowTurnBackwardIcon",
                 false,
                 Some(t.tr(
                     "Read-only preview. No file changes were undone.",
@@ -474,7 +482,7 @@ fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Wor
             ),
         ]
     };
-    for (id, label, glyph, primary, reason) in choices {
+    for &(id, label, glyph, primary, reason) in choices {
         let fg = if primary {
             t.c("primary-foreground")
         } else {
@@ -502,6 +510,8 @@ fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Wor
                 cx.stop_propagation();
                 if let Some(reason) = reason {
                     this.notice(reason, cx);
+                } else if live && id == "changes-undo" {
+                    turn.open_undo(this, cx);
                 } else if live && id == "changes-review" {
                     turn.open_review(this, cx);
                 } else if live && id == "changes-git" {

@@ -30,6 +30,7 @@ impl Workbench {
             Overlay::Shortcuts => self.render_shortcuts(w, h, window, cx),
             Overlay::History | Overlay::HistoryMenu(..) => self.render_history(w, h, cx),
             Overlay::Find(mode) => self.render_finder(mode, w, h, window, cx),
+            Overlay::Handoff => self.render_handoff(w, h, window, cx),
             Overlay::ImagePreview => return self.render_image_lightbox(w, h, window, cx),
             // The title field lives in its row, including when the sidebar is floating.
             Overlay::Rename(..) => return Empty.into_any_element(),

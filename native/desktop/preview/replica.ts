@@ -4,8 +4,10 @@ import { harnessOf, isAgentId, isFullAccessMode } from '@shared/agents'
 import {
   applyPatches,
   coalescePatches,
+  isToolContentDigest,
   prependEntries,
   threadFromSnapshot,
+  toolContentItems,
   UnknownEntryError,
   type FormField,
   type FormValues,
@@ -315,7 +317,13 @@ export class ReplicaManager {
     )
       return undefined
     const state = slot.state
-    if (!state || state.session.id !== slot.sessionId) return undefined
+    if (
+      !state ||
+      state.session.id !== slot.sessionId ||
+      !isAgentId(state.session.agentId) ||
+      harnessOf(state.session.agentId) === 'fake-agent'
+    )
+      return undefined
     return { slot, state, lastSent: slot.lastSent }
   }
 
@@ -358,6 +366,15 @@ export class ReplicaManager {
     return sameWireMessage(painted, current) ? matched : undefined
   }
 
+  private entryAnchor(slot: SessionSlot, entryId: string): string {
+    let key = slot.entryAnchors.get(entryId)
+    if (key === undefined) {
+      key = messageAnchor(slot.sessionId, entryId)
+      slot.entryAnchors.set(entryId, key)
+    }
+    return key
+  }
+
   /**
    * Returns the row's current replica session view when its interruption timestamp and reason
    * still match the most recent painted projection. For in-process Node services only.
@@ -372,6 +389,190 @@ export class ReplicaManager {
     if (!projected || !current) return undefined
     if (current.at !== projected.at || current.reason !== projected.reason) return undefined
     return state.session
+  }
+
+  /**
+   * Resolves a closing non-streaming assistant anchor in the currently visible replica to the
+   * complete set of completed edit tool entry IDs for that single user turn (after the previous
+   * user message up to before the next user message, including trailing tools). Rejects stale,
+   * truncated, cross-turn, incomplete, or ambiguous anchors. For in-process Node services only.
+   */
+  turnTools(
+    id: number,
+    sessionId: string,
+    anchor: string,
+  ): { sessionId: string; toolIds: string[] } | undefined {
+    if (!/^[a-f0-9]{64}$/.test(anchor)) return undefined
+    const active = this.liveSlot(id, sessionId)
+    if (!active) return undefined
+    const { slot, state, lastSent } = active
+
+    let paintedReplyIx = -1
+    for (let i = 0; i < lastSent.messages.length; i++) {
+      const message = lastSent.messages[i]!
+      if (message.anchor !== anchor) continue
+      if (paintedReplyIx !== -1) return undefined
+      paintedReplyIx = i
+    }
+    if (paintedReplyIx === -1) return undefined
+    const paintedReply = lastSent.messages[paintedReplyIx]!
+    if (paintedReply.kind !== 'assistant' || paintedReply.text.trim().length === 0) {
+      return undefined
+    }
+
+    let paintedPrevUserIx = -1
+    for (let i = paintedReplyIx - 1; i >= 0; i--) {
+      if (lastSent.messages[i]!.kind === 'user') {
+        paintedPrevUserIx = i
+        break
+      }
+    }
+    const paintedTurnStart = paintedPrevUserIx >= 0 ? paintedPrevUserIx + 1 : 0
+    let paintedTurnEnd = lastSent.messages.length
+    let paintedHasNextUser = false
+    for (let i = paintedReplyIx + 1; i < lastSent.messages.length; i++) {
+      const next = lastSent.messages[i]!
+      if (next.kind === 'user') {
+        paintedTurnEnd = i
+        paintedHasNextUser = true
+        break
+      }
+      if (next.kind === 'assistant' && next.text.trim().length > 0) return undefined
+    }
+    if (
+      !paintedHasNextUser &&
+      (lastSent.running ||
+        isRunningStatus(state.session.status) ||
+        state.session.status === 'starting' ||
+        lastSent.messages.some((m) => m.kind === 'permission' && m.approved === null))
+    ) {
+      return undefined
+    }
+
+    const paintedVisibleByAnchor = new Map<string, WireMessage>()
+    const paintedChangedToolAnchors = new Set<string>()
+    for (let i = paintedTurnStart; i < paintedTurnEnd; i++) {
+      const message = lastSent.messages[i]!
+      if (!message.anchor || paintedVisibleByAnchor.has(message.anchor)) return undefined
+      paintedVisibleByAnchor.set(message.anchor, message)
+      if (
+        message.kind === 'tool' &&
+        message.info &&
+        !message.info.review &&
+        message.info.status === 'completed' &&
+        message.info.changes.length > 0
+      ) {
+        paintedChangedToolAnchors.add(message.anchor)
+      }
+    }
+    if (paintedChangedToolAnchors.size === 0) return undefined
+
+    let replyEntryIx = -1
+    for (let i = 0; i < state.order.length; i++) {
+      const entryId = state.order[i]!
+      const entry = state.byId[entryId]
+      if (!entry || entry.id !== entryId) continue
+      if (this.entryAnchor(slot, entryId) !== anchor) continue
+      if (replyEntryIx !== -1) return undefined
+      replyEntryIx = i
+    }
+    if (replyEntryIx === -1) return undefined
+    const replyEntry = state.byId[state.order[replyEntryIx]!]
+    if (
+      !replyEntry ||
+      replyEntry.kind !== 'agent' ||
+      replyEntry.streaming ||
+      replyEntry.markdown.trim().length === 0 ||
+      replyEntry.markdown !== paintedReply.text
+    ) {
+      return undefined
+    }
+
+    let prevUserIx = -1
+    for (let i = replyEntryIx - 1; i >= 0; i--) {
+      const entryId = state.order[i]!
+      const entry = state.byId[entryId]
+      if (!entry || entry.id !== entryId) return undefined
+      if (entry.kind === 'user' && !entry.approval) {
+        prevUserIx = i
+        break
+      }
+    }
+    if (prevUserIx === -1) {
+      if (slot.older !== null || paintedPrevUserIx !== -1) return undefined
+    } else {
+      if (paintedPrevUserIx < 0) return undefined
+      const prevUser = state.byId[state.order[prevUserIx]!]!
+      if (lastSent.messages[paintedPrevUserIx]!.anchor !== this.entryAnchor(slot, prevUser.id)) {
+        return undefined
+      }
+    }
+    const entryTurnStart = prevUserIx >= 0 ? prevUserIx + 1 : 0
+
+    let nextUserIx = state.order.length
+    for (let i = replyEntryIx + 1; i < state.order.length; i++) {
+      const entryId = state.order[i]!
+      const entry = state.byId[entryId]
+      if (!entry || entry.id !== entryId) return undefined
+      if (entry.kind === 'user' && !entry.approval) {
+        nextUserIx = i
+        break
+      }
+    }
+    if (nextUserIx < state.order.length) {
+      if (!paintedHasNextUser) return undefined
+      const nextUser = state.byId[state.order[nextUserIx]!]!
+      if (lastSent.messages[paintedTurnEnd]!.anchor !== this.entryAnchor(slot, nextUser.id)) {
+        return undefined
+      }
+    } else if (paintedHasNextUser) {
+      return undefined
+    }
+
+    const toolIds: string[] = []
+    const seenAnchors = new Set<string>()
+    const matchedChangedAnchors = new Set<string>()
+    for (let i = entryTurnStart; i < nextUserIx; i++) {
+      const entryId = state.order[i]!
+      const entry = state.byId[entryId]
+      if (!entry || entry.id !== entryId) return undefined
+      const key = this.entryAnchor(slot, entryId)
+      if (seenAnchors.has(key)) return undefined
+      seenAnchors.add(key)
+
+      if (entry.kind === 'agent') {
+        if (entry.streaming) return undefined
+        if (i > replyEntryIx && entry.markdown.trim().length > 0) return undefined
+        continue
+      }
+      if (entry.kind === 'notice' && !entry.dismissed && i > replyEntryIx) {
+        const mapped = this.mapper.entry(entry, slot.sessionId)
+        if (mapped?.kind === 'assistant' && mapped.text.trim().length > 0) return undefined
+        continue
+      }
+      if (entry.kind !== 'tool') continue
+      if (entry.permission !== null) return undefined
+      const hasDiff = toolContentItems(entry).some((item) =>
+        isToolContentDigest(item) ? item.of === 'diff' : item.type === 'diff',
+      )
+      const isEditKind =
+        entry.toolKind === 'edit' || entry.toolKind === 'delete' || entry.toolKind === 'move'
+      if (!isEditKind && !hasDiff) continue
+      if (entry.status === 'pending' || entry.status === 'in_progress') return undefined
+      if (entry.status !== 'completed') continue
+
+      const painted = paintedVisibleByAnchor.get(key)
+      const current = this.mapper.entry(entry, slot.sessionId)
+      if (!painted || !current || !sameWireMessage(painted, current)) return undefined
+      toolIds.push(entry.id)
+      if (paintedChangedToolAnchors.has(key)) {
+        matchedChangedAnchors.add(key)
+      }
+    }
+    if (toolIds.length === 0 || matchedChangedAnchors.size !== paintedChangedToolAnchors.size) {
+      return undefined
+    }
+    return { sessionId: slot.sessionId, toolIds }
   }
 
   /**

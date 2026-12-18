@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { harnessOf, isAgentId } from '@shared/agents'
 import { hunksOfDiff, structuredDiffToPatch } from '@shared/diff-hunks'
 import { PortRequestError } from '@shared/port-rpc'
 import { FORM_FIELDS, FORM_KEY_CHARS } from '../../../src/agent-host/elicitation'
@@ -362,7 +363,7 @@ export function parseAdapterRequest(line: string): ParseOutcome {
   return parseAdapterObject(raw)
 }
 
-export function parseAdapterObject(raw: unknown, liveChoice = false): ParseOutcome {
+export function parseAdapterObject(raw: unknown, live = false): ParseOutcome {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { ok: false, error: 'invalid_request' }
   }
@@ -391,13 +392,16 @@ export function parseAdapterObject(raw: unknown, liveChoice = false): ParseOutco
     if (readToken === undefined) return fail('invalid_token')
     const token = readToken
     const allowed = ['v', 'op', 'id', 'token']
-    if (op === 'sideask') allowed.push('question', 'quote')
+    if (op === 'sideask') {
+      allowed.push('question', 'quote')
+      if (live) allowed.push('agent')
+    }
     if (op === 'sideclear') allowed.push('undo')
     if (op === 'sideunqueue') allowed.push('entry')
     if (Object.keys(record).some((key) => !allowed.includes(key))) return fail('unexpected_field')
     switch (op) {
       case 'sideask': {
-        const { question, quote } = record
+        const { question, quote, agent } = record
         if (typeof question !== 'string' || (quote !== undefined && typeof quote !== 'string')) {
           return fail('missing_text')
         }
@@ -408,9 +412,33 @@ export function parseAdapterObject(raw: unknown, liveChoice = false): ParseOutco
         if (/[\ud800-\udfff]/u.test(question) || /[\ud800-\udfff]/u.test(quote ?? '')) {
           return fail('invalid_request')
         }
+        let parsedAgent: string | undefined
+        if (agent !== undefined) {
+          if (
+            !live ||
+            typeof agent !== 'string' ||
+            agent !== agent.trim() ||
+            agent.length === 0 ||
+            agent.length > MAX_ENTRY_ID_CHARS ||
+            /[\p{Cc}\ud800-\udfff]/u.test(agent) ||
+            !isAgentId(agent) ||
+            harnessOf(agent) === 'fake-agent'
+          ) {
+            return fail('invalid_request')
+          }
+          parsedAgent = agent
+        }
         return {
           ok: true,
-          request: { v: 1, op, id, token, question, ...(quote === undefined ? {} : { quote }) },
+          request: {
+            v: 1,
+            op,
+            id,
+            token,
+            question,
+            ...(quote === undefined ? {} : { quote }),
+            ...(parsedAgent === undefined ? {} : { agent: parsedAgent }),
+          },
         }
       }
       case 'sideclear':
@@ -474,7 +502,7 @@ export function parseAdapterObject(raw: unknown, liveChoice = false): ParseOutco
   }
 
   const allowed =
-    op === 'choose' ? (liveChoice ? LIVE_CHOOSE_KEYS : CHOOSE_REQUEST_KEYS) : ALLOWED_REQUEST_KEYS
+    op === 'choose' ? (live ? LIVE_CHOOSE_KEYS : CHOOSE_REQUEST_KEYS) : ALLOWED_REQUEST_KEYS
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
       return fail('unexpected_field')
@@ -1235,6 +1263,12 @@ export class MessageMapper {
       case 'compaction':
         return null
     }
+    const mapped = mapEntryUncached(entry, this.projectPath, sessionId)
+    return mapped ? this.anchored(mapped, sessionId, entry.id) : null
+  }
+
+  entry(entry: ThreadEntry, sessionId: string): WireMessage | null {
+    if (!this.live) return null
     const mapped = mapEntryUncached(entry, this.projectPath, sessionId)
     return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }

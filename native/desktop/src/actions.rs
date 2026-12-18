@@ -17,6 +17,7 @@ pub(crate) enum Overlay {
     HistoryMenu(bool, Point<Pixels>),
     Shortcuts,
     ImagePreview,
+    Handoff,
 }
 
 impl Page {
@@ -407,7 +408,8 @@ impl Workbench {
             self.overlay,
             Some(Overlay::Session(i, _) | Overlay::SessionMore(i, _) | Overlay::Rename(i, _))
                 if i == index
-        ) {
+        ) || (self.overlay == Some(Overlay::Handoff) && self.active == index)
+        {
             self.dismiss(window, cx);
         }
         self.history.remove_session(index);

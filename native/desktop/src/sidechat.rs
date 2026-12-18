@@ -32,6 +32,8 @@ pub(crate) struct Entry {
     pub id: String,
     pub question: String,
     pub quote: Option<String>,
+    #[serde(default, rename = "agentId")]
+    pub agent_id: Option<String>,
     pub status: Status,
     pub answer: String,
     #[serde(rename = "elapsedMs")]
@@ -45,11 +47,17 @@ pub(crate) struct Queued {
     pub id: String,
     pub question: String,
     pub quote: Option<String>,
+    #[serde(default, rename = "agentId")]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Clone, Default, Debug, Deserialize)]
 pub(crate) struct Chat {
     pub route: Route,
+    #[serde(default, rename = "answerAgent")]
+    pub answer_agent: Option<String>,
+    #[serde(default, rename = "canSteer")]
+    pub can_steer: bool,
     pub entries: Vec<Entry>,
     pub queue: Vec<Queued>,
     pub omitted: usize,
@@ -60,6 +68,7 @@ pub(crate) enum Command {
     Ask {
         question: String,
         quote: Option<String>,
+        agent: Option<String>,
     },
     Stop,
     Clear {
@@ -73,10 +82,15 @@ pub(crate) enum Command {
 impl Command {
     fn wire(&self, token: u32) -> Request {
         match self {
-            Self::Ask { question, quote } => Request::SideAsk {
+            Self::Ask {
+                question,
+                quote,
+                agent,
+            } => Request::SideAsk {
                 token,
                 question: question.clone(),
                 quote: quote.clone(),
+                agent: agent.clone(),
             },
             Self::Stop => Request::SideStop { token },
             Self::Clear { undo } => Request::SideClear { token, undo: *undo },
@@ -136,6 +150,15 @@ impl Blocked {
     }
 }
 
+fn valid_agent_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value != "fake-agent"
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
 impl State {
     pub(crate) fn pending(&self) -> bool {
         self.pending.is_some()
@@ -144,7 +167,7 @@ impl State {
     pub(crate) fn has_pending_draft(&self) -> bool {
         matches!(
             self.pending.as_ref().map(|pending| &pending.command),
-            Some(Command::Ask { question, quote })
+            Some(Command::Ask { question, quote, .. })
                 if !question.trim().is_empty()
                     || quote.as_deref().is_some_and(|q| !q.trim().is_empty())
         )
@@ -162,6 +185,8 @@ impl State {
         self.pending = None;
         self.can_undo = false;
         self.chat.route = Route::None;
+        self.chat.answer_agent = None;
+        self.chat.can_steer = false;
         for entry in &mut self.chat.entries {
             if entry.status == Status::Answering {
                 entry.status = Status::Failed;
@@ -173,11 +198,27 @@ impl State {
         if self.pending() {
             return Err(Blocked::InFlight);
         }
-        if self.chat.route == Route::None {
+        let has_borrowed = match &command {
+            Command::Ask { agent, .. } => agent.is_some() || self.chat.answer_agent.is_some(),
+            Command::Stop | Command::Unqueue { .. } | Command::Clear { .. } => {
+                self.chat.answer_agent.is_some()
+                    || !self.chat.entries.is_empty()
+                    || !self.chat.queue.is_empty()
+                    || self.can_undo
+            }
+        };
+        if self.chat.route == Route::None && !has_borrowed {
             return Err(Blocked::Unavailable);
         }
         match &command {
-            Command::Ask { question, quote } => {
+            Command::Ask {
+                question,
+                quote,
+                agent,
+            } => {
+                if agent.as_deref().is_some_and(|id| !valid_agent_id(id)) {
+                    return Err(Blocked::Unavailable);
+                }
                 if question.trim().is_empty() {
                     return Err(Blocked::Empty);
                 }
@@ -284,7 +325,10 @@ impl Workbench {
                 ),
                 cx,
             );
-        } else if let Command::Ask { question, quote } = command {
+        } else if let Command::Ask {
+            question, quote, ..
+        } = command
+        {
             self.side_accepted(id, &question, quote.as_deref(), window, cx);
         }
     }
@@ -304,6 +348,7 @@ mod tests {
         Command::Ask {
             question: text.to_owned(),
             quote: Some("passage".into()),
+            agent: None,
         }
     }
 
@@ -312,6 +357,7 @@ mod tests {
             id: "side-4".into(),
             question: "Why?".into(),
             answer: "answer".into(),
+            agent_id: None,
             elapsed_ms: Some(124),
             saw_fork: true,
             status,
@@ -388,6 +434,7 @@ mod tests {
         let long_quote = Command::Ask {
             question: "a".into(),
             quote: Some(format!("{max}x")),
+            agent: None,
         };
         assert!(matches!(state.begin(long_quote), Err(Blocked::TooLong)));
         assert!(!state.pending());
@@ -402,6 +449,7 @@ mod tests {
             id: "keep".into(),
             question: "Who?".into(),
             quote: None,
+            agent_id: None,
         });
         assert!(matches!(
             state.begin(Command::Unqueue {
@@ -446,5 +494,47 @@ mod tests {
         assert!(state.has_pending_draft());
         state.detached();
         assert!(!state.has_pending_draft());
+    }
+
+    #[test]
+    fn borrowed_agent_ask_works_on_route_none_and_rejects_invalid_agent() {
+        let mut state = State::default();
+        assert!(matches!(
+            state.begin(Command::Ask {
+                question: "Explain".into(),
+                quote: None,
+                agent: Some("fake-agent".into()),
+            }),
+            Err(Blocked::Unavailable)
+        ));
+        assert!(matches!(
+            state.begin(Command::Ask {
+                question: "Explain".into(),
+                quote: None,
+                agent: Some("claude\n".into()),
+            }),
+            Err(Blocked::Unavailable)
+        ));
+        let sent = state
+            .begin(Command::Ask {
+                question: "Explain".into(),
+                quote: None,
+                agent: Some("claude-code".into()),
+            })
+            .unwrap();
+        assert!(matches!(
+            sent,
+            Request::SideAsk {
+                token: 1,
+                agent: Some(ref agent),
+                ..
+            } if agent == "claude-code"
+        ));
+        state.finish(1, true);
+        state.chat.answer_agent = Some("claude-code".into());
+        state.chat.can_steer = true;
+        state.disconnected();
+        assert_eq!(state.chat.answer_agent, None);
+        assert!(!state.chat.can_steer);
     }
 }

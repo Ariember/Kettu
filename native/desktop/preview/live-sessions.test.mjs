@@ -814,6 +814,74 @@ export async function verifyLiveSessions(LiveClient, PortError) {
     'invalid_entry',
   )
   assert.equal(params('sessions.fork').length, forkCallsBeforeDetached)
+
+  // Session handoff: live session.summary may swap to another allowed real agent while keeping
+  // handle/row intact, whereas fake/unknown agents, mismatched immutable fields or archived swaps
+  // are rejected and write RPC constraints stay strict.
+  const handoffSaved = { ...saved, agentId: 'claude-code' }
+  frames.length = 0
+  client.receive({ type: 'session.summary', summary: { ...handoffSaved } })
+  const handoffFrame = frames.shift()
+  assert.equal(handoffFrame.op, 'summary')
+  assert.equal(handoffFrame.session.id, 'saved')
+  assert.equal(handoffFrame.session.agentId, 'claude-code')
+  assert.equal(handoffFrame.session.handle, reSaved.handle)
+  saved.agentId = 'claude-code'
+  // Write RPCs still reject an unexpected agent mismatch even after handoff is allowed on summary.
+  lookup = { summary: { ...saved, agentId: 'codex' } }
+  assert.equal(
+    (await invoke({ action: 'rename', handle: reSaved.handle, title: 'Mismatch' }, 1)).error,
+    'operation_restricted',
+  )
+  lookup = undefined
+  // Normal write RPC succeeds with the handed-off agent and same preserved handle.
+  const renamedAfterHandoff = await invoke(
+    { action: 'rename', handle: reSaved.handle, title: 'After Handoff' },
+    1,
+  )
+  assert.equal(renamedAfterHandoff.data.session.title, 'After Handoff')
+  assert.equal(renamedAfterHandoff.data.session.agentId, 'claude-code')
+  assert.equal(renamedAfterHandoff.data.session.handle, reSaved.handle)
+
+  // Scratch session handoff validates the real hostProjectPath, not just projected empty string.
+  const reScratch = reconnected.find((s) => s.id === 'scratch')
+  frames.length = 0
+  client.receive({
+    type: 'session.summary',
+    summary: { ...scratch, agentId: 'antigravity' },
+  })
+  const scratchHandoff = frames.shift()
+  assert.equal(scratchHandoff.op, 'summary')
+  assert.equal(scratchHandoff.session.agentId, 'antigravity')
+  assert.equal(scratchHandoff.session.handle, reScratch.handle)
+  scratch.agentId = 'antigravity'
+  // Spoofed scratch hostProjectPath is NOT accepted as a handoff (triggers removal instead).
+  frames.length = 0
+  client.receive({
+    type: 'session.summary',
+    summary: { ...scratch, agentId: 'codex', projectPath: unrelated.path },
+  })
+  assert.deepEqual(frames.shift().data, { event: 'removed', key: 'scratch' })
+
+  // Fake/unknown agent or archived handoff is never accepted.
+  frames.length = 0
+  client.receive({
+    type: 'session.summary',
+    summary: { ...other, agentId: 'fake-agent' },
+  })
+  assert.deepEqual(frames.shift().data, { event: 'removed', key: 'other' })
+  frames.length = 0
+  client.receive({
+    type: 'session.summary',
+    summary: { ...saved, agentId: 'codex', archivedAt: 9 },
+  })
+  assert.deepEqual(frames.shift().data, { event: 'removed', key: 'saved' })
+  frames.length = 0
+  client.receive({
+    type: 'session.summary',
+    summary: { ...child, agentId: 'unknown-agent-id' },
+  })
+  assert.deepEqual(frames.shift().data, { event: 'removed', key: 'child' })
   await client.close()
 }
 

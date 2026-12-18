@@ -16,6 +16,7 @@ mod deck;
 mod export;
 mod files_live;
 mod git_live;
+mod handoff_live;
 mod host;
 mod inbox_live;
 mod keys;
@@ -38,6 +39,7 @@ mod session;
 mod settings;
 mod settings_live;
 mod shell;
+mod sideagents_live;
 mod sidebar;
 mod sidechat;
 mod split;
@@ -45,6 +47,7 @@ mod surfaces;
 mod tasks_live;
 mod terminal_live;
 mod thread;
+mod turnundo_live;
 mod ui;
 mod usage_live;
 #[cfg(feature = "visual-tests")]
@@ -260,6 +263,7 @@ struct Workbench {
     live_bots: bots_live::State,
     live_files: files_live::State,
     live_git: git_live::State,
+    live_handoff: handoff_live::State,
     live_inbox: inbox_live::State,
     live_market: market_live::State,
     live_memory: memory_live::State,
@@ -269,8 +273,10 @@ struct Workbench {
     live_roles: roles_live::State,
     live_routines: routines_live::State,
     live_settings: settings_live::State,
+    live_sideagents: sideagents_live::State,
     live_tasks: tasks_live::State,
     live_terminal: terminal_live::State,
+    live_turnundo: turnundo_live::State,
     live_usage: usage_live::State,
     live_workflows: workflows_live::State,
     live_worktrees: worktrees_live::State,
@@ -397,6 +403,7 @@ impl Workbench {
             live_bots: Default::default(),
             live_files: Default::default(),
             live_git: Default::default(),
+            live_handoff: Default::default(),
             live_inbox: Default::default(),
             live_market: Default::default(),
             live_memory: Default::default(),
@@ -406,8 +413,10 @@ impl Workbench {
             live_roles: Default::default(),
             live_routines: Default::default(),
             live_settings: settings_live::State::new(options),
+            live_sideagents: Default::default(),
             live_tasks: Default::default(),
             live_terminal: Default::default(),
+            live_turnundo: Default::default(),
             live_usage: Default::default(),
             live_workflows: Default::default(),
             live_worktrees: Default::default(),

@@ -41,6 +41,36 @@ fn valid_anchor(anchor: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
+fn valid_live_agent_id(agent_id: &str) -> bool {
+    let mut parts = agent_id.split('~');
+    let Some(harness) = parts.next() else {
+        return false;
+    };
+    let slug = parts.next();
+    if parts.next().is_some()
+        || harness.is_empty()
+        || harness == "fake-agent"
+        || harness.len() > 64
+        || !harness.as_bytes()[0].is_ascii_lowercase()
+        || !harness
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return false;
+    }
+    match slug {
+        None => true,
+        Some(slug) => {
+            !slug.is_empty()
+                && slug.len() <= 40
+                && (slug.as_bytes()[0].is_ascii_lowercase() || slug.as_bytes()[0].is_ascii_digit())
+                && slug
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ForkWorktree {
     New,
@@ -262,23 +292,61 @@ impl Session {
         })
     }
 
-    fn same_session(&self, s: &Summary) -> bool {
+    fn same_session_identity(&self, s: &Summary) -> bool {
         self.live.session_key() == Some(s.id.as_str())
-            && self.live.agent_id == s.agent_id
+            && valid_live_agent_id(&s.agent_id)
             && self.live.created_at == s.created_at
+            && self.live.scratch == s.scratch
+            && s.scratch == s.project_path.is_empty()
             && self.project == s.project_path
     }
 
+    fn same_session(&self, s: &Summary) -> bool {
+        self.same_session_identity(s) && self.live.agent_id == s.agent_id
+    }
+
     fn owns_summary(&self, s: &Summary) -> bool {
-        self.live.handle == s.handle && self.same_session(s)
+        self.live.handle.is_some() && self.live.handle == s.handle && self.same_session(s)
+    }
+
+    fn owns_handoff_summary(&self, s: &Summary) -> bool {
+        self.live.handle.is_some()
+            && self.live.handle == s.handle
+            && self.same_session_identity(s)
+            && (self.live.agent_id == s.agent_id || (!self.archived && s.archived_at.is_none()))
     }
 
     fn accepts_fork(&self, s: &Summary, by_reply: bool) -> bool {
         self.live
             .session_key()
             .is_some_and(|key| key != s.id.as_str())
+            && valid_live_agent_id(&s.agent_id)
             && (by_reply || self.live.agent_id == s.agent_id)
+            && self.live.scratch == s.scratch
+            && s.scratch == s.project_path.is_empty()
             && self.project == s.project_path
+    }
+
+    fn accepts_delegate_child(&self, s: &Summary, expected_agent_id: &str) -> bool {
+        self.live.handle.is_some()
+            && !self.archived
+            && !self.live.unlisted
+            && !self.live.child
+            && self
+                .live
+                .session_key()
+                .is_some_and(|key| key != s.id.as_str())
+            && s.child
+            && s.archived_at.is_none()
+            && s.pinned_at.is_none()
+            && s.agent_id == expected_agent_id
+            && valid_live_agent_id(&s.agent_id)
+            && self.live.scratch == s.scratch
+            && s.scratch == s.project_path.is_empty()
+            && self.project == s.project_path
+            && s.handle
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && Some(h) != self.live.handle.as_deref())
     }
 
     fn apply_catalog_summary(&mut self, summary: Summary, untitled: &'static str, visible: bool) {
@@ -632,13 +700,19 @@ impl Workbench {
         let mut seen = HashSet::new();
         summaries.iter().all(|s| {
             s.archived_at.is_some() == archived
+                && valid_live_agent_id(&s.agent_id)
+                && s.scratch == s.project_path.is_empty()
                 && s.handle.as_ref().is_some_and(|h| !h.is_empty())
                 && seen.insert(&s.id)
                 && live.rows.get(&s.id).is_none_or(|&id| {
                     let row = &self.sessions[id];
                     // Only a new connection can issue a new handle for a saved row.
-                    row.same_session(s)
-                        && (row.live.handle.is_none() || row.live.handle == s.handle)
+                    let matches = if archived {
+                        row.same_session(s)
+                    } else {
+                        row.same_session_identity(s)
+                    };
+                    matches && (row.live.handle.is_none() || row.live.handle == s.handle)
                 })
         })
     }
@@ -679,6 +753,28 @@ impl Workbench {
         Ok(())
     }
 
+    pub(crate) fn register_delegated_session(
+        &mut self,
+        parent_id: usize,
+        expected_agent_id: &str,
+        value: Value,
+    ) -> Result<usize, &'static str> {
+        let Some(live) = &self.live else {
+            return Err("unsupported_op");
+        };
+        let Some(parent) = self.sessions.get(parent_id) else {
+            return Err("invalid_session_id");
+        };
+        let summary: Summary = serde_json::from_value(value).map_err(|_| "conflict")?;
+        if !self.valid_catalog(std::slice::from_ref(&summary), false)
+            || !parent.accepts_delegate_child(&summary, expected_agent_id)
+            || live.rows.contains_key(&summary.id)
+        {
+            return Err("conflict");
+        }
+        Ok(self.catalog_row(summary))
+    }
+
     fn mark_session_missing(&mut self, id: usize) {
         let row = &mut self.sessions[id];
         row.live.unlisted = true;
@@ -703,11 +799,28 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        if !self.sessions[id].owns_summary(&summary) {
+        self.apply_saved_session_update(id, summary, true, window, cx)
+    }
+
+    fn apply_saved_session_update(
+        &mut self,
+        id: usize,
+        summary: Summary,
+        allow_handoff: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let owns = if allow_handoff {
+            self.sessions[id].owns_handoff_summary(&summary)
+        } else {
+            self.sessions[id].owns_summary(&summary)
+        };
+        if !owns {
             return Err("invalid_session_id");
         }
         let visible = self.is_session_visible(id);
         let row = &mut self.sessions[id];
+        let agent_changed = row.live.agent_id != summary.agent_id;
         let was_waiting = row.waiting;
         let was_archived = row.archived;
         row.apply_saved_summary(
@@ -715,7 +828,19 @@ impl Workbench {
             self.theme.tr("Untitled session", "未命名会话"),
             visible,
         );
-        if row.archived {
+        if agent_changed
+            && self.active == id
+            && matches!(
+                self.composer.open_menu,
+                Some(
+                    crate::composer::ComposerMenu::Model
+                        | crate::composer::ComposerMenu::Permission
+                )
+            )
+        {
+            self.composer.open_menu = None;
+        }
+        if self.sessions[id].archived {
             if !was_archived {
                 self.leave_removed_session(id, window, cx);
                 if self.live.as_ref().unwrap().archives.visible {
@@ -732,7 +857,8 @@ impl Workbench {
                 .ids
                 .retain(|&i| i != id);
         }
-        if was_archived || (self.page == Page::Overview && was_waiting != row.waiting) {
+        if was_archived || (self.page == Page::Overview && was_waiting != self.sessions[id].waiting)
+        {
             self.sync_live_sessions(cx);
         }
         Ok(())
@@ -833,7 +959,7 @@ impl Workbench {
                     forked_id = Some(self.catalog_row(reply.session));
                     return Ok(());
                 }
-                self.update_saved_session(id, reply.session, window, cx)
+                self.apply_saved_session_update(id, reply.session, false, window, cx)
                     .map_err(String::from)?;
                 project_failed = reply.project_failed;
                 if let Some(project) = reply.project {
@@ -1256,5 +1382,100 @@ mod tests {
         // Reconnect with explicit `unread: false` clears persisted unread.
         hidden.apply_catalog_summary(summary(json!({"unread": false})), "Untitled", false);
         assert!(!hidden.unread);
+    }
+
+    #[test]
+    fn handoff_summary_updates_agent_preserves_draft_and_rejects_invalid_or_rpc_mismatches() {
+        let mut row = saved();
+        row.draft = "keep my unsent text".into();
+        let handoff = summary(json!({"agentId": "claude-code"}));
+        // Write RPC replies still require the exact existing agentId.
+        assert!(!row.owns_summary(&handoff));
+        // Live summary push accepts a real non-fake agent handoff when immutable fields match.
+        assert!(row.owns_handoff_summary(&handoff));
+        for bad in [
+            summary(json!({"agentId": "fake-agent"})),
+            summary(json!({"agentId": "fake-agent~work"})),
+            summary(json!({"agentId": ""})),
+            summary(json!({"agentId": "Bad Agent"})),
+            summary(json!({"agentId": "claude-code", "handle": "wrong"})),
+            summary(json!({"agentId": "claude-code", "id": "other"})),
+            summary(json!({"agentId": "claude-code", "createdAt": 999})),
+            summary(json!({"agentId": "claude-code", "projectPath": "/other"})),
+            summary(json!({"agentId": "claude-code", "scratch": true, "projectPath": ""})),
+            summary(json!({"agentId": "claude-code", "archivedAt": 5})),
+        ] {
+            assert!(!row.owns_handoff_summary(&bad));
+        }
+
+        row.apply_saved_summary(handoff, "Untitled", false);
+        assert_eq!(row.live.agent_id, "claude-code");
+        assert_eq!(row.agent, "ClaudeMark");
+        assert_eq!(row.live.handle.as_deref(), Some("current"));
+        assert_eq!(row.draft, "keep my unsent text");
+        assert!(row.owns_summary(&summary(json!({"agentId": "claude-code"}))));
+
+        // Disconnected rows without a handle must never match a summary push.
+        row.live.disconnect();
+        assert!(!row.owns_handoff_summary(&summary(json!({"agentId": "codex", "handle": null}))));
+    }
+
+    #[test]
+    fn delegate_child_validation_enforces_parent_ownership_and_immutables() {
+        let parent = saved();
+        let valid_child = summary(json!({
+            "id": "child-1",
+            "agentId": "claude-code",
+            "projectPath": "/project",
+            "handle": "child-handle",
+            "child": true,
+            "archivedAt": null,
+            "pinnedAt": null,
+        }));
+        assert!(parent.accepts_delegate_child(&valid_child, "claude-code"));
+
+        for bad in [
+            summary(
+                json!({"id": "saved", "agentId": "claude-code", "handle": "child-handle", "child": true}),
+            ),
+            summary(
+                json!({"id": "child-1", "agentId": "codex", "handle": "child-handle", "child": true}),
+            ),
+            summary(
+                json!({"id": "child-1", "agentId": "fake-agent", "handle": "child-handle", "child": true}),
+            ),
+            summary(
+                json!({"id": "child-1", "agentId": "claude-code", "handle": "child-handle", "child": false}),
+            ),
+            summary(
+                json!({"id": "child-1", "agentId": "claude-code", "handle": "current", "child": true}),
+            ),
+            summary(
+                json!({"id": "child-1", "agentId": "claude-code", "handle": "", "child": true}),
+            ),
+            summary(
+                json!({"id": "child-1", "agentId": "claude-code", "handle": "child-handle", "child": true, "projectPath": "/other"}),
+            ),
+            summary(
+                json!({"id": "child-1", "agentId": "claude-code", "handle": "child-handle", "child": true, "scratch": true, "projectPath": ""}),
+            ),
+            summary(
+                json!({"id": "child-1", "agentId": "claude-code", "handle": "child-handle", "child": true, "archivedAt": 10}),
+            ),
+            summary(
+                json!({"id": "child-1", "agentId": "claude-code", "handle": "child-handle", "child": true, "pinnedAt": 10}),
+            ),
+        ] {
+            assert!(!parent.accepts_delegate_child(&bad, "claude-code"));
+        }
+
+        // Child or disconnected parents cannot accept delegated children.
+        let mut child_parent = saved();
+        child_parent.live.child = true;
+        assert!(!child_parent.accepts_delegate_child(&valid_child, "claude-code"));
+
+        let mut disconnected_parent = saved();
+        disconnected_parent.live.disconnect();
+        assert!(!disconnected_parent.accepts_delegate_child(&valid_child, "claude-code"));
     }
 }

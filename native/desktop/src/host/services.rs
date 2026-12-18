@@ -15,6 +15,7 @@ enum Service {
     Bots,
     Files,
     Git,
+    Handoff,
     Inbox,
     Market,
     Memory,
@@ -28,8 +29,10 @@ enum Service {
     Search,
     Sessions,
     Settings,
+    Sideagents,
     Tasks,
     Terminal,
+    Turnundo,
     Usage,
     Workflows,
     Worktrees,
@@ -100,6 +103,7 @@ impl Workbench {
             Service::Bots => self.receive_bots(id, token, result, window, cx),
             Service::Files => self.receive_files(id, token, result, window, cx),
             Service::Git => self.receive_git(id, token, result, window, cx),
+            Service::Handoff => self.receive_handoff(id, token, result, window, cx),
             Service::Inbox => self.receive_inbox(id, token, result, window, cx),
             Service::Market => self.receive_market(id, token, result, window, cx),
             Service::Memory => self.receive_memory(id, token, result, window, cx),
@@ -113,8 +117,10 @@ impl Workbench {
             Service::Search => self.receive_search(id, token, result, window, cx),
             Service::Sessions => self.receive_sessions(id, token, result, window, cx),
             Service::Settings => self.receive_settings(id, token, result, window, cx),
+            Service::Sideagents => self.receive_sideagents(id, token, result, window, cx),
             Service::Tasks => self.receive_tasks(id, token, result, window, cx),
             Service::Terminal => self.receive_terminal(id, token, result, window, cx),
+            Service::Turnundo => self.receive_turnundo(id, token, result, window, cx),
             Service::Usage => self.receive_usage(id, token, result, window, cx),
             Service::Workflows => self.receive_workflows(id, token, result, window, cx),
             Service::Worktrees => self.receive_worktrees(id, token, result, window, cx),
@@ -148,6 +154,9 @@ impl Workbench {
         self.live_worktrees = Default::default();
         self.live_recovery = Default::default();
         self.live_review = Default::default();
+        self.live_handoff = Default::default();
+        self.live_turnundo = Default::default();
+        self.live_sideagents = Default::default();
     }
 }
 
@@ -210,6 +219,9 @@ mod tests {
             ("worktrees", Service::Worktrees),
             ("recovery", Service::Recovery),
             ("review", Service::Review),
+            ("handoff", Service::Handoff),
+            ("turnundo", Service::Turnundo),
+            ("sideagents", Service::Sideagents),
         ] {
             let frame: Response = serde_json::from_value(json!({
                 "v": 1,
@@ -235,6 +247,9 @@ mod tests {
             "worktrees.inspect",
             "devices.allowed",
             "sessions.resumeInterrupted",
+            "sessions.undoTurn",
+            "sessions.switchAgent",
+            "sessions.sideAgents",
         ] {
             assert!(
                 serde_json::from_value::<Response>(json!({
