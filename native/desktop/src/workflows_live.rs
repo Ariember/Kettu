@@ -279,7 +279,7 @@ enum MutationKind {
     Remove(String),
     SetEnabled,
     Pin,
-    Start,
+    Start(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,6 +312,7 @@ pub(crate) struct State {
     read_pending: Option<ReadPending>,
     validate_pending: Option<PendingSlot>,
     mutation_pending: Option<MutationPending>,
+    detached_mutations: Vec<MutationPending>,
     workflows: Vec<WireWorkflowItem>,
     options_loaded: bool,
     options_error: Option<String>,
@@ -793,7 +794,14 @@ impl State {
         self.options_pending = None;
         self.read_pending = None;
         self.validate_pending = None;
-        self.mutation_pending = None;
+        // Preserve in-flight global writes so late completions still report feedback and refresh
+        // the library without blocking the newly active row or clearing its newer pending slot.
+        if let Some(pending) = self.mutation_pending.take() {
+            if self.detached_mutations.len() >= 8 {
+                self.detached_mutations.remove(0);
+            }
+            self.detached_mutations.push(pending);
+        }
         self.loaded = false;
         self.options_loaded = false;
         self.options_error = None;
@@ -805,6 +813,375 @@ impl State {
         self.confirm_remove_id = None;
         if let Some(review) = &mut self.review {
             review.confirm_open = false;
+        }
+    }
+
+    fn apply_mutation_result(
+        &mut self,
+        kind: MutationKind,
+        result: Result<Value, String>,
+        on_active_row: bool,
+        detached: bool,
+        fx: &mut ApplyEffects,
+    ) {
+        fx.changed = true;
+        match kind {
+            MutationKind::Save => match result {
+                Ok(val) => match serde_json::from_value::<SavePayload>(val) {
+                    Ok(saved) => {
+                        if !saved.saved {
+                            // Keep editor draft untouched and surface exact YAML problems.
+                            if !detached {
+                                self.validation = ValidationReport {
+                                    checked: true,
+                                    valid: false,
+                                    syntax_error: saved.syntax_error,
+                                    problems: saved.problems,
+                                    step_count: 0,
+                                };
+                                self.action_error = Some("yaml_invalid".into());
+                            }
+                            if !on_active_row {
+                                fx.notice = Some("save_failed");
+                            }
+                        } else if let Some(wf) = saved.workflow {
+                            let wf_id = wf.id.clone();
+                            let needs_approval =
+                                wf.approval == "pending" || wf.approval == "changed";
+                            let has_problems = !saved.problems.is_empty();
+                            let step_count = wf.step_count;
+                            if saved.refreshed
+                                && let Some(wfs) = saved.workflows
+                            {
+                                self.apply_library_snapshot(wfs, saved.default_yaml);
+                            } else {
+                                self.upsert_workflow(wf);
+                                self.dirty = true;
+                                if on_active_row {
+                                    fx.reload_list = true;
+                                }
+                            }
+                            if detached {
+                                if self.loaded_yaml_for.as_deref() == Some(wf_id.as_str()) {
+                                    self.loaded_yaml_for = None;
+                                    self.loaded_yaml = None;
+                                }
+                                self.mark_review_stale(Some(&wf_id));
+                            } else {
+                                self.validation = ValidationReport {
+                                    checked: true,
+                                    valid: !has_problems,
+                                    syntax_error: None,
+                                    problems: saved.problems,
+                                    step_count,
+                                };
+                                self.selected_id = Some(wf_id.clone());
+                                self.review = None;
+                                self.action_error = None;
+                                if saved
+                                    .text
+                                    .as_deref()
+                                    .is_none_or(|text| text == self.editor_yaml.as_str())
+                                {
+                                    self.editor_dirty = false;
+                                    self.stashed_draft = None;
+                                    self.mode = WorkflowMode::Browse;
+                                }
+                                if on_active_row {
+                                    self.loaded_yaml_for = Some(wf_id.clone());
+                                    self.loaded_yaml = saved.text;
+                                    self.narrow_detail_open = true;
+                                    // Always re-read after save so approval review uses authoritative hash + diff.
+                                    fx.open_read_for = Some(wf_id);
+                                } else {
+                                    self.loaded_yaml_for = None;
+                                    self.loaded_yaml = None;
+                                }
+                            }
+                            fx.notice = Some(if needs_approval {
+                                "saved_pending_approval"
+                            } else {
+                                "saved"
+                            });
+                        } else {
+                            if !detached {
+                                self.action_error = Some("request_failed".into());
+                            }
+                            if !on_active_row {
+                                fx.notice = Some("save_failed");
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                        if !on_active_row {
+                            fx.notice = Some("save_failed");
+                        }
+                    }
+                },
+                Err(code) => {
+                    // Preserve editor draft intact on host error.
+                    if !detached {
+                        self.action_error = Some(code);
+                    }
+                    if !on_active_row {
+                        fx.notice = Some("save_failed");
+                    }
+                }
+            },
+            MutationKind::Approve(wf_id) => match result {
+                Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
+                    Ok(res) => {
+                        if !detached {
+                            self.action_error = None;
+                        }
+                        if self.review.as_ref().is_some_and(|r| r.workflow_id == wf_id) {
+                            self.review = None;
+                        }
+                        if res.refreshed
+                            && let Some(wfs) = res.workflows
+                        {
+                            self.apply_library_snapshot(wfs, res.default_yaml);
+                        } else {
+                            self.upsert_workflow(res.workflow);
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                        }
+                        if on_active_row {
+                            fx.open_read_for = Some(wf_id);
+                        } else if self.loaded_yaml_for.as_deref() == Some(wf_id.as_str()) {
+                            self.loaded_yaml_for = None;
+                            self.loaded_yaml = None;
+                        }
+                        fx.notice = Some("approved");
+                    }
+                    Err(_) => {
+                        self.mark_review_stale(Some(&wf_id));
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                        if !on_active_row {
+                            fx.notice = Some("mutation_failed");
+                        }
+                    }
+                },
+                Err(code) => {
+                    self.mark_review_stale(Some(&wf_id));
+                    if on_active_row && code == "conflict" {
+                        fx.open_read_for = Some(wf_id);
+                    }
+                    let is_conflict = code == "conflict";
+                    if !detached {
+                        self.action_error = Some(code);
+                    }
+                    if !on_active_row {
+                        fx.notice = Some(if is_conflict {
+                            "approve_conflict"
+                        } else {
+                            "mutation_failed"
+                        });
+                    }
+                }
+            },
+            MutationKind::Duplicate => match result {
+                Ok(val) => match serde_json::from_value::<DuplicatePayload>(val) {
+                    Ok(dup) => {
+                        let new_id = dup.workflow.id.clone();
+                        if dup.refreshed
+                            && let Some(wfs) = dup.workflows
+                        {
+                            self.apply_library_snapshot(wfs, dup.default_yaml);
+                        } else {
+                            self.upsert_workflow(dup.workflow);
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                        }
+                        if !detached {
+                            self.selected_id = Some(new_id.clone());
+                            self.review = None;
+                            self.confirm_remove_id = None;
+                            self.action_error = None;
+                            self.mode = WorkflowMode::Browse;
+                            if on_active_row {
+                                self.loaded_yaml_for = Some(new_id.clone());
+                                self.loaded_yaml = dup.text;
+                                self.narrow_detail_open = true;
+                                fx.open_read_for = Some(new_id);
+                            } else {
+                                self.loaded_yaml_for = None;
+                                self.loaded_yaml = None;
+                            }
+                        }
+                        fx.notice = Some("duplicated");
+                    }
+                    Err(_) => {
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                        if !on_active_row {
+                            fx.notice = Some("mutation_failed");
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.action_error = Some(code);
+                    }
+                    if !on_active_row {
+                        fx.notice = Some("mutation_failed");
+                    }
+                }
+            },
+            MutationKind::Remove(wf_id) => match result {
+                Ok(val) => match serde_json::from_value::<RemovePayload>(val) {
+                    Ok(rem) if rem.workflow_id == wf_id => {
+                        if !detached {
+                            self.confirm_remove_id = None;
+                            self.action_error = None;
+                        }
+                        if self.loaded_yaml_for.as_deref() == Some(wf_id.as_str()) {
+                            self.loaded_yaml_for = None;
+                            self.loaded_yaml = None;
+                            self.read_error = None;
+                        }
+                        if self.review.as_ref().is_some_and(|r| r.workflow_id == wf_id) {
+                            self.review = None;
+                        }
+                        if self
+                            .stashed_draft
+                            .as_ref()
+                            .is_some_and(|d| d.workflow_id.as_deref() == Some(wf_id.as_str()))
+                        {
+                            self.stashed_draft = None;
+                        }
+                        if rem.refreshed
+                            && let Some(wfs) = rem.workflows
+                        {
+                            self.apply_library_snapshot(wfs, rem.default_yaml);
+                        } else {
+                            self.workflows.retain(|w| w.id != wf_id);
+                            if self.selected_id.as_deref() == Some(wf_id.as_str()) {
+                                self.selected_id = self.workflows.first().map(|w| w.id.clone());
+                            }
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                        }
+                        if on_active_row
+                            && let Some(sel) = self.selected_id.clone()
+                            && self.loaded_yaml_for.as_deref() != Some(sel.as_str())
+                        {
+                            fx.open_read_for = Some(sel);
+                        }
+                        fx.notice = Some("removed");
+                    }
+                    _ => {
+                        if !detached {
+                            self.confirm_remove_id = None;
+                            self.action_error = Some("request_failed".into());
+                        }
+                        if !on_active_row {
+                            fx.notice = Some("mutation_failed");
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.confirm_remove_id = None;
+                        self.action_error = Some(code);
+                    }
+                    if !on_active_row {
+                        fx.notice = Some("mutation_failed");
+                    }
+                }
+            },
+            MutationKind::SetEnabled | MutationKind::Pin => match result {
+                Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
+                    Ok(res) => {
+                        if !detached {
+                            self.action_error = None;
+                        }
+                        if res.refreshed
+                            && let Some(wfs) = res.workflows
+                        {
+                            self.apply_library_snapshot(wfs, res.default_yaml);
+                        } else {
+                            self.upsert_workflow(res.workflow);
+                            self.dirty = true;
+                            if on_active_row {
+                                fx.reload_list = true;
+                            }
+                        }
+                        if !on_active_row {
+                            fx.notice = Some("updated");
+                        }
+                    }
+                    Err(_) => {
+                        if !detached {
+                            self.action_error = Some("request_failed".into());
+                        }
+                        if !on_active_row {
+                            fx.notice = Some("mutation_failed");
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.action_error = Some(code);
+                    }
+                    if !on_active_row {
+                        fx.notice = Some("mutation_failed");
+                    }
+                }
+            },
+            MutationKind::Start(started_project) => match result {
+                Ok(val) => match serde_json::from_value::<StartPayload>(val) {
+                    Ok(started) if !started.task_id.trim().is_empty() => {
+                        if !detached {
+                            self.action_error = None;
+                            self.start_draft.confirm_open = false;
+                            if self.start_draft.project_path == started_project
+                                && self.start_draft.project_guard.is_none()
+                            {
+                                self.start_draft.title.clear();
+                                self.start_draft.text.clear();
+                                self.mode = WorkflowMode::Browse;
+                                fx.sync_start_inputs = true;
+                            }
+                        }
+                        if on_active_row {
+                            fx.open_task_id = Some(started.task_id);
+                        } else {
+                            fx.notice = Some("started_in_background");
+                        }
+                    }
+                    _ => {
+                        if !detached {
+                            self.start_draft.confirm_open = false;
+                            self.action_error = Some("request_failed".into());
+                        }
+                        if !on_active_row {
+                            fx.notice = Some("start_failed");
+                        }
+                    }
+                },
+                Err(code) => {
+                    if !detached {
+                        self.start_draft.confirm_open = false;
+                        self.action_error = Some(code);
+                    }
+                    if !on_active_row {
+                        fx.notice = Some("start_failed");
+                    }
+                }
+            },
         }
     }
 
@@ -830,10 +1207,7 @@ impl State {
             return fx;
         }
 
-        // Reject stale responses for a different row.
-        if id != active {
-            return fx;
-        }
+        let on_active_row = id == active;
 
         if let Some(pending) = self.list_pending
             && pending.id == id
@@ -856,7 +1230,8 @@ impl State {
                             self.editor_yaml = self.default_yaml.clone();
                             fx.sync_editor_yaml = true;
                         }
-                        if let Some(sel) = self.selected_id.clone()
+                        if on_active_row
+                            && let Some(sel) = self.selected_id.clone()
                             && (self.loaded_yaml_for.as_deref() != Some(sel.as_str())
                                 || self
                                     .review_for(&sel)
@@ -974,227 +1349,17 @@ impl State {
             && pending.token == token
         {
             self.mutation_pending = None;
-            fx.changed = true;
-            match pending.kind {
-                MutationKind::Save => match result {
-                    Ok(val) => match serde_json::from_value::<SavePayload>(val) {
-                        Ok(saved) => {
-                            if !saved.saved {
-                                // Keep editor draft untouched and surface exact YAML problems.
-                                self.validation = ValidationReport {
-                                    checked: true,
-                                    valid: false,
-                                    syntax_error: saved.syntax_error,
-                                    problems: saved.problems,
-                                    step_count: 0,
-                                };
-                                self.action_error = Some("yaml_invalid".into());
-                            } else if let Some(wf) = saved.workflow {
-                                let wf_id = wf.id.clone();
-                                let needs_approval =
-                                    wf.approval == "pending" || wf.approval == "changed";
-                                let has_problems = !saved.problems.is_empty();
-                                self.validation = ValidationReport {
-                                    checked: true,
-                                    valid: !has_problems,
-                                    syntax_error: None,
-                                    problems: saved.problems,
-                                    step_count: wf.step_count,
-                                };
-                                if saved.refreshed
-                                    && let Some(wfs) = saved.workflows
-                                {
-                                    self.apply_library_snapshot(wfs, saved.default_yaml);
-                                } else {
-                                    self.upsert_workflow(wf);
-                                    self.dirty = true;
-                                    fx.reload_list = true;
-                                }
-                                self.selected_id = Some(wf_id.clone());
-                                self.loaded_yaml_for = Some(wf_id.clone());
-                                self.loaded_yaml = saved.text;
-                                self.review = None;
-                                self.editor_dirty = false;
-                                self.stashed_draft = None;
-                                self.action_error = None;
-                                self.mode = WorkflowMode::Browse;
-                                self.narrow_detail_open = true;
-                                // Always re-read after save so approval review uses authoritative hash + diff.
-                                fx.open_read_for = Some(wf_id);
-                                fx.notice = Some(if needs_approval {
-                                    "saved_pending_approval"
-                                } else {
-                                    "saved"
-                                });
-                            } else {
-                                self.action_error = Some("request_failed".into());
-                            }
-                        }
-                        Err(_) => {
-                            self.action_error = Some("request_failed".into());
-                        }
-                    },
-                    Err(code) => {
-                        // Preserve editor draft intact on host error.
-                        self.action_error = Some(code);
-                    }
-                },
-                MutationKind::Approve(wf_id) => match result {
-                    Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
-                        Ok(res) => {
-                            self.action_error = None;
-                            self.review = None;
-                            if res.refreshed
-                                && let Some(wfs) = res.workflows
-                            {
-                                self.apply_library_snapshot(wfs, res.default_yaml);
-                            } else {
-                                self.upsert_workflow(res.workflow);
-                                self.dirty = true;
-                                fx.reload_list = true;
-                            }
-                            fx.open_read_for = Some(wf_id);
-                            fx.notice = Some("approved");
-                        }
-                        Err(_) => {
-                            self.mark_review_stale(Some(&wf_id));
-                            self.action_error = Some("request_failed".into());
-                        }
-                    },
-                    Err(code) => {
-                        self.mark_review_stale(Some(&wf_id));
-                        if code == "conflict" {
-                            fx.open_read_for = Some(wf_id);
-                        }
-                        self.action_error = Some(code);
-                    }
-                },
-                MutationKind::Duplicate => match result {
-                    Ok(val) => match serde_json::from_value::<DuplicatePayload>(val) {
-                        Ok(dup) => {
-                            let new_id = dup.workflow.id.clone();
-                            if dup.refreshed
-                                && let Some(wfs) = dup.workflows
-                            {
-                                self.apply_library_snapshot(wfs, dup.default_yaml);
-                            } else {
-                                self.upsert_workflow(dup.workflow);
-                                self.dirty = true;
-                                fx.reload_list = true;
-                            }
-                            self.selected_id = Some(new_id.clone());
-                            self.loaded_yaml_for = Some(new_id.clone());
-                            self.loaded_yaml = dup.text;
-                            self.review = None;
-                            self.confirm_remove_id = None;
-                            self.action_error = None;
-                            self.mode = WorkflowMode::Browse;
-                            self.narrow_detail_open = true;
-                            fx.open_read_for = Some(new_id);
-                            fx.notice = Some("duplicated");
-                        }
-                        Err(_) => {
-                            self.action_error = Some("request_failed".into());
-                        }
-                    },
-                    Err(code) => {
-                        self.action_error = Some(code);
-                    }
-                },
-                MutationKind::Remove(wf_id) => match result {
-                    Ok(val) => match serde_json::from_value::<RemovePayload>(val) {
-                        Ok(rem) if rem.workflow_id == wf_id => {
-                            self.confirm_remove_id = None;
-                            self.action_error = None;
-                            if self.loaded_yaml_for.as_deref() == Some(wf_id.as_str()) {
-                                self.loaded_yaml_for = None;
-                                self.loaded_yaml = None;
-                                self.read_error = None;
-                            }
-                            if self.review.as_ref().is_some_and(|r| r.workflow_id == wf_id) {
-                                self.review = None;
-                            }
-                            if self
-                                .stashed_draft
-                                .as_ref()
-                                .is_some_and(|d| d.workflow_id.as_deref() == Some(wf_id.as_str()))
-                            {
-                                self.stashed_draft = None;
-                            }
-                            if rem.refreshed
-                                && let Some(wfs) = rem.workflows
-                            {
-                                self.apply_library_snapshot(wfs, rem.default_yaml);
-                            } else {
-                                self.workflows.retain(|w| w.id != wf_id);
-                                if self.selected_id.as_deref() == Some(wf_id.as_str()) {
-                                    self.selected_id = self.workflows.first().map(|w| w.id.clone());
-                                }
-                                self.dirty = true;
-                                fx.reload_list = true;
-                            }
-                            if let Some(sel) = self.selected_id.clone()
-                                && self.loaded_yaml_for.as_deref() != Some(sel.as_str())
-                            {
-                                fx.open_read_for = Some(sel);
-                            }
-                            fx.notice = Some("removed");
-                        }
-                        _ => {
-                            self.confirm_remove_id = None;
-                            self.action_error = Some("request_failed".into());
-                        }
-                    },
-                    Err(code) => {
-                        self.confirm_remove_id = None;
-                        self.action_error = Some(code);
-                    }
-                },
-                MutationKind::SetEnabled | MutationKind::Pin => match result {
-                    Ok(val) => match serde_json::from_value::<MutationRefreshPayload>(val) {
-                        Ok(res) => {
-                            self.action_error = None;
-                            if res.refreshed
-                                && let Some(wfs) = res.workflows
-                            {
-                                self.apply_library_snapshot(wfs, res.default_yaml);
-                            } else {
-                                self.upsert_workflow(res.workflow);
-                                self.dirty = true;
-                                fx.reload_list = true;
-                            }
-                        }
-                        Err(_) => {
-                            self.action_error = Some("request_failed".into());
-                        }
-                    },
-                    Err(code) => {
-                        self.action_error = Some(code);
-                    }
-                },
-                MutationKind::Start => match result {
-                    Ok(val) => match serde_json::from_value::<StartPayload>(val) {
-                        Ok(started) if !started.task_id.trim().is_empty() => {
-                            self.action_error = None;
-                            self.start_draft.title.clear();
-                            self.start_draft.text.clear();
-                            self.start_draft.project_guard = None;
-                            self.start_draft.confirm_open = false;
-                            self.mode = WorkflowMode::Browse;
-                            fx.sync_start_inputs = true;
-                            fx.open_task_id = Some(started.task_id);
-                        }
-                        _ => {
-                            self.start_draft.confirm_open = false;
-                            self.action_error = Some("request_failed".into());
-                        }
-                    },
-                    Err(code) => {
-                        self.start_draft.confirm_open = false;
-                        self.action_error = Some(code);
-                    }
-                },
-            }
+            self.apply_mutation_result(pending.kind, result, on_active_row, false, &mut fx);
+            return fx;
+        }
+
+        if let Some(pos) = self
+            .detached_mutations
+            .iter()
+            .position(|pending| pending.id == id && pending.token == token)
+        {
+            let pending = self.detached_mutations.remove(pos);
+            self.apply_mutation_result(pending.kind, result, false, true, &mut fx);
             return fx;
         }
 
@@ -1424,12 +1589,36 @@ impl Workbench {
                     "已复制工作流到本地库。请先编辑/审阅并批准后再启动任务。",
                 ),
                 "removed" => self.theme.tr("Workflow removed.", "工作流已移除。"),
+                "updated" => self.theme.tr("Workflow updated.", "工作流状态已更新。"),
+                "started_in_background" => self.theme.tr(
+                    "Workflow task started. Open Tasks to monitor progress.",
+                    "工作流任务已启动，可在任务页查看执行进度。",
+                ),
+                "save_failed" => self.theme.tr(
+                    "Failed to save workflow. Your draft was kept.",
+                    "保存工作流失败，编辑草稿已保留。",
+                ),
+                "approve_conflict" => self.theme.tr(
+                    "Workflow changed before approval. Reload and review the full YAML again.",
+                    "工作流在批准前已变更，请重新读取完整 YAML 后再次审阅。",
+                ),
+                "start_failed" => self.theme.tr(
+                    "Failed to start workflow task.",
+                    "启动工作流任务失败。",
+                ),
+                "mutation_failed" => self.theme.tr(
+                    "Workflow action failed.",
+                    "工作流操作未能完成。",
+                ),
                 _ => self.theme.tr("Workflow saved.", "工作流已保存。"),
             };
-            self.live_workflows.action_notice = Some(msg.to_string());
+            if self.live_workflows.bound_row == Some(id) {
+                self.live_workflows.action_notice = Some(msg.to_string());
+            }
             self.notice(msg, cx);
         }
         if let Some(wf_id) = fx.open_read_for
+            && self.active == id
             && self.page == Page::Marketplace
             && self.live_workflows.visible
         {
@@ -1438,7 +1627,9 @@ impl Workbench {
         if fx.reload_list && self.page == Page::Marketplace && self.live_workflows.visible {
             self.ensure_live_workflows_loaded(cx);
         }
-        if let Some(task_id) = fx.open_task_id {
+        if let Some(task_id) = fx.open_task_id
+            && self.active == id
+        {
             self.open_live_tasks(Some(task_id), window, cx);
             return;
         }
@@ -1582,6 +1773,18 @@ impl Workbench {
         if !self.live_workflows.dirty
             && (self.live_workflows.loaded || self.live_workflows.load_error.is_some())
         {
+            if self.live_workflows.loaded
+                && self.live_workflows.read_pending.is_none()
+                && self.live_workflows.read_error.is_none()
+                && let Some(sel) = self.live_workflows.selected_id.clone()
+                && (self.live_workflows.loaded_yaml_for.as_deref() != Some(sel.as_str())
+                    || self
+                        .live_workflows
+                        .review_for(&sel)
+                        .is_some_and(|r| r.blocked_reason.as_deref() == Some("stale")))
+            {
+                self.request_live_workflow_read(sel, cx);
+            }
             return;
         }
         self.request_live_workflows_list(cx);
@@ -2280,13 +2483,11 @@ impl Workbench {
             cx.notify();
             return;
         }
+        let started_project = self.live_workflows.start_draft.project_path.clone();
         let mut payload = Map::new();
         payload.insert("action".into(), json!("start"));
         payload.insert("workflowId".into(), json!(wf_id));
-        payload.insert(
-            "projectPath".into(),
-            json!(self.live_workflows.start_draft.project_path.clone()),
-        );
+        payload.insert("projectPath".into(), json!(started_project.clone()));
         payload.insert(
             "agentId".into(),
             json!(self.live_workflows.start_draft.agent_id.clone()),
@@ -2307,7 +2508,7 @@ impl Workbench {
             self.live_workflows.mutation_pending = Some(MutationPending {
                 id,
                 token,
-                kind: MutationKind::Start,
+                kind: MutationKind::Start(started_project),
             });
             cx.notify();
         }
@@ -2554,7 +2755,7 @@ mod tests {
             mutation_pending: Some(MutationPending {
                 id: 0,
                 token: 21,
-                kind: MutationKind::Start,
+                kind: MutationKind::Start("/repo/kettu".into()),
             }),
             ..Default::default()
         };
@@ -2806,5 +3007,199 @@ mod tests {
         assert_eq!(state.start_draft.text, "Refactor B login");
         assert!(state.start_draft.project_guard.is_none());
         assert!(state.start_ready_to_confirm());
+    }
+
+    #[test]
+    fn a_to_b_to_a_releases_in_flight_list_options_validate_and_keeps_draft() {
+        let mut state = State {
+            bound_row: Some(0),
+            mode: WorkflowMode::Create,
+            editor_yaml: "format: 2\nname: Unsaved Draft\n".into(),
+            editor_dirty: true,
+            list_pending: Some(PendingSlot { id: 0, token: 1 }),
+            options_pending: Some(PendingSlot { id: 0, token: 2 }),
+            validate_pending: Some(PendingSlot { id: 0, token: 3 }),
+            ..Default::default()
+        };
+
+        // User clicked row B (active = 1) while A's (id = 0) requests were in flight.
+        let fx_list = state.apply_response(0, 1, 1, Ok(sample_snapshot()));
+        assert!(fx_list.changed);
+        assert!(!state.is_list_loading());
+        assert!(state.loaded);
+        assert!(fx_list.open_read_for.is_none());
+        assert_eq!(state.editor_yaml, "format: 2\nname: Unsaved Draft\n");
+        assert!(state.editor_dirty);
+
+        let fx_opts = state.apply_response(0, 1, 2, Err("request_failed".into()));
+        assert!(fx_opts.changed);
+        assert!(!state.is_options_loading());
+        assert_eq!(state.options_error.as_deref(), Some("request_failed"));
+        assert_eq!(state.editor_yaml, "format: 2\nname: Unsaved Draft\n");
+        assert!(state.editor_dirty);
+
+        let fx_val = state.apply_response(0, 1, 3, Err("request_failed".into()));
+        assert!(fx_val.changed);
+        assert!(!state.is_validating());
+        assert_eq!(state.action_error.as_deref(), Some("request_failed"));
+        assert_eq!(state.editor_yaml, "format: 2\nname: Unsaved Draft\n");
+        assert!(state.editor_dirty);
+
+        // Switching back to row A finds all pending slots released and draft intact.
+        state.switch_row(0);
+        assert!(!state.is_list_loading());
+        assert!(!state.is_options_loading());
+        assert!(!state.is_validating());
+        assert!(state.loaded);
+        assert_eq!(state.editor_yaml, "format: 2\nname: Unsaved Draft\n");
+    }
+
+    #[test]
+    fn off_row_save_approve_start_give_feedback_without_opening_a_target_on_b() {
+        let mut state = State {
+            bound_row: Some(0),
+            mode: WorkflowMode::Start("feature-flow".into()),
+            editor_yaml: "format: 2\nname: Draft\n".into(),
+            editor_dirty: true,
+            start_draft: StartDraft {
+                project_path: "/repo/project-a".into(),
+                project_guard: None,
+                agent_id: "codex".into(),
+                title: "Ship A".into(),
+                text: "Run A workflow".into(),
+                confirm_open: true,
+            },
+            mutation_pending: Some(MutationPending {
+                id: 0,
+                token: 30,
+                kind: MutationKind::Start("/repo/project-a".into()),
+            }),
+            ..Default::default()
+        };
+
+        // A's Start settles while active row is B (1): releases pending, gives notice, never opens on B.
+        let fx_start = state.apply_response(
+            0,
+            1,
+            30,
+            Ok(json!({
+                "action": "start",
+                "taskId": "t-a-001",
+                "workflowId": "feature-flow",
+                "title": "Ship A",
+                "status": "running"
+            })),
+        );
+        assert!(fx_start.changed);
+        assert!(!state.is_mutating());
+        assert!(fx_start.open_task_id.is_none());
+        assert_eq!(fx_start.notice, Some("started_in_background"));
+        assert!(state.start_draft.text.is_empty());
+        assert_eq!(state.start_draft.project_path, "/repo/project-a");
+
+        // A's Save fails while active row is B (1): releases pending, preserves editor draft, gives feedback.
+        state.mutation_pending = Some(MutationPending {
+            id: 0,
+            token: 31,
+            kind: MutationKind::Save,
+        });
+        let fx_save_err = state.apply_response(0, 1, 31, Err("request_failed".into()));
+        assert!(fx_save_err.changed);
+        assert!(!state.is_mutating());
+        assert_eq!(fx_save_err.notice, Some("save_failed"));
+        assert_eq!(state.editor_yaml, "format: 2\nname: Draft\n");
+        assert!(state.editor_dirty);
+
+        // A's Approve succeeds while active row is B (1): gives feedback, does not trigger read on B.
+        state.mutation_pending = Some(MutationPending {
+            id: 0,
+            token: 32,
+            kind: MutationKind::Approve("feature-flow".into()),
+        });
+        let fx_approve = state.apply_response(
+            0,
+            1,
+            32,
+            Ok(json!({
+                "action": "approve",
+                "workflow": sample_snapshot()["workflows"][0],
+                "refreshed": true,
+                "workflows": sample_snapshot()["workflows"],
+                "defaultYaml": "format: 2\nname: Demo\nsteps: []\n"
+            })),
+        );
+        assert!(fx_approve.changed);
+        assert!(!state.is_mutating());
+        assert_eq!(fx_approve.notice, Some("approved"));
+        assert!(fx_approve.open_read_for.is_none());
+    }
+
+    #[test]
+    fn late_a_responses_after_switch_to_b_never_clear_b_pending_or_cross_project_draft() {
+        let mut state = State {
+            bound_row: Some(0),
+            list_pending: Some(PendingSlot { id: 0, token: 10 }),
+            options_pending: Some(PendingSlot { id: 0, token: 11 }),
+            mutation_pending: Some(MutationPending {
+                id: 0,
+                token: 12,
+                kind: MutationKind::Start("/repo/project-a".into()),
+            }),
+            ..Default::default()
+        };
+
+        // User opens Workflows on row B (1), sets up Project B's task draft, and issues B's requests.
+        state.switch_row(1);
+        assert!(!state.is_mutating());
+        assert!(
+            state
+                .apply_session_launch_context("/repo/project-b".into(), "Work on Project B".into())
+        );
+        state.list_pending = Some(PendingSlot { id: 1, token: 20 });
+        state.options_pending = Some(PendingSlot { id: 1, token: 21 });
+        state.mutation_pending = Some(MutationPending {
+            id: 1,
+            token: 22,
+            kind: MutationKind::Save,
+        });
+
+        // Late list/options from A (0) must be ignored and must never clear B's newer pending slots.
+        let fx_old_list = state.apply_response(0, 1, 10, Ok(sample_snapshot()));
+        assert!(!fx_old_list.changed);
+        assert_eq!(state.list_pending, Some(PendingSlot { id: 1, token: 20 }));
+
+        let fx_old_opts = state.apply_response(0, 1, 11, Err("request_failed".into()));
+        assert!(!fx_old_opts.changed);
+        assert_eq!(
+            state.options_pending,
+            Some(PendingSlot { id: 1, token: 21 })
+        );
+
+        // Late detached Start from A (0) emits background feedback without clearing B's pending or Project B draft.
+        let fx_old_start = state.apply_response(
+            0,
+            1,
+            12,
+            Ok(json!({
+                "action": "start",
+                "taskId": "t-a-late",
+                "workflowId": "feature-flow",
+                "title": "Old A Task",
+                "status": "running"
+            })),
+        );
+        assert!(fx_old_start.changed);
+        assert!(fx_old_start.open_task_id.is_none());
+        assert_eq!(fx_old_start.notice, Some("started_in_background"));
+        assert_eq!(
+            state.mutation_pending,
+            Some(MutationPending {
+                id: 1,
+                token: 22,
+                kind: MutationKind::Save,
+            })
+        );
+        assert_eq!(state.start_draft.project_path, "/repo/project-b");
+        assert_eq!(state.start_draft.text, "Work on Project B");
     }
 }
