@@ -132,6 +132,7 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
   ]
 
   let nextError = null
+  let nextDiscardError = null
   let nextRestoreResult = { restored: true }
   let onUnqueueHook = null
   let onAgentsListHook = null
@@ -177,6 +178,11 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
             return nextRestoreResult
           }
           if (method === 'sessions.discardUnqueued') {
+            if (nextDiscardError) {
+              const err = nextDiscardError
+              nextDiscardError = null
+              throw err
+            }
             return undefined
           }
           if (method === 'sessions.steer') {
@@ -617,7 +623,10 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
     discarded: false,
   })
 
+  // 13a. Row rebind during remove: cleanup succeeds -> returns conflict without cleanupFailed.
   views.get(sessionA).queue = [makeQueuedPrompt('q-item-6', 'Sixth item')]
+  emitted.length = 0
+  const callsBeforeRebindOk = calls.length
   onUnqueueHook = () => {
     rowToSession.set(0, sessionB)
   }
@@ -625,7 +634,108 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
     name: 'PreviewError',
     code: 'conflict',
   })
+  const rebindOkDiscards = calls
+    .slice(callsBeforeRebindOk)
+    .filter((call) => call.method === 'sessions.discardUnqueued')
+  assert.deepEqual(rebindOkDiscards, [
+    { method: 'sessions.discardUnqueued', params: { sessionId: sessionA, itemId: 'q-item-6' } },
+  ])
+  assert.equal(
+    emitted.some((event) => event.data.kind === 'cleanupFailed'),
+    false,
+  )
   rowToSession.set(0, sessionA)
+
+  // 13b. Row rebind during remove: already-expired/missing (not_found) is explicitly idempotent.
+  views.get(sessionA).queue = [makeQueuedPrompt('q-item-6b', 'Sixth item b')]
+  emitted.length = 0
+  const callsBeforeRebindGone = calls.length
+  nextDiscardError = makePortError(PortRequestError, {
+    code: 'not_found',
+    message: `Already expired ${SECRET} ${sessionA} q-item-6b`,
+  })
+  onUnqueueHook = () => {
+    rowToSession.set(0, sessionB)
+  }
+  await assert.rejects(() => service.handle(0, 330, { action: 'remove', entry: 'q-item-6b' }), {
+    name: 'PreviewError',
+    code: 'conflict',
+  })
+  const rebindGoneDiscards = calls
+    .slice(callsBeforeRebindGone)
+    .filter((call) => call.method === 'sessions.discardUnqueued')
+  assert.equal(rebindGoneDiscards.length, 1)
+  assert.equal(rebindGoneDiscards[0].params.sessionId, sessionA)
+  assert.equal(
+    emitted.some((event) => event.data.kind === 'cleanupFailed'),
+    false,
+  )
+  rowToSession.set(0, sessionA)
+
+  // 13c. Row rebind during remove: unexpected discard failure emits fixed cleanup_failed,
+  // still returns conflict, leaks zero text/ids/secrets, and never retries or replays on sessionB.
+  views.get(sessionA).queue = [makeQueuedPrompt('q-item-6c', `Secret prompt ${SECRET}`)]
+  emitted.length = 0
+  const callsBeforeRebindFail = calls.length
+  nextDiscardError = new Error(`Host failed for ${sessionA} q-item-6c ${SECRET}`)
+  onUnqueueHook = () => {
+    rowToSession.set(0, sessionB)
+  }
+  await assert.rejects(
+    () => service.handle(0, 331, { action: 'remove', entry: 'q-item-6c' }),
+    (err) => {
+      assert.equal(err.name, 'PreviewError')
+      assert.equal(err.code, 'conflict')
+      assert.ok(!err.message.includes(SECRET))
+      return true
+    },
+  )
+  const rebindFailCalls = calls.slice(callsBeforeRebindFail)
+  assert.deepEqual(
+    rebindFailCalls.filter((call) => call.method === 'sessions.discardUnqueued'),
+    [{ method: 'sessions.discardUnqueued', params: { sessionId: sessionA, itemId: 'q-item-6c' } }],
+  )
+  assert.equal(
+    rebindFailCalls.some((call) => call.params?.sessionId === sessionB),
+    false,
+    'must never replay old cleanup on newly bound sessionB',
+  )
+  const cleanupEvents = emitted.filter((event) => event.data.kind === 'cleanupFailed')
+  assert.deepEqual(cleanupEvents, [
+    { id: 0, data: { kind: 'cleanupFailed', error: 'cleanup_failed' } },
+  ])
+  const serializedCleanup = JSON.stringify(cleanupEvents)
+  assert.ok(!serializedCleanup.includes(SECRET))
+  assert.ok(!serializedCleanup.includes(sessionA))
+  assert.ok(!serializedCleanup.includes(sessionB))
+  assert.ok(!serializedCleanup.includes('q-item-6c'))
+  rowToSession.set(0, sessionA)
+
+  // 13d. Expiry release path also surfaces fixed cleanup_failed without retrying.
+  views.get(sessionA).queue = [makeQueuedPrompt('q-item-6d', 'Expire cleanup fail')]
+  const remExpireFail = await service.handle(0, 332, { action: 'remove', entry: 'q-item-6d' })
+  emitted.length = 0
+  const callsBeforeExpireFail = calls.length
+  nextDiscardError = makePortError(PortRequestError, {
+    code: 'busy',
+    message: `Storage locked ${SECRET} ${sessionA}`,
+  })
+  clock += 8_001
+  await assert.rejects(
+    () => service.handle(0, 333, { action: 'restore', handle: remExpireFail.handle }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  await Promise.resolve()
+  assert.equal(
+    calls.slice(callsBeforeExpireFail).filter((call) => call.method === 'sessions.discardUnqueued')
+      .length,
+    1,
+  )
+  const expireCleanupEvents = emitted.filter((event) => event.data.kind === 'cleanupFailed')
+  assert.deepEqual(expireCleanupEvents, [
+    { id: 0, data: { kind: 'cleanupFailed', error: 'cleanup_failed' } },
+  ])
+  assert.ok(!JSON.stringify(expireCleanupEvents).includes(SECRET))
 
   views.get(sessionB).queue = [makeQueuedPrompt('q-beta-2', 'Beta two')]
   const remBeta = await service.handle(1, 34, { action: 'remove', entry: 'q-beta-2' })

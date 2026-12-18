@@ -73,6 +73,10 @@ export type WireQueueundoPushEvent =
   | {
       kind: 'capabilitiesChanged'
     }
+  | {
+      kind: 'cleanupFailed'
+      error: 'cleanup_failed'
+    }
 
 type QueueundoServiceContext = ServiceContext & {
   recoverySession?(id: number): SessionView | undefined
@@ -128,6 +132,8 @@ const PERMANENT_RESTORE_ERRORS = new Set<SafeErrorCode>([
   'invalid_request',
   'invalid_entry',
 ])
+
+const IDEMPOTENT_DISCARD_ERRORS = new Set<SafeErrorCode>(['not_found', 'session_closed'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -504,20 +510,30 @@ export class QueueundoService {
     this.emitPush(entry.rowId, { kind: 'expired', handle: entry.handle })
   }
 
-  private expireAndDiscardOnHost(entry: HeldQueueUndo): void {
+  private async releaseDiscardedOnHost(
+    rowId: number,
+    sessionId: string,
+    itemId: string,
+  ): Promise<void> {
+    if (this.closed) return
+    try {
+      await this.context.port.request('sessions.discardUnqueued', {
+        sessionId,
+        itemId,
+      })
+    } catch (error: unknown) {
+      const code = mapHostError(error, 'cleanup_failed')
+      if (IDEMPOTENT_DISCARD_ERRORS.has(code)) return
+      this.emitPush(rowId, { kind: 'cleanupFailed', error: 'cleanup_failed' })
+    }
+  }
+
+  private async expireAndDiscardOnHost(entry: HeldQueueUndo): Promise<void> {
     if (this.heldByHandle.get(entry.handle) !== entry) return
     if (this.inFlightUndo.has(entry.sessionId)) return
     this.detachHeld(entry)
     this.emitPush(entry.rowId, { kind: 'expired', handle: entry.handle })
-    if (this.closed) return
-    void this.context.port
-      .request('sessions.discardUnqueued', {
-        sessionId: entry.sessionId,
-        itemId: entry.itemId,
-      })
-      .catch(() => {
-        // Host also enforces its own safety ceiling for held removals.
-      })
+    await this.releaseDiscardedOnHost(entry.rowId, entry.sessionId, entry.itemId)
   }
 
   private armTimer(entry: HeldQueueUndo, delayMs: number): void {
@@ -529,7 +545,7 @@ export class QueueundoService {
     const timer = setTimeout(
       () => {
         if (entry.timer === timer) entry.timer = null
-        this.expireAndDiscardOnHost(entry)
+        void this.expireAndDiscardOnHost(entry)
       },
       Math.max(0, delayMs),
     )
@@ -541,7 +557,7 @@ export class QueueundoService {
     const current = this.now()
     for (const entry of [...this.heldByHandle.values()]) {
       if (current >= entry.expiresAt && !this.inFlightUndo.has(entry.sessionId)) {
-        this.expireAndDiscardOnHost(entry)
+        void this.expireAndDiscardOnHost(entry)
       }
     }
   }
@@ -704,9 +720,11 @@ export class QueueundoService {
         rebound = true
       }
       if (rebound) {
-        void this.context.port
-          .request('sessions.discardUnqueued', { sessionId, itemId: entryId })
-          .catch(() => {})
+        const previous = this.heldBySession.get(sessionId)
+        if (previous) {
+          this.detachHeld(previous)
+        }
+        await this.releaseDiscardedOnHost(rowId, sessionId, entryId)
         throw new PreviewError('conflict')
       }
 
@@ -755,7 +773,7 @@ export class QueueundoService {
       throw new PreviewError('conflict')
     }
     if (this.now() >= stored.expiresAt) {
-      this.expireAndDiscardOnHost(stored)
+      await this.expireAndDiscardOnHost(stored)
       throw new PreviewError('not_found')
     }
 
@@ -767,12 +785,12 @@ export class QueueundoService {
         error instanceof PreviewError &&
         (error.code === 'session_closed' || error.code === 'conflict')
       ) {
-        this.expireAndDiscardOnHost(stored)
+        await this.expireAndDiscardOnHost(stored)
       }
       throw error
     }
     if (bound.sessionId !== stored.sessionId) {
-      this.expireAndDiscardOnHost(stored)
+      await this.expireAndDiscardOnHost(stored)
       throw new PreviewError('conflict')
     }
 
@@ -813,7 +831,7 @@ export class QueueundoService {
         if (remaining > 0) {
           this.armTimer(stored, remaining)
         } else {
-          this.expireAndDiscardOnHost(stored)
+          void this.expireAndDiscardOnHost(stored)
         }
       }
     }
@@ -830,7 +848,7 @@ export class QueueundoService {
         throw new PreviewError('conflict')
       }
       if (this.context.session(rowId) !== stored.sessionId) {
-        this.expireAndDiscardOnHost(stored)
+        await this.expireAndDiscardOnHost(stored)
         throw new PreviewError('conflict')
       }
     } else {

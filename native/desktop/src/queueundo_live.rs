@@ -155,6 +155,7 @@ enum Feedback {
     RestoreFailed { code: String, retryable: bool },
     RestoreExpired,
     DiscardFailed { code: String },
+    CleanupFailed,
     Disconnected,
 }
 
@@ -228,17 +229,20 @@ enum WireResponse {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "kind")]
+#[serde(tag = "kind", deny_unknown_fields)]
 enum WirePushEvent {
     #[serde(rename = "expired")]
     Expired { handle: String },
     #[serde(rename = "capabilitiesChanged")]
     CapabilitiesChanged,
+    #[serde(rename = "cleanupFailed")]
+    CleanupFailed { error: String },
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     rows: BTreeMap<usize, RowState>,
+    recent_release: BTreeMap<usize, String>,
 }
 
 impl State {
@@ -255,6 +259,13 @@ impl State {
             .is_some_and(|row| row.session_key != session_key);
         if stale {
             self.rows.remove(&id);
+            self.recent_release.remove(&id);
+        } else if self
+            .recent_release
+            .get(&id)
+            .is_some_and(|key| key != session_key)
+        {
+            self.recent_release.remove(&id);
         }
         self.rows.entry(id).or_insert_with(|| RowState {
             session_key: session_key.to_owned(),
@@ -538,6 +549,7 @@ impl State {
         };
         if bound_session_key != Some(row.session_key.as_str()) {
             self.rows.remove(&id);
+            self.recent_release.remove(&id);
             return true;
         }
 
@@ -753,21 +765,53 @@ impl State {
         let Ok(event) = serde_json::from_value::<WirePushEvent>(value) else {
             return false;
         };
-        let Some(row) = self.rows.get_mut(&id) else {
-            return false;
-        };
-        if bound_session_key != Some(row.session_key.as_str()) {
-            self.rows.remove(&id);
-            return true;
-        }
         match event {
+            WirePushEvent::CleanupFailed { error } => {
+                if error != "cleanup_failed" {
+                    return false;
+                }
+                if let Some(row) = self.rows.get_mut(&id) {
+                    if bound_session_key != Some(row.session_key.as_str()) {
+                        self.rows.remove(&id);
+                        self.recent_release.remove(&id);
+                        return true;
+                    }
+                    self.recent_release.remove(&id);
+                    row.feedback = Some(Feedback::CleanupFailed);
+                    return true;
+                }
+                if let Some(released_key) = self.recent_release.remove(&id)
+                    && bound_session_key == Some(released_key.as_str())
+                {
+                    let row = self.ensure_row(id, &released_key);
+                    row.feedback = Some(Feedback::CleanupFailed);
+                    return true;
+                }
+                false
+            }
             WirePushEvent::CapabilitiesChanged => {
+                let Some(row) = self.rows.get_mut(&id) else {
+                    return false;
+                };
+                if bound_session_key != Some(row.session_key.as_str()) {
+                    self.rows.remove(&id);
+                    self.recent_release.remove(&id);
+                    return true;
+                }
                 row.caps_dirty = true;
                 true
             }
             WirePushEvent::Expired { handle } => {
                 if !is_valid_hex48(&handle) {
                     return false;
+                }
+                let Some(row) = self.rows.get_mut(&id) else {
+                    return false;
+                };
+                if bound_session_key != Some(row.session_key.as_str()) {
+                    self.rows.remove(&id);
+                    self.recent_release.remove(&id);
+                    return true;
                 }
                 if matches!(
                     row.pending.as_ref().map(|pending| &pending.op),
@@ -779,6 +823,7 @@ impl State {
                     return false;
                 }
                 row.held = None;
+                let released_key = row.session_key.clone();
                 if matches!(
                     row.feedback,
                     Some(Feedback::RestoreFailed {
@@ -788,6 +833,7 @@ impl State {
                 ) {
                     row.feedback = Some(Feedback::RestoreExpired);
                 }
+                self.recent_release.insert(id, released_key);
                 self.prune_if_empty(id);
                 true
             }
@@ -2020,6 +2066,33 @@ impl Workbench {
                         btns,
                     )
                 }
+                Feedback::CleanupFailed => {
+                    let btns =
+                        row().gap(px(4.)).flex_shrink_0().child(
+                            make_dismiss_icon(("queueundo-dismiss-cleanup", session_ix), focused)
+                                .when(focused, |d| {
+                                    d.on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_queue_undo_feedback(session_ix, cx);
+                                    }))
+                                }),
+                        );
+                    (
+                        "AlertCircleIcon",
+                        t.c("tone-amber"),
+                        t.tr("Could not finish queue cleanup", "未能完成排队残留清理")
+                            .to_owned(),
+                        Some(
+                            t.tr(
+                                "The removed message is no longer restorable, and host cleanup failed.",
+                                "已移出的消息无法再撤销，主机清理残留失败。",
+                            )
+                            .to_owned(),
+                        ),
+                        t.c("composer-muted"),
+                        btns,
+                    )
+                }
                 Feedback::Disconnected => {
                     let btns = row().gap(px(4.)).flex_shrink_0().child(
                         make_dismiss_icon(("queueundo-dismiss-disconnected", session_ix), focused)
@@ -2544,5 +2617,121 @@ mod tests {
             })),
         ));
         assert_eq!(state.first_sendable_target(0, "sess-1", "codex"), None);
+    }
+
+    #[test]
+    fn cleanup_failed_push_shows_fixed_feedback_for_same_session_and_rejects_malformed_or_rebound()
+    {
+        let mut state = State::default();
+
+        // 1. Same-session expiry followed by cleanupFailed surfaces fixed CleanupFailed feedback
+        // even after expired pruned the otherwise-empty row.
+        assert!(state.begin_remove(0, "sess-1", "item-1".into(), 40));
+        assert!(state.apply_response(
+            0,
+            40,
+            Some("sess-1"),
+            Ok(json!({
+                "kind": "removed",
+                "handle": handle_a(),
+                "windowMs": 8000,
+                "attachmentCount": 1,
+            })),
+        ));
+        assert!(state.apply_response(
+            0,
+            0,
+            Some("sess-1"),
+            Ok(json!({ "kind": "expired", "handle": handle_a() })),
+        ));
+        assert!(state.row_for(0, "sess-1").is_none());
+
+        // Malformed pushes (arbitrary error text, missing error, extra fields) are rejected
+        // without consuming or mutating state.
+        assert!(!state.apply_response(
+            0,
+            0,
+            Some("sess-1"),
+            Ok(json!({ "kind": "cleanupFailed", "error": "raw host secret error" })),
+        ));
+        assert!(!state.apply_response(
+            0,
+            0,
+            Some("sess-1"),
+            Ok(json!({ "kind": "cleanupFailed" })),
+        ));
+        assert!(!state.apply_response(
+            0,
+            0,
+            Some("sess-1"),
+            Ok(
+                json!({ "kind": "cleanupFailed", "error": "cleanup_failed", "sessionId": "sess-1" })
+            ),
+        ));
+        assert!(state.row_for(0, "sess-1").is_none());
+
+        // Valid fixed cleanupFailed attaches CleanupFailed to sess-1 and can be dismissed cleanly.
+        assert!(state.apply_response(
+            0,
+            0,
+            Some("sess-1"),
+            Ok(json!({ "kind": "cleanupFailed", "error": "cleanup_failed" })),
+        ));
+        assert_eq!(
+            state.row_for(0, "sess-1").unwrap().feedback,
+            Some(Feedback::CleanupFailed)
+        );
+        assert!(state.clear_feedback(0, "sess-1"));
+        assert!(state.row_for(0, "sess-1").is_none());
+
+        // 2. Session switch/rebind during remove: cleanupFailed + conflict never pollute sess-new.
+        assert!(state.begin_remove(1, "sess-old", "item-2".into(), 41));
+        assert!(state.apply_response(
+            1,
+            0,
+            Some("sess-new"),
+            Ok(json!({ "kind": "cleanupFailed", "error": "cleanup_failed" })),
+        ));
+        assert!(state.row_for(1, "sess-new").is_none());
+        assert!(state.row_for(1, "sess-old").is_none());
+        // Subsequent conflict reply for the dropped token is safely ignored.
+        assert!(!state.apply_response(1, 41, Some("sess-new"), Err("conflict".into())));
+        assert!(state.row_for(1, "sess-new").is_none());
+
+        // 3. Session switch after expired: cleanupFailed does not pollute sess-new.
+        assert!(state.begin_remove(2, "sess-old", "item-3".into(), 42));
+        assert!(state.apply_response(
+            2,
+            42,
+            Some("sess-old"),
+            Ok(json!({
+                "kind": "removed",
+                "handle": handle_b(),
+                "windowMs": 8000,
+                "attachmentCount": 0,
+            })),
+        ));
+        assert!(state.apply_response(
+            2,
+            0,
+            Some("sess-old"),
+            Ok(json!({ "kind": "expired", "handle": handle_b() })),
+        ));
+        assert!(!state.apply_response(
+            2,
+            0,
+            Some("sess-new"),
+            Ok(json!({ "kind": "cleanupFailed", "error": "cleanup_failed" })),
+        ));
+        assert!(state.row_for(2, "sess-new").is_none());
+
+        // 4. Unrelated row with no prior queueundo state ignores stray cleanupFailed pushes.
+        assert!(!state.apply_response(
+            9,
+            0,
+            Some("sess-fresh"),
+            Ok(json!({ "kind": "cleanupFailed", "error": "cleanup_failed" })),
+        ));
+        assert!(state.row_for(9, "sess-fresh").is_none());
     }
 }
