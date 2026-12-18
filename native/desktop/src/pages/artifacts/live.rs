@@ -13,7 +13,7 @@ use crate::{
     artifacts_live::{
         ARTIFACT_TITLE_MAX_CHARS, ArtifactContent, ArtifactDetail, ArtifactSummary, CachedMarkdown,
         CommentTarget, DetailTab, DocumentAnchor, LiveArrange, LiveKind, MARKDOWN_BATCH_SIZE,
-        MarkdownBlock, Sheet, Slide, artifact_error_label, days_left_in_trash, format_bytes_short,
+        MarkdownBlock, Sheet, artifact_error_label, days_left_in_trash, format_bytes_short,
         format_relative_time,
     },
     host::live as host_live,
@@ -25,6 +25,8 @@ use crate::{
 };
 
 mod canvas;
+mod export;
+mod slides;
 
 #[derive(Clone, Copy)]
 struct PageMetrics {
@@ -277,204 +279,6 @@ fn loading_skeleton(cols: usize, card_w: f32, gap_x: f32, t: Theme) -> Div {
         rows = rows.child(r);
     }
     rows
-}
-
-fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
-    let mut card = surface_card(t)
-        .w_full()
-        .min_w_0()
-        .p(px(20.0))
-        .gap(px(12.0))
-        .bg(t.c("bg-surface"));
-
-    card = card.child(
-        row()
-            .justify_between()
-            .gap(px(8.0))
-            .child(pill_badge(
-                format!("{} / {}", slide.index, total),
-                t.c("kind-slides-tint"),
-                t.c("kind-slides"),
-            ))
-            .child(pill_badge(
-                slide.layout.clone(),
-                t.c("bg-subtle"),
-                t.c("text-tertiary"),
-            )),
-    );
-
-    if let Some(title) = &slide.title {
-        card = card.child(
-            div()
-                .w_full()
-                .whitespace_normal()
-                .text_size(px(18.0))
-                .line_height(px(25.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.c("text-primary"))
-                .child(title.clone()),
-        );
-    }
-    if let Some(sub) = &slide.subtitle {
-        card = card.child(
-            div()
-                .w_full()
-                .whitespace_normal()
-                .text_size(px(13.5))
-                .line_height(px(20.0))
-                .text_color(t.c("text-secondary"))
-                .child(sub.clone()),
-        );
-    }
-    if let Some(quote) = &slide.quote {
-        card = card.child(
-            col()
-                .w_full()
-                .pl(px(12.0))
-                .py(px(6.0))
-                .border_l_2()
-                .border_color(t.c("kind-slides"))
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .w_full()
-                        .whitespace_normal()
-                        .text_size(px(14.5))
-                        .line_height(px(22.0))
-                        .text_color(t.c("text-primary"))
-                        .child(format!("“{quote}”")),
-                )
-                .when_some(slide.attribution.clone(), |el, attr| {
-                    el.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(t.c("text-tertiary"))
-                            .child(format!("— {attr}")),
-                    )
-                }),
-        );
-    }
-    if !slide.stats.is_empty() {
-        let mut stats_row = row().flex_wrap().gap(px(10.0));
-        for stat in &slide.stats {
-            stats_row = stats_row.child(
-                col()
-                    .min_w(px(110.0))
-                    .p(px(10.0))
-                    .gap(px(2.0))
-                    .rounded(px(8.0))
-                    .bg(t.c("bg-subtle"))
-                    .child(
-                        div()
-                            .text_size(px(18.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("text-primary"))
-                            .child(stat.value.clone()),
-                    )
-                    .when_some(stat.label.clone(), |el, label| {
-                        el.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(t.c("text-secondary"))
-                                .child(label),
-                        )
-                    }),
-            );
-        }
-        card = card.child(stats_row);
-    }
-    if !slide.bullets.is_empty() {
-        let mut list = col().w_full().gap(px(6.0));
-        for bullet in &slide.bullets {
-            list = list.child(
-                div()
-                    .w_full()
-                    .whitespace_normal()
-                    .text_size(px(13.5))
-                    .line_height(px(20.0))
-                    .text_color(t.c("text-primary"))
-                    .child(format!("• {bullet}")),
-            );
-        }
-        card = card.child(list);
-    }
-    if !slide.columns.is_empty() || !slide.rows.is_empty() {
-        let mut tbl = col()
-            .w_full()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(t.c("border-subtle"))
-            .overflow_hidden();
-        if !slide.columns.is_empty() {
-            let mut hdr = row()
-                .bg(t.c("bg-subtle"))
-                .px(px(8.0))
-                .py(px(6.0))
-                .gap(px(8.0));
-            for c in &slide.columns {
-                hdr = hdr.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(60.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-primary"))
-                        .child(c.clone()),
-                );
-            }
-            tbl = tbl.child(hdr);
-        }
-        for r in &slide.rows {
-            let mut line = row()
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .px(px(8.0))
-                .py(px(5.0))
-                .gap(px(8.0));
-            for cell in r {
-                line = line.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(60.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(t.c("text-secondary"))
-                        .child(cell.clone()),
-                );
-            }
-            tbl = tbl.child(line);
-        }
-        card = card.child(tbl);
-    }
-    if let Some(notes) = &slide.notes {
-        card = card.child(
-            col()
-                .w_full()
-                .mt(px(4.0))
-                .pt(px(10.0))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-tertiary"))
-                        .child(t.tr("Speaker notes", "演讲备注")),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .whitespace_normal()
-                        .text_size(px(12.5))
-                        .line_height(px(18.0))
-                        .text_color(t.c("text-secondary"))
-                        .child(notes.clone()),
-                ),
-        );
-    }
-    card
 }
 
 fn render_sheet_table(sheet: &Sheet, t: Theme) -> Div {
@@ -1893,6 +1697,19 @@ impl Workbench {
         let t = self.theme;
         let selected_id = self.live_artifacts.selected_id.clone().unwrap_or_default();
         let detail = self.live_artifacts.detail.clone();
+        if self.live_artifacts.slides_presenting
+            && let Some(d) = &detail
+            && matches!(&d.content, ArtifactContent::Slides { .. })
+        {
+            let present = self.render_live_slides_presentation(d, metrics.inner_w, cx);
+            let page_col = col()
+                .w(px(metrics.inner_w))
+                .min_w_0()
+                .max_w(px(metrics.inner_w))
+                .mx_auto()
+                .child(present);
+            return self.wrap_live_artifacts_scroll("live-art-present-scroll", metrics, page_col);
+        }
         let loading = self.live_artifacts.is_detail_loading();
         let inner_w = metrics.inner_w;
         let narrow = inner_w <= 820.0;
@@ -1958,6 +1775,9 @@ impl Workbench {
                             this.live_artifacts.confirm_restore_version = None;
                             this.live_artifacts.saving_to_project = None;
                             this.live_artifacts.saved_notice = None;
+                            this.live_artifacts.invalidate_export();
+                            this.live_artifacts.slides_presenting = false;
+                            this.live_artifacts.slides_grid = false;
                             this.live_artifacts.new_comment = None;
                             this.live_artifacts.selected_canvas_id = None;
                             this.live_artifacts.selected_canvas_page_id = None;
@@ -2204,11 +2024,18 @@ impl Workbench {
             );
         }
 
+        if let Some(banner) = self.render_live_export_banners(cx) {
+            page_col = page_col.child(banner);
+        }
+
         if let Some(banner) = self.render_live_mutation_banners(now, cx) {
             page_col = page_col.child(banner);
         }
 
         if let Some(d) = &detail {
+            if let Some(export_bar) = self.render_live_export_actions(d, cx) {
+                page_col = page_col.child(export_bar);
+            }
             if d.summary.deleted_at.is_some() {
                 page_col = page_col.child(notice_banner(
                     "Delete02Icon",
@@ -2388,7 +2215,7 @@ impl Workbench {
     }
 
     fn render_live_reader(
-        &self,
+        &mut self,
         detail: &ArtifactDetail,
         reader_w: f32,
         cx: &mut gpui::Context<Self>,
@@ -2468,122 +2295,8 @@ impl Workbench {
                         .child(rendered),
                 )
             }
-            ArtifactContent::Slides {
-                deck_title,
-                total_slides,
-                truncated,
-                slides,
-            } => {
-                let mut out = col().w_full().min_w_0().gap(px(12.0));
-                if slides.is_empty() {
-                    return out.child(empty_card(
-                        "Presentation01Icon",
-                        t.tr("No slides in this version", "该版本暂无幻灯片"),
-                        t.tr(
-                            "The slides file contains zero slides.",
-                            "幻灯片文件中没有页面。",
-                        ),
-                        t,
-                    ));
-                }
-                let slide_count = slides.len();
-                let active = self.live_artifacts.selected_slide.min(slide_count - 1);
-                let active_slide = &slides[active];
-                let slide_target = CommentTarget::Page {
-                    number: active_slide.index,
-                    name: active_slide.title.clone(),
-                    text: active_slide.title.clone().unwrap_or_default(),
-                };
-                let nav = row()
-                    .flex_wrap()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("text-secondary"))
-                            .child(format!(
-                                "{}{}",
-                                deck_title.as_deref().unwrap_or(""),
-                                if *truncated {
-                                    t.tr(" (truncated)", "（已截断）")
-                                } else {
-                                    ""
-                                }
-                            )),
-                    )
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .when(can_comment, |el| {
-                                el.child(
-                                    action_btn(
-                                        "live-slide-comment",
-                                        Some("Comment01Icon"),
-                                        t.tr("Comment on slide", "评论本页"),
-                                        false,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.start_live_artifact_comment(
-                                                slide_target.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            })
-                            .child(
-                                action_btn(
-                                    "live-slide-prev",
-                                    Some("ArrowLeft01Icon"),
-                                    t.tr("Prev", "上一页"),
-                                    false,
-                                    t,
-                                )
-                                .when(active == 0, |el| el.opacity(0.45))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        if this.live_artifacts.selected_slide > 0 {
-                                            this.live_artifacts.selected_slide -= 1;
-                                            cx.notify();
-                                        }
-                                    },
-                                )),
-                            )
-                            .child(pill_badge(
-                                format!("{} / {}", active + 1, slides.len()),
-                                t.c("bg-subtle"),
-                                t.c("text-primary"),
-                            ))
-                            .child(
-                                action_btn(
-                                    "live-slide-next",
-                                    Some("ArrowRight01Icon"),
-                                    t.tr("Next", "下一页"),
-                                    false,
-                                    t,
-                                )
-                                .when(active + 1 >= slide_count, |el| el.opacity(0.45))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let max_idx = slide_count.saturating_sub(1);
-                                        if this.live_artifacts.selected_slide < max_idx {
-                                            this.live_artifacts.selected_slide += 1;
-                                            cx.notify();
-                                        }
-                                    },
-                                )),
-                            ),
-                    );
-                out = out
-                    .child(nav)
-                    .child(render_slide_card(active_slide, *total_slides, t));
-                out
+            ArtifactContent::Slides { .. } => {
+                self.render_live_slides_reader(detail, reader_w, can_comment, cx)
             }
             ArtifactContent::Sheet {
                 total_sheets,

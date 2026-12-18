@@ -1,11 +1,13 @@
 //! Live artifacts state, cached Markdown blocks, host responses, and strict token+row coordination.
-use gpui::{AppContext as _, Context, Entity, Hsla, Subscription, Window};
+use gpui::{AppContext as _, Context, Entity, FocusHandle, Hsla, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{Page, Pane, Workbench, ui::Theme};
+
+pub(crate) mod export;
 
 pub(crate) const ARTIFACT_TITLE_MAX_CHARS: usize = 120;
 pub(crate) const ARTIFACT_COMMENT_MAX_CHARS: usize = 4_000;
@@ -297,6 +299,8 @@ pub(crate) enum ArtifactContent {
     Slides {
         #[serde(rename = "deckTitle")]
         deck_title: Option<String>,
+        #[serde(default)]
+        aspect: Option<String>,
         #[serde(rename = "totalSlides")]
         total_slides: usize,
         truncated: bool,
@@ -764,6 +768,9 @@ pub(crate) struct State {
     pub(crate) read_in_flight: Option<PendingRead>,
     pub(crate) comments_in_flight: Option<PendingRequest>,
     pub(crate) selected_slide: usize,
+    pub(crate) slides_presenting: bool,
+    pub(crate) slides_grid: bool,
+    pub(crate) slides_focus: Option<FocusHandle>,
     pub(crate) selected_sheet: usize,
     pub(crate) selected_canvas_id: Option<String>,
     pub(crate) selected_canvas_page_id: Option<String>,
@@ -776,6 +783,10 @@ pub(crate) struct State {
     pub(crate) confirm_restore_version: Option<ConfirmRestoreVersion>,
     pub(crate) saving_to_project: Option<SaveToProjectDraft>,
     pub(crate) saved_notice: Option<String>,
+    pub(crate) export_in_flight: Option<export::PendingExport>,
+    pub(crate) export_generation: u64,
+    pub(crate) export_notice: Option<String>,
+    pub(crate) export_error: Option<String>,
     pub(crate) new_comment: Option<NewCommentDraft>,
     pub(crate) action_in_flight: Option<PendingAction>,
     pub(crate) action_error: Option<String>,
@@ -809,7 +820,64 @@ impl State {
         }
     }
 
+    pub(crate) fn invalidate_export(&mut self) {
+        self.export_generation = self.export_generation.wrapping_add(1);
+        self.export_in_flight = None;
+        self.export_notice = None;
+        self.export_error = None;
+    }
+
+    pub(crate) fn matches_export_token(&self, token: u32) -> bool {
+        token != 0
+            && self
+                .export_in_flight
+                .as_ref()
+                .is_some_and(|p| p.token == token)
+    }
+
+    pub(crate) fn finish_export_response(
+        &mut self,
+        id: usize,
+        token: u32,
+        active_row: usize,
+        on_artifacts_page: bool,
+        result: Result<Value, String>,
+    ) -> export::ExportOutcome {
+        let Some(pending) = self.export_in_flight.take() else {
+            return export::ExportOutcome::Stale;
+        };
+        if pending.token != token {
+            self.export_in_flight = Some(pending);
+            return export::ExportOutcome::Stale;
+        }
+        let target_still_matches = id == pending.row_id
+            && active_row == pending.row_id
+            && on_artifacts_page
+            && self.selected_id.as_deref() == Some(pending.artifact_id.as_str())
+            && self.detail.as_ref().is_some_and(|d| {
+                d.summary.id == pending.artifact_id
+                    && d.version == pending.version
+                    && d.summary.deleted_at.is_none()
+            });
+        if !target_still_matches {
+            return export::ExportOutcome::Stale;
+        }
+        export::parse_export_response(&pending, result)
+    }
+
     fn set_detail(&mut self, detail: ArtifactDetail) {
+        let target_changed = self.detail.as_ref().is_none_or(|prev| {
+            prev.summary.id != detail.summary.id || prev.version != detail.version
+        });
+        if target_changed {
+            self.invalidate_export();
+            self.slides_presenting = false;
+            self.slides_grid = false;
+        }
+        if !matches!(&detail.content, ArtifactContent::Slides { .. }) {
+            self.slides_presenting = false;
+            self.slides_grid = false;
+        }
         self.markdown_cache = match &detail.content {
             ArtifactContent::Document { markdown, .. } => {
                 Some(CachedMarkdown::from_markdown(markdown))
@@ -1260,6 +1328,9 @@ impl Workbench {
         self.live_artifacts.confirm_restore_version = None;
         self.live_artifacts.saving_to_project = None;
         self.live_artifacts.saved_notice = None;
+        self.live_artifacts.invalidate_export();
+        self.live_artifacts.slides_presenting = false;
+        self.live_artifacts.slides_grid = false;
         self.live_artifacts.new_comment = None;
         self.live_artifacts.reply_thread_id = None;
         self.live_artifacts.reply_input = None;
@@ -1300,6 +1371,7 @@ impl Workbench {
             payload.insert("markSeen".into(), json!(true));
         }
         if let Some(token) = self.send_service("artifacts", id, Value::Object(payload), cx) {
+            self.live_artifacts.invalidate_export();
             self.live_artifacts.requested_version = version;
             self.live_artifacts.read_in_flight = Some(PendingRead {
                 token,
@@ -1810,6 +1882,18 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_artifacts.matches_export_token(token) {
+            let outcome = self.live_artifacts.finish_export_response(
+                id,
+                token,
+                self.active,
+                self.page == Page::Artifacts,
+                result,
+            );
+            self.handle_live_export_outcome(outcome, cx);
+            cx.notify();
+            return;
+        }
         let is_comments_push = token == 0
             && result
                 .as_ref()
@@ -2209,5 +2293,100 @@ mod tests {
             failed_changes_detail.changes_error.as_deref(),
             Some("request_failed")
         );
+    }
+
+    #[test]
+    fn export_response_drops_stale_targets_and_slides_preserves_aspect() {
+        let id = "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D4";
+        let detail: ArtifactDetail = serde_json::from_value(json!({
+            "summary": {
+                "id": id,
+                "title": "Q4 Deck",
+                "kind": "slides",
+                "project": "/repo/kettu",
+                "projectName": "kettu",
+                "sessionId": "sess-1",
+                "sessionTitle": "Deck",
+                "version": 2,
+                "size": 1024,
+                "updatedAt": 2000,
+                "deletedAt": null,
+                "unseen": false,
+                "editing": false,
+                "supported": true
+            },
+            "version": 2,
+            "latestVersion": 2,
+            "title": "Q4 Deck",
+            "files": [],
+            "content": {
+                "kind": "slides",
+                "deckTitle": "Q4 Deck",
+                "aspect": "4:3",
+                "totalSlides": 1,
+                "truncated": false,
+                "slides": [{
+                    "index": 1,
+                    "layout": "title",
+                    "title": "Intro",
+                    "subtitle": null,
+                    "notes": null
+                }]
+            },
+            "versions": [],
+            "comments": [],
+            "commentsError": null
+        }))
+        .unwrap();
+        assert!(matches!(
+            &detail.content,
+            ArtifactContent::Slides {
+                aspect: Some(asp),
+                ..
+            } if asp == "4:3"
+        ));
+
+        let mut state = State {
+            selected_id: Some(id.into()),
+            detail: Some(detail),
+            export_in_flight: Some(export::PendingExport {
+                token: 41,
+                row_id: 1,
+                artifact_id: id.into(),
+                version: 2,
+                format: export::ExportFormat::Pptx,
+            }),
+            ..Default::default()
+        };
+        let ready_json = json!({
+            "action": "export",
+            "status": "ready",
+            "id": id,
+            "version": 2,
+            "format": "pptx",
+            "suggestedName": "Q4 Deck.pptx",
+            "extension": "pptx",
+            "size": 5,
+            "base64": "SGVsbG8="
+        });
+
+        // Navigating away from Artifacts page drops export cleanly as Stale.
+        assert_eq!(
+            state.finish_export_response(1, 41, 1, false, Ok(ready_json.clone())),
+            export::ExportOutcome::Stale
+        );
+
+        // Matching row, page, artifact, and version yields Ready.
+        state.export_in_flight = Some(export::PendingExport {
+            token: 42,
+            row_id: 1,
+            artifact_id: id.into(),
+            version: 2,
+            format: export::ExportFormat::Pptx,
+        });
+        assert!(matches!(
+            state.finish_export_response(1, 42, 1, true, Ok(ready_json)),
+            export::ExportOutcome::Ready(_)
+        ));
     }
 }

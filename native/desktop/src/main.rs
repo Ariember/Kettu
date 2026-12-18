@@ -8,6 +8,7 @@ mod account_live;
 mod actions;
 mod admin_live;
 mod artifacts_live;
+mod base64;
 mod board;
 mod board_live;
 mod bots_live;

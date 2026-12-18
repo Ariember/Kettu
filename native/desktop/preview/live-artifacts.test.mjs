@@ -48,6 +48,8 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   let padActiveList = 0
   let authorizedProjects = new Set(['/workspace/kettu'])
   let saveToProjectReceiptOverride
+  let exportResponseOverride
+  let docOmitImages = false
   const savedProjectFiles = new Set(['docs/existing.md'])
   const docVersions = [
     {
@@ -312,10 +314,12 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                 version: ver,
                 html: '',
                 type: { name: 'document', format: 1 },
-                files: [
-                  { path: 'document.md', size: 120, type: 'text/markdown' },
-                  { path: 'images/diagram.png', size: 4200, type: 'image/png' },
-                ],
+                files: docOmitImages
+                  ? [{ path: 'document.md', size: 120, type: 'text/markdown' }]
+                  : [
+                      { path: 'document.md', size: 120, type: 'text/markdown' },
+                      { path: 'images/diagram.png', size: 4200, type: 'image/png' },
+                    ],
               }
             }
             if (params.id === SLIDES_ID) {
@@ -629,6 +633,27 @@ export async function verifyLiveArtifacts(ArtifactsService) {
             savedProjectFiles.add(params.path)
             return { path: params.path }
           }
+          case 'artifacts.export': {
+            if (exportResponseOverride !== undefined) {
+              const out = exportResponseOverride
+              exportResponseOverride = undefined
+              if (out instanceof Error) throw out
+              return out
+            }
+            const item = activeItems.get(params.id)
+            if (!item) throw new Error('missing ' + SECRET)
+            const ext = params.format
+            const payload =
+              ext === 'csv'
+                ? `\uFEFFMetric,Value\nDAU,1200\n#sheet=${params.sheet ?? 0}`
+                : ext === 'md'
+                  ? '# Clean Document\n'
+                  : `PK-mock-${ext}-v${params.version}`
+            return {
+              title: item.title,
+              files: [{ path: `export.${ext}`, bytes: toBuffer(payload) }],
+            }
+          }
           case 'artifacts.comments':
             if (failComments) throw new Error(SECRET)
             return threadsByArtifact.get(params.id) ?? []
@@ -736,6 +761,12 @@ export async function verifyLiveArtifacts(ArtifactsService) {
       { action: 'saveToProject', id: DOC_ID, version: 2, path: 'docs/spec.md', replace: true },
       'invalid_request',
     ],
+    [{ action: 'export', id: DOC_ID, version: 2, format: 'pdf' }, 'invalid_request'],
+    [{ action: 'export', id: DOC_ID, version: 2, format: 'exe' }, 'invalid_request'],
+    [{ action: 'export', id: DOC_ID, version: 0, format: 'docx' }, 'invalid_request'],
+    [{ action: 'export', id: DOC_ID, version: 2, format: 'docx', sheet: 0 }, 'invalid_request'],
+    [{ action: 'export', id: SHEET_ID, version: 1, format: 'csv', sheet: -1 }, 'invalid_request'],
+    [{ action: 'export', id: SHEET_ID, version: 1, format: 'csv', extra: 1 }, 'unexpected_field'],
   ]) {
     const before = calls.length
     await assert.rejects(() => service.handle(0, 1, bad), { name: 'PreviewError', code })
@@ -1224,6 +1255,129 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   assert.equal(restoredVer.version, 3)
   assert.equal(restoredVer.detail.version, 3)
   assert.equal(restoredVer.detail.latestVersion, 3)
+
+  // 9e. Single-file export: enforces type/version/CSV-sheet/6MiB/multi-file/safe-extension bounds.
+  await assert.rejects(
+    () => service.handle(0, 189, { action: 'export', id: WEB_ID, version: 1, format: 'md' }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () => service.handle(0, 190, { action: 'export', id: DOC_ID, version: 3, format: 'pptx' }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () => service.handle(0, 191, { action: 'export', id: TRASH_ID, version: 1, format: 'docx' }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  // Document with images returns explicit multi_file status for md (never silently drops images).
+  const multiMd = assertClean(
+    await service.handle(0, 192, { action: 'export', id: DOC_ID, version: 3, format: 'md' }),
+  )
+  assert.equal(multiMd.action, 'export')
+  assert.equal(multiMd.status, 'multi_file')
+  assert.equal(multiMd.fileCount, 2)
+
+  // Clean document without images exports single .md and .docx cleanly.
+  docOmitImages = true
+  const singleMd = assertClean(
+    await service.handle(0, 193, { action: 'export', id: DOC_ID, version: 3, format: 'md' }),
+  )
+  docOmitImages = false
+  assert.equal(singleMd.status, 'ready')
+  assert.equal(singleMd.extension, 'md')
+  assert.ok(singleMd.suggestedName.endsWith('.md'))
+  assert.equal(
+    globalThis.Buffer.from(singleMd.base64, 'base64').toString('utf8'),
+    '# Clean Document\n',
+  )
+
+  const docxExport = assertClean(
+    await service.handle(0, 194, { action: 'export', id: DOC_ID, version: 3, format: 'docx' }),
+  )
+  assert.equal(docxExport.status, 'ready')
+  assert.equal(docxExport.extension, 'docx')
+  assert.equal(docxExport.suggestedName, 'Architecture Spec Final.docx')
+
+  const pptxExport = assertClean(
+    await service.handle(0, 195, { action: 'export', id: SLIDES_ID, version: 2, format: 'pptx' }),
+  )
+  assert.equal(pptxExport.status, 'ready')
+  assert.equal(pptxExport.extension, 'pptx')
+
+  const xlsxExport = assertClean(
+    await service.handle(0, 196, { action: 'export', id: SHEET_ID, version: 1, format: 'xlsx' }),
+  )
+  assert.equal(xlsxExport.status, 'ready')
+  assert.equal(xlsxExport.extension, 'xlsx')
+
+  // CSV validates sheet index strictly against workbook sheets.
+  const csvExport = assertClean(
+    await service.handle(0, 197, {
+      action: 'export',
+      id: SHEET_ID,
+      version: 1,
+      format: 'csv',
+      sheet: 0,
+    }),
+  )
+  assert.equal(csvExport.status, 'ready')
+  assert.equal(csvExport.extension, 'csv')
+  assert.ok(
+    globalThis.Buffer.from(csvExport.base64, 'base64').toString('utf8').includes('#sheet=0'),
+  )
+
+  await assert.rejects(
+    () =>
+      service.handle(0, 198, {
+        action: 'export',
+        id: SHEET_ID,
+        version: 1,
+        format: 'csv',
+        sheet: 3,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  // Oversized export (> 6 MiB) returns explicit too_large without transferring base64.
+  exportResponseOverride = {
+    title: 'Big Deck',
+    files: [{ path: 'slides.pptx', bytes: new ArrayBuffer(6 * 1024 * 1024 + 1) }],
+  }
+  const tooLargeExport = assertClean(
+    await service.handle(0, 199, { action: 'export', id: SLIDES_ID, version: 2, format: 'pptx' }),
+  )
+  assert.equal(tooLargeExport.status, 'too_large')
+  assert.equal(tooLargeExport.maxBytes, 6 * 1024 * 1024)
+  assert.equal(tooLargeExport.base64, undefined)
+
+  // Unexpected/executable extension or empty Office binary from host is rejected.
+  exportResponseOverride = {
+    title: 'Bad',
+    files: [{ path: 'slides.exe', bytes: toBuffer('MZ') }],
+  }
+  await assert.rejects(
+    () => service.handle(0, 200, { action: 'export', id: SLIDES_ID, version: 2, format: 'pptx' }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  exportResponseOverride = {
+    title: 'Empty Office',
+    files: [{ path: 'slides.pptx', bytes: new ArrayBuffer(0) }],
+  }
+  await assert.rejects(
+    () => service.handle(0, 201, { action: 'export', id: SLIDES_ID, version: 2, format: 'pptx' }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  // Host export failure never leaks secrets.
+  exportResponseOverride = new Error(SECRET)
+  await assert.rejects(
+    () => service.handle(0, 202, { action: 'export', id: SLIDES_ID, version: 2, format: 'pptx' }),
+    (error) => {
+      assert.equal(error.name, 'PreviewError')
+      assert.equal(error.code, 'request_failed')
+      assert.ok(!error.message.includes(SECRET))
+      return true
+    },
+  )
 
   // 10. Host errors are mapped to safe static error codes without leaking secrets.
   failList = true

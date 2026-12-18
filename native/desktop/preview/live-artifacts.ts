@@ -50,14 +50,23 @@ import {
   type WireVersionChanges,
   type WireWebOverview,
 } from './live-artifact-canvas'
+import {
+  exportSingleArtifact,
+  parseExportSheet,
+  parseHostExportFormat,
+  type HostExportFormat,
+  type WireExportResult,
+} from './live-artifacts-export'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
 export type {
+  HostExportFormat,
   WireCanvasNote,
   WireCanvasOverview,
   WireCanvasPage,
   WireCanvasSheet,
+  WireExportResult,
   WireVersionChanges,
   WireWebOverview,
 }
@@ -105,6 +114,7 @@ const SAVE_TO_PROJECT_KEYS = new Set([
   'replace',
   'confirmReplace',
 ])
+const EXPORT_KEYS = new Set(['action', 'id', 'version', 'format', 'sheet'])
 
 export type WireArtifactKind = 'document' | 'slides' | 'sheet' | 'canvas' | 'web'
 
@@ -285,6 +295,13 @@ type ParsedRequest =
   | { action: 'reply'; id: string; threadId: string; body: string }
   | { action: 'resolve'; id: string; threadId: string; resolved: boolean }
   | { action: 'saveToProject'; id: string; version: number; path: string; replace: boolean }
+  | {
+      action: 'export'
+      id: string
+      version: number
+      format: HostExportFormat
+      sheet?: number
+    }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -924,6 +941,14 @@ export class ArtifactsService {
           replace: rawReplace === true && rawConfirmReplace === true,
         }
       }
+      case 'export': {
+        checkAllowedKeys(data, EXPORT_KEYS)
+        const id = parseArtifactId(ownField(data, 'id'))
+        const version = parseVersionParam(ownField(data, 'version'))
+        const format = parseHostExportFormat(ownField(data, 'format'))
+        const sheet = parseExportSheet(ownField(data, 'sheet'), format)
+        return { action: 'export', id, version, format, sheet }
+      }
       default:
         throw new PreviewError('unsupported_op')
     }
@@ -1554,6 +1579,21 @@ export class ArtifactsService {
       }
       case 'saveToProject':
         return this.saveDocumentToProject(req.id, req.version, req.path, req.replace)
+      case 'export': {
+        const summary = await this.resolveOwned(req.id, 'active')
+        try {
+          return await exportSingleArtifact(
+            this.ctx.port,
+            summary,
+            req.version,
+            req.format,
+            req.sheet,
+            MAX_STRUCTURED_BYTES,
+          )
+        } catch (error) {
+          throw classifyHostError(error)
+        }
+      }
     }
   }
 
