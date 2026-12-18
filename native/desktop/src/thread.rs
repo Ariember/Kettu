@@ -33,9 +33,9 @@ use self::{
     cards::{
         ToolViewOpts, collect_user_segments, format_tool_body, is_thought_title,
         render_assistant_footer, render_deck_message, render_jump_to_latest,
-        render_permission_message, render_tool_group_open_header, render_tool_group_summary,
-        render_tool_message, render_turn_progress, render_user_message, summarize_tool_group,
-        tool_has_real_body,
+        render_permission_message, render_review_message, render_tool_group_open_header,
+        render_tool_group_summary, render_tool_message, render_turn_progress, render_user_message,
+        summarize_tool_group, tool_has_real_body,
     },
     markdown::{CachedMarkdown, MarkdownRenderCtx, render_markdown_doc},
     selection::{SelectableId, SelectionState, SourceSegment, TextPoint},
@@ -312,11 +312,14 @@ impl ThreadState {
             title,
             body,
             expanded,
-            ..
+            info,
         }) = messages.get(msg_ix)
         else {
             return false;
         };
+        if info.as_deref().is_some_and(|i| i.review.is_some()) {
+            return false;
+        }
         if !tool_has_real_body(body) {
             return false;
         }
@@ -356,8 +359,8 @@ impl ThreadState {
             self.effective_tool_expanded(session_ix, msg_ix, messages, running, settings);
 
         // Adjacent finished steps share one summary even with whole-turn
-        // collapse off. Explicitly expanded tools stay visible.
-        if !matches!(messages.get(msg_ix), Some(Message::Tool { .. }))
+        // collapse off. Explicitly expanded tools and review cards stay visible.
+        if !messages.get(msg_ix).is_some_and(is_groupable_tool)
             || (!settings.collapse_after_turn && settings.auto_expand_tools)
         {
             return ToolRowPlan::Standalone {
@@ -442,7 +445,12 @@ impl ThreadState {
                         temp.collect_segments(msg_ix, &mut catalog);
                     }
                 }
-                Message::Tool { title, body, .. } => {
+                Message::Tool {
+                    title, body, info, ..
+                } => {
+                    if info.as_deref().is_some_and(|i| i.review.is_some()) {
+                        continue;
+                    }
                     let plan =
                         self.resolve_tool_row(session_ix, messages, msg_ix, running, settings);
                     let is_open = matches!(
@@ -588,13 +596,27 @@ impl ThreadState {
     }
 }
 
+fn is_review_tool(msg: &Message) -> bool {
+    matches!(
+        msg,
+        Message::Tool {
+            info: Some(info),
+            ..
+        } if info.review.is_some()
+    )
+}
+
+fn is_groupable_tool(msg: &Message) -> bool {
+    matches!(msg, Message::Tool { .. }) && !is_review_tool(msg)
+}
+
 fn tool_run(messages: &[Message], msg_ix: usize) -> (usize, usize) {
     let mut run_start = msg_ix;
-    while run_start > 0 && matches!(messages[run_start - 1], Message::Tool { .. }) {
+    while run_start > 0 && is_groupable_tool(&messages[run_start - 1]) {
         run_start -= 1;
     }
     let mut run_end = msg_ix;
-    while run_end + 1 < messages.len() && matches!(messages[run_end + 1], Message::Tool { .. }) {
+    while run_end + 1 < messages.len() && is_groupable_tool(&messages[run_end + 1]) {
         run_end += 1;
     }
     (run_start, run_end)
@@ -726,8 +748,13 @@ pub(crate) const SCROLLBAR_GUTTER: f32 = 10.;
 const THREAD_END_PADDING: f32 = 56.;
 
 fn message_gap(prev: &Message, prev_expanded: bool, cur: &Message, cur_expanded: bool) -> Pixels {
+    if matches!(prev, Message::User(_)) || matches!(cur, Message::User(_)) {
+        return px(22.);
+    }
+    if is_review_tool(prev) || is_review_tool(cur) {
+        return px(14.0);
+    }
     match (prev, cur) {
-        (_, Message::User(_)) | (Message::User(_), _) => px(22.),
         (Message::Tool { .. }, Message::Tool { .. }) if !prev_expanded && !cur_expanded => px(4.0),
         (Message::Tool { .. }, Message::Tool { .. }) => px(8.0),
         (Message::Assistant(_), Message::Tool { .. }) if !cur_expanded => px(6.),
@@ -870,6 +897,7 @@ impl Workbench {
             });
         let mut reserve_header = None;
         if let Some(ix) = reveal
+            && is_groupable_tool(&session.messages[ix])
             && let Message::Tool { body, .. } = &session.messages[ix]
         {
             let grouped = !matches!(
@@ -1181,7 +1209,7 @@ impl Workbench {
         let focused = self.active == session_ix;
         let deck_open = focused && self.pane == Some(Pane::Deck);
 
-        let tool_plan = matches!(msg, Message::Tool { .. }).then(|| {
+        let tool_plan = is_groupable_tool(msg).then(|| {
             self.thread.resolve_tool_row(
                 session_ix,
                 &session.messages,
@@ -1280,6 +1308,11 @@ impl Workbench {
             None
         };
         let turn_end_ix = closes_turn.then(|| turn_changes_end(&session.messages, msg_ix));
+        let review_ready = self.services_ready();
+        let review_anchor = self
+            .host
+            .as_ref()
+            .and_then(|host| host.message_anchor(session_ix, msg_ix));
 
         let thread = &mut self.thread;
         if thread.sessions.len() <= session_ix {
@@ -1377,13 +1410,9 @@ impl Workbench {
                     }
                     wrapper = wrapper.child(footer.child(render_assistant_footer(
                         reply_markdown,
-                        session_ix,
-                        msg_ix,
-                        focused,
                         archived,
                         fork_anchor,
-                        t,
-                        copied,
+                        card,
                         cx,
                     )));
                 }
@@ -1396,76 +1425,88 @@ impl Workbench {
                 if let Some(slot) = docs.get_mut(msg_ix) {
                     *slot = None;
                 }
-                match tool_plan.unwrap_or(ToolRowPlan::Standalone {
-                    expanded: false,
-                    is_running_step: running && is_last,
-                }) {
-                    ToolRowPlan::FoldedGroupSummary { .. } => {
-                        let (rs, re, summary) = group_summary.expect("summary computed");
-                        render_tool_group_summary(rs, re, summary, card, cx).into_any_element()
-                    }
-                    ToolRowPlan::UnfoldedGroupItem {
-                        run_start,
-                        run_end,
-                        show_header,
-                        expanded,
-                        is_running_step,
-                        ..
-                    } => {
-                        let item = render_tool_message(
+                if let Some(review) = info.as_deref().and_then(|i| i.review.as_ref()) {
+                    render_review_message(
+                        title,
+                        review,
+                        &self.live_review,
+                        (review_anchor, review_ready),
+                        card,
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    match tool_plan.unwrap_or(ToolRowPlan::Standalone {
+                        expanded: false,
+                        is_running_step: running && is_last,
+                    }) {
+                        ToolRowPlan::FoldedGroupSummary { .. } => {
+                            let (rs, re, summary) = group_summary.expect("summary computed");
+                            render_tool_group_summary(rs, re, summary, card, cx).into_any_element()
+                        }
+                        ToolRowPlan::UnfoldedGroupItem {
+                            run_start,
+                            run_end,
+                            show_header,
+                            expanded,
+                            is_running_step,
+                            ..
+                        } => {
+                            let item = render_tool_message(
+                                title,
+                                body,
+                                ToolViewOpts {
+                                    expanded,
+                                    is_running_step,
+                                    info: info.as_deref(),
+                                    rail_end: msg_ix == run_end,
+                                    on_rail: true,
+                                    show_all,
+                                },
+                                card,
+                                cx,
+                            );
+                            if show_header {
+                                let (rs, re, summary) = group_summary.expect("summary computed");
+                                col()
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(render_tool_group_open_header(rs, re, summary, card, cx))
+                                    .child(item)
+                                    .into_any_element()
+                            } else if msg_ix == run_end {
+                                col()
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(item)
+                                    .child(cards::render_tool_group_close(
+                                        run_start, run_end, focused, t, cx,
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                item.into_any_element()
+                            }
+                        }
+                        ToolRowPlan::Standalone {
+                            expanded,
+                            is_running_step,
+                        } => render_tool_message(
                             title,
                             body,
                             ToolViewOpts {
                                 expanded,
                                 is_running_step,
                                 info: info.as_deref(),
-                                rail_end: msg_ix == run_end,
-                                on_rail: true,
+                                rail_end: false,
+                                on_rail: false,
                                 show_all,
                             },
                             card,
                             cx,
-                        );
-                        if show_header {
-                            let (rs, re, summary) = group_summary.expect("summary computed");
-                            col()
-                                .w_full()
-                                .min_w_0()
-                                .child(render_tool_group_open_header(rs, re, summary, card, cx))
-                                .child(item)
-                                .into_any_element()
-                        } else if msg_ix == run_end {
-                            col()
-                                .w_full()
-                                .min_w_0()
-                                .child(item)
-                                .child(cards::render_tool_group_close(
-                                    run_start, run_end, focused, t, cx,
-                                ))
-                                .into_any_element()
-                        } else {
-                            item.into_any_element()
-                        }
+                        )
+                        .into_any_element(),
+                        ToolRowPlan::FoldedGroupHidden => div().into_any_element(),
                     }
-                    ToolRowPlan::Standalone {
-                        expanded,
-                        is_running_step,
-                    } => render_tool_message(
-                        title,
-                        body,
-                        ToolViewOpts {
-                            expanded,
-                            is_running_step,
-                            info: info.as_deref(),
-                            rail_end: false,
-                            on_rail: false,
-                            show_all,
-                        },
-                        card,
-                        cx,
-                    )
-                    .into_any_element(),
-                    ToolRowPlan::FoldedGroupHidden => div().into_any_element(),
                 }
             }
 
@@ -1912,8 +1953,11 @@ impl Workbench {
             self.anchor_before_collapse(msg_ix);
         }
         if let Some(session) = self.sessions.get_mut(session_ix)
-            && let Some(Message::Tool { expanded, .. }) = session.messages.get_mut(msg_ix)
+            && let Some(Message::Tool { expanded, info, .. }) = session.messages.get_mut(msg_ix)
         {
+            if info.as_deref().is_some_and(|i| i.review.is_some()) {
+                return;
+            }
             *expanded = next;
             self.thread.manual_tools.insert((session_ix, msg_ix), next);
             if msg_ix < session.list.item_count() {

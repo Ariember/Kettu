@@ -28,6 +28,11 @@ pub(super) fn render(
     this.ensure_git(window, cx);
     let t = this.theme;
     let state = &this.live_git;
+    let has_worktree = this.services_ready()
+        && this
+            .sessions
+            .get(this.active)
+            .is_some_and(|session| session.worktree.is_some());
     let root = col()
         .w(px(width))
         .h(px(height))
@@ -55,33 +60,37 @@ pub(super) fn render(
                 true,
                 t,
                 cx,
-            ),
+            )
+            .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
             None => empty(
                 t.tr("Loading Git status…", "正在读取 Git 状态…"),
                 false,
                 false,
                 t,
                 cx,
-            ),
+            )
+            .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
             Some(Snapshot::Empty) => empty(
                 t.tr("Not a Git repository", "不是 Git 仓库"),
                 false,
                 true,
                 t,
                 cx,
-            ),
+            )
+            .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
             Some(Snapshot::Stale) => empty(
                 t.tr("Couldn’t refresh Git status.", "无法刷新 Git 状态。"),
                 true,
                 true,
                 t,
                 cx,
-            ),
+            )
+            .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
             Some(Snapshot::Repo(repo)) => {
                 if let Some(pending) = &state.confirmation {
                     confirmation(state, repo, pending, t, cx)
                 } else {
-                    workspace(state, repo, width, height, t, cx)
+                    workspace(state, repo, has_worktree, width, height, t, cx)
                 }
             }
         }
@@ -99,6 +108,20 @@ pub(super) fn render(
     } else {
         root.child(body).into_any_element()
     }
+}
+
+fn worktree_info_btn(t: Theme, cx: &Context<Workbench>) -> gpui::Stateful<Div> {
+    pane_btn(
+        "git-empty-worktree-info",
+        Some("GitForkIcon"),
+        t.tr("Worktree info", "工作树信息"),
+        false,
+        false,
+        t,
+    )
+    .on_click(cx.listener(|this, _, window, cx| {
+        this.open_live_worktree_info(window, cx);
+    }))
 }
 
 fn empty(
@@ -178,6 +201,7 @@ fn hint(text: impl Into<gpui::SharedString>, t: Theme) -> Div {
 fn workspace(
     state: &State,
     repo: &Repo,
+    has_worktree: bool,
     width: f32,
     height: f32,
     t: Theme,
@@ -261,6 +285,17 @@ fn workspace(
             }),
         ))
         .child(div().flex_1())
+        .when(has_worktree, |d| {
+            d.child(
+                icon_tool_btn("git-worktree-info", "GitForkIcon", false, false, t)
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t.tr("Worktree info", "工作树信息")).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_live_worktree_info(window, cx);
+                    })),
+            )
+        })
         .when_some(repo.branch.clone().filter(|_| width >= 330.), |d, name| {
             d.child(
                 icon_tool_btn("git-copy-branch", "Copy01Icon", false, false, t)

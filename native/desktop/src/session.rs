@@ -25,6 +25,8 @@ pub(crate) struct HostInfo {
     pub(crate) usage: Option<SessionUsage>,
     pub(crate) plan: Option<UsagePlan>,
     #[serde(default)]
+    pub(crate) interruption: Option<crate::recovery_live::Interruption>,
+    #[serde(default)]
     pub(crate) swarm_supported: bool,
     #[serde(default)]
     pub(crate) swarm: Option<SwarmSnapshot>,
@@ -369,6 +371,8 @@ pub(crate) struct ToolInfo {
     pub status: String,
     pub path: Option<String>,
     pub changes: Vec<FileChange>,
+    #[serde(default)]
+    pub review: Option<crate::review_live::Review>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

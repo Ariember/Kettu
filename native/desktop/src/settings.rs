@@ -1,3 +1,4 @@
+mod access;
 mod agents_page;
 mod catalog;
 mod client_pages;

@@ -3360,6 +3360,7 @@ impl Workbench {
         }
 
         let trays = [
+            self.recovery_tray(index, width, cx),
             in_workflow
                 .then(|| self.render_workflow_cap(index, width, cx))
                 .flatten(),

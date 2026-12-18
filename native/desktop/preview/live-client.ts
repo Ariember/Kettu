@@ -125,6 +125,14 @@ export class LiveClient {
           if (!key || !this.sessions.has(key)) throw new PreviewError('session_not_started')
           return key
         },
+        reviewEntry: (id, anchor) => {
+          const sessionId = this.boundSession(id)
+          return sessionId ? this.replicas.reviewEntry(id, sessionId, anchor) : undefined
+        },
+        recoverySession: (id) => {
+          const sessionId = this.boundSession(id)
+          return sessionId ? this.replicas.recoverySession(id, sessionId) : undefined
+        },
       },
       emit,
       runtime,
@@ -151,6 +159,15 @@ export class LiveClient {
         } else this.emit({ v: 1, op: 'failure', action: 'snapshot', id, error: frame.error, epoch })
       },
     })
+  }
+
+  private boundSession(id: number): string | undefined {
+    if (this.closing || !this.epochs.has(id)) return undefined
+    const key = this.bindings.get(id)
+    if (!key || !this.sessions.has(key)) return undefined
+    const summary = this.sessions.get(key)
+    if (!summary || summary.archivedAt != null) return undefined
+    return key
   }
 
   private emitAgentsFrame(frame: LiveAgentsFrame): void {

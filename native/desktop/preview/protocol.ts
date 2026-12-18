@@ -35,6 +35,8 @@ import type {
 import { isToolContentDigest, toolContentItems } from '@shared/thread'
 import type { WireRecords } from './records'
 import type { WireRequestsPage } from './requests'
+import { projectInterruption, type WireInterruption } from './live-recovery'
+import { projectReviewEntry, type WireReview } from './review-entries'
 import { isSideOp, sideIdentifier, SIDE_TEXT, type SideRequest, type WireSideChat } from './side'
 import { displayContext, displayUsage, shownUsage, type DisplayPlan } from './usage'
 import { patchPreview, workingPath, type WireFileChange, type WireWorkingDiff } from './working'
@@ -180,6 +182,7 @@ interface WireToolInfo {
   status: ToolEntry['status']
   path: string | null
   changes: WireFileChange[]
+  review?: WireReview
 }
 
 export type WireMessage = { anchor?: string } & (
@@ -1169,8 +1172,23 @@ function mapEntryUncached(
         title: `Compaction (${entry.status})`,
         body: entry.summary,
       }
-    default:
-      return null
+    default: {
+      if (!liveSession) return null
+      const projected = projectReviewEntry(entry)
+      if (!projected) return null
+      return {
+        kind: 'tool',
+        title: projected.title,
+        body: projected.body,
+        info: {
+          kind: 'other',
+          status: 'completed',
+          path: null,
+          changes: [],
+          review: projected.review,
+        },
+      }
+    }
   }
 }
 
@@ -1203,6 +1221,22 @@ export class MessageMapper {
   permission(entry: ToolEntry, sessionId: string): PermissionMessage {
     const card = permissionMessage(entry, this.projectPath, this.live ? sessionId : undefined)
     return this.anchored(card, sessionId, entry.id)
+  }
+
+  review(entry: ThreadEntry, sessionId: string): WireMessage | null {
+    if (!this.live) return null
+    switch (entry.kind) {
+      case 'user':
+      case 'agent':
+      case 'tool':
+      case 'thought':
+      case 'plan':
+      case 'notice':
+      case 'compaction':
+        return null
+    }
+    const mapped = mapEntryUncached(entry, this.projectPath, sessionId)
+    return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }
 
   mapThread(state: ThreadState): WireMessage[] {
@@ -1831,6 +1865,7 @@ export interface DisplayInfo {
   context: ReturnType<typeof displayContext>
   usage: ReturnType<typeof displayUsage>
   plan: DisplayPlan | null
+  interruption?: WireInterruption | null
   swarmSupported?: boolean
   swarm?: DisplaySwarm
 }
@@ -1850,6 +1885,7 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
     usage.size > 0 &&
     Number.isSafeInteger(usage.used) &&
     usage.used >= 0
+  const interruption = projectInterruption(session)
   const swarmSupported = hasSwarmSlashCommand(session.commands)
   const swarm = displaySwarm(session)
   return {
@@ -1867,6 +1903,7 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
     context: displayContext(session),
     usage: displayUsage(session),
     plan,
+    ...(interruption ? { interruption } : {}),
     ...(swarmSupported ? { swarmSupported: true } : {}),
     ...(swarm ? { swarm } : {}),
   }
@@ -1891,7 +1928,8 @@ function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
     (a.swarm === b.swarm || isDeepStrictEqual(a.swarm, b.swarm)) &&
     isDeepStrictEqual(a.context, b.context) &&
     isDeepStrictEqual(a.usage, b.usage) &&
-    isDeepStrictEqual(a.plan, b.plan)
+    isDeepStrictEqual(a.plan, b.plan) &&
+    isDeepStrictEqual(a.interruption ?? null, b.interruption ?? null)
   )
 }
 

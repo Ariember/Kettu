@@ -242,6 +242,9 @@ pub(super) fn render_git_pane(
     let t = this.theme;
 
     if this.live.is_some() {
+        if this.live_worktrees.visible && this.live_worktrees.owner == Some(this.active) {
+            return this.render_live_worktree_info(width, height, window, cx);
+        }
         return live::render(this, width, height, window, cx);
     }
 

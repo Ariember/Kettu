@@ -72,6 +72,7 @@ pub(super) fn section(
         Roles => Some(this.render_live_roles_settings(window, cx)),
         Memory => Some(this.render_live_memory_settings(window, cx)),
         Providers => Some(this.render_live_providers_settings(window, cx)),
+        Remote => Some(this.render_live_access_settings(window, cx)),
         Workflows => Some(workflows(this, cx)),
         Bots => Some(bots(this, cx)),
         _ => None,

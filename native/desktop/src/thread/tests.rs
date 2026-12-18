@@ -337,6 +337,7 @@ fn changes_merge_same_paths_only_for_completed_edits_of_this_turn() {
                 deletions: usize::from(!created),
                 preview: diff.into(),
             }],
+            review: None,
         })),
         expanded: false,
     };
@@ -733,11 +734,98 @@ fn scroll_anchor_helpers_preserve_position_on_append_and_turn_collapse() {
     assert_eq!(list.logical_scroll_top().offset_in_item, px(0.0));
 
     // Clearing selection also clears selection copy state without dropping message copy state.
-    let mut state = ThreadState::default();
-    state.copied = Some((CopiedTarget::Selection, 1));
+    let mut state = ThreadState {
+        copied: Some((CopiedTarget::Selection, 1)),
+        ..ThreadState::default()
+    };
     state.clear_selection();
     assert!(state.copied.is_none());
     state.copied = Some((CopiedTarget::Message(0, 1), 2));
     state.clear_selection();
     assert_eq!(state.copied, Some((CopiedTarget::Message(0, 1), 2)));
+}
+
+#[test]
+fn review_cards_stay_standalone_and_split_tool_runs() {
+    use crate::review_live::{Review, ReviewKind, ReviewRisk, ReviewStatus};
+    use crate::session::ToolInfo;
+
+    let tool = || Message::Tool {
+        title: "Read".into(),
+        body: "content".into(),
+        info: None,
+        expanded: false,
+    };
+    let review_card = |kind| Message::Tool {
+        title: "Review".into(),
+        body: "details".into(),
+        info: Some(Arc::new(ToolInfo {
+            kind: "other".into(),
+            status: "completed".into(),
+            path: None,
+            changes: vec![],
+            review: Some(Review {
+                kind,
+                status: ReviewStatus::Pending,
+                digest: "a".repeat(64),
+                risk: ReviewRisk::High,
+                op: None,
+                summary: None,
+                rows: vec![],
+                preview: None,
+                warning: None,
+                actions: vec![],
+                unsupported: None,
+            }),
+        })),
+        expanded: false,
+    };
+
+    let mut settings = Settings::default();
+    settings.collapse_after_turn = true;
+    settings.auto_expand_tools = true;
+    let thread = ThreadState::default();
+
+    let messages = vec![
+        Message::User("Apply changes".into()),
+        tool(),
+        review_card(ReviewKind::SettingsChange),
+        review_card(ReviewKind::Memory),
+        tool(),
+        tool(),
+        Message::Assistant("Done".into()),
+    ];
+
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 1, false, &settings),
+        ToolRowPlan::Standalone {
+            expanded: false,
+            is_running_step: false,
+        }
+    );
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 2, false, &settings),
+        ToolRowPlan::Standalone {
+            expanded: false,
+            is_running_step: false,
+        }
+    );
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 3, false, &settings),
+        ToolRowPlan::Standalone {
+            expanded: false,
+            is_running_step: false,
+        }
+    );
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 4, false, &settings),
+        ToolRowPlan::FoldedGroupSummary {
+            run_start: 4,
+            run_end: 5,
+        }
+    );
+    assert_eq!(
+        thread.resolve_tool_row(0, &messages, 5, false, &settings),
+        ToolRowPlan::FoldedGroupHidden
+    );
 }

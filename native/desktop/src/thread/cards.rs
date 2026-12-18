@@ -589,15 +589,19 @@ pub(super) fn render_user_message(
 
 pub(super) fn render_assistant_footer(
     reply_markdown: SharedString,
-    session_ix: usize,
-    msg_ix: usize,
-    focused: bool,
     archived: bool,
     fork_anchor: Option<String>,
-    t: Theme,
-    copied: Option<CopiedTarget>,
+    card: CardContext<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let CardContext {
+        session_ix,
+        msg_ix,
+        focused,
+        t,
+        copied,
+        ..
+    } = card;
     let is_copied = copied == Some(CopiedTarget::Message(session_ix, msg_ix));
     let copy_str = reply_markdown.clone();
     let quote_str = reply_markdown;
@@ -2446,6 +2450,33 @@ fn permission_button(
         })
 }
 
+pub(super) fn render_review_message(
+    title: &str,
+    review: &crate::review_live::Review,
+    state: &crate::review_live::State,
+    live: (Option<&str>, bool),
+    card: CardContext<'_>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let (anchor, live_ready) = live;
+    crate::review_live::render_card(
+        title,
+        review,
+        state,
+        crate::review_live::RenderOpts {
+            session_ix: card.session_ix,
+            msg_ix: card.msg_ix,
+            focused: card.focused,
+            width: card.width,
+            t: card.t,
+            code_family: card.settings.code_family(),
+            anchor,
+            live_ready,
+        },
+        cx,
+    )
+}
+
 pub(super) fn render_permission_message(
     title: &str,
     detail: &str,
@@ -3727,6 +3758,7 @@ mod tool_summary_tests {
                 status: status.into(),
                 path: path.map(str::to_owned),
                 changes,
+                review: None,
             })),
         }
     }

@@ -9,6 +9,7 @@ use serde_json::Value;
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Service {
+    Access,
     Account,
     Artifacts,
     Bots,
@@ -20,6 +21,8 @@ enum Service {
     Options,
     Projects,
     Providers,
+    Recovery,
+    Review,
     Roles,
     Routines,
     Search,
@@ -29,6 +32,7 @@ enum Service {
     Terminal,
     Usage,
     Workflows,
+    Worktrees,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +94,7 @@ impl Workbench {
         }
         let result = error.map_or(Ok(data), Err);
         match service {
+            Service::Access => self.receive_access(id, token, result, window, cx),
             Service::Account => self.receive_account(id, token, result, window, cx),
             Service::Artifacts => self.receive_artifacts(id, token, result, window, cx),
             Service::Bots => self.receive_bots(id, token, result, window, cx),
@@ -101,6 +106,8 @@ impl Workbench {
             Service::Options => self.receive_options(id, token, result, window, cx),
             Service::Projects => self.receive_projects(id, token, result, cx),
             Service::Providers => self.receive_providers(id, token, result, window, cx),
+            Service::Recovery => self.receive_recovery(id, token, result, window, cx),
+            Service::Review => self.receive_review(id, token, result, window, cx),
             Service::Roles => self.receive_roles(id, token, result, window, cx),
             Service::Routines => self.receive_routines(id, token, result, window, cx),
             Service::Search => self.receive_search(id, token, result, window, cx),
@@ -110,6 +117,7 @@ impl Workbench {
             Service::Terminal => self.receive_terminal(id, token, result, window, cx),
             Service::Usage => self.receive_usage(id, token, result, window, cx),
             Service::Workflows => self.receive_workflows(id, token, result, window, cx),
+            Service::Worktrees => self.receive_worktrees(id, token, result, window, cx),
         }
         Ok(())
     }
@@ -136,6 +144,10 @@ impl Workbench {
         self.live_roles = Default::default();
         self.live_memory = Default::default();
         self.live_providers = Default::default();
+        self.live_access = Default::default();
+        self.live_worktrees = Default::default();
+        self.live_recovery = Default::default();
+        self.live_review = Default::default();
     }
 }
 
@@ -194,6 +206,10 @@ mod tests {
             ("roles", Service::Roles),
             ("memory", Service::Memory),
             ("providers", Service::Providers),
+            ("access", Service::Access),
+            ("worktrees", Service::Worktrees),
+            ("recovery", Service::Recovery),
+            ("review", Service::Review),
         ] {
             let frame: Response = serde_json::from_value(json!({
                 "v": 1,
@@ -216,6 +232,9 @@ mod tests {
             "tasks.start",
             "marketplace",
             "remote_desktop",
+            "worktrees.inspect",
+            "devices.allowed",
+            "sessions.resumeInterrupted",
         ] {
             assert!(
                 serde_json::from_value::<Response>(json!({

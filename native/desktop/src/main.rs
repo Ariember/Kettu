@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod access_live;
 mod account_live;
 mod actions;
 mod artifacts_live;
@@ -27,7 +28,9 @@ mod pages;
 mod panes;
 mod providers_live;
 mod queue;
+mod recovery_live;
 mod requests;
+mod review_live;
 mod roles_live;
 mod routines_live;
 mod search;
@@ -47,6 +50,7 @@ mod usage_live;
 #[cfg(feature = "visual-tests")]
 mod visual_tests;
 mod workflows_live;
+mod worktrees_live;
 
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Task, TitlebarOptions, Window, WindowBounds,
@@ -250,6 +254,7 @@ struct Workbench {
     host: Option<host::Host>,
     shutdown: host::Shutdown,
     live: Option<host::live::Live>,
+    live_access: access_live::State,
     live_account: account_live::State,
     live_artifacts: artifacts_live::State,
     live_bots: bots_live::State,
@@ -259,6 +264,8 @@ struct Workbench {
     live_market: market_live::State,
     live_memory: memory_live::State,
     live_providers: providers_live::State,
+    live_recovery: recovery_live::State,
+    live_review: review_live::State,
     live_roles: roles_live::State,
     live_routines: routines_live::State,
     live_settings: settings_live::State,
@@ -266,6 +273,7 @@ struct Workbench {
     live_terminal: terminal_live::State,
     live_usage: usage_live::State,
     live_workflows: workflows_live::State,
+    live_worktrees: worktrees_live::State,
     next_queue_token: u32,
 }
 
@@ -383,6 +391,7 @@ impl Workbench {
             shutdown,
             live: matches!(options.scene, Scene::Live | Scene::Local)
                 .then(host::live::Live::default),
+            live_access: Default::default(),
             live_account: Default::default(),
             live_artifacts: Default::default(),
             live_bots: Default::default(),
@@ -392,6 +401,8 @@ impl Workbench {
             live_market: Default::default(),
             live_memory: Default::default(),
             live_providers: Default::default(),
+            live_recovery: Default::default(),
+            live_review: Default::default(),
             live_roles: Default::default(),
             live_routines: Default::default(),
             live_settings: settings_live::State::new(options),
@@ -399,6 +410,7 @@ impl Workbench {
             live_terminal: Default::default(),
             live_usage: Default::default(),
             live_workflows: Default::default(),
+            live_worktrees: Default::default(),
             next_queue_token: 0,
         };
         if options.scene == Scene::Welcome {

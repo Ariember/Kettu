@@ -15,6 +15,7 @@ import {
   type QuestionAnswer,
   type SessionSnapshot,
   type SessionView,
+  type ThreadEntry,
   type ThreadState,
 } from '@shared/thread'
 import { checkedValues } from '../../../src/agent-host/elicitation'
@@ -35,8 +36,10 @@ import {
   type AdapterResponse,
   type PermissionChoice,
   type SentThreadSnapshot,
+  type WireMessage,
 } from './protocol'
 import { modeLabel } from './live-agents'
+import { projectInterruption } from './live-recovery'
 import { NO_RECORDS, RecordReads, type WireRecords } from './records'
 import { canReadSession, SideChannel, type SideRequest } from './side'
 import { PreviewPlan } from './usage'
@@ -292,6 +295,83 @@ export class ReplicaManager {
     return entry?.kind === 'agent' && !entry.streaming && entry.markdown.length > 0
       ? entryId
       : undefined
+  }
+
+  private liveSlot(
+    id: number,
+    sessionId: string,
+  ): { slot: SessionSlot; state: ThreadState; lastSent: SentThreadSnapshot } | undefined {
+    if (!this.live || this.closed) return undefined
+    const slot = this.slotsById.get(id)
+    if (!slot || slot.sessionId !== sessionId || this.slotsBySessionId.get(sessionId) !== slot)
+      return undefined
+    if (slot.suppressEmit || !slot.lastSent) return undefined
+    this.applyIncomingLiveBatches(slot)
+    if (
+      slot.snapshotInFlight ||
+      slot.pendingOverflowed ||
+      slot.pendingBeforeSnapshot.length ||
+      slot.forceFullEmit
+    )
+      return undefined
+    const state = slot.state
+    if (!state || state.session.id !== slot.sessionId) return undefined
+    return { slot, state, lastSent: slot.lastSent }
+  }
+
+  /**
+   * Resolves an opaque live message anchor in the currently visible replica to its unique
+   * projected review entry. Rejects ordinary tools, stale or reset replicas, and ambiguous anchors.
+   */
+  reviewEntry(id: number, sessionId: string, anchor: string): ThreadEntry | undefined {
+    if (!/^[a-f0-9]{64}$/.test(anchor)) return undefined
+    const active = this.liveSlot(id, sessionId)
+    if (!active) return undefined
+    const { slot, state, lastSent } = active
+
+    let painted: WireMessage | undefined
+    for (const message of lastSent.messages) {
+      if (message.anchor !== anchor) continue
+      if (painted !== undefined || message.kind !== 'tool' || !message.info?.review)
+        return undefined
+      painted = message
+    }
+    if (!painted) return undefined
+
+    let matched: ThreadEntry | undefined
+    for (const entryId of state.order) {
+      const entry = state.byId[entryId]
+      if (!entry || entry.id !== entryId) continue
+      let key = slot.entryAnchors.get(entryId)
+      if (key === undefined) {
+        key = messageAnchor(slot.sessionId, entryId)
+        slot.entryAnchors.set(entryId, key)
+      }
+      if (key !== anchor) continue
+      if (matched !== undefined) return undefined
+      matched = entry
+    }
+    if (!matched) return undefined
+
+    const current = this.mapper.review(matched, slot.sessionId)
+    if (!current || current.kind !== 'tool' || !current.info?.review) return undefined
+    return sameWireMessage(painted, current) ? matched : undefined
+  }
+
+  /**
+   * Returns the row's current replica session view when its interruption timestamp and reason
+   * still match the most recent painted projection. For in-process Node services only.
+   */
+  recoverySession(id: number, sessionId: string): SessionView | undefined {
+    const active = this.liveSlot(id, sessionId)
+    if (!active) return undefined
+    const { state, lastSent } = active
+    const projected = lastSent.info.interruption ?? null
+    const current = projectInterruption(state.session)
+    if (projected === null && current === null) return state.session
+    if (!projected || !current) return undefined
+    if (current.at !== projected.at || current.reason !== projected.reason) return undefined
+    return state.session
   }
 
   /**

@@ -2,6 +2,8 @@
 // session key, filesystem root or account object is accepted directly from the wire.
 import type { HostEvent } from '@shared/agent-host'
 import type { Locale } from '@shared/locale'
+import type { SessionView, ThreadEntry } from '@shared/thread'
+import { AccessService } from './live-access'
 import { AccountService } from './live-account'
 import { ArtifactsService } from './live-artifacts'
 import { BotsService } from './live-bots'
@@ -14,6 +16,8 @@ import { OptionsService } from './live-options'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
 import { ProvidersService } from './live-providers'
+import { RecoveryService } from './live-recovery'
+import { ReviewService } from './live-review'
 import { RolesService } from './live-roles'
 import { RoutinesService } from './live-routines'
 import { SearchService } from './live-search'
@@ -23,6 +27,7 @@ import { TasksService } from './live-tasks'
 import { TerminalService } from './live-terminal'
 import { UsageService } from './live-usage'
 import { WorkflowsService } from './live-workflows'
+import { WorktreesService } from './live-worktrees'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
@@ -42,6 +47,8 @@ interface Bindings {
   draftOptions(id: number): Pick<import('./live-agents').LiveAgents, 'draftEffort'> | undefined
   project(path: unknown): string
   session(id: number): string
+  reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
+  recoverySession?(id: number): SessionView | undefined
 }
 
 export interface ServiceContext extends Bindings {
@@ -119,6 +126,14 @@ export class LiveServices {
         return new MemoryService(context)
       case 'providers':
         return new ProvidersService(context)
+      case 'access':
+        return new AccessService(context)
+      case 'worktrees':
+        return new WorktreesService(context)
+      case 'recovery':
+        return new RecoveryService(context)
+      case 'review':
+        return new ReviewService(context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings, runtime.agentsReady)
