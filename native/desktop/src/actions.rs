@@ -2,7 +2,10 @@ use crate::{Page, Session, Workbench, host::Request};
 use gpui::{Context, Pixels, Point, Window};
 use std::time::Duration;
 
+mod details;
 mod history;
+use details::normalize_detail;
+pub(crate) use details::{DetailStatus, DetailTarget};
 pub(crate) use history::{History, SubPage};
 use history::{Place, normalize_subpage};
 
@@ -37,8 +40,8 @@ impl Page {
 }
 
 impl Workbench {
-    fn place(&self) -> Place {
-        let subpage = if self.live.is_some() {
+    fn current_subpage(&self) -> SubPage {
+        if self.live.is_some() {
             match self.page {
                 Page::Overview if self.live_tasks.visible => SubPage::Tasks,
                 Page::Marketplace if self.live_workflows.visible => SubPage::Workflows,
@@ -46,24 +49,98 @@ impl Workbench {
             }
         } else {
             SubPage::Root
-        };
+        }
+    }
+
+    fn place(&self) -> Place {
+        let subpage = self.current_subpage();
+        let detail = self.current_detail_for(self.page, subpage);
         Place {
             page: self.page,
             subpage,
+            detail,
             session: self.active,
             settings: (self.overlay == Some(Overlay::Settings)).then_some(self.settings.section),
         }
     }
 
-    fn visit(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        let old = self.place();
-        if old != place {
-            self.history.push(old);
+    fn place_title_hint(&self, place: &Place) -> Option<String> {
+        if place.settings.is_some() {
+            return None;
         }
-        self.restore(place, window, cx);
+        place.detail.as_ref().and_then(|d| self.detail_title(d))
+    }
+
+    fn arm_history_landing(&mut self, page: Page, subpage: SubPage, cx: &mut Context<Self>) {
+        self.history.set_landing(Some((page, subpage)));
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |this, _| {
+                this.history.clear_landing();
+            });
+        });
+    }
+
+    pub(crate) fn record_live_detail_transition(
+        &mut self,
+        page: Page,
+        subpage: SubPage,
+        next_detail: Option<DetailTarget>,
+    ) {
+        if self.live.is_none()
+            || self.history.is_restoring()
+            || self.overlay == Some(Overlay::Settings)
+        {
+            return;
+        }
+        let subpage = normalize_subpage(page, subpage, true);
+        if self.page != page || self.current_subpage() != subpage {
+            return;
+        }
+        let next_detail = normalize_detail(page, subpage, next_detail, true);
+        if self.history.consume_landing(page, subpage) {
+            return;
+        }
+        let old = self.place();
+        if old.detail == next_detail {
+            return;
+        }
+        let hint = self.place_title_hint(&old);
+        self.history.push(old, hint);
+    }
+
+    fn visit(
+        &mut self,
+        mut place: Place,
+        arm_landing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live = self.live.is_some();
+        if live && !place.page.available_in_live() {
+            place.page = Page::Chat;
+        }
+        place.subpage = normalize_subpage(place.page, place.subpage, live);
+        place.detail = normalize_detail(place.page, place.subpage, place.detail, live);
+        let old = self.place();
+        let surface_changed =
+            (old.page, old.subpage, old.settings) != (place.page, place.subpage, place.settings);
+        if old != place {
+            let hint = self.place_title_hint(&old);
+            self.history.push(old, hint);
+        }
+        self.restore(place.clone(), window, cx);
+        if arm_landing && live && surface_changed && place.settings.is_none() {
+            self.arm_history_landing(place.page, place.subpage, cx);
+        }
     }
 
     fn restore(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let was_restoring = self.history.set_restoring(true);
+        self.history.clear_landing();
+        if self.live.is_some() && self.page == Page::Overview && self.live_tasks.visible {
+            self.flush_live_tasks_for_history(cx);
+        }
         self.sidebar.close_popups();
         self.sidebar.peek.clear();
         self.thread.clear_selection();
@@ -80,6 +157,7 @@ impl Workbench {
             place.page
         };
         let subpage = normalize_subpage(page, place.subpage, live);
+        let detail = normalize_detail(page, subpage, place.detail, live);
         self.page = page;
         self.live_workflows.visible = subpage == SubPage::Workflows;
         self.live_tasks.visible = subpage == SubPage::Tasks;
@@ -98,6 +176,9 @@ impl Workbench {
         self.tab_strip.used = false;
         self.sync_request_panel(cx);
         self.sync_working_diff(cx);
+        if place.settings.is_none() {
+            self.apply_history_detail(page, subpage, detail, window, cx);
+        }
         if self.page == Page::Chat {
             self.sessions[self.active].unread = false;
             if self.live.is_none()
@@ -115,6 +196,7 @@ impl Workbench {
         } else {
             self.focus_page(window, cx);
         }
+        self.history.set_restoring(was_restoring);
         cx.notify();
     }
 
@@ -125,7 +207,9 @@ impl Workbench {
         }
         if page == Page::Settings {
             if self.overlay != Some(Overlay::Settings) {
-                self.history.push(self.place());
+                let current = self.place();
+                let hint = self.place_title_hint(&current);
+                self.history.push(current, hint);
             }
             self.overlay = Some(Overlay::Settings);
             self.dismiss_unapplied_turn_undo(cx);
@@ -134,13 +218,16 @@ impl Workbench {
             self.focus.focus(window, cx);
             cx.notify();
         } else {
+            let detail = self.current_detail_for(page, SubPage::Root);
             self.visit(
                 Place {
                     page,
                     subpage: SubPage::Root,
+                    detail,
                     session: self.active,
                     settings: None,
                 },
+                true,
                 window,
                 cx,
             );
@@ -159,13 +246,45 @@ impl Workbench {
             return;
         }
         let subpage = normalize_subpage(page, subpage, self.live.is_some());
+        let detail = self.current_detail_for(page, subpage);
         self.visit(
             Place {
                 page,
                 subpage,
+                detail,
                 session: self.active,
                 settings: None,
             },
+            true,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn navigate_subpage_detail(
+        &mut self,
+        page: Page,
+        subpage: SubPage,
+        detail: Option<DetailTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_some() && !page.available_in_live() {
+            self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
+            return;
+        }
+        let live = self.live.is_some();
+        let subpage = normalize_subpage(page, subpage, live);
+        let detail = normalize_detail(page, subpage, detail, live);
+        self.visit(
+            Place {
+                page,
+                subpage,
+                detail,
+                session: self.active,
+                settings: None,
+            },
+            false,
             window,
             cx,
         );
@@ -179,7 +298,9 @@ impl Workbench {
         let closing_settings = self.overlay == Some(Overlay::Settings);
         if closing_settings {
             self.commit_live_settings_inputs(window, cx);
-            self.history.push(self.place());
+            let current = self.place();
+            let hint = self.place_title_hint(&current);
+            self.history.push(current, hint);
         }
         self.overlay = None;
         self.close_image_lightbox();
@@ -219,9 +340,11 @@ impl Workbench {
                 Place {
                     page: Page::Chat,
                     subpage: SubPage::Root,
+                    detail: None,
                     session: index,
                     settings: None,
                 },
+                false,
                 window,
                 cx,
             );
@@ -396,13 +519,21 @@ impl Workbench {
         }
         if self.active == index {
             if let Some(session) = self.sessions.iter().position(Session::session_available) {
-                self.restore(Place { session, ..place }, window, cx);
+                self.restore(
+                    Place {
+                        session,
+                        ..place.clone()
+                    },
+                    window,
+                    cx,
+                );
             } else {
                 self.new_session(None, window, cx);
             }
         }
         if self.page != place.page
             || self.place().subpage != place.subpage
+            || self.place().detail != place.detail
             || self.place().settings != place.settings
         {
             self.restore(

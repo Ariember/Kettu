@@ -1,5 +1,5 @@
 //! Live artifacts state, cached Markdown blocks, host responses, and strict token+row coordination.
-use gpui::{AppContext as _, Context, Entity, FocusHandle, Hsla, Subscription, Window};
+use gpui::{App, AppContext as _, Context, Entity, FocusHandle, Hsla, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
@@ -1296,6 +1296,168 @@ pub(crate) fn days_left_in_trash(deleted_at: i64, now_ms: i64) -> i64 {
 }
 
 impl Workbench {
+    pub(crate) fn live_artifacts_history_detail_id(&self) -> Option<&str> {
+        self.live_artifacts
+            .selected_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn live_artifacts_history_title(&self, artifact_id: &str) -> Option<&str> {
+        self.live_artifacts
+            .items
+            .iter()
+            .find(|item| item.id == artifact_id)
+            .map(|item| item.title.as_str())
+            .or_else(|| {
+                self.live_artifacts
+                    .detail
+                    .as_ref()
+                    .filter(|d| d.summary.id == artifact_id)
+                    .map(|d| d.title.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn live_artifacts_history_status(
+        &self,
+        artifact_id: &str,
+    ) -> crate::actions::DetailStatus {
+        if self.live_artifacts.loaded {
+            if self
+                .live_artifacts
+                .items
+                .iter()
+                .any(|item| item.id == artifact_id && item.deleted_at.is_none())
+            {
+                crate::actions::DetailStatus::Available
+            } else {
+                crate::actions::DetailStatus::Missing
+            }
+        } else if self
+            .live_artifacts
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.summary.id == artifact_id && d.summary.deleted_at.is_none())
+        {
+            crate::actions::DetailStatus::Available
+        } else {
+            crate::actions::DetailStatus::Unloaded
+        }
+    }
+
+    pub(crate) fn live_artifacts_has_unsaved_draft(
+        &self,
+        target_id: Option<&str>,
+        cx: &App,
+    ) -> bool {
+        if self.live_artifacts.selected_id.as_deref() == target_id {
+            return false;
+        }
+        let renaming_dirty = self
+            .live_artifacts
+            .renaming
+            .as_ref()
+            .is_some_and(|r| r.input.read(cx).value().trim() != r.original.trim());
+        let comment_dirty = self
+            .live_artifacts
+            .new_comment
+            .as_ref()
+            .is_some_and(|c| !c.input.read(cx).value().trim().is_empty());
+        let reply_dirty = self
+            .live_artifacts
+            .reply_input
+            .as_ref()
+            .is_some_and(|inp| !inp.read(cx).value().trim().is_empty());
+        renaming_dirty || comment_dirty || reply_dirty
+    }
+
+    pub(crate) fn restore_live_artifact_detail(
+        &mut self,
+        target_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_live_artifacts_loaded(cx);
+        match target_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(artifact_id) => {
+                if self.live_artifacts.selected_id.as_deref() == Some(artifact_id) {
+                    let needs_read = self
+                        .live_artifacts
+                        .detail
+                        .as_ref()
+                        .is_none_or(|d| d.summary.id != artifact_id);
+                    if needs_read && self.services_ready() {
+                        self.request_live_artifact_read(artifact_id.to_owned(), None, false, cx);
+                    }
+                    return;
+                }
+                self.reset_live_artifact_detail_transient();
+                self.live_artifacts.selected_id = Some(artifact_id.to_owned());
+                if self
+                    .live_artifacts
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.summary.id != artifact_id)
+                {
+                    self.live_artifacts.detail = None;
+                    self.live_artifacts.markdown_cache = None;
+                    self.live_artifacts.selected_canvas_id = None;
+                    self.live_artifacts.selected_canvas_page_id = None;
+                    self.live_artifacts.canvas_zoom_pct = 100;
+                    self.live_artifacts.canvas_filter_input = None;
+                }
+                if self.services_ready() {
+                    self.request_live_artifact_read(artifact_id.to_owned(), None, false, cx);
+                } else if self
+                    .live_artifacts
+                    .detail
+                    .as_ref()
+                    .is_none_or(|d| d.summary.id != artifact_id)
+                {
+                    self.live_artifacts.detail_error = Some("disconnected".into());
+                    self.notice(
+                        self.theme
+                            .tr("Local host is disconnected.", "本机主机已断开连接。"),
+                        cx,
+                    );
+                }
+            }
+            None => {
+                if self.live_artifacts.selected_id.is_some() {
+                    self.reset_live_artifact_detail_transient();
+                    self.live_artifacts.selected_id = None;
+                    self.live_artifacts.detail = None;
+                    self.live_artifacts.markdown_cache = None;
+                    self.live_artifacts.requested_version = None;
+                    self.live_artifacts.read_in_flight = None;
+                    self.live_artifacts.comments_in_flight = None;
+                    self.live_artifacts.selected_canvas_id = None;
+                    self.live_artifacts.selected_canvas_page_id = None;
+                    self.live_artifacts.canvas_zoom_pct = 100;
+                    self.live_artifacts.canvas_filter_input = None;
+                }
+            }
+        }
+    }
+
+    fn reset_live_artifact_detail_transient(&mut self) {
+        self.live_artifacts.detail_error = None;
+        self.live_artifacts.action_error = None;
+        self.live_artifacts.renaming = None;
+        self.live_artifacts.confirm_trash = None;
+        self.live_artifacts.confirm_restore_version = None;
+        self.live_artifacts.saving_to_project = None;
+        self.live_artifacts.saved_notice = None;
+        self.live_artifacts.invalidate_export();
+        self.live_artifacts.slides_presenting = false;
+        self.live_artifacts.slides_grid = false;
+        self.live_artifacts.new_comment = None;
+        self.live_artifacts.reply_thread_id = None;
+        self.live_artifacts.reply_input = None;
+    }
+
     pub(crate) fn ensure_live_artifacts_loaded(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() || !self.live_artifacts.needs_list_load() {
             return;
@@ -1317,23 +1479,17 @@ impl Workbench {
     }
 
     pub(crate) fn open_live_artifact(&mut self, artifact_id: String, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() {
+        let artifact_id = artifact_id.trim().to_owned();
+        if artifact_id.is_empty() || self.live.is_none() || !self.services_ready() {
             return;
         }
+        self.record_live_detail_transition(
+            Page::Artifacts,
+            crate::actions::SubPage::Root,
+            Some(crate::actions::DetailTarget::Artifact(artifact_id.clone())),
+        );
         self.live_artifacts.selected_id = Some(artifact_id.clone());
-        self.live_artifacts.detail_error = None;
-        self.live_artifacts.action_error = None;
-        self.live_artifacts.renaming = None;
-        self.live_artifacts.confirm_trash = None;
-        self.live_artifacts.confirm_restore_version = None;
-        self.live_artifacts.saving_to_project = None;
-        self.live_artifacts.saved_notice = None;
-        self.live_artifacts.invalidate_export();
-        self.live_artifacts.slides_presenting = false;
-        self.live_artifacts.slides_grid = false;
-        self.live_artifacts.new_comment = None;
-        self.live_artifacts.reply_thread_id = None;
-        self.live_artifacts.reply_input = None;
+        self.reset_live_artifact_detail_transient();
         if self
             .live_artifacts
             .detail

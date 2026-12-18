@@ -1,7 +1,7 @@
 //! Live Bots state, host service responses, and pure validation helpers for GPUI `--live`.
 use std::collections::HashMap;
 
-use gpui::{Context, Entity, Subscription, Window};
+use gpui::{App, Context, Entity, Subscription, Window};
 use gpui_component::input::{InputState, TextareaState};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1732,12 +1732,138 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn live_bots_history_detail_id(&self) -> Option<&str> {
+        match &self.live_bots.mode {
+            LiveBotMode::Browse => self.live_bots.selected_bot_id.as_deref(),
+            LiveBotMode::Edit(id) => Some(id.as_str()),
+            LiveBotMode::Create => None,
+        }
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn live_bots_history_title(&self, bot_id: &str) -> Option<&str> {
+        self.live_bots
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .map(|b| {
+                let name = b.name.trim();
+                if !name.is_empty() {
+                    name
+                } else {
+                    b.handle.trim()
+                }
+            })
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn live_bots_history_status(&self, bot_id: &str) -> crate::actions::DetailStatus {
+        if self.live_bots.is_loaded_for(self.active) {
+            if self.live_bots.bots.iter().any(|b| b.id == bot_id) {
+                crate::actions::DetailStatus::Available
+            } else {
+                crate::actions::DetailStatus::Missing
+            }
+        } else {
+            crate::actions::DetailStatus::Unloaded
+        }
+    }
+
+    pub(crate) fn live_bots_has_unsaved_draft(
+        &self,
+        target_bot_id: Option<&str>,
+        cx: &App,
+    ) -> bool {
+        let name = self
+            .live_bots
+            .name_input
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        let handle = self
+            .live_bots
+            .handle_input
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        let role = self
+            .live_bots
+            .role_input
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        match &self.live_bots.mode {
+            LiveBotMode::Browse => false,
+            LiveBotMode::Create => {
+                !name.trim().is_empty()
+                    || !handle.trim().is_empty()
+                    || !role.trim().is_empty()
+                    || self.live_bots.form.palette_touched
+                    || self.live_bots.form.chat_level_touched
+                    || !self.live_bots.form.project_grants.is_empty()
+            }
+            LiveBotMode::Edit(editing_id) if target_bot_id == Some(editing_id.as_str()) => false,
+            LiveBotMode::Edit(editing_id) => {
+                self.live_bots
+                    .form
+                    .baseline
+                    .as_ref()
+                    .is_none_or(|baseline| {
+                        !matches!(
+                            build_edit_payload(
+                                editing_id,
+                                baseline,
+                                &self.live_bots.form,
+                                &name,
+                                &handle,
+                                &role,
+                            ),
+                            Ok(None)
+                        )
+                    })
+            }
+        }
+    }
+
+    pub(crate) fn restore_live_bot_detail(
+        &mut self,
+        target_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.live_bots.is_loaded_for(self.active) && self.services_ready() {
+            self.ensure_live_bots_loaded(cx);
+        }
+        match target_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(bot_id) => {
+                if self.live_bots.selected_bot_id.as_deref() == Some(bot_id)
+                    || matches!(&self.live_bots.mode, LiveBotMode::Edit(id) if id == bot_id)
+                {
+                    self.live_bots.narrow_detail_open = true;
+                    return;
+                }
+                self.apply_live_bot_selection(bot_id.to_owned(), window, cx);
+            }
+            None => {
+                if self.live_bots.mode != LiveBotMode::Browse {
+                    self.live_bots.mode = LiveBotMode::Browse;
+                }
+                self.live_bots.narrow_detail_open = false;
+            }
+        }
+    }
+
     pub(crate) fn select_live_bot(
         &mut self,
         bot_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let bot_id = bot_id.trim().to_owned();
+        if bot_id.is_empty() {
+            return;
+        }
         if self.live_bots.selected_bot_id.as_deref() == Some(bot_id.as_str())
             && self.live_bots.mode == LiveBotMode::Browse
         {
@@ -1745,6 +1871,20 @@ impl Workbench {
             cx.notify();
             return;
         }
+        self.record_live_detail_transition(
+            Page::Bots,
+            crate::actions::SubPage::Root,
+            Some(crate::actions::DetailTarget::Bot(bot_id.clone())),
+        );
+        self.apply_live_bot_selection(bot_id, window, cx);
+    }
+
+    fn apply_live_bot_selection(
+        &mut self,
+        bot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.live_bots.selected_bot_id = Some(bot_id.clone());
         self.live_bots.selected_chat_id = None;
         self.live_bots.show_archived_chats = false;
@@ -1757,11 +1897,13 @@ impl Workbench {
         self.live_bots.clear_history_view();
         self.sync_live_bot_chat_input(window, cx);
 
-        let id = self.active;
-        if let Some(token) =
-            self.send_service("bots", id, json!({ "action": "get", "botId": bot_id }), cx)
-        {
-            self.live_bots.detail_pending = Some(DetailPending { token, id, bot_id });
+        if self.services_ready() {
+            let id = self.active;
+            if let Some(token) =
+                self.send_service("bots", id, json!({ "action": "get", "botId": bot_id }), cx)
+            {
+                self.live_bots.detail_pending = Some(DetailPending { token, id, bot_id });
+            }
         }
         cx.notify();
     }

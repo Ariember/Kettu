@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
-use crate::Workbench;
 use crate::catalog::RoutineOwnerFilter;
 use crate::catalog::data::{PermLevel, RoutineExample, ScheduleKind, weekday_short};
 use crate::host::live::Availability;
 use crate::ui::Theme;
+use crate::{Page, Workbench};
 
 pub(crate) const TIME_LIMIT_CHOICES: [u32; 5] = [15, 30, 60, 120, 240];
 pub(crate) const KEPT_SESSION_CHOICES: [u32; 5] = [10, 25, 50, 100, 200];
@@ -1458,6 +1458,104 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn live_routines_history_detail_id(&self) -> Option<&str> {
+        match &self.live_routines.view {
+            LiveView::Detail(id) => {
+                let trimmed = id.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            LiveView::List | LiveView::NewDraft => None,
+        }
+    }
+
+    pub(crate) fn live_routines_history_title(&self, routine_id: &str) -> Option<&str> {
+        self.live_routines
+            .routine(routine_id)
+            .map(|r| r.name.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn live_routines_history_status(
+        &self,
+        routine_id: &str,
+    ) -> crate::actions::DetailStatus {
+        if self.live_routines.loaded {
+            if self.live_routines.routine(routine_id).is_some() {
+                crate::actions::DetailStatus::Available
+            } else {
+                crate::actions::DetailStatus::Missing
+            }
+        } else {
+            crate::actions::DetailStatus::Unloaded
+        }
+    }
+
+    pub(crate) fn live_routines_has_unsaved_draft(&self, target_id: Option<&str>) -> bool {
+        match &self.live_routines.view {
+            LiveView::List => false,
+            LiveView::NewDraft => {
+                !self.live_routines.draft.name.trim().is_empty()
+                    || !self.live_routines.draft.prompt.trim().is_empty()
+            }
+            LiveView::Detail(cur_id) if target_id == Some(cur_id.as_str()) => false,
+            LiveView::Detail(cur_id) => self
+                .live_routines
+                .routine(cur_id)
+                .is_some_and(|orig| self.live_routines.draft.is_dirty(orig)),
+        }
+    }
+
+    pub(crate) fn restore_live_routine_detail(
+        &mut self,
+        target_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.services_ready() {
+            self.ensure_live_routines_loaded(cx);
+        }
+        match target_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(routine_id) => {
+                if matches!(&self.live_routines.view, LiveView::Detail(cur) if cur == routine_id) {
+                    return;
+                }
+                if let Some(routine) = self.live_routines.routine(routine_id).cloned() {
+                    self.live_routines.draft = LiveDraft::from_routine(&routine);
+                    self.live_routines.view = LiveView::Detail(routine.id.clone());
+                    self.live_routines.editing_prompt = false;
+                    self.live_routines.confirm = None;
+                    self.live_routines.action_error = None;
+                    self.live_routines.validation_error = None;
+                    self.ensure_live_routine_inputs(window, cx);
+                    self.sync_live_routine_inputs(window, cx);
+                    if self.services_ready() {
+                        self.request_live_routine_runs(&routine.id, None, cx);
+                    }
+                } else {
+                    self.live_routines.view = LiveView::List;
+                    self.live_routines.confirm = None;
+                    self.live_routines.action_error = None;
+                    self.live_routines.validation_error = None;
+                    if !self.services_ready() {
+                        self.notice(
+                            self.theme
+                                .tr("Local host is disconnected.", "本机主机已断开连接。"),
+                            cx,
+                        );
+                    }
+                }
+            }
+            None => {
+                if self.live_routines.view != LiveView::List {
+                    self.live_routines.view = LiveView::List;
+                    self.live_routines.confirm = None;
+                    self.live_routines.action_error = None;
+                    self.live_routines.validation_error = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn open_live_routine_detail(
         &mut self,
         routine_id: &str,
@@ -1467,6 +1565,11 @@ impl Workbench {
         let Some(routine) = self.live_routines.routine(routine_id).cloned() else {
             return;
         };
+        self.record_live_detail_transition(
+            Page::Routines,
+            crate::actions::SubPage::Root,
+            Some(crate::actions::DetailTarget::Routine(routine.id.clone())),
+        );
         let has_unseen = routine.unseen.total() > 0;
         self.live_routines.draft = LiveDraft::from_routine(&routine);
         self.live_routines.view = LiveView::Detail(routine.id.clone());

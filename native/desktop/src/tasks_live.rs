@@ -19,6 +19,98 @@ use model::{
 pub(crate) use model::{SidebarTask, State};
 
 impl Workbench {
+    pub(crate) fn live_tasks_history_detail_id(&self) -> Option<&str> {
+        self.live_tasks
+            .selected_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn live_tasks_history_title(&self, task_id: &str) -> Option<&str> {
+        self.live_tasks
+            .task_title(task_id)
+            .or_else(|| {
+                self.live_tasks
+                    .detail
+                    .as_ref()
+                    .filter(|d| d.summary.id == task_id)
+                    .map(|d| d.summary.title.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn live_tasks_history_status(&self, task_id: &str) -> crate::actions::DetailStatus {
+        if self.live_tasks.loaded {
+            if self
+                .live_tasks
+                .tasks
+                .iter()
+                .any(|t| !t.archived && t.id == task_id)
+            {
+                crate::actions::DetailStatus::Available
+            } else {
+                crate::actions::DetailStatus::Missing
+            }
+        } else if self
+            .live_tasks
+            .detail
+            .as_ref()
+            .is_some_and(|d| !d.summary.archived && d.summary.id == task_id)
+        {
+            crate::actions::DetailStatus::Available
+        } else {
+            crate::actions::DetailStatus::Unloaded
+        }
+    }
+
+    pub(crate) fn flush_live_tasks_for_history(&mut self, cx: &App) {
+        self.flush_live_tasks_inputs(cx);
+        if let (Some(task_id), Some(step_id)) = (
+            self.live_tasks.selected_task_id.clone(),
+            self.live_tasks.selected_step_id.clone(),
+        ) {
+            self.live_tasks.drafts.remember_step(&task_id, &step_id);
+        }
+    }
+
+    pub(crate) fn restore_live_task_detail(
+        &mut self,
+        target_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_live_tasks_inputs(window, cx);
+        self.ensure_live_tasks_loaded(cx);
+        match target_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(task_id) => {
+                if self.live_tasks.selected_task_id.as_deref() == Some(task_id) {
+                    self.live_tasks.confirm_action = None;
+                    self.live_tasks.action_error = None;
+                    self.sync_live_tasks_inputs(false, window, cx);
+                    let needs_detail = self
+                        .live_tasks
+                        .detail
+                        .as_ref()
+                        .is_none_or(|d| d.summary.id != task_id);
+                    if needs_detail && self.services_ready() {
+                        self.request_live_task_detail(task_id.to_owned(), cx);
+                    }
+                } else {
+                    self.apply_live_task_selection(task_id.to_owned(), window, cx);
+                }
+            }
+            None => {
+                if self.live_tasks.selected_task_id.is_some() {
+                    self.clear_live_task_selection(window, cx);
+                } else {
+                    self.sync_live_tasks_inputs(false, window, cx);
+                }
+            }
+        }
+    }
+
     pub(crate) fn open_live_tasks(
         &mut self,
         target: Option<String>,
@@ -29,9 +121,7 @@ impl Workbench {
             self.navigate(Page::Overview, window, cx);
             return;
         }
-        self.flush_live_tasks_inputs(cx);
-        self.navigate_subpage(Page::Overview, crate::actions::SubPage::Tasks, window, cx);
-        self.ensure_live_tasks_inputs(window, cx);
+        self.flush_live_tasks_for_history(cx);
 
         let target_id = target.and_then(|raw| {
             let trimmed = raw.trim().to_owned();
@@ -40,15 +130,48 @@ impl Workbench {
 
         match target_id {
             Some(task_id) => {
-                self.select_live_task(task_id, window, cx);
-                self.ensure_live_tasks_loaded(cx);
+                let same_selected =
+                    self.live_tasks.selected_task_id.as_deref() == Some(task_id.as_str());
+                self.navigate_subpage_detail(
+                    Page::Overview,
+                    crate::actions::SubPage::Tasks,
+                    Some(crate::actions::DetailTarget::Task(task_id.clone())),
+                    window,
+                    cx,
+                );
+                if same_selected && self.services_ready() {
+                    self.live_tasks.detail_error = None;
+                    self.live_tasks.confirm_action = None;
+                    self.live_tasks.action_error = None;
+                    if self
+                        .live_tasks
+                        .pending_detail
+                        .as_ref()
+                        .is_none_or(|p| p.task_id != task_id)
+                    {
+                        self.request_live_task_detail(task_id, cx);
+                    }
+                }
             }
             None => {
                 let reload_id = self.live_tasks.reconcile_selection_on_reentry();
-                self.sync_live_tasks_inputs(false, window, cx);
-                self.ensure_live_tasks_loaded(cx);
+                let desired = self
+                    .live_tasks_history_detail_id()
+                    .map(|id| crate::actions::DetailTarget::Task(id.to_owned()));
+                self.navigate_subpage_detail(
+                    Page::Overview,
+                    crate::actions::SubPage::Tasks,
+                    desired,
+                    window,
+                    cx,
+                );
                 if let Some(task_id) = reload_id
                     && self.services_ready()
+                    && self
+                        .live_tasks
+                        .pending_detail
+                        .as_ref()
+                        .is_none_or(|p| p.task_id != task_id)
                 {
                     self.request_live_task_detail(task_id, cx);
                 }
@@ -190,6 +313,25 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let task_id = task_id.trim().to_owned();
+        if task_id.is_empty() {
+            return;
+        }
+        self.flush_live_tasks_for_history(cx);
+        self.record_live_detail_transition(
+            Page::Overview,
+            crate::actions::SubPage::Tasks,
+            Some(crate::actions::DetailTarget::Task(task_id.clone())),
+        );
+        self.apply_live_task_selection(task_id, window, cx);
+    }
+
+    fn apply_live_task_selection(
+        &mut self,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.flush_live_tasks_inputs(cx);
         let changed = self.live_tasks.selected_task_id.as_deref() != Some(task_id.as_str());
         if changed {
@@ -321,13 +463,13 @@ impl Workbench {
     }
 
     pub(super) fn back_to_live_tasks_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_live_tasks_inputs(cx);
-        if let (Some(task_id), Some(step_id)) = (
-            self.live_tasks.selected_task_id.clone(),
-            self.live_tasks.selected_step_id.clone(),
-        ) {
-            self.live_tasks.drafts.remember_step(&task_id, &step_id);
-        }
+        self.flush_live_tasks_for_history(cx);
+        self.record_live_detail_transition(Page::Overview, crate::actions::SubPage::Tasks, None);
+        self.clear_live_task_selection(window, cx);
+    }
+
+    fn clear_live_task_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_live_tasks_for_history(cx);
         self.live_tasks.selected_task_id = None;
         self.live_tasks.detail = None;
         self.live_tasks.sessions.clear();
@@ -1266,10 +1408,25 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.flush_live_tasks_inputs(cx);
+        let trimmed = artifact_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.flush_live_tasks_for_history(cx);
         self.live_tasks.confirm_action = None;
+        if self.live_artifacts_has_unsaved_draft(Some(trimmed), cx) {
+            self.navigate(Page::Artifacts, window, cx);
+            self.notice(
+                self.theme.tr(
+                    "Save or cancel your unsaved artifact edit before opening another artifact.",
+                    "打开其他产物前，请先保存或取消当前未保存的编辑或评论。",
+                ),
+                cx,
+            );
+            return;
+        }
         self.navigate(Page::Artifacts, window, cx);
-        self.open_live_artifact(artifact_id, cx);
+        self.open_live_artifact(trimmed.to_owned(), cx);
     }
 
     pub(super) fn prepare_pin_editor(

@@ -1847,7 +1847,98 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn live_workflows_history_detail_id(&self) -> Option<&str> {
+        match &self.live_workflows.mode {
+            WorkflowMode::Create => None,
+            WorkflowMode::Edit(id) | WorkflowMode::Start(id) => Some(id.as_str()),
+            WorkflowMode::Browse => self.live_workflows.selected_id.as_deref(),
+        }
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn live_workflows_history_title(&self, workflow_id: &str) -> Option<&str> {
+        self.live_workflows
+            .workflow_by_id(workflow_id)
+            .map(|w| w.name.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn live_workflows_history_status(
+        &self,
+        workflow_id: &str,
+    ) -> crate::actions::DetailStatus {
+        if self.live_workflows.loaded {
+            if self.live_workflows.workflow_by_id(workflow_id).is_some() {
+                crate::actions::DetailStatus::Available
+            } else {
+                crate::actions::DetailStatus::Missing
+            }
+        } else {
+            crate::actions::DetailStatus::Unloaded
+        }
+    }
+
+    pub(crate) fn live_workflows_has_unsaved_draft(&self, target_id: Option<&str>) -> bool {
+        if !self.live_workflows.has_active_dirty_draft() {
+            return false;
+        }
+        match &self.live_workflows.mode {
+            WorkflowMode::Create => true,
+            WorkflowMode::Edit(cur_id) => target_id != Some(cur_id.as_str()),
+            WorkflowMode::Browse | WorkflowMode::Start(_) => false,
+        }
+    }
+
+    pub(crate) fn restore_live_workflow_detail(
+        &mut self,
+        target_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.services_ready() {
+            self.ensure_live_workflows_loaded(cx);
+        }
+        match target_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(workflow_id) => {
+                if self.live_workflows.selected_id.as_deref() == Some(workflow_id)
+                    || matches!(
+                        &self.live_workflows.mode,
+                        WorkflowMode::Edit(id) | WorkflowMode::Start(id) if id == workflow_id
+                    )
+                {
+                    self.live_workflows.narrow_detail_open = true;
+                    if self.live_workflows.loaded_yaml_for.as_deref() != Some(workflow_id)
+                        && self.services_ready()
+                    {
+                        self.request_live_workflow_read(workflow_id.to_owned(), cx);
+                    }
+                    return;
+                }
+                self.apply_live_workflow_selection(workflow_id.to_owned(), cx);
+            }
+            None => {
+                if self.live_workflows.mode != WorkflowMode::Browse {
+                    self.live_workflows.mode = WorkflowMode::Browse;
+                }
+                self.live_workflows.narrow_detail_open = false;
+            }
+        }
+    }
+
     pub(super) fn select_live_workflow(&mut self, workflow_id: String, cx: &mut Context<Self>) {
+        let workflow_id = workflow_id.trim().to_owned();
+        if workflow_id.is_empty() {
+            return;
+        }
+        self.record_live_detail_transition(
+            Page::Marketplace,
+            crate::actions::SubPage::Workflows,
+            Some(crate::actions::DetailTarget::Workflow(workflow_id.clone())),
+        );
+        self.apply_live_workflow_selection(workflow_id, cx);
+    }
+
+    fn apply_live_workflow_selection(&mut self, workflow_id: String, cx: &mut Context<Self>) {
         self.live_workflows.stash_active_draft_if_dirty();
         let same = self.live_workflows.selected_id.as_deref() == Some(workflow_id.as_str());
         self.live_workflows.selected_id = Some(workflow_id.clone());
