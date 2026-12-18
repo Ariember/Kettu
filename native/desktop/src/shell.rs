@@ -449,62 +449,60 @@ impl Workbench {
             .pl(px(if width < 480. { 12. } else { 20. }))
             .pr(px(12.));
         if let Some(live) = &self.live {
-            let reason = self.live_reason(index);
-            let failed = live.error.is_some()
-                || session.live.error.is_some()
-                || matches!(reason, Some("auth_required" | "session_failed"));
-            let status = reason.map_or_else(
-                || t.tr("Local · Connected", "本机已连接"),
-                |code| crate::host::live::label(code, t),
-            );
-            head = head.child(
-                row()
-                    .id("local-service-status")
-                    .gap(px(6.))
-                    .min_w_0()
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c(if failed { "danger" } else { "text-secondary" }))
-                    .child(
-                        div()
-                            .id("local-service-label")
-                            .role(gpui::Role::Status)
-                            .aria_label(status)
-                            .truncate()
-                            .child(status),
-                    )
-                    .when(failed, |d| {
-                        if let Some(epoch) = session.failed_turn_epoch() {
-                            let label = t.tr("Retry failed turn", "重试失败的任务");
-                            return d.child(
-                                button("live-retry-turn", "RefreshIcon", label, t)
-                                    .w_auto()
-                                    .px(px(6.))
-                                    .gap(px(4.))
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_host_for(
-                                            index,
-                                            crate::host::Request::Retry { epoch },
-                                            cx,
-                                        );
-                                    })),
-                            );
-                        }
-                        let retry = if live.error.is_some() {
-                            t.tr("Reconnect", "重新连接")
-                        } else {
-                            t.tr("Retry", "重试")
-                        };
-                        d.child(
-                            button("live-retry", "RefreshIcon", retry, t)
-                                .flex_shrink_0()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.retry_live(index, window, cx);
-                                })),
+            if let Some(code) = self.live_reason(index) {
+                let failed = live.error.is_some()
+                    || session.live.error.is_some()
+                    || matches!(code, "auth_required" | "session_failed");
+                let status = crate::host::live::label(code, t);
+                head = head.child(
+                    row()
+                        .id("local-service-status")
+                        .gap(px(6.))
+                        .min_w_0()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c(if failed { "danger" } else { "text-secondary" }))
+                        .child(
+                            div()
+                                .id("local-service-label")
+                                .role(gpui::Role::Status)
+                                .aria_label(status)
+                                .truncate()
+                                .child(status),
                         )
-                    })
-                    .tooltip(move |window, cx| Tooltip::new(status).build(window, cx)),
-            );
+                        .when(failed, |d| {
+                            if let Some(epoch) = session.failed_turn_epoch() {
+                                let label = t.tr("Retry failed turn", "重试失败的任务");
+                                return d.child(
+                                    button("live-retry-turn", "RefreshIcon", label, t)
+                                        .w_auto()
+                                        .px(px(6.))
+                                        .gap(px(4.))
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.send_host_for(
+                                                index,
+                                                crate::host::Request::Retry { epoch },
+                                                cx,
+                                            );
+                                        })),
+                                );
+                            }
+                            let retry = if live.error.is_some() {
+                                t.tr("Reconnect", "重新连接")
+                            } else {
+                                t.tr("Retry", "重试")
+                            };
+                            d.child(
+                                button("live-retry", "RefreshIcon", retry, t)
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.retry_live(index, window, cx);
+                                    })),
+                            )
+                        })
+                        .tooltip(move |window, cx| Tooltip::new(status).build(window, cx)),
+                );
+            }
         } else if self.host.as_ref().is_some_and(|h| h.disconnected()) {
             head = head.child(t.tr(
                 "Test host disconnected. Restart the preview.",
