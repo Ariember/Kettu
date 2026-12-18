@@ -1447,6 +1447,19 @@ export interface ReturnedMessage {
   content: UserContent[]
 }
 
+/** One non-consuming preview entry for a returned draft kept on the host. */
+export interface ReturnedDraftPreview {
+  key: string
+  at: number
+  text: string | null
+}
+
+/** Bounded non-consuming preview of returned drafts for one session (or New session when null). */
+export interface ReturnedPreview {
+  drafts: ReturnedDraftPreview[]
+  more: boolean
+}
+
 /** One of a session's pull requests for its sidebar row; `state` null until gh has answered. */
 export interface SessionPullRequest {
   url: string
@@ -3555,6 +3568,13 @@ export interface HostContract {
   // Messages the host kept to give back, oldest first, for a session or for New session (null);
   // with no sessionId, every one.
   'sessions.takeReturned': { params: { sessionId?: string | null }; result: ReturnedMessage[] }
+  // Non-consuming preview of returned drafts for one session (or New session when null).
+  'sessions.previewReturned': { params: { sessionId: string | null }; result: ReturnedPreview }
+  // Explicitly removes one restorable plain-text returned draft by its in-process preview key.
+  'sessions.dismissReturned': {
+    params: { sessionId: string | null; key: string }
+    result: { dismissed: boolean }
+  }
   'sessions.removeAll': { params: void; result: void }
   // One of `optionId`, `answers` and `values`: a question's answers go together, only those given;
   // `values` submits an MCP server's form. `note` goes with an option that takes one.
@@ -4758,6 +4778,8 @@ export const HOST_METHODS = [
   'sessions.delete',
   'sessions.removeEmpty',
   'sessions.takeReturned',
+  'sessions.previewReturned',
+  'sessions.dismissReturned',
   'sessions.removeAll',
   'routines.list',
   'routines.create',

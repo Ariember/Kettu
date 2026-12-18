@@ -5077,6 +5077,25 @@ export function createValidators(platform: Platform): Validators {
       if (o.sessionId === undefined) return {}
       return { sessionId: o.sessionId === null ? null : sessionId(o) }
     },
+    'sessions.previewReturned': (params) => {
+      const o = fields(params)
+      for (const k of Object.keys(o)) {
+        if (k !== 'sessionId') throw invalidParams('unexpected field')
+      }
+      if (o.sessionId === undefined) throw invalidParams('sessionId must be a session id or null')
+      return { sessionId: o.sessionId === null ? null : sessionId(o) }
+    },
+    'sessions.dismissReturned': (params) => {
+      const o = fields(params)
+      for (const k of Object.keys(o)) {
+        if (k !== 'sessionId' && k !== 'key') throw invalidParams('unexpected field')
+      }
+      if (o.sessionId === undefined) throw invalidParams('sessionId must be a session id or null')
+      if (typeof o.key !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(o.key)) {
+        throw invalidParams('key is invalid')
+      }
+      return { sessionId: o.sessionId === null ? null : sessionId(o), key: o.key }
+    },
     'sessions.removeEmpty': (params) => {
       const keep = fields(params).keep
       if (!Array.isArray(keep) || keep.length > KEPT_SESSIONS) {

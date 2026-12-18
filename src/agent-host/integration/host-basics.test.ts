@@ -1,7 +1,7 @@
 // Consolidated host startup, driver selection, sign-in, model refresh, and device delivery integration tests.
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { writeFile, rm } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { AgentStatus, HostEvent } from '@shared/agent-host'
 import { startTestHost, type TestHost, TestPort } from '../testing/harness'
@@ -804,6 +804,309 @@ describe('tool-output-append', () => {
         text: '/error --silent --hold 200',
         attachmentIds: [],
       })
+    })
+  })
+
+  describe('returned draft non-consuming preview and explicit dismiss', () => {
+    it('keeps previews non-consuming, enforces port/session isolation, dismisses one identical-text item, and preserves unsupported drafts for takeReturned', async () => {
+      const host = await startTestHost()
+      hosts.push(host)
+      const sender = host.connect()
+      const other = host.connect({ id: 'paired-other-1', name: 'Other Device' })
+
+      const { id } = await sender.request('sessions.create', {
+        agentId: 'fake-agent',
+        projectPath: host.project,
+      })
+      await sender.open(id)
+      await sender.untilStatus(id, 'ready')
+
+      const sendFailing = async (
+        content: Parameters<typeof sender.request<'sessions.prompt'>>[1]['content'],
+      ) => {
+        const before = sender.events.filter((event) => event.type === 'session.returned').length
+        await sender.request('sessions.prompt', { sessionId: id, content })
+        await sender.until(
+          () => sender.events.filter((event) => event.type === 'session.returned').length > before,
+        )
+        await sender.untilStatus(id, 'ready')
+      }
+
+      // Two identical plain-text drafts plus one image-backed draft.
+      const imageData = randomBytes(64).toString('base64')
+      await sendFailing([{ type: 'text', text: '/error --silent' }])
+      await sendFailing([{ type: 'text', text: '/error --silent' }])
+      await sendFailing([
+        { type: 'text', text: '/error --silent' },
+        { type: 'ref', ref: { kind: 'image', mimeType: 'image/png', data: imageData } },
+      ])
+
+      // Missing sessionId and malformed key are rejected without echoing secrets.
+      const badKey = 'bad key with secret-991'
+      await expect(
+        sender.request('sessions.previewReturned', {} as unknown as { sessionId: string | null }),
+      ).rejects.toMatchObject({ code: 'invalid_params' })
+      await expect(
+        sender.request('sessions.dismissReturned', { sessionId: id, key: badKey }),
+      ).rejects.toSatisfy((error: { code?: string; message?: string }) => {
+        return error.code === 'invalid_params' && !String(error.message ?? '').includes(badKey)
+      })
+
+      // Repeated preview is non-consuming and yields stable, distinct opaque keys.
+      const firstPreview = await sender.request('sessions.previewReturned', { sessionId: id })
+      const secondPreview = await sender.request('sessions.previewReturned', { sessionId: id })
+      expect(secondPreview).toEqual(firstPreview)
+      expect(firstPreview.more).toBe(false)
+      expect(firstPreview.drafts).toHaveLength(3)
+      expect(firstPreview.drafts.map((draft) => draft.text)).toEqual([
+        '/error --silent',
+        '/error --silent',
+        null,
+      ])
+      const [firstDraft, secondDraft, imageDraft] = firstPreview.drafts
+      expect(firstDraft!.key).not.toBe(secondDraft!.key)
+      expect(secondDraft!.key).not.toBe(imageDraft!.key)
+
+      // Other port and other sessionId cannot preview or dismiss sender's drafts.
+      expect(await other.request('sessions.previewReturned', { sessionId: id })).toEqual({
+        drafts: [],
+        more: false,
+      })
+      expect(await sender.request('sessions.previewReturned', { sessionId: null })).toEqual({
+        drafts: [],
+        more: false,
+      })
+      expect(
+        await other.request('sessions.dismissReturned', { sessionId: id, key: firstDraft!.key }),
+      ).toEqual({ dismissed: false })
+      expect(
+        await sender.request('sessions.dismissReturned', {
+          sessionId: null,
+          key: firstDraft!.key,
+        }),
+      ).toEqual({ dismissed: false })
+
+      // Non-restorable (image) draft cannot be dismissed via dismissReturned.
+      expect(
+        await sender.request('sessions.dismissReturned', { sessionId: id, key: imageDraft!.key }),
+      ).toEqual({ dismissed: false })
+
+      // Dismissing first identical-text draft removes only that exact record.
+      expect(
+        await sender.request('sessions.dismissReturned', { sessionId: id, key: firstDraft!.key }),
+      ).toEqual({ dismissed: true })
+      expect(
+        await sender.request('sessions.dismissReturned', { sessionId: id, key: firstDraft!.key }),
+      ).toEqual({ dismissed: false })
+
+      const afterDismiss = await sender.request('sessions.previewReturned', { sessionId: id })
+      expect(afterDismiss.drafts).toEqual([secondDraft, imageDraft])
+
+      // Legacy takeReturned still yields the untouched remaining text and full image message.
+      const taken = await sender.request('sessions.takeReturned', { sessionId: id })
+      expect(taken).toHaveLength(2)
+      expect(taken[0]).toEqual({
+        sessionId: id,
+        content: [{ type: 'text', text: '/error --silent' }],
+      })
+      expect(taken[1]).toEqual({
+        sessionId: id,
+        content: [
+          { type: 'text', text: '/error --silent' },
+          { type: 'ref', ref: { kind: 'image', mimeType: 'image/png', data: imageData } },
+        ],
+      })
+      // Expired key after takeReturned returns dismissed: false.
+      expect(
+        await sender.request('sessions.dismissReturned', { sessionId: id, key: secondDraft!.key }),
+      ).toEqual({ dismissed: false })
+    })
+
+    it('caps preview at 8 with more, guards text limits/NUL/surrogates/multi-block, persists dismissals without keys, and invalidates keys across restarts', async () => {
+      const dir1 = await tempFolder('kettu-returned-preview-1-')
+      const dir2 = await tempFolder('kettu-returned-preview-2-')
+      const stateDir1 = path.join(dir1, 'state')
+      const stateDir2 = path.join(dir2, 'state')
+      const returnedFile1 = path.join(stateDir1, 'returned.json')
+      const returnedFile2 = path.join(stateDir2, 'returned.json')
+      await mkdir(stateDir1, { recursive: true })
+      await mkdir(stateDir2, { recursive: true })
+
+      const maxText = 'x'.repeat(65_536)
+      const overText = 'y'.repeat(65_537)
+      const emojiText = 'Keep valid emoji 🚀🔥'
+      const loneHigh = 'bad-\uD800-high'
+      const loneLow = 'bad-\uDC00-low'
+      const edgeSession = 'sess-returned-edges'
+      await writeFile(
+        returnedFile1,
+        JSON.stringify({
+          version: 1,
+          messages: [
+            ...Array.from({ length: 8 }, (_, index) => ({
+              sessionId: null,
+              at: 1_700_000_000_000 + index,
+              content: [
+                {
+                  type: 'text',
+                  text: index === 0 ? maxText : index === 1 ? emojiText : `draft-${index}`,
+                },
+              ],
+            })),
+            {
+              sessionId: null,
+              at: 1_700_000_000_099,
+              content: [{ type: 'text', text: 'draft-ninth' }],
+            },
+            {
+              sessionId: edgeSession,
+              at: 1_700_000_001_000,
+              content: [
+                {
+                  type: 'text',
+                  text: '/review src/a.ts 🚀',
+                  command: { name: 'review', origin: { kind: 'user' }, sent: 'Review src/a.ts 🚀' },
+                },
+              ],
+            },
+            {
+              sessionId: edgeSession,
+              at: 1_700_000_001_001,
+              content: [{ type: 'text', text: overText }],
+            },
+            {
+              sessionId: edgeSession,
+              at: 1_700_000_001_002,
+              content: [{ type: 'text', text: 'has\0nul' }],
+            },
+            {
+              sessionId: edgeSession,
+              at: 1_700_000_001_003,
+              content: [
+                { type: 'text', text: 'block-1' },
+                { type: 'text', text: 'block-2' },
+              ],
+            },
+            {
+              sessionId: edgeSession,
+              at: 1_700_000_001_004,
+              content: [{ type: 'text', text: loneHigh }],
+            },
+            {
+              sessionId: edgeSession,
+              at: 1_700_000_001_005,
+              content: [{ type: 'text', text: loneLow }],
+            },
+          ],
+        }),
+      )
+
+      const first = await startTestHost({ userDataPath: dir1 })
+      hosts.push(first)
+      const port = first.connect()
+
+      // 9 unowned drafts for New session (null) cap at 8 with more: true; 65536-unit text and emoji are allowed.
+      const nullPage = await port.request('sessions.previewReturned', { sessionId: null })
+      expect(nullPage.more).toBe(true)
+      expect(nullPage.drafts).toHaveLength(8)
+      expect(nullPage.drafts[0]!.text).toBe(maxText)
+      expect(nullPage.drafts[1]!.text).toBe(emojiText)
+
+      // Dismiss one draft -> remaining 8 fit on one page (more: false).
+      const dismissedKey = nullPage.drafts[0]!.key
+      const keptKeyBeforeRestart = nullPage.drafts[1]!.key
+      expect(
+        await port.request('sessions.dismissReturned', { sessionId: null, key: dismissedKey }),
+      ).toEqual({ dismissed: true })
+      const nullAfter = await port.request('sessions.previewReturned', { sessionId: null })
+      expect(nullAfter.more).toBe(false)
+      expect(nullAfter.drafts).toHaveLength(8)
+      expect(nullAfter.drafts[0]!.text).toBe(emojiText)
+      expect(nullAfter.drafts[7]!.text).toBe('draft-ninth')
+
+      // Slash command with emoji restores; >65536, NUL, multi-block, and lone surrogates yield text: null and cannot be dismissed.
+      const edgePreview = await port.request('sessions.previewReturned', { sessionId: edgeSession })
+      expect(edgePreview.more).toBe(false)
+      expect(edgePreview.drafts.map((draft) => draft.text)).toEqual([
+        '/review src/a.ts 🚀',
+        null,
+        null,
+        null,
+        null,
+        null,
+      ])
+      for (const blocked of edgePreview.drafts.slice(1)) {
+        expect(
+          await port.request('sessions.dismissReturned', {
+            sessionId: edgeSession,
+            key: blocked.key,
+          }),
+        ).toEqual({ dismissed: false })
+      }
+      expect(
+        await port.request('sessions.dismissReturned', {
+          sessionId: edgeSession,
+          key: edgePreview.drafts[0]!.key,
+        }),
+      ).toEqual({ dismissed: true })
+
+      await first.stop()
+
+      // Verify the dismissals actually persisted to disk without writing any preview keys.
+      const persistedRaw = await readFile(returnedFile1, 'utf8')
+      expect(persistedRaw).not.toContain(dismissedKey)
+      expect(persistedRaw).not.toContain(keptKeyBeforeRestart)
+      const persisted = JSON.parse(persistedRaw) as {
+        version: number
+        messages: Array<{ sessionId: string | null; content: unknown[]; at: number }>
+      }
+      expect(persisted.version).toBe(1)
+      expect(persisted.messages.every((item) => !('key' in item))).toBe(true)
+      const persistedNull = persisted.messages.filter((item) => item.sessionId === null)
+      expect(persistedNull).toHaveLength(8)
+      expect(persistedNull[0]!.content).toEqual([{ type: 'text', text: emojiText }])
+      expect(persistedNull[7]!.content).toEqual([{ type: 'text', text: 'draft-ninth' }])
+      const persistedEdge = persisted.messages.filter((item) => item.sessionId === edgeSession)
+      expect(persistedEdge.map((item) => item.content)).toEqual([
+        [{ type: 'text', text: overText }],
+        [{ type: 'text', text: 'has\0nul' }],
+        [
+          { type: 'text', text: 'block-1' },
+          { type: 'text', text: 'block-2' },
+        ],
+        [{ type: 'text', text: loneHigh }],
+        [{ type: 'text', text: loneLow }],
+      ])
+
+      // Hand the persisted returned file into a fresh isolated profile to verify restart semantics cleanly.
+      await writeFile(returnedFile2, persistedRaw)
+      const second = await startTestHost({ userDataPath: dir2 })
+      hosts.push(second)
+      const port2 = second.connect()
+      expect(
+        await port2.request('sessions.dismissReturned', {
+          sessionId: null,
+          key: keptKeyBeforeRestart,
+        }),
+      ).toEqual({ dismissed: false })
+      const nullAfterRestart = await port2.request('sessions.previewReturned', { sessionId: null })
+      expect(nullAfterRestart.more).toBe(false)
+      expect(nullAfterRestart.drafts).toHaveLength(8)
+      expect(nullAfterRestart.drafts[0]!.text).toBe(emojiText)
+      expect(nullAfterRestart.drafts[0]!.key).not.toBe(keptKeyBeforeRestart)
+
+      const edgeTaken = await port2.request('sessions.takeReturned', { sessionId: edgeSession })
+      expect(edgeTaken).toHaveLength(5)
+      expect(edgeTaken[0]!.content).toEqual([{ type: 'text', text: overText }])
+      expect(edgeTaken[1]!.content).toEqual([{ type: 'text', text: 'has\0nul' }])
+      expect(edgeTaken[2]!.content).toEqual([
+        { type: 'text', text: 'block-1' },
+        { type: 'text', text: 'block-2' },
+      ])
+      expect(edgeTaken[3]!.content).toEqual([{ type: 'text', text: loneHigh }])
+      expect(edgeTaken[4]!.content).toEqual([{ type: 'text', text: loneLow }])
+
+      await second.stop()
     })
   })
 })

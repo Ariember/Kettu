@@ -68,7 +68,9 @@ import {
   type PlanProgress,
   type RemoteDelegationRecordParams,
   type RetrySwitchAgentParams,
+  type ReturnedDraftPreview,
   type ReturnedMessage,
+  type ReturnedPreview,
   type RunningWork,
   type SessionAttention,
   type SessionBranchesResult,
@@ -2603,6 +2605,49 @@ function attachmentIds(content: readonly UserContent[]): string[] {
   )
 }
 
+const MAX_RETURNED_PREVIEW_DRAFTS = 8
+const MAX_RETURNED_PREVIEW_TEXT_UNITS = 65_536
+
+function hasUnpairedSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0
+      if (next < 0xdc00 || next > 0xdfff) return true
+      i++
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Returns the original text only when `content` is a single restorable plain-text (or slash
+ * command) block within 65,536 UTF-16 code units, non-empty, free of NUL bytes, and well-formed
+ * UTF-16 (no unpaired surrogates). Multi-block, media, attachment, oversized, or unrestorable
+ * content yields null untouched.
+ */
+function restorableReturnedText(content: readonly UserContent[]): string | null {
+  if (!Array.isArray(content) || content.length !== 1) return null
+  const part = content[0]
+  if (!part || typeof part !== 'object' || part.type !== 'text') return null
+  for (const key of Object.keys(part)) {
+    if (key !== 'type' && key !== 'text' && key !== 'command') return null
+  }
+  const text = part.text
+  if (
+    typeof text !== 'string' ||
+    text.trim().length === 0 ||
+    text.length > MAX_RETURNED_PREVIEW_TEXT_UNITS ||
+    text.includes('\0') ||
+    hasUnpairedSurrogate(text)
+  ) {
+    return null
+  }
+  return text
+}
+
 /** Thread entry kinds that are external records rather than output of a running turn. */
 const NON_TURN_OUTPUT_KINDS: ReadonlySet<ThreadEntry['kind']> = new Set([
   'turn_end',
@@ -3341,6 +3386,8 @@ export class SessionManager {
    * is that port's while it is open, which no file keeps.
    */
   private returned: (ReturnedFile['messages'][number] & { portId?: string })[] = []
+  /** Opaque in-process keys bound to each live returned record object; never written to disk. */
+  private readonly returnedKeys = new WeakMap<(typeof this.returned)[number], string>()
   /** The timers that carry sessions on once the window that stopped them resets, by session. */
   private readonly continues = new Map<string, ReturnType<typeof setTimeout>>()
   /** Scheduled wake-up timestamps (epoch ms) for active continuation timers, by session. */
@@ -18346,6 +18393,60 @@ export class SessionManager {
       throw error
     }
     return this.summary(live.id)
+  }
+
+  private returnedKeyOf(message: (typeof this.returned)[number]): string {
+    const existing = this.returnedKeys.get(message)
+    if (existing !== undefined) return existing
+    const key = randomUUID()
+    this.returnedKeys.set(message, key)
+    return key
+  }
+
+  /**
+   * Lists up to 8 returned drafts for `sessionId` visible to `portId` without consuming them.
+   * Only single plain-text (including slash command) drafts within the restore budget expose
+   * `text`; multi-part, attachment, image, oversized, or unrestorable drafts return `text: null`
+   * while staying intact in `this.returned`.
+   */
+  previewReturned(sessionId: string | null, portId?: string): ReturnedPreview {
+    const drafts: ReturnedDraftPreview[] = []
+    let more = false
+    for (const message of this.returned) {
+      if (message.sessionId !== sessionId) continue
+      if (message.portId !== undefined && message.portId !== portId) continue
+      if (drafts.length >= MAX_RETURNED_PREVIEW_DRAFTS) {
+        more = true
+        break
+      }
+      drafts.push({
+        key: this.returnedKeyOf(message),
+        at: message.at,
+        text: restorableReturnedText(message.content),
+      })
+    }
+    return { drafts, more }
+  }
+
+  /**
+   * Removes exactly one returned draft matching its in-process `key`, `sessionId`, and `portId`
+   * (or unowned) when it holds a restorable plain-text draft. Unrestorable drafts, mismatched
+   * ownership, and expired keys are never removed.
+   */
+  dismissReturned(sessionId: string | null, key: string, portId?: string): { dismissed: boolean } {
+    const index = this.returned.findIndex(
+      (message) =>
+        message.sessionId === sessionId &&
+        (message.portId === undefined || message.portId === portId) &&
+        this.returnedKeys.get(message) === key,
+    )
+    if (index === -1) return { dismissed: false }
+    const target = this.returned[index]!
+    if (restorableReturnedText(target.content) === null) return { dismissed: false }
+    this.returned.splice(index, 1)
+    this.returnedKeys.delete(target)
+    this.saveReturned()
+    return { dismissed: true }
   }
 
   /**

@@ -10441,6 +10441,10 @@ export class AgentHost {
       'sessions.removeEmpty': ({ keep }) => sessions.removeEmptyOnce(keep),
       'sessions.takeReturned': ({ sessionId }, { portId }) =>
         sessions.takeReturned(sessionId, portId),
+      'sessions.previewReturned': ({ sessionId }, { portId }) =>
+        sessions.previewReturned(sessionId, portId),
+      'sessions.dismissReturned': ({ sessionId, key }, { portId }) =>
+        sessions.dismissReturned(sessionId, key, portId),
       'routines.list': () => routines.list(),
       'routines.create': (draft) => routines.create(draft),
       'routines.update': ({ routineId, changes }) => routines.update(routineId, changes),
