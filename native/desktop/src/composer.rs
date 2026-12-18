@@ -1,6 +1,7 @@
 mod attachments;
 pub(crate) use attachments::Submission;
 mod completions;
+mod input_history;
 mod lightbox;
 mod live;
 mod models;
@@ -142,6 +143,15 @@ impl EffortLevel {
             Self::Medium => t.tr("Medium", "中"),
             Self::High => t.tr("High", "高"),
             Self::Max => t.tr("Max", "极高"),
+        }
+    }
+
+    fn cycle(self) -> Self {
+        match self {
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Max,
+            Self::Max => Self::Low,
         }
     }
 }
@@ -749,6 +759,7 @@ pub(crate) struct Composer {
     pub(crate) open_menu: Option<ComposerMenu>,
     pub(crate) worktree: worktree::State,
     usage: usage::State,
+    input_history: input_history::InputHistory,
     highlight: completions::Highlight,
     mention_target: Option<completions::MentionTarget>,
     dismissed_at: Option<(ComposerMenu, Point<Pixels>)>,
@@ -776,7 +787,10 @@ impl Composer {
                     if !input.read(cx).is_composing() {
                         this.composer.committed = input.read(cx).text().clone();
                         let text = this.composer.committed.to_string();
-                        this.sync_inline_trigger_menu(&text, window, cx);
+                        if !this.composer.input_history.consume_apply(&text) {
+                            this.composer.input_history.clear();
+                            this.sync_inline_trigger_menu(&text, window, cx);
+                        }
                     }
                     cx.notify();
                 }
@@ -844,6 +858,7 @@ impl Composer {
             open_menu: None,
             worktree,
             usage: usage::State::default(),
+            input_history: input_history::InputHistory::default(),
             highlight: completions::Highlight::default(),
             mention_target: None,
             dismissed_at: None,
@@ -921,6 +936,7 @@ impl Composer {
         cx: &mut Context<Workbench>,
     ) {
         self.open_menu = None;
+        self.input_history.clear();
         self.committed = self.input.update(cx, |state, cx| {
             state.set_value(text, window, cx);
             // Multiline set_value resets to 0..0. Restore the caret even when
@@ -941,6 +957,7 @@ impl Composer {
 
     pub(crate) fn switch_session(&mut self, from: usize, to: usize) {
         self.open_menu = None;
+        self.input_history.clear();
         self.mention_target = None;
         self.dismissed_at = None;
         self.drafts.switch(from, to);
@@ -1842,6 +1859,70 @@ impl Workbench {
         cx.notify();
     }
 
+    fn step_input_history(
+        &mut self,
+        index: usize,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.page != Page::Chat
+            || self.active != index
+            || self.onboarding.is_some()
+            || !self.composer.editor_focused(window, cx)
+            || self.composer.is_composing(cx)
+            || self.composer.open_menu.is_some()
+            || self.inline_open(cx)
+            || self.composer.lightbox.is_some()
+            || self.overlay.is_some()
+            || self.layout.drawer
+            || self.layout.tabs_menu
+            || self.sidebar.has_popup()
+            || self.sidebar.peek.visible()
+            || self.panel_covers_chat(window)
+        {
+            return false;
+        }
+        let text = self.composer.value(cx);
+        let selection = self.composer.input.read(cx).selected_range();
+        let sending = self.host.as_ref().is_some_and(|host| host.sending(index));
+        let Some(session) = self.sessions.get(index) else {
+            return false;
+        };
+        if session.archived {
+            return false;
+        }
+        let step = self
+            .composer
+            .input_history
+            .step(input_history::StepContext {
+                session_ix: index,
+                session_key: session.live.session_key(),
+                messages: &session.messages,
+                text: &text,
+                selection,
+                forward,
+                sending,
+            });
+        match step {
+            input_history::HistoryStep::Pass => false,
+            input_history::HistoryStep::Keep => true,
+            input_history::HistoryStep::Apply { text, selection } => {
+                self.composer.open_menu = None;
+                self.composer.input_history.expect_apply(&text);
+                self.composer.committed = self.composer.input.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                    let current = state.text().to_string();
+                    let clamped = input_history::clamp_selection(&current, selection);
+                    state.set_selected_range(clamped, cx);
+                    state.text().clone()
+                });
+                cx.notify();
+                true
+            }
+        }
+    }
+
     fn try_empty_composer_queue_send(
         &mut self,
         index: usize,
@@ -1938,6 +2019,7 @@ impl Workbench {
                 self.composer.worktree.clear_after_create(&active_project);
             }
             self.track_composed_text(displayed, raw);
+            self.composer.input_history.clear();
             self.composer.drafts.current.dismissed_suggestion = None;
             self.composer.drafts.current.attachments.clear();
             self.composer.open_menu = None;
@@ -3959,6 +4041,40 @@ impl Workbench {
                             window.prevent_default();
                             return;
                         }
+                        if this.page == Page::Chat
+                            && this.active == index
+                            && this.onboarding.is_none()
+                            && !event.is_held
+                            && !this.sessions.get(index).is_none_or(|s| s.archived)
+                            && this.composer.editor_focused(window, cx)
+                            && !this.composer.is_composing(cx)
+                            && this.composer.open_menu.is_none()
+                            && !this.inline_open(cx)
+                            && this.composer.lightbox.is_none()
+                            && this.overlay.is_none()
+                            && !this.layout.drawer
+                            && !this.layout.tabs_menu
+                            && !this.sidebar.has_popup()
+                            && !this.sidebar.peek.visible()
+                            && !this.panel_covers_chat(window)
+                            && crate::keys::matches_binding(&event.keystroke, "Alt+E")
+                        {
+                            let handled = if this.live.is_some() {
+                                this.cycle_live_effort(cx)
+                            } else if this.host.is_none() {
+                                let next = this.active_effort().cycle();
+                                this.composer.drafts.current.effort = Some(next);
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            };
+                            if handled {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                return;
+                            }
+                        }
                         if this.active == index
                             && !this.settings.send_with_enter
                             && this.composer.editor_focused(window, cx)
@@ -3974,14 +4090,24 @@ impl Workbench {
                 ))
                 // GPUI dispatches input actions before raw key events. Capture only
                 // unmodified choices here, before the textarea can move or submit.
-                .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                    if !this.step_model(true, cx) {
+                .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
+                    if this.step_model(true, cx) {
+                        return;
+                    }
+                    if this.inline_open(cx) {
                         this.step_inline(true, window, cx);
+                    } else if this.step_input_history(index, true, window, cx) {
+                        cx.stop_propagation();
                     }
                 }))
-                .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                    if !this.step_model(false, cx) {
+                .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
+                    if this.step_model(false, cx) {
+                        return;
+                    }
+                    if this.inline_open(cx) {
                         this.step_inline(false, window, cx);
+                    } else if this.step_input_history(index, false, window, cx) {
+                        cx.stop_propagation();
                     }
                 }))
                 .capture_action(cx.listener(|this, action: &Enter, window, cx| {
@@ -4022,8 +4148,30 @@ impl Workbench {
                         cx.stop_propagation();
                     }
                 }))
-                .capture_action(cx.listener(|this, _: &OutdentInline, _, cx| {
-                    if this.host.is_none() && !this.composer.is_composing(cx) {
+                .capture_action(cx.listener(move |this, _: &OutdentInline, window, cx| {
+                    if this.page != Page::Chat
+                        || this.active != index
+                        || this.onboarding.is_some()
+                        || this.sessions.get(index).is_none_or(|s| s.archived)
+                        || !this.composer.editor_focused(window, cx)
+                        || this.composer.is_composing(cx)
+                        || this.composer.open_menu.is_some()
+                        || this.inline_open(cx)
+                        || this.composer.lightbox.is_some()
+                        || this.overlay.is_some()
+                        || this.layout.drawer
+                        || this.layout.tabs_menu
+                        || this.sidebar.has_popup()
+                        || this.sidebar.peek.visible()
+                        || this.panel_covers_chat(window)
+                    {
+                        return;
+                    }
+                    if this.live.is_some() {
+                        if this.cycle_live_mode(cx) {
+                            cx.stop_propagation();
+                        }
+                    } else if this.host.is_none() {
                         this.composer.drafts.current.permission =
                             this.composer.drafts.current.permission.cycle_safe();
                         cx.stop_propagation();

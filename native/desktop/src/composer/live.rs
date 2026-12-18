@@ -594,4 +594,333 @@ impl Workbench {
         )
         .into_any_element()
     }
+
+    pub(super) fn cycle_live_mode(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.live.is_none() || self.page != Page::Chat || self.composer.open_menu.is_some() {
+            return false;
+        }
+        let id = self.active;
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        if session.archived || session.live.preview.is_some() || self.live_reason(id).is_some() {
+            return false;
+        }
+        if session.is_draft() {
+            let Some(checked) = session.live.checked.as_ref() else {
+                return false;
+            };
+            if checked.modes.is_empty() {
+                return false;
+            }
+            let current = checked
+                .mode
+                .as_deref()
+                .and_then(|active| checked.modes.iter().position(|c| c.id == active));
+            let candidates: Vec<ModeCandidate<'_>> = checked
+                .modes
+                .iter()
+                .map(|c| ModeCandidate {
+                    id: Some(c.id.as_str()),
+                    name: c.name.as_str(),
+                    full_access: c.full_access,
+                })
+                .collect();
+            let Some(next) = next_safe_mode_index(&candidates, current) else {
+                return false;
+            };
+            let next_id = checked.modes[next].id.clone();
+            if let Some(checked) = self.sessions[id].live.checked.as_mut() {
+                checked.mode = Some(next_id);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+
+        let Some(state) = session.option_state() else {
+            if !session.live.current() {
+                return false;
+            }
+            self.load_options(cx);
+            return true;
+        };
+        let Phase::Ready(menu) = &state.phase else {
+            return false;
+        };
+        let Some(group) = menu.groups.iter().find(|g| g.kind == Kind::Mode) else {
+            return false;
+        };
+        if group.disabled || group.choices.is_empty() {
+            return false;
+        }
+        let queued = group.choices.iter().any(|c| c.pending);
+        let current = group
+            .choices
+            .iter()
+            .position(|c| c.pending)
+            .or_else(|| group.choices.iter().position(|c| c.selected));
+        let candidates: Vec<ModeCandidate<'_>> = group
+            .choices
+            .iter()
+            .map(|c| ModeCandidate {
+                id: None,
+                name: c.name.as_str(),
+                full_access: c.full_access,
+            })
+            .collect();
+        let Some(next) = next_safe_mode_index(&candidates, current) else {
+            return false;
+        };
+        if group.choices[next].pending || (group.choices[next].selected && !queued) {
+            return false;
+        }
+        let pick = Pick {
+            token: state.token,
+            kind: Kind::Mode,
+            index: next,
+        };
+        self.change_option(id, pick, true, cx);
+        true
+    }
+
+    pub(super) fn cycle_live_effort(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.live.is_none() || self.page != Page::Chat || self.composer.open_menu.is_some() {
+            return false;
+        }
+        let id = self.active;
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        if session.archived || session.live.preview.is_some() || self.live_reason(id).is_some() {
+            return false;
+        }
+        let Some(state) = session.option_state() else {
+            let can_load = if session.is_draft() {
+                session.live.checked.is_some()
+            } else {
+                session.live.current()
+            };
+            if !can_load {
+                return false;
+            }
+            self.load_options(cx);
+            return true;
+        };
+        let Phase::Ready(menu) = &state.phase else {
+            return false;
+        };
+        let Some(group) = menu.groups.iter().find(|g| g.kind == Kind::Effort) else {
+            return false;
+        };
+        if group.disabled || group.choices.len() < 2 {
+            return false;
+        }
+        let queued = group.choices.iter().any(|c| c.pending);
+        let current = group
+            .choices
+            .iter()
+            .position(|c| c.pending)
+            .or_else(|| group.choices.iter().position(|c| c.selected));
+        let Some(next) = next_effort_index(group.choices.len(), current) else {
+            return false;
+        };
+        if group.choices[next].pending || (group.choices[next].selected && !queued) {
+            return false;
+        }
+        let pick = Pick {
+            token: state.token,
+            kind: Kind::Effort,
+            index: next,
+        };
+        self.change_option(id, pick, false, cx);
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ModeCandidate<'a> {
+    id: Option<&'a str>,
+    name: &'a str,
+    full_access: bool,
+}
+
+const ELEVATED_MODE_ID_TOKENS: &[&str] = &[
+    "full-access",
+    "full_access",
+    "fullaccess",
+    "bypass",
+    "danger",
+    "yolo",
+    "unrestricted",
+    "unsandboxed",
+    "no-sandbox",
+    "no_sandbox",
+    "nosandbox",
+    "skip-permission",
+    "skip_permission",
+    "dontask",
+    "dont-ask",
+    "dont_ask",
+    "never-ask",
+    "never_ask",
+    "allow-all",
+    "allow_all",
+    "auto-approve",
+    "auto_approve",
+    "trust-all",
+    "trust_all",
+    "unconfined",
+];
+
+const ELEVATED_MODE_NAME_TOKENS: &[&str] = &[
+    "full access",
+    "full-access",
+    "full_access",
+    "bypass",
+    "danger",
+    "yolo",
+    "unrestricted",
+    "unsandboxed",
+    "no sandbox",
+    "no-sandbox",
+    "without sandbox",
+    "disable sandbox",
+    "relax sandbox",
+    "skip permission",
+    "skip approval",
+    "never ask",
+    "don't ask",
+    "don’t ask",
+    "dont ask",
+    "no approval",
+    "without asking",
+    "allow all",
+    "approve all",
+    "auto-approve",
+    "auto approve",
+    "unconfined",
+    "完全访问",
+    "全部权限",
+    "绕过",
+    "跳过审批",
+    "跳过权限",
+    "无需询问",
+    "从不询问",
+    "免审批",
+    "取消沙箱",
+    "关闭沙箱",
+    "禁用沙箱",
+    "放宽沙箱",
+    "无沙箱",
+    "不受限",
+    "危险",
+];
+
+fn is_elevated_mode(id: Option<&str>, name: &str, full_access: bool) -> bool {
+    if full_access || name.trim().is_empty() {
+        return true;
+    }
+    if let Some(id) = id {
+        let lower_id = id.trim().to_ascii_lowercase();
+        if lower_id.is_empty()
+            || ELEVATED_MODE_ID_TOKENS
+                .iter()
+                .any(|token| lower_id.contains(token))
+        {
+            return true;
+        }
+    }
+    let lower_name = name.trim().to_lowercase();
+    ELEVATED_MODE_NAME_TOKENS
+        .iter()
+        .any(|token| lower_name.contains(token))
+}
+
+fn next_safe_mode_index(choices: &[ModeCandidate<'_>], current: Option<usize>) -> Option<usize> {
+    let safe: Vec<usize> = choices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (!is_elevated_mode(c.id, c.name, c.full_access)).then_some(i))
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    let next = match current {
+        Some(cur) => safe.iter().copied().find(|&i| i > cur).unwrap_or(safe[0]),
+        None => safe[0],
+    };
+    (Some(next) != current).then_some(next)
+}
+
+fn next_effort_index(len: usize, current: Option<usize>) -> Option<usize> {
+    if len < 2 {
+        return None;
+    }
+    match current {
+        Some(cur) if cur < len => Some((cur + 1) % len),
+        _ => Some(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_cycle_skips_full_access_bypass_and_relaxed_sandbox_modes() {
+        let choices = [
+            ModeCandidate {
+                id: Some("default"),
+                name: "Ask before edits",
+                full_access: false,
+            },
+            ModeCandidate {
+                id: Some("acceptEdits"),
+                name: "Accept edits",
+                full_access: false,
+            },
+            ModeCandidate {
+                id: Some("bypassPermissions"),
+                name: "Full access",
+                full_access: true,
+            },
+            ModeCandidate {
+                id: Some("no-sandbox"),
+                name: "Unrestricted sandbox",
+                full_access: false,
+            },
+            ModeCandidate {
+                id: None,
+                name: "免审批放宽沙箱",
+                full_access: false,
+            },
+            ModeCandidate {
+                id: Some("plan"),
+                name: "Plan only",
+                full_access: false,
+            },
+        ];
+
+        assert_eq!(next_safe_mode_index(&choices, Some(0)), Some(1));
+        assert_eq!(next_safe_mode_index(&choices, Some(1)), Some(5));
+        assert_eq!(next_safe_mode_index(&choices, Some(5)), Some(0));
+        // Stepping from an elevated mode drops back into safe modes.
+        assert_eq!(next_safe_mode_index(&choices, Some(2)), Some(5));
+        // Only elevated modes available => never cycles.
+        let elevated_only = [choices[2], choices[3], choices[4]];
+        assert_eq!(next_safe_mode_index(&elevated_only, Some(0)), None);
+        // Single safe mode already selected => no-op.
+        let single_safe = [choices[0], choices[2]];
+        assert_eq!(next_safe_mode_index(&single_safe, Some(0)), None);
+    }
+
+    #[test]
+    fn effort_cycle_wraps_and_skips_single_choice() {
+        assert_eq!(next_effort_index(0, None), None);
+        assert_eq!(next_effort_index(1, Some(0)), None);
+        assert_eq!(next_effort_index(3, Some(0)), Some(1));
+        assert_eq!(next_effort_index(3, Some(2)), Some(0));
+        assert_eq!(next_effort_index(3, None), Some(0));
+    }
 }
