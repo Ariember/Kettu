@@ -87,22 +87,8 @@ pub(crate) const ALL_SECTIONS: &[SectionId] = &[
 
 impl SectionId {
     pub(crate) fn available_in_live(self) -> bool {
-        matches!(
-            self,
-            Self::General
-                | Self::Appearance
-                | Self::Conversation
-                | Self::Notifications
-                | Self::Shortcuts
-                | Self::Account
-                | Self::Browser
-                | Self::Agents
-                | Self::Harnesses
-                | Self::Devtools
-                | Self::Permissions
-                | Self::Usage
-                | Self::About
-        )
+        let _ = self;
+        true
     }
 
     pub(crate) const fn index(self) -> usize {
@@ -260,6 +246,9 @@ pub(crate) enum SubPage {
     AgentDetail(usize),
     HarnessDetail(usize),
     ArchivedSessions,
+    SshServers,
+    SshCredentials,
+    SshAudit,
 }
 
 #[derive(Copy, Clone)]
@@ -459,6 +448,28 @@ pub(crate) const CATALOG: &[SearchEntry] = &[
         "inter manrope source serif jetbrains mono 字体",
     ),
     SearchEntry::new(
+        "appearance-toolbar",
+        SectionId::Appearance,
+        ("Toolbar", "工具栏"),
+        ("Toolbar buttons", "工具栏按钮"),
+        (
+            "Choose which buttons appear in the top window bar.",
+            "选择窗口顶部这一排工具栏显示哪些按钮。",
+        ),
+        "toolbar title bar buttons 工具栏 顶栏 标题栏 按钮",
+    ),
+    SearchEntry::new(
+        "appearance-sidebar-pins",
+        SectionId::Appearance,
+        ("Sidebar", "侧边栏"),
+        ("Multi-computer pinned position", "多电脑置顶位置"),
+        (
+            "Group pinned projects and sessions by computer or at the top.",
+            "显示全部电脑时，置顶的项目和会话归在各自电脑下或汇总到侧边栏顶部。",
+        ),
+        "sidebar pinned global host 多电脑 置顶 侧边栏",
+    ),
+    SearchEntry::new(
         "appearance-window-sidebar",
         SectionId::Appearance,
         ("Window & sidebar", "窗口与侧栏"),
@@ -577,6 +588,17 @@ pub(crate) const CATALOG: &[SearchEntry] = &[
             "控制工具调用卡片默认展开层级以及回合结束后的自动收起。",
         ),
         "tool calls steps collapse depth 工具调用 步骤 折叠",
+    ),
+    SearchEntry::new(
+        "conv-board-placement",
+        SectionId::Conversation,
+        ("Board", "看板"),
+        ("Board placement & auto-hide", "看板显示位置与自动隐藏"),
+        (
+            "Float cards on the right or merge into the right Side panel.",
+            "设置看板右侧多卡悬浮或合并到右侧 Side，以及新会话默认展开。",
+        ),
+        "board floating side panel 看板 悬浮 侧边栏",
     ),
     SearchEntry::new(
         "conv-code-layout",
@@ -805,14 +827,14 @@ pub(crate) const CATALOG: &[SearchEntry] = &[
         SectionId::Workflows,
         ("Workflows", "工作流"),
         (
-            "Project SKILL.md discovery & scheduled routines",
-            "项目技能自动发现与定时任务",
+            "Enable workflows, step concurrency & Auto model pool",
+            "启用工作流、步骤并发与 Auto 候选模型池",
         ),
         (
-            "Hot-reload workspace skills and jump to Routines.",
-            "自动热重载工作区 SKILL.md，并管理定时任务规则。",
+            "Control whether agents suggest workflows, concurrent steps, and Auto agent picks.",
+            "控制智能体能否发起工作流、同时进行的步骤数以及 Auto 可选智能体。",
         ),
-        "skills slash commands cron routines 技能 斜杠命令 定时任务",
+        "workflows auto steps default agent model pool 工作流 步骤 自动挑选 模型池",
     ),
     // Bots
     SearchEntry::new(
@@ -843,6 +865,34 @@ pub(crate) const CATALOG: &[SearchEntry] = &[
             "定期获取远端分支差异并配置提交暂存默认行为。",
         ),
         "git fetch branch stage diff 开发工具 分支 仓库 提交",
+    ),
+    SearchEntry::new(
+        "devtools-new-workspace",
+        SectionId::Devtools,
+        ("Worktrees", "工作树"),
+        (
+            "Default workspace, worktree location & AutoFix limit",
+            "新建会话工作区、工作树位置与 AutoFix 熔断次数",
+        ),
+        (
+            "Pick local folder or new worktree by default and set worktree root.",
+            "设置新建项目会话默认使用本地文件夹或新工作树，以及工作树存放位置。",
+        ),
+        "worktree workspace autofix 工作树 工作区 熔断",
+    ),
+    SearchEntry::new(
+        "devtools-ssh-enabled",
+        SectionId::Devtools,
+        ("SSH servers", "SSH 服务器"),
+        (
+            "Managed SSH servers, credentials & audit log",
+            "托管 SSH 服务器、凭据与审计日志",
+        ),
+        (
+            "Let agents use managed SSH servers with credential isolation and audit logs.",
+            "按本机托管远程 SSH 服务器清单、凭据隔离存储并记录审计日志。",
+        ),
+        "ssh server credentials audit log 服务器 凭据 审计日志",
     ),
     SearchEntry::new(
         "devtools-terminal",
@@ -1045,16 +1095,7 @@ pub(crate) fn search_catalog(raw_query: &str, live: bool) -> SearchResults {
 
     let mut hits = Vec::new();
     for entry in CATALOG {
-        if live
-            && (!entry.section.available_in_live()
-                || matches!(
-                    entry.row_id,
-                    "browser-engine"
-                        | "account-sync"
-                        | "permissions-computer-use"
-                        | "shortcut-global-toggle"
-                ))
-        {
+        if live && matches!(entry.row_id, "shortcut-global-toggle") {
             continue;
         }
         let matched = terms.iter().all(|term| {

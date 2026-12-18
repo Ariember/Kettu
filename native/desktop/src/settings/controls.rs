@@ -897,43 +897,6 @@ pub(crate) fn kbd_combo(t: Theme, caps: &[String]) -> Div {
     r
 }
 
-pub(crate) fn isolation_banner(t: Theme, title: &str, detail: &str) -> Div {
-    row()
-        .mt(px(14.))
-        .p(px(12.))
-        .gap(px(10.))
-        .items_start()
-        .rounded(px(10.))
-        .bg(t.c("bg-subtle"))
-        .border_1()
-        .border_color(t.c("border-subtle"))
-        .child(
-            div()
-                .mt(px(1.))
-                .child(icon("InformationCircleIcon", 15., t.c("shell-muted"))),
-        )
-        .child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(t.ui - 0.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("shell-ink"))
-                        .child(SharedString::from(title.to_owned())),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.ui - 1.))
-                        .line_height(px(17.))
-                        .text_color(t.c("shell-muted"))
-                        .child(SharedString::from(detail.to_owned())),
-                ),
-        )
-}
-
 pub(crate) fn empty_state_card(
     t: Theme,
     glyph: &'static str,
