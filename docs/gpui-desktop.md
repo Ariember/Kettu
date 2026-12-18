@@ -89,6 +89,8 @@ The native desktop does not embed a browser. Leave the side browser outside the 
 
 ## Performance and release checks
 
+The [Windows x64 benchmark](./desktop-performance.md) compares the native package with the previous desktop on the same machine. It includes [per-run measurements](./desktop-performance.csv) for startup, process memory, CPU, typing and reopening a long conversation.
+
 Compare release builds on the same machine with the same display settings. Run each [fake agent scenario](../tools/fake-agent/options.ts) with the side browser closed. Repeat each run and keep the inputs and traces with the results.
 
 | Workload                                                         | Observe                                                                                                    |
