@@ -1727,7 +1727,7 @@ pub(crate) fn render_devtools_page(this: &mut Workbench, cx: &mut Context<Workbe
     let open_menu = this.settings.open_menu;
 
     if let Some(sub @ (SubPage::SshServers | SubPage::SshCredentials | SubPage::SshAudit)) =
-        this.settings.subpage
+        this.settings.subpage.as_ref()
     {
         let (title, subtitle, empty_icon, empty_title, empty_hint) = match sub {
             SubPage::SshServers => (
