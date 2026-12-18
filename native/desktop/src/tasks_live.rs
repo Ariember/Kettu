@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 use crate::{Page, Workbench};
 
 use drafts::{InputSnapshot, PersonDraft};
-pub(crate) use model::State;
 use model::{
     ActionKind, ConfirmAction, ConfirmKind, DetailTab, NoticeKind, PendingAction, PendingDetail,
     PendingList, PendingSessions, ReceiveOutcome, RoundState, StepBy, StepMode, StuckReason,
     TaskNeed, TaskStatus, error_label, is_live_round_state, is_reopenable_round_state,
     latest_round_for_step, step_mode_label,
 };
+pub(crate) use model::{SidebarTask, State};
 
 impl Workbench {
     pub(crate) fn open_live_tasks(
@@ -148,14 +148,14 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn ensure_live_tasks_loaded(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_live_tasks_loaded(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() || !self.live_tasks.needs_initial_load() {
             return;
         }
         self.request_live_tasks_list(false, cx);
     }
 
-    pub(super) fn refresh_live_tasks(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_live_tasks(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
             self.notice(
                 self.theme.tr(

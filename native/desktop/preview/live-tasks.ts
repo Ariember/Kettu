@@ -257,6 +257,7 @@ export interface WireTaskStepSummary {
 
 export interface WireTaskSummary {
   id: string
+  projectPath?: string
   projectName: string
   title: string
   workflowId: string
@@ -894,7 +895,12 @@ function projectStepSummary(raw: unknown): WireTaskStepSummary | null {
   }
 }
 
-function projectTaskSummary(raw: unknown): WireTaskSummary | null {
+type ProjectPathResolver = (rawPath: unknown) => string | undefined
+
+function projectTaskSummary(
+  raw: unknown,
+  resolveProjectPath?: ProjectPathResolver,
+): WireTaskSummary | null {
   if (!isRecord(raw)) return null
   const id = sanitizeLine(raw.id, MAX_ID_CHARS)
   const title = sanitizeLine(raw.title, TASK_TITLE_CHARS)
@@ -947,9 +953,11 @@ function projectTaskSummary(raw: unknown): WireTaskSummary | null {
     : []
   const branch = sanitizeLine(raw.branch, MAX_BRANCH_CHARS)
   const endedAt = sanitizeTimestamp(raw.endedAt)
+  const projectPath = resolveProjectPath ? resolveProjectPath(raw.projectPath) : undefined
 
   return {
     id,
+    ...(projectPath !== undefined ? { projectPath } : {}),
     projectName: folderBasename(raw.projectPath),
     title,
     workflowId,
@@ -1302,9 +1310,13 @@ function projectDeliverable(raw: TaskDeliverable): WireTaskDeliverable | null {
   }
 }
 
-function projectTaskView(raw: unknown, locale: string): WireTaskView | null {
+function projectTaskView(
+  raw: unknown,
+  locale: string,
+  resolveProjectPath?: ProjectPathResolver,
+): WireTaskView | null {
   if (!isRecord(raw)) return null
-  const summary = projectTaskSummary(raw)
+  const summary = projectTaskSummary(raw, resolveProjectPath)
   if (!summary) return null
   const workflow = isRecord(raw.workflow) ? (raw.workflow as unknown as TaskView['workflow']) : null
   if (!workflow || !Array.isArray(workflow.steps)) return null
@@ -1530,8 +1542,24 @@ export class TasksService {
     return this.revision
   }
 
+  private authorizedProjectPath = (rawPath: unknown): string | undefined => {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return undefined
+    if (this.ctx.projectDirectory) {
+      const known = this.ctx.projectDirectory.get(rawPath)
+      return known && known.archivedAt == null ? known.path : undefined
+    }
+    if (typeof this.ctx.project === 'function') {
+      try {
+        return this.ctx.project(rawPath)
+      } catch {
+        return undefined
+      }
+    }
+    return undefined
+  }
+
   private rememberView(raw: unknown): WireTaskView {
-    const projected = projectTaskView(raw, this.ctx.locale())
+    const projected = projectTaskView(raw, this.ctx.locale(), this.authorizedProjectPath)
     if (!projected) throw new PreviewError('request_failed')
     const hash = projected.saveWorkflow.workflowHash
     if (hash) {
@@ -1593,7 +1621,7 @@ export class TasksService {
           const tasks: WireTaskSummary[] = []
           const nextIds = new Set<string>()
           for (const raw of rawList) {
-            const projected = projectTaskSummary(raw)
+            const projected = projectTaskSummary(raw, this.authorizedProjectPath)
             if (!projected) continue
             tasks.push(projected)
             nextIds.add(projected.id)
@@ -2072,7 +2100,7 @@ export class TasksService {
       return
     }
     if (event.type === 'task.changed') {
-      const projected = projectTaskView(event.task, this.ctx.locale())
+      const projected = projectTaskView(event.task, this.ctx.locale(), this.authorizedProjectPath)
       if (!projected) return
       const hash = projected.saveWorkflow.workflowHash
       if (hash) {

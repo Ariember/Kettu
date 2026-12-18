@@ -1239,16 +1239,85 @@ export async function verifyLiveTasks(TasksService, PortRequestError) {
   })
 }
 
+async function verifyAuthorizedProjectProjection(TasksService, ProjectDirectory) {
+  const repoA = path.resolve('work', 'same-name')
+  const repoB = path.resolve('other', 'same-name')
+  const archivedRepo = path.resolve('archived', 'same-name')
+  const unauthorizedRepo = path.resolve('secret', SECRET, 'same-name')
+
+  const directory = new ProjectDirectory()
+  directory.catalog([
+    { path: repoA, name: 'same-name', missing: false, pinnedAt: null },
+    { path: repoB, name: 'same-name', missing: false, pinnedAt: null },
+    { path: archivedRepo, name: 'same-name', missing: false, archivedAt: 1_700_000_000_000 },
+  ])
+
+  const emitted = []
+  const rawTasks = [
+    makeTaskView({ id: 'task-a', projectPath: repoA, title: 'Task in repo A' }),
+    makeTaskView({ id: 'task-b', projectPath: repoB, title: 'Task in repo B' }),
+    makeTaskView({ id: 'task-archived', projectPath: archivedRepo, title: 'Task in archived' }),
+    makeTaskView({ id: 'task-unauth', projectPath: unauthorizedRepo, title: 'Task unauthorized' }),
+    makeTaskView({
+      id: 'task-relative',
+      projectPath: 'relative/same-name',
+      title: 'Task relative',
+    }),
+    makeTaskView({ id: 'task-scratch', projectPath: '', title: 'Task scratch' }),
+  ]
+
+  const service = new TasksService({
+    locale: () => 'en',
+    projectDirectory: directory,
+    emit: (id, data) => emitted.push({ id, data }),
+    port: {
+      async request(method) {
+        if (method === 'tasks.list') return rawTasks
+        throw new Error(`Unexpected host call: ${method}`)
+      },
+    },
+  })
+
+  const listed = await service.handle(0, 1, { action: 'list' })
+  const byId = new Map(listed.tasks.map((task) => [task.id, task]))
+  assert.equal(byId.get('task-a')?.projectPath, repoA)
+  assert.equal(byId.get('task-b')?.projectPath, repoB)
+  assert.notEqual(byId.get('task-a')?.projectPath, byId.get('task-b')?.projectPath)
+  assert.equal('projectPath' in byId.get('task-archived'), false)
+  assert.equal('projectPath' in byId.get('task-unauth'), false)
+  assert.equal('projectPath' in byId.get('task-relative'), false)
+  assert.equal('projectPath' in byId.get('task-scratch'), false)
+  assert.ok(!JSON.stringify(listed).includes(SECRET))
+
+  // Revoking a project immediately strips its projectPath on subsequent updates and lists.
+  directory.revoke(repoA)
+  service.receive({
+    type: 'task.changed',
+    task: makeTaskView({ id: 'task-a', projectPath: repoA, title: 'Updated after revoke' }),
+  })
+  assert.equal(emitted.length, 1)
+  assert.equal('projectPath' in emitted[0].data.task, false)
+
+  const listedAfterRevoke = await service.handle(0, 2, { action: 'list' })
+  const afterById = new Map(listedAfterRevoke.tasks.map((task) => [task.id, task]))
+  assert.equal('projectPath' in afterById.get('task-a'), false)
+  assert.equal(afterById.get('task-b')?.projectPath, repoB)
+
+  await service.close()
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
   const opts = {
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
   }
-  const [{ module: tasksMod }, { module: rpcMod }] = await Promise.all([
+  const [{ module: tasksMod }, { module: rpcMod }, { module: projectsMod }] = await Promise.all([
     runnerImport(path.join(import.meta.dirname, 'live-tasks.ts'), opts),
     runnerImport(path.resolve(import.meta.dirname, '../../../src/shared/port-rpc.ts'), opts),
+    runnerImport(path.join(import.meta.dirname, 'live-projects.ts'), opts),
   ])
   await verifyLiveTasks(tasksMod.TasksService, rpcMod.PortRequestError)
+  await verifyAuthorizedProjectProjection(tasksMod.TasksService, projectsMod.ProjectDirectory)
   console.log('Live tasks checks passed.')
 }

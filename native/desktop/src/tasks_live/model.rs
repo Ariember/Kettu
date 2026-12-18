@@ -103,6 +103,8 @@ pub(super) struct TaskStepSummary {
 pub(super) struct TaskSummary {
     pub(super) id: String,
     #[serde(default)]
+    pub(super) project_path: Option<String>,
+    #[serde(default)]
     pub(super) project_name: String,
     pub(super) title: String,
     pub(super) workflow_name: String,
@@ -114,13 +116,35 @@ pub(super) struct TaskSummary {
     pub(super) needs_you: bool,
     pub(super) error: bool,
     #[serde(default)]
+    pub(super) running: bool,
+    #[serde(default)]
     pub(super) branch: Option<String>,
     pub(super) pinned: bool,
     pub(super) archived: bool,
     pub(super) unread: bool,
+    #[serde(default)]
+    pub(super) created_at: i64,
     pub(super) updated_at: i64,
     #[serde(default)]
     pub(super) steps: Vec<TaskStepSummary>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SidebarTask<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) project_path: Option<&'a str>,
+    pub(crate) title: &'a str,
+    pub(crate) workflow_name: &'a str,
+    pub(crate) active: bool,
+    pub(crate) running: bool,
+    pub(crate) needs_you: bool,
+    pub(crate) error: bool,
+    pub(crate) pinned: bool,
+    pub(crate) unread: bool,
+    pub(crate) step_done: usize,
+    pub(crate) step_total: usize,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -626,6 +650,42 @@ impl State {
 
     pub(crate) fn list_error_label(&self, t: Theme) -> Option<&'static str> {
         self.list_error.as_deref().map(|code| error_label(code, t))
+    }
+
+    pub(crate) fn selected_task_id(&self) -> Option<&str> {
+        self.selected_task_id.as_deref()
+    }
+
+    pub(crate) fn sidebar_tasks(&self) -> Vec<SidebarTask<'_>> {
+        let mut seen = HashSet::with_capacity(self.tasks.len());
+        let mut out = Vec::with_capacity(self.tasks.len());
+        for task in &self.tasks {
+            if task.archived || task.id.is_empty() || !seen.insert(task.id.as_str()) {
+                continue;
+            }
+            let active = task.status == TaskStatus::Running;
+            out.push(SidebarTask {
+                id: task.id.as_str(),
+                project_path: task
+                    .project_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty()),
+                title: task.title.as_str(),
+                workflow_name: task.workflow_name.as_str(),
+                active,
+                running: active && task.running,
+                needs_you: active && task.needs_you,
+                error: active && task.error,
+                pinned: task.pinned,
+                unread: task.unread,
+                step_done: task.step_done,
+                step_total: task.step_total,
+                created_at: task.created_at,
+                updated_at: task.updated_at,
+            });
+        }
+        out
     }
 
     pub(crate) fn active_task_ids(&self) -> Vec<&str> {
@@ -2009,6 +2069,7 @@ mod tests {
             |id: &str, status: TaskStatus, needs_you: bool, error: bool, archived: bool| {
                 TaskSummary {
                     id: id.into(),
+                    project_path: None,
                     project_name: "Orbit".into(),
                     title: format!("Task {id}"),
                     workflow_name: "Delivery".into(),
@@ -2018,10 +2079,12 @@ mod tests {
                     step_done: 1,
                     needs_you,
                     error,
+                    running: status == TaskStatus::Running && !needs_you && !error,
                     branch: Some("main".into()),
                     pinned: id == "t-err",
                     archived,
                     unread: needs_you,
+                    created_at: 100,
                     updated_at: 100,
                     steps: vec![
                         TaskStepSummary {
@@ -2272,5 +2335,80 @@ mod tests {
         );
         assert!(!state.drafts.has_any_draft());
         assert_eq!(state.detail_error.as_deref(), Some("not_found"));
+    }
+
+    #[test]
+    fn sidebar_tasks_expose_project_path_and_skip_archived_or_removed() {
+        let mut state = State {
+            pending_list: Some(PendingList {
+                id: 0,
+                token: 1,
+                manual: false,
+            }),
+            ..State::default()
+        };
+        let res = state.apply_response(
+            0,
+            1,
+            0,
+            Ok(json!({
+                "action": "list",
+                "revision": 1,
+                "tasks": [
+                    {
+                        "id": "t-live",
+                        "projectPath": "/work/app",
+                        "projectName": "app",
+                        "title": "Live task",
+                        "workflowName": "Delivery",
+                        "status": "running",
+                        "stepTotal": 3,
+                        "stepDone": 1,
+                        "needsYou": false,
+                        "error": false,
+                        "running": true,
+                        "pinned": false,
+                        "archived": false,
+                        "unread": true,
+                        "createdAt": 100,
+                        "updatedAt": 200
+                    },
+                    {
+                        "id": "t-arch",
+                        "projectPath": "/work/app",
+                        "projectName": "app",
+                        "title": "Archived task",
+                        "workflowName": "Delivery",
+                        "status": "done",
+                        "stepTotal": 3,
+                        "stepDone": 3,
+                        "needsYou": false,
+                        "error": false,
+                        "running": false,
+                        "pinned": true,
+                        "archived": true,
+                        "unread": false,
+                        "createdAt": 50,
+                        "updatedAt": 60
+                    }
+                ]
+            })),
+        );
+        assert!(matches!(res, ReceiveOutcome::Updated { .. }));
+        let items = state.sidebar_tasks();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "t-live");
+        assert_eq!(items[0].project_path, Some("/work/app"));
+        assert!(items[0].running);
+        assert_eq!(items[0].created_at, 100);
+
+        let removed = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({ "event": "removed", "revision": 2, "taskId": "t-live" })),
+        );
+        assert!(matches!(removed, ReceiveOutcome::Updated { .. }));
+        assert!(state.sidebar_tasks().is_empty());
     }
 }

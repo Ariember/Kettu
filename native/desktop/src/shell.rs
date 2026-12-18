@@ -65,6 +65,7 @@ impl Render for Workbench {
         self.maybe_refresh_expired_plan_ring(cx);
         if self.onboarding.is_none() && self.services_ready() {
             self.ensure_live_inbox_loaded(cx);
+            self.ensure_live_tasks_loaded(cx);
         }
         self.sync_turn_undo_dialog(window, cx);
         let viewport = window.viewport_size();

@@ -9,7 +9,7 @@ use super::{
     projects::{LivePinnedSort, ProjectGroup, ProjectMeta},
     session_is_running,
 };
-use crate::{Session, host::live::Live};
+use crate::{Session, host::live::Live, tasks_live::SidebarTask};
 
 // src/shared/sidebar-reveal.ts::SIDEBAR_ROWS_SHOWN
 pub(super) const ROWS_SHOWN: usize = 5;
@@ -28,6 +28,85 @@ pub(super) struct GroupedProjects<'a> {
 pub(super) struct PartitionedProjects<'a> {
     pub grouped: Vec<GroupedProjects<'a>>,
     pub ungrouped: Vec<&'a str>,
+}
+
+pub(super) struct ActivityTasks<'a> {
+    pub waiting: Vec<SidebarTask<'a>>,
+    pub running: Vec<SidebarTask<'a>>,
+    pub completed: Vec<SidebarTask<'a>>,
+}
+
+fn sort_sidebar_tasks(tasks: &mut [SidebarTask<'_>], mode: SessionSortMode) {
+    match mode {
+        SessionSortMode::Title => {
+            tasks.sort_by_cached_key(|task| (task.title.to_lowercase(), task.id));
+        }
+        SessionSortMode::Created => {
+            tasks.sort_by_key(|task| (Reverse((task.created_at, task.updated_at)), task.id));
+        }
+        SessionSortMode::Activity => {
+            tasks.sort_by_key(|task| (Reverse((task.updated_at, task.created_at)), task.id));
+        }
+    }
+}
+
+/// Match non-pinned workflow tasks to an authorized project by exact canonical path only.
+/// Never falls back to folder basename or fuzzy matching, and never duplicates pinned tasks.
+pub(super) fn project_tasks<'a>(
+    tasks: &[SidebarTask<'a>],
+    project_key: &str,
+    authorized: bool,
+    mode: SessionSortMode,
+) -> Vec<SidebarTask<'a>> {
+    if !authorized || project_key.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<SidebarTask<'a>> = tasks
+        .iter()
+        .copied()
+        .filter(|task| !task.pinned && task.project_path == Some(project_key))
+        .collect();
+    sort_sidebar_tasks(&mut out, mode);
+    out
+}
+
+pub(super) fn pinned_tasks<'a>(
+    tasks: &[SidebarTask<'a>],
+    mode: LivePinnedSort,
+) -> Vec<SidebarTask<'a>> {
+    let mut out: Vec<SidebarTask<'a>> = tasks.iter().copied().filter(|task| task.pinned).collect();
+    let sort_mode = match mode {
+        LivePinnedSort::Pin | LivePinnedSort::Custom | LivePinnedSort::Activity => {
+            SessionSortMode::Activity
+        }
+        LivePinnedSort::Created => SessionSortMode::Created,
+        LivePinnedSort::Name => SessionSortMode::Title,
+    };
+    sort_sidebar_tasks(&mut out, sort_mode);
+    out
+}
+
+pub(super) fn activity_tasks<'a>(tasks: &[SidebarTask<'a>]) -> ActivityTasks<'a> {
+    let mut waiting = Vec::new();
+    let mut running = Vec::new();
+    let mut completed = Vec::new();
+    for &task in tasks {
+        if task.active && (task.needs_you || task.error) {
+            waiting.push(task);
+        } else if task.active {
+            running.push(task);
+        } else {
+            completed.push(task);
+        }
+    }
+    for bucket in [&mut waiting, &mut running, &mut completed] {
+        bucket.sort_by_key(|task: &SidebarTask<'a>| (Reverse(task.updated_at), task.id));
+    }
+    ActivityTasks {
+        waiting,
+        running,
+        completed,
+    }
 }
 
 /// Apply persisted host project order for Manual mode while keeping No project last.
@@ -519,5 +598,72 @@ mod tests {
         let mut pinned = vec!["/a", "/b", "/c"];
         order_pinned_projects(&mut pinned, &["/c".into(), "/a".into()]);
         assert_eq!(pinned, ["/c", "/a", "/b"]);
+    }
+
+    fn sample_task<'a>(
+        id: &'a str,
+        project_path: Option<&'a str>,
+        pinned: bool,
+        active: bool,
+        needs_you: bool,
+        error: bool,
+        updated_at: i64,
+    ) -> SidebarTask<'a> {
+        SidebarTask {
+            id,
+            project_path,
+            title: id,
+            workflow_name: "Delivery",
+            active,
+            running: active && !needs_you && !error,
+            needs_you,
+            error,
+            pinned,
+            unread: false,
+            step_done: 1,
+            step_total: 3,
+            created_at: updated_at - 10,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn project_tasks_require_exact_authorized_path_and_exclude_pinned() {
+        let tasks = [
+            sample_task("t-a", Some("/work/app"), false, true, false, false, 200),
+            sample_task("t-b", Some("/other/app"), false, true, true, false, 300),
+            sample_task("t-pin", Some("/work/app"), true, true, false, true, 400),
+            sample_task("t-unauth", None, false, false, false, false, 100),
+        ];
+
+        let proj_a = project_tasks(&tasks, "/work/app", true, SessionSortMode::Activity);
+        assert_eq!(proj_a.iter().map(|t| t.id).collect::<Vec<_>>(), vec!["t-a"]);
+
+        let proj_b = project_tasks(&tasks, "/other/app", true, SessionSortMode::Activity);
+        assert_eq!(proj_b.iter().map(|t| t.id).collect::<Vec<_>>(), vec!["t-b"]);
+
+        // Unauthorized or scratch folder never receives tasks.
+        assert!(project_tasks(&tasks, "/work/app", false, SessionSortMode::Activity).is_empty());
+        assert!(project_tasks(&tasks, "", true, SessionSortMode::Activity).is_empty());
+
+        let pinned = pinned_tasks(&tasks, LivePinnedSort::Pin);
+        assert_eq!(
+            pinned.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec!["t-pin"]
+        );
+
+        let buckets = activity_tasks(&tasks);
+        assert_eq!(
+            buckets.waiting.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec!["t-pin", "t-b"]
+        );
+        assert_eq!(
+            buckets.running.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec!["t-a"]
+        );
+        assert_eq!(
+            buckets.completed.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec!["t-unauth"]
+        );
     }
 }

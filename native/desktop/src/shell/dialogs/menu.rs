@@ -33,6 +33,7 @@ enum Command {
     Right,
     Below,
     Terminal,
+    WorktreeInfo,
     CopyId,
     Export,
     Leave,
@@ -103,6 +104,7 @@ impl Item {
 #[derive(Default)]
 struct Placement {
     is_live: bool,
+    disconnected: bool,
     in_header: bool,
     split: bool,
     shown: bool,
@@ -128,6 +130,7 @@ impl Menu {
             app.theme,
             Placement {
                 is_live: app.live.is_some(),
+                disconnected: app.live.is_some() && !app.services_ready(),
                 in_header,
                 split: app.split.is_split(),
                 shown,
@@ -352,6 +355,26 @@ impl Menu {
             } else {
                 items.push(copy.separated());
             }
+        }
+        if let Some(badge) = place
+            .is_live
+            .then(|| crate::sidebar::tasks::session_worktree_badge(session))
+            .flatten()
+        {
+            let disabled = if session.archived {
+                Some(t.tr(
+                    "Unarchive this session to inspect its worktree.",
+                    "请先取消归档再查看工作树详情。",
+                ))
+            } else if place.disconnected {
+                Some(t.tr("Local host is disconnected.", "本机主机已断开连接。"))
+            } else {
+                None
+            };
+            items.push(
+                Item::new(WorktreeInfo, badge.icon_name(), badge.menu_label(t), None)
+                    .disabled(disabled),
+            );
         }
         items.push(
             Item::new(
@@ -588,6 +611,10 @@ impl Workbench {
                 self.focus_split(id, window, cx);
                 self.dismiss(window, cx);
                 self.show_pane(Some(Pane::Terminal), cx);
+            }
+            Command::WorktreeInfo => {
+                self.dismiss(window, cx);
+                self.open_session_worktree_info(id, window, cx);
             }
             Command::CopyId => {
                 if self.live.is_some()
@@ -1139,5 +1166,51 @@ mod tests {
         let parent_item = find(&child_menu, Command::ShowInParent).unwrap();
         assert_eq!(parent_item.title, "在父会话中显示");
         assert_eq!(parent_item.disabled, None);
+
+        let wt_ready = find(&wt_header, Command::WorktreeInfo).unwrap();
+        assert_eq!(wt_ready.glyph, "GitForkIcon");
+        assert_eq!(wt_ready.title, "工作树详情");
+        assert_eq!(wt_ready.disabled, None);
+
+        session.worktree.as_mut().unwrap().state = "setup-failed".into();
+        let wt_failed = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                is_live: true,
+                ..Default::default()
+            },
+        );
+        let failed_item = find(&wt_failed, Command::WorktreeInfo).unwrap();
+        assert_eq!(failed_item.glyph, "AlertCircleIcon");
+        assert_eq!(failed_item.title, "工作树详情（初始化失败）");
+        assert_eq!(failed_item.disabled, None);
+
+        let wt_offline = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                is_live: true,
+                disconnected: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            find(&wt_offline, Command::WorktreeInfo)
+                .unwrap()
+                .disabled
+                .is_some()
+        );
+
+        session.worktree = None;
+        let no_wt = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                is_live: true,
+                ..Default::default()
+            },
+        );
+        assert!(find(&no_wt, Command::WorktreeInfo).is_none());
     }
 }

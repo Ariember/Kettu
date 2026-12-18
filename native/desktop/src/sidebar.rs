@@ -4,6 +4,7 @@ mod peek;
 pub(crate) mod plan_ring;
 pub(crate) mod projects;
 mod rows;
+pub(crate) mod tasks;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -156,11 +157,24 @@ impl FolderStats {
         self.unread += usize::from(s.unread);
     }
 
+    fn record_task(&mut self, task: &crate::tasks_live::SidebarTask<'_>) {
+        let needs_attention = task.active && (task.needs_you || task.error);
+        self.waiting += usize::from(needs_attention);
+        self.running += usize::from(task.active && !needs_attention);
+        self.unread += usize::from(task.unread);
+    }
+
     fn merge(&mut self, other: Self) {
         self.waiting += other.waiting;
         self.running += other.running;
         self.unread += other.unread;
     }
+}
+
+struct SidebarData<'a> {
+    real_indices: &'a [usize],
+    active_real_chat_idx: Option<usize>,
+    live_tasks: &'a [crate::tasks_live::SidebarTask<'a>],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -798,7 +812,15 @@ impl Workbench {
         let t = self.theme;
         let m = Metrics::new(window.scale_factor());
 
-        let (real_indices, total_stats, approvals) = rows::visible_rows(&self.sessions);
+        let (real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
+        let live_tasks = if self.live.is_some() {
+            self.live_tasks.sidebar_tasks()
+        } else {
+            Vec::new()
+        };
+        for task in &live_tasks {
+            total_stats.record_task(task);
+        }
         *self.sidebar.hierarchy.borrow_mut() =
             children::SessionHierarchy::build(&self.sessions, &real_indices);
         let covered_task_ids: HashSet<&str> = if self.live.is_some() {
@@ -913,26 +935,18 @@ impl Workbench {
         );
         child_ix += 1;
 
+        let sidebar_data = SidebarData {
+            real_indices: &real_indices,
+            active_real_chat_idx,
+            live_tasks: &live_tasks,
+        };
+
         scroller = if archives {
             self.append_archives(scroller, m, cx)
         } else if self.sidebar.activity_view {
-            self.append_activity_view(
-                scroller,
-                &real_indices,
-                active_real_chat_idx,
-                m,
-                &mut child_ix,
-                cx,
-            )
+            self.append_activity_view(scroller, &sidebar_data, m, &mut child_ix, cx)
         } else {
-            self.append_projects_view(
-                scroller,
-                &real_indices,
-                active_real_chat_idx,
-                m,
-                &mut child_ix,
-                cx,
-            )
+            self.append_projects_view(scroller, &sidebar_data, m, &mut child_ix, cx)
         };
 
         let resolved_plan_ring = self.resolve_sidebar_plan_ring(demo_signed_in);
@@ -1254,15 +1268,31 @@ impl Workbench {
         None
     }
 
+    fn active_sidebar_task_id(&self) -> Option<&str> {
+        (self.page == Page::Overview && self.live_tasks.visible && self.live.is_some())
+            .then(|| self.live_tasks.selected_task_id())
+            .flatten()
+    }
+
+    fn is_authorized_live_project(&self, project_key: &str) -> bool {
+        !project_key.trim().is_empty()
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.project(project_key).is_some())
+    }
+
     fn append_projects_view(
         &self,
         mut scroller: Stateful<Div>,
-        real_indices: &[usize],
-        active_real_chat_idx: Option<usize>,
+        data: &SidebarData<'_>,
         m: Metrics,
         child_ix: &mut usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let real_indices = data.real_indices;
+        let active_real_chat_idx = data.active_real_chat_idx;
+        let live_tasks = data.live_tasks;
         let t = self.theme;
         let chip = t.c("shell-chip");
 
@@ -1386,7 +1416,12 @@ impl Workbench {
             );
         }
 
-        if !pinned_projects.is_empty() || !pinned_sessions.is_empty() {
+        let pinned_tasks = rows::pinned_tasks(
+            live_tasks,
+            self.sidebar.projects.meta.no_project.pinned_session_sort,
+        );
+
+        if !pinned_projects.is_empty() || !pinned_sessions.is_empty() || !pinned_tasks.is_empty() {
             let pinned_open = !self.sidebar.pinned_collapsed;
             let pinned_hovered = self.sidebar.hovered == Some(HoveredItem::PinnedHead);
             let mut pinned_stats = FolderStats::default();
@@ -1406,6 +1441,9 @@ impl Workbench {
                     pinned_stats.running += ds.running;
                     pinned_stats.unread += ds.unread;
                 }
+            }
+            for task in &pinned_tasks {
+                pinned_stats.record_task(task);
             }
 
             scroller = scroller.child(
@@ -1465,55 +1503,65 @@ impl Workbench {
                             ))
                         },
                     )
-                    .when(pinned_hovered && pinned_sessions.len() > 1, |el| {
-                        let sort_active = if self.live.is_some() {
-                            self.sidebar.projects.meta.no_project.pinned_session_sort
-                                != projects::LivePinnedSort::Pin
-                        } else {
-                            self.sidebar.pinned_sort == SessionSortMode::Title
-                        };
-                        let fg = if sort_active {
-                            t.c("shell-ink")
-                        } else {
-                            t.c("shell-muted")
-                        };
-                        el.child(
-                            icon_btn(
-                                "section-pinned-sort",
-                                (22., 22.),
-                                6.,
-                                "ArrowUpDownIcon",
-                                13.5,
-                                t.tr("Sort pinned sessions", "排序置顶会话"),
-                                fg,
-                                chip,
-                                t,
-                            )
-                            .when(sort_active, |b| b.bg(t.c("shell-select")))
-                            .on_click(cx.listener(
-                                |this, ev: &ClickEvent, _, cx| {
-                                    if this.live.is_some() {
-                                        let same = matches!(
-                                            this.sidebar.popup,
-                                            Some(SidebarPopup::PinnedSort { .. })
-                                        );
-                                        this.sidebar.popup = if same {
-                                            None
+                    .when(
+                        pinned_hovered && pinned_sessions.len() + pinned_tasks.len() > 1,
+                        |el| {
+                            let sort_active = if self.live.is_some() {
+                                self.sidebar.projects.meta.no_project.pinned_session_sort
+                                    != projects::LivePinnedSort::Pin
+                            } else {
+                                self.sidebar.pinned_sort == SessionSortMode::Title
+                            };
+                            let fg = if sort_active {
+                                t.c("shell-ink")
+                            } else {
+                                t.c("shell-muted")
+                            };
+                            el.child(
+                                icon_btn(
+                                    "section-pinned-sort",
+                                    (22., 22.),
+                                    6.,
+                                    "ArrowUpDownIcon",
+                                    13.5,
+                                    t.tr("Sort pinned sessions", "排序置顶会话"),
+                                    fg,
+                                    chip,
+                                    t,
+                                )
+                                .when(sort_active, |b| b.bg(t.c("shell-select")))
+                                .on_click(cx.listener(
+                                    |this, ev: &ClickEvent, _, cx| {
+                                        if this.live.is_some() {
+                                            let same = matches!(
+                                                this.sidebar.popup,
+                                                Some(SidebarPopup::PinnedSort { .. })
+                                            );
+                                            this.sidebar.popup = if same {
+                                                None
+                                            } else {
+                                                Some(SidebarPopup::PinnedSort {
+                                                    pos: ev.position(),
+                                                })
+                                            };
                                         } else {
-                                            Some(SidebarPopup::PinnedSort { pos: ev.position() })
-                                        };
-                                    } else {
-                                        this.sidebar.pinned_sort = match this.sidebar.pinned_sort {
-                                            SessionSortMode::Activity
-                                            | SessionSortMode::Created => SessionSortMode::Title,
-                                            SessionSortMode::Title => SessionSortMode::Activity,
-                                        };
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    }),
+                                            this.sidebar.pinned_sort = match this
+                                                .sidebar
+                                                .pinned_sort
+                                            {
+                                                SessionSortMode::Activity
+                                                | SessionSortMode::Created => {
+                                                    SessionSortMode::Title
+                                                }
+                                                SessionSortMode::Title => SessionSortMode::Activity,
+                                            };
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        },
+                    ),
             );
             *child_ix += 1;
 
@@ -1547,6 +1595,23 @@ impl Workbench {
                         child_ix,
                         cx,
                     );
+                }
+                let active_task_id = self.active_sidebar_task_id();
+                for task in pinned_tasks {
+                    let is_active = active_task_id == Some(task.id);
+                    self.record_row_scroll(is_active, *child_ix);
+                    *child_ix += 1;
+                    scroller = scroller.child(self.render_sidebar_task_row(
+                        tasks::TaskRowParams {
+                            task,
+                            scope: "pinned",
+                            indented: false,
+                            subtitle: None,
+                            is_active,
+                            m,
+                        },
+                        cx,
+                    ));
                 }
             }
         }
@@ -1699,6 +1764,14 @@ impl Workbench {
         *child_ix += 1;
 
         scroller = self.append_projects_status_and_create_editor(scroller, m, child_ix, cx);
+        if self.live.is_some()
+            && self.services_ready()
+            && self.live_tasks.list_error_code().is_some()
+        {
+            scroller =
+                scroller.child(self.render_tasks_load_error_strip("projects-tasks-error", m, cx));
+            *child_ix += 1;
+        }
 
         let has_groups = self.live.is_some() && !self.sidebar.projects.meta.groups.is_empty();
         if has_groups {
@@ -2051,6 +2124,28 @@ impl Workbench {
         scroller =
             self.append_project_archive_confirm_if_active(scroller, project_key, child_ix, cx);
 
+        if open && self.is_authorized_live_project(project_key) {
+            let active_task_id = self.active_sidebar_task_id();
+            let folder_tasks =
+                rows::project_tasks(&self.live_tasks.sidebar_tasks(), project_key, true, mode);
+            for task in folder_tasks {
+                let is_active = active_task_id == Some(task.id);
+                self.record_row_scroll(is_active, *child_ix);
+                *child_ix += 1;
+                scroller = scroller.child(self.render_sidebar_task_row(
+                    tasks::TaskRowParams {
+                        task,
+                        scope: "project",
+                        indented: true,
+                        subtitle: None,
+                        is_active,
+                        m,
+                    },
+                    cx,
+                ));
+            }
+        }
+
         if open && !folder_sessions.is_empty() {
             let all_shown = self.sidebar.expanded_all_rows.contains(project_key);
             let total = folder_sessions.len();
@@ -2244,9 +2339,19 @@ impl Workbench {
 
         let menu_anchor = std::rc::Rc::new(Cell::new(None));
         let anchor = menu_anchor.clone();
+        let worktree_badge = self
+            .live
+            .is_some()
+            .then(|| tasks::session_worktree_badge(sess))
+            .flatten();
+        let abnormal_wt = worktree_badge.as_ref().filter(|b| b.is_abnormal());
+        let ready_wt = worktree_badge.as_ref().filter(|b| !b.is_abnormal());
         let has_sub = subtitle.is_some();
-        let has_end =
-            progress.is_some() || has_branch || show_collapsed_count || indicator.is_some();
+        let has_end = progress.is_some()
+            || ready_wt.is_some()
+            || has_branch
+            || show_collapsed_count
+            || indicator.is_some();
 
         row()
             .id(SharedString::from(format!("sess-row:{scope}:{index}")))
@@ -2493,6 +2598,14 @@ impl Workbench {
                         .child(icon(toggle_arrow, 11., t.c("shell-faint"))),
                 )
             })
+            .when_some(abnormal_wt.filter(|_| !renaming), |el, badge| {
+                el.child(
+                    div()
+                        .ml(px(4.))
+                        .flex_shrink_0()
+                        .child(self.render_worktree_badge(index, scope, badge, cx)),
+                )
+            })
             .when(hovered, |el| {
                 let (pin_glyph, pin_label) = if is_pinned {
                     ("PinOffIcon", t.tr("Unpin", "取消置顶"))
@@ -2565,6 +2678,9 @@ impl Workbench {
                                     .child(format!("{done}/{total}")),
                             )
                         })
+                        .when_some(ready_wt, |end, badge| {
+                            end.child(self.render_worktree_badge(index, scope, badge, cx))
+                        })
                         .when(has_branch, |end| {
                             end.child(
                                 row()
@@ -2591,13 +2707,15 @@ impl Workbench {
     fn append_activity_view(
         &self,
         mut scroller: Stateful<Div>,
-        real_indices: &[usize],
-        active_real_chat_idx: Option<usize>,
+        data: &SidebarData<'_>,
         m: Metrics,
         child_ix: &mut usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let real_indices = data.real_indices;
+        let active_real_chat_idx = data.active_real_chat_idx;
         let t = self.theme;
+        let task_buckets = rows::activity_tasks(data.live_tasks);
         let mut waiting: Vec<usize> = real_indices
             .iter()
             .copied()
@@ -2657,7 +2775,22 @@ impl Workbench {
         );
         *child_ix += 1;
 
-        if waiting.is_empty() && running.is_empty() && completed_unread.is_empty() {
+        if self.live.is_some()
+            && self.services_ready()
+            && self.live_tasks.list_error_code().is_some()
+        {
+            scroller =
+                scroller.child(self.render_tasks_load_error_strip("activity-tasks-error", m, cx));
+            *child_ix += 1;
+        }
+
+        if waiting.is_empty()
+            && running.is_empty()
+            && completed_unread.is_empty()
+            && task_buckets.waiting.is_empty()
+            && task_buckets.running.is_empty()
+            && task_buckets.completed.is_empty()
+        {
             scroller = scroller.child(
                 col()
                     .w_full()
@@ -2670,7 +2803,7 @@ impl Workbench {
                             .text_size(px(t.ui))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.c("shell-text"))
-                            .child(t.tr("No active sessions", "当前没有活跃会话")),
+                            .child(t.tr("No active work", "当前没有活跃活动")),
                     )
                     .child(
                         div()
@@ -2678,8 +2811,8 @@ impl Workbench {
                             .text_color(t.c("shell-faint"))
                             .whitespace_normal()
                             .child(t.tr(
-                                "Active, waiting, or unread sessions across projects appear here.",
-                                "运行中、等你处理或未读的会话会集中显示在这里。",
+                                "Active, waiting, or unread sessions and tasks across projects appear here.",
+                                "运行中、等你处理或未读的会话与任务会集中显示在这里。",
                             )),
                     ),
             );
@@ -2687,17 +2820,39 @@ impl Workbench {
             return scroller;
         }
 
-        let groups: [(&'static str, &[usize], bool); 3] = [
-            (t.tr("Waiting for you", "等你处理"), &waiting, false),
-            (t.tr("Running", "运行中"), &running, false),
-            (t.tr("Completed", "已完成"), &completed_unread, true),
+        let groups: [(
+            &'static str,
+            &[usize],
+            &[crate::tasks_live::SidebarTask<'_>],
+            bool,
+        ); 3] = [
+            (
+                t.tr("Waiting for you", "等你处理"),
+                &waiting,
+                &task_buckets.waiting,
+                false,
+            ),
+            (
+                t.tr("Running", "运行中"),
+                &running,
+                &task_buckets.running,
+                false,
+            ),
+            (
+                t.tr("Completed", "已完成"),
+                &completed_unread,
+                &task_buckets.completed,
+                true,
+            ),
         ];
 
+        let active_task_id = self.active_sidebar_task_id();
         let mut any_prior = false;
-        for (heading, list, allow_mark_read) in groups {
-            if list.is_empty() {
+        for (heading, list, task_list, allow_mark_read) in groups {
+            if list.is_empty() && task_list.is_empty() {
                 continue;
             }
+            let total_count = list.len() + task_list.len();
             scroller = scroller.child(
                 row()
                     .w_full()
@@ -2725,10 +2880,10 @@ impl Workbench {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(t.c("shell-faint"))
-                                    .child(list.len().to_string()),
+                                    .child(total_count.to_string()),
                             ),
                     )
-                    .when(allow_mark_read, |el| {
+                    .when(allow_mark_read && !list.is_empty(), |el| {
                         el.child(
                             div()
                                 .id("activity-mark-all-read")
@@ -2785,6 +2940,32 @@ impl Workbench {
                     cx,
                 ));
             }
+
+            for &task in task_list {
+                let subtitle = task
+                    .project_path
+                    .and_then(|path| {
+                        self.live
+                            .as_ref()
+                            .and_then(|live| live.project(path))
+                            .map(|proj| proj.name.clone())
+                    })
+                    .unwrap_or_else(|| task.workflow_name.to_owned());
+                let is_active = active_task_id == Some(task.id);
+                self.record_row_scroll(is_active, *child_ix);
+                *child_ix += 1;
+                scroller = scroller.child(self.render_sidebar_task_row(
+                    tasks::TaskRowParams {
+                        task,
+                        scope: "activity",
+                        indented: false,
+                        subtitle: Some(subtitle),
+                        is_active,
+                        m,
+                    },
+                    cx,
+                ));
+            }
         }
         scroller
     }
@@ -2806,6 +2987,13 @@ impl Workbench {
                 continue;
             }
             stats.record(s);
+        }
+        if self.is_authorized_live_project(project_key) {
+            for task in self.live_tasks.sidebar_tasks() {
+                if !task.pinned && task.project_path == Some(project_key) {
+                    stats.record_task(&task);
+                }
+            }
         }
         stats
     }
