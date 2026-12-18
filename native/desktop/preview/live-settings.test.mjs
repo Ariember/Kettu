@@ -1560,6 +1560,116 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     const wireAfterReload = await reloadedInterleaved.handle(0, 1, get)
     assert.equal(wireAfterReload.lastSession, 'local-session')
     assert.equal(wireAfterReload.lastProject, knownProject)
+
+    // Shared Conversation & Notifications preferences round-trip cleanly, preserve other
+    // notification sound scenarios on partial approval updates, and reject unsupported modes.
+    for (const invalidPatch of [
+      { thread: { thoughtExpand: 'streaming' } },
+      { notifications: { sounds: { approval: 'invalid-tone' } } },
+      { notifications: { sounds: { unknownScenario: 'glass' } } },
+    ]) {
+      const rejected = await invoke({ action: 'patch', patch: invalidPatch })
+      assert.equal(rejected.error, 'invalid_request')
+    }
+
+    // Seed non-default sounds for other scenarios externally, then patch only approval from GPUI.
+    await settings.applyExternalPatch({
+      notifications: {
+        sounds: { turnEnded: 'chime', error: 'none' },
+      },
+    })
+    frames.length = 0
+    const appliedBeforeBotWork = applied.length
+    const sharedPatchReply = (
+      await invoke({
+        action: 'patch',
+        patch: {
+          general: { newSessionList: 'artifacts' },
+          appearance: { codeBlockExpand: true },
+          thread: {
+            autoExpandDepth: 'full',
+            outlineSummaries: false,
+            webLinkPreviews: false,
+            promptCacheDropNotice: true,
+            autoHideFloatingBoard: false,
+            thoughtExpand: 'expanded',
+          },
+          notifications: {
+            routines: false,
+            botWork: true,
+            updates: false,
+            planLimits: false,
+            soundTiming: 'always',
+            sounds: { approval: 'tink' },
+          },
+        },
+      })
+    ).data
+    assert.equal(sharedPatchReply.general.newSessionList, 'artifacts')
+    assert.equal(sharedPatchReply.appearance.codeBlockExpand, true)
+    assert.equal(sharedPatchReply.thread.autoExpandDepth, 'full')
+    assert.equal(sharedPatchReply.thread.outlineSummaries, false)
+    assert.equal(sharedPatchReply.thread.webLinkPreviews, false)
+    assert.equal(sharedPatchReply.thread.promptCacheDropNotice, true)
+    assert.equal(sharedPatchReply.thread.autoHideFloatingBoard, false)
+    assert.equal(sharedPatchReply.thread.thoughtExpand, 'expanded')
+    assert.equal(sharedPatchReply.notifications.routines, false)
+    assert.equal(sharedPatchReply.notifications.botWork, true)
+    assert.equal(sharedPatchReply.notifications.updates, false)
+    assert.equal(sharedPatchReply.notifications.planLimits, false)
+    assert.equal(sharedPatchReply.notifications.soundTiming, 'always')
+    assert.deepEqual(sharedPatchReply.notifications.sounds, {
+      approval: 'tink',
+      turnEnded: 'chime',
+      bot: 'tink',
+      subtask: 'none',
+      error: 'none',
+    })
+    assert(applied.length > appliedBeforeBotWork)
+    assert.equal(applied.at(-1).botWorkNotifications, true)
+
+    // Concurrent GPUI approval sound patch + external turnEnded sound patch preserve both.
+    let releaseSoundInterleave
+    gate = new Promise((resolve) => {
+      releaseSoundInterleave = resolve
+    })
+    const soundGpuiToken = send({
+      action: 'patch',
+      patch: { notifications: { sounds: { approval: 'none' } } },
+    })
+    const soundExtPromise = settings.applyExternalPatch({
+      notifications: { sounds: { turnEnded: 'basso', subtask: 'pop' } },
+    })
+    await setImmediate()
+    releaseSoundInterleave()
+    gate = undefined
+    await Promise.all([client.drain(), soundExtPromise])
+    const soundGpuiReply = frames.find((f) => f.token === soundGpuiToken)
+    assert.equal(soundGpuiReply?.data?.notifications?.sounds?.approval, 'none')
+
+    const reloadedShared = new LiveSettings(profile, 'en')
+    await reloadedShared.load()
+    const reloadedSharedWire = await reloadedShared.handle(0, 1, get)
+    assert.equal(reloadedSharedWire.general.newSessionList, 'artifacts')
+    assert.equal(reloadedSharedWire.appearance.codeBlockExpand, true)
+    assert.equal(reloadedSharedWire.thread.autoExpandDepth, 'full')
+    assert.equal(reloadedSharedWire.thread.outlineSummaries, false)
+    assert.equal(reloadedSharedWire.thread.webLinkPreviews, false)
+    assert.equal(reloadedSharedWire.thread.promptCacheDropNotice, true)
+    assert.equal(reloadedSharedWire.thread.autoHideFloatingBoard, false)
+    assert.equal(reloadedSharedWire.thread.thoughtExpand, 'expanded')
+    assert.equal(reloadedSharedWire.notifications.routines, false)
+    assert.equal(reloadedSharedWire.notifications.botWork, true)
+    assert.equal(reloadedSharedWire.notifications.updates, false)
+    assert.equal(reloadedSharedWire.notifications.planLimits, false)
+    assert.equal(reloadedSharedWire.notifications.soundTiming, 'always')
+    assert.deepEqual(reloadedSharedWire.notifications.sounds, {
+      approval: 'none',
+      turnEnded: 'basso',
+      bot: 'tink',
+      subtask: 'pop',
+      error: 'none',
+    })
   } finally {
     await client.close()
     await rm(profile, { recursive: true, force: true, maxRetries: 3 })

@@ -216,6 +216,7 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
 
 pub(crate) fn render_appearance_page(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
+    let live = this.live.is_some();
     let flashed = this.settings.row_state();
     let open_menu = this.settings.open_menu;
 
@@ -606,19 +607,28 @@ pub(crate) fn render_appearance_page(this: &mut Workbench, cx: &mut Context<Work
     });
 
     let sidebar_pills = render_sidebar_page_pills(this, cx);
-    let sidebar_customized = this.settings.sidebar_pages != [true; 7]
+    let sidebar_pages_customized = (0..this.settings.sidebar_pages.len())
+        .filter(|&idx| sidebar_page_pill_visible(idx, live))
+        .any(|idx| !this.settings.sidebar_pages[idx]);
+    let sidebar_customized = sidebar_pages_customized
         || this.settings.collapse_empty_panel
-        || this.settings.sidebar_pins_global;
+        || (!live && this.settings.sidebar_pins_global);
     let reset_sidebar_btn = sidebar_customized.then(|| {
         ghost_btn(
             t,
             "btn-reset-sidebar-pages",
             t.tr("Restore defaults", "恢复默认"),
             cx,
-            |this, _, cx| {
-                this.settings.sidebar_pages = [true; 7];
+            move |this, _, cx| {
+                for idx in 0..this.settings.sidebar_pages.len() {
+                    if sidebar_page_pill_visible(idx, live) {
+                        this.settings.sidebar_pages[idx] = true;
+                    }
+                }
                 this.settings.collapse_empty_panel = false;
-                this.settings.sidebar_pins_global = false;
+                if !live {
+                    this.settings.sidebar_pins_global = false;
+                }
                 cx.notify();
             },
         )
@@ -746,61 +756,63 @@ pub(crate) fn render_appearance_page(this: &mut Workbench, cx: &mut Context<Work
             Some(effort_seg.into_any_element()),
             effort_preview,
         )))
-        .child(group_head(
-            t,
-            t.tr("App icon", "应用图标"),
-            None,
-            None,
-            None,
-        ))
-        .child(card(t, false).child(setting_block_row(
-            t,
-            ("appearance-app-icon", flashed, true),
-            (
+        .when(!live, |el| {
+            el.child(group_head(
+                t,
                 t.tr("App icon", "应用图标"),
-                Some(t.tr(
-                    "Shown in the taskbar, window, and inside Kettu.",
-                    "显示在任务栏、窗口和 Kettu 应用内。",
-                )),
-            ),
-            None,
-            icon_preview.0,
-        )))
-        .child(group_head(t, tray_group_label, None, None, None))
-        .child(
-            card(t, false)
-                .child(setting_row(
-                    t,
-                    "appearance-tray-visible",
-                    flashed,
-                    true,
-                    tray_show_label,
+                None,
+                None,
+                None,
+            ))
+            .child(card(t, false).child(setting_block_row(
+                t,
+                ("appearance-app-icon", flashed, true),
+                (
+                    t.tr("App icon", "应用图标"),
                     Some(t.tr(
-                        "Show the Kettu icon in the system notification area or menu bar.",
-                        "在系统通知区域或菜单栏中显示 Kettu 图标。",
+                        "Shown in the taskbar, window, and inside Kettu.",
+                        "显示在任务栏、窗口和 Kettu 应用内。",
                     )),
-                    switch_btn(
+                ),
+                None,
+                icon_preview.0,
+            )))
+            .child(group_head(t, tray_group_label, None, None, None))
+            .child(
+                card(t, false)
+                    .child(setting_row(
                         t,
-                        "sw-tray-visible",
-                        this.settings.tray_icon_visible,
-                        false,
-                        cx,
-                        |this, _, cx| {
-                            this.settings.tray_icon_visible = !this.settings.tray_icon_visible;
-                            cx.notify();
-                        },
-                    ),
-                ))
-                .when(this.settings.tray_icon_visible, |el| {
-                    el.child(setting_block_row(
-                        t,
-                        ("appearance-tray-style", flashed, false),
-                        (tray_group_label, None),
-                        None,
-                        icon_preview.1,
+                        "appearance-tray-visible",
+                        flashed,
+                        true,
+                        tray_show_label,
+                        Some(t.tr(
+                            "Show the Kettu icon in the system notification area or menu bar.",
+                            "在系统通知区域或菜单栏中显示 Kettu 图标。",
+                        )),
+                        switch_btn(
+                            t,
+                            "sw-tray-visible",
+                            this.settings.tray_icon_visible,
+                            false,
+                            cx,
+                            |this, _, cx| {
+                                this.settings.tray_icon_visible = !this.settings.tray_icon_visible;
+                                cx.notify();
+                            },
+                        ),
                     ))
-                }),
-        )
+                    .when(this.settings.tray_icon_visible, |el| {
+                        el.child(setting_block_row(
+                            t,
+                            ("appearance-tray-style", flashed, false),
+                            (tray_group_label, None),
+                            None,
+                            icon_preview.1,
+                        ))
+                    }),
+            )
+        })
         .child(group_head(
             t,
             t.tr("Scale & text", "缩放与文字"),
@@ -864,10 +876,17 @@ pub(crate) fn render_appearance_page(this: &mut Workbench, cx: &mut Context<Work
             flashed,
             true,
             t.tr("Keep window on top", "窗口置顶"),
-            Some(t.tr(
-                "Float Kettu above other applications while collaborating.",
-                "让 Kettu 主窗口始终悬浮在其他应用之上。",
-            )),
+            Some(if live {
+                t.tr(
+                    "Float Kettu above other windows for this session.",
+                    "让当前窗口置顶悬浮在其他应用之上（仅本次会话有效）。",
+                )
+            } else {
+                t.tr(
+                    "Float Kettu above other applications while collaborating.",
+                    "让 Kettu 主窗口始终悬浮在其他应用之上。",
+                )
+            }),
             switch_btn(
                 t,
                 "sw-always-top",
@@ -879,29 +898,31 @@ pub(crate) fn render_appearance_page(this: &mut Workbench, cx: &mut Context<Work
                 },
             ),
         )))
-        .child(group_head(
-            t,
-            t.tr("Toolbar", "工具栏"),
-            None,
-            reset_toolbar_btn,
-            Some(t.tr(
-                "Choose which buttons appear in the top window bar.",
-                "选择窗口顶部这一排工具栏显示哪些按钮。",
-            )),
-        ))
-        .child(card(t, false).child(setting_block_row(
-            t,
-            ("appearance-toolbar", flashed, true),
-            (
-                t.tr("Toolbar buttons", "工具栏按钮"),
+        .when(!live, |el| {
+            el.child(group_head(
+                t,
+                t.tr("Toolbar", "工具栏"),
+                None,
+                reset_toolbar_btn,
                 Some(t.tr(
-                    "Sidebar and Back/Forward are always shown.",
-                    "「侧边栏」与「后退与前进」始终显示，其余按钮可按需开关。",
+                    "Choose which buttons appear in the top window bar.",
+                    "选择窗口顶部这一排工具栏显示哪些按钮。",
                 )),
-            ),
-            None,
-            toolbar_pills,
-        )))
+            ))
+            .child(card(t, false).child(setting_block_row(
+                t,
+                ("appearance-toolbar", flashed, true),
+                (
+                    t.tr("Toolbar buttons", "工具栏按钮"),
+                    Some(t.tr(
+                        "Sidebar and Back/Forward are always shown.",
+                        "「侧边栏」与「后退与前进」始终显示，其余按钮可按需开关。",
+                    )),
+                ),
+                None,
+                toolbar_pills,
+            )))
+        })
         .child(group_head(
             t,
             t.tr("Sidebar", "侧边栏"),
@@ -984,18 +1005,20 @@ pub(crate) fn render_appearance_page(this: &mut Workbench, cx: &mut Context<Work
                         },
                     ),
                 ))
-                .child(setting_row(
-                    t,
-                    "appearance-sidebar-pins",
-                    flashed,
-                    false,
-                    t.tr("Multi-computer pinned position", "多电脑置顶位置"),
-                    Some(t.tr(
-                        "Group pinned projects and sessions under each computer or at the top.",
-                        "显示全部电脑时，置顶的项目和会话归在各自电脑下，或汇总到侧边栏顶部。",
-                    )),
-                    pins_seg,
-                ))
+                .when(!live, |el| {
+                    el.child(setting_row(
+                        t,
+                        "appearance-sidebar-pins",
+                        flashed,
+                        false,
+                        t.tr("Multi-computer pinned position", "多电脑置顶位置"),
+                        Some(t.tr(
+                            "Group pinned projects and sessions under each computer or at the top.",
+                            "显示全部电脑时，置顶的项目和会话归在各自电脑下，或汇总到侧边栏顶部。",
+                        )),
+                        pins_seg,
+                    ))
+                })
                 .child(setting_block_row(
                     t,
                     ("appearance-sidebar-pages", flashed, false),
@@ -1031,10 +1054,17 @@ pub(crate) fn render_appearance_page(this: &mut Workbench, cx: &mut Context<Work
                     flashed,
                     false,
                     t.tr("Reduce transparency", "降低透明度"),
-                    Some(t.tr(
-                        "Render cards, sidebars, and popovers with solid opaque fills.",
-                        "将侧边栏、设置卡片与浮层渲染为纯色不透明背景。",
-                    )),
+                    Some(if live {
+                        t.tr(
+                            "Use solid opaque fills for sidebars, cards, and popovers for this session.",
+                            "将侧边栏、卡片与浮层渲染为纯色不透明背景（仅本次会话有效）。",
+                        )
+                    } else {
+                        t.tr(
+                            "Render cards, sidebars, and popovers with solid opaque fills.",
+                            "将侧边栏、设置卡片与浮层渲染为纯色不透明背景。",
+                        )
+                    }),
                     switch_btn(
                         t,
                         "sw-reduce-trans",
@@ -1582,8 +1612,28 @@ fn render_sidebar_page_pills(this: &Workbench, cx: &mut Context<Workbench>) -> D
     wrap
 }
 
+fn normalize_thinking_mode(mode: usize, live: bool) -> usize {
+    if live && mode == 0 { 2 } else { mode }
+}
+
+fn thinking_mode_options(t: Theme, live: bool) -> Vec<(usize, &'static str)> {
+    if live {
+        vec![
+            (1usize, t.tr("Expanded", "始终展开")),
+            (2, t.tr("Collapsed", "默认折叠")),
+        ]
+    } else {
+        vec![
+            (0usize, t.tr("Streaming", "生成时展开")),
+            (1, t.tr("Expanded", "始终展开")),
+            (2, t.tr("Collapsed", "默认折叠")),
+        ]
+    }
+}
+
 pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
+    let live = this.live.is_some();
     let flashed = this.settings.row_state();
 
     let mod_enter = if cfg!(target_os = "macos") {
@@ -1620,15 +1670,12 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
         },
     );
 
+    let thinking_opts = thinking_mode_options(t, live);
     let thinking_seg = segmented(
         t,
         "seg-thinking-mode",
-        this.settings.thinking_mode,
-        &[
-            (0usize, t.tr("Streaming", "生成时展开")),
-            (1, t.tr("Expanded", "始终展开")),
-            (2, t.tr("Collapsed", "默认折叠")),
-        ],
+        normalize_thinking_mode(this.settings.thinking_mode, live),
+        &thinking_opts,
         cx,
         |this, val, _, cx| {
             this.settings.thinking_mode = val;
@@ -2020,31 +2067,33 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
         .child(group_head(t, t.tr("Board", "看板"), None, None, None))
         .child(
             card(t, false)
-                .child(setting_row(
-                    t,
-                    "conv-board-placement",
-                    flashed,
-                    true,
-                    t.tr("Board placement", "看板显示位置"),
-                    Some(t.tr(
-                        "Float independent cards on the right or merge into the right Side panel.",
-                        "默认在对话右侧空白区以多张独立卡片悬浮，也可以合并至右侧 Side 标签栏。",
-                    )),
-                    board_place_seg,
-                ))
+                .when(!live, |el| {
+                    el.child(setting_row(
+                        t,
+                        "conv-board-placement",
+                        flashed,
+                        true,
+                        t.tr("Board placement", "看板显示位置"),
+                        Some(t.tr(
+                            "Float independent cards on the right or merge into the right Side panel.",
+                            "默认在对话右侧空白区以多张独立卡片悬浮，也可以合并至右侧 Side 标签栏。",
+                        )),
+                        board_place_seg,
+                    ))
+                })
                 .child(setting_row(
                     t,
                     "conv-board-autohide",
                     flashed,
-                    false,
+                    live,
                     t.tr(
                         "Auto-hide floating board when opening side panel",
                         "展开右侧边面板时自动隐藏悬浮看板",
                     ),
-                    Some(if this.settings.board_placement_floating {
+                    Some(if live || this.settings.board_placement_floating {
                         t.tr(
                             "Temporarily hide floating cards when Files, Git, or Terminal opens.",
-                            "在「右侧多卡悬浮」模式下，展开文件、Git、终端等右侧边面板时自动临时收起悬浮看板。",
+                            "展开文件、Git、终端等右侧边面板时自动临时收起悬浮看板。",
                         )
                     } else {
                         t.tr(
@@ -2056,7 +2105,7 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
                         t,
                         "sw-board-autohide",
                         this.settings.auto_hide_floating_board,
-                        !this.settings.board_placement_floating,
+                        !live && !this.settings.board_placement_floating,
                         cx,
                         |this, _, cx| {
                             this.settings.auto_hide_floating_board =
@@ -2065,18 +2114,20 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
                         },
                     ),
                 ))
-                .child(setting_row(
-                    t,
-                    "conv-board-new-session",
-                    flashed,
-                    false,
-                    t.tr("Open board on new session", "新会话默认打开看板"),
-                    Some(t.tr(
-                        "Whether new sessions open the board automatically.",
-                        "控制新建会话时是否自动展开右侧看板。",
-                    )),
-                    new_board_seg,
-                )),
+                .when(!live, |el| {
+                    el.child(setting_row(
+                        t,
+                        "conv-board-new-session",
+                        flashed,
+                        false,
+                        t.tr("Open board on new session", "新会话默认打开看板"),
+                        Some(t.tr(
+                            "Whether new sessions open the board automatically.",
+                            "控制新建会话时是否自动展开右侧看板。",
+                        )),
+                        new_board_seg,
+                    ))
+                }),
         )
         .child(group_head(t, t.tr("Questions", "问答"), None, None, None))
         .child(card(t, false).child(setting_row(
@@ -2534,10 +2585,17 @@ pub(crate) fn render_notifications_page(this: &mut Workbench, cx: &mut Context<W
                         flashed,
                         false,
                         t.tr("Alert tone", "提示音色"),
-                        Some(t.tr(
-                            "Choice is kept; non-muted options play your system default alert sound.",
-                            "会保留你的选择；除静音外均播放系统默认提示音。",
-                        )),
+                        Some(if this.live.is_some() {
+                            t.tr(
+                                "Saved for approval alerts without changing other scenarios; non-muted choices play your system default alert sound.",
+                                "保存为授权提醒音色（不影响其他场景）；除静音外均播放系统默认提示音。",
+                            )
+                        } else {
+                            t.tr(
+                                "Choice is kept; non-muted options play your system default alert sound.",
+                                "会保留你的选择；除静音外均播放系统默认提示音。",
+                            )
+                        }),
                         row()
                             .gap(px(6.))
                             .child(ghost_btn(
@@ -3494,8 +3552,8 @@ pub(crate) fn render_browser_page(this: &mut Workbench, cx: &mut Context<Workben
 
 #[cfg(test)]
 mod tests {
-    use super::sidebar_page_pill_visible;
-    use crate::{Page, sidebar::SIDEBAR_PAGES};
+    use super::{normalize_thinking_mode, sidebar_page_pill_visible, thinking_mode_options};
+    use crate::{Page, sidebar::SIDEBAR_PAGES, ui::Theme};
 
     #[test]
     fn live_sidebar_pills_show_only_persisted_live_pages() {
@@ -3517,5 +3575,31 @@ mod tests {
         for idx in 0..SIDEBAR_PAGES.len() {
             assert!(sidebar_page_pill_visible(idx, false));
         }
+    }
+
+    #[test]
+    fn live_thinking_mode_uses_two_host_supported_states_while_preview_keeps_three() {
+        let t = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let live_vals: Vec<usize> = thinking_mode_options(t, true)
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        let preview_vals: Vec<usize> = thinking_mode_options(t, false)
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(live_vals, vec![1, 2]);
+        assert_eq!(preview_vals, vec![0, 1, 2]);
+        assert_eq!(normalize_thinking_mode(0, true), 2);
+        assert_eq!(normalize_thinking_mode(1, true), 1);
+        assert_eq!(normalize_thinking_mode(2, true), 2);
+        assert_eq!(normalize_thinking_mode(0, false), 0);
     }
 }

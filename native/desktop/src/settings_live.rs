@@ -28,6 +28,7 @@ const PAGES: [&str; 6] = [
 ];
 const INDICATORS: [&str; 3] = ["context", "quota", "reset"];
 const SIDEBAR: [&str; 4] = ["today", "cost", "limit", "off"];
+const SOUND_PRESETS: [&str; 6] = ["glass", "pop", "tink", "chime", "basso", "none"];
 const ZOOM: [u16; 6] = [80, 90, 100, 110, 125, 150];
 
 pub(crate) fn step_zoom(percent: u16, up: bool) -> u16 {
@@ -70,6 +71,8 @@ pub(super) struct General {
     send_key: String,
     running_send: String,
     pub(super) restore_last_session: bool,
+    #[serde(default = "default_new_session_list")]
+    new_session_list: String,
     confirm_quit_while_running: bool,
     session_titles: bool,
     prompt_suggestions: bool,
@@ -92,6 +95,14 @@ pub(super) struct General {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_new_session_list() -> String {
+    "sessions".to_owned()
+}
+
+fn default_auto_expand_depth() -> String {
+    "details".to_owned()
 }
 
 #[derive(Deserialize, Default)]
@@ -134,6 +145,8 @@ struct Appearance {
     code_size: FontScale,
     conversation_width: String,
     code_block_wrap: bool,
+    #[serde(default)]
+    code_block_expand: bool,
     zoom: f32,
     sidebar_hover: bool,
     sidebar_auto_follow: bool,
@@ -152,10 +165,20 @@ struct Thread {
     restore_attachments_on_cancel: bool,
     guided_questions: bool,
     auto_expand_tools: String,
+    #[serde(default = "default_auto_expand_depth")]
+    auto_expand_depth: String,
     auto_collapse_after_turn: bool,
+    #[serde(default = "default_true")]
+    outline_summaries: bool,
     prompt_cache_expiry_notice: bool,
+    #[serde(default)]
+    prompt_cache_drop_notice: bool,
+    #[serde(default = "default_true")]
+    auto_hide_floating_board: bool,
     confirm_links: bool,
     thought_expand: String,
+    #[serde(default = "default_true")]
+    web_link_previews: bool,
 }
 
 #[derive(Deserialize)]
@@ -164,7 +187,19 @@ struct Notifications {
     permission: bool,
     turn_ended: bool,
     error: bool,
+    #[serde(default = "default_true")]
+    routines: bool,
+    #[serde(default)]
+    bot_work: bool,
+    #[serde(default = "default_true")]
+    updates: bool,
+    #[serde(default = "default_true")]
+    plan_limits: bool,
     sound: bool,
+    #[serde(default)]
+    sound_timing: String,
+    #[serde(default)]
+    sounds: BTreeMap<String, String>,
     badge: bool,
 }
 
@@ -234,6 +269,11 @@ impl Snapshot {
         s.send_with_enter = g.send_key == "enter";
         s.queue_while_running = g.running_send == "queue";
         s.restore_last_session = g.restore_last_session;
+        s.new_session_list = match g.new_session_list.as_str() {
+            "artifacts" => 1,
+            "off" => 2,
+            _ => 0,
+        };
         s.confirm_quit = g.confirm_quit_while_running;
         s.auto_session_titles = g.session_titles;
         s.prompt_suggestions = g.prompt_suggestions;
@@ -276,6 +316,7 @@ impl Snapshot {
         s.code_scale = a.code_size;
         s.conversation_width = if a.conversation_width == "wide" { 2 } else { 1 };
         s.wrap_code_blocks = a.code_block_wrap;
+        s.expand_long_code_blocks = a.code_block_expand;
         s.zoom_pct = (a.zoom * 100.).round() as u16;
         s.hover_open_sidebar = a.sidebar_hover;
         s.auto_follow_turns = a.sidebar_auto_follow;
@@ -310,9 +351,18 @@ impl Snapshot {
             _ => 0,
         };
         s.auto_expand_tools = s.auto_expand_tools_mode == 2;
+        s.auto_expand_depth = match th.auto_expand_depth.as_str() {
+            "groups" => 0,
+            "full" => 2,
+            _ => 1,
+        };
         s.collapse_after_turn = th.auto_collapse_after_turn;
+        s.outline_summaries = th.outline_summaries;
         s.prompt_cache_notices = th.prompt_cache_expiry_notice;
+        s.prompt_cache_drop_notice = th.prompt_cache_drop_notice;
+        s.auto_hide_floating_board = th.auto_hide_floating_board;
         s.browser_confirm_links = th.confirm_links;
+        s.web_link_previews = th.web_link_previews;
         s.thinking_mode = if th.thought_expand == "expanded" {
             1
         } else {
@@ -322,7 +372,17 @@ impl Snapshot {
         s.notify_permission = n.permission;
         s.notify_turn_done = n.turn_ended;
         s.notify_failure = n.error;
+        s.notify_routines = n.routines;
+        s.notify_bot_work = n.bot_work;
+        s.notify_updates = n.updates;
+        s.notify_plan_limits = n.plan_limits;
         s.notify_sound = n.sound;
+        s.notify_sound_always = n.sound_timing == "always";
+        s.notify_sound_preset = n
+            .sounds
+            .get("approval")
+            .and_then(|preset| SOUND_PRESETS.iter().position(|name| *name == preset))
+            .unwrap_or(0);
         s.dock_badge = n.badge;
         for (binding, def) in s.shortcuts.bindings.iter_mut().zip(SHORTCUT_DEFS) {
             *binding = self
@@ -390,13 +450,23 @@ pub(crate) fn capture(s: &Settings) -> Value {
             json!({"mode": "pinned", "agentId": agent_id, "model": model})
         }
     };
+    let approval_sound = SOUND_PRESETS
+        .get(s.notify_sound_preset)
+        .copied()
+        .unwrap_or("none");
     json!({
         "general": {
             "language": s.language,
             "defaultAgent": s.default_agent_id,
             "sendKey": if s.send_with_enter {"enter"} else {"mod-enter"},
             "runningSend": if s.queue_while_running {"queue"} else {"steer"},
-            "restoreLastSession": s.restore_last_session, "confirmQuitWhileRunning": s.confirm_quit,
+            "restoreLastSession": s.restore_last_session,
+            "newSessionList": match s.new_session_list {
+                1 => "artifacts",
+                2 => "off",
+                _ => "sessions",
+            },
+            "confirmQuitWhileRunning": s.confirm_quit,
             "sessionTitles": s.auto_session_titles, "promptSuggestions": s.prompt_suggestions,
             "lightModel": light_model,
             "localizeUpstreamTitles": s.localize_upstream_titles,
@@ -426,7 +496,9 @@ pub(crate) fn capture(s: &Settings) -> Value {
         "appearance": {
             "theme": s.color_mode, "textSize": s.text_scale, "codeSize": s.code_scale,
             "conversationWidth": if s.conversation_width == 2 {"wide"} else {"standard"},
-            "codeBlockWrap": s.wrap_code_blocks, "zoom": f64::from(s.zoom_pct) / 100.,
+            "codeBlockWrap": s.wrap_code_blocks,
+            "codeBlockExpand": s.expand_long_code_blocks,
+            "zoom": f64::from(s.zoom_pct) / 100.,
             "reduceMotion": if s.always_reduce_motion {"always"} else {"system"},
             "sidebarHover": s.hover_open_sidebar, "sidebarAutoFollow": s.auto_follow_turns,
             "closeSidePanelWithLastTab": s.collapse_empty_panel, "sidebarHidden": hidden,
@@ -448,13 +520,31 @@ pub(crate) fn capture(s: &Settings) -> Value {
                 1 => "failed",
                 _ => if s.auto_expand_tools { "all" } else { "none" },
             },
+            "autoExpandDepth": match s.auto_expand_depth {
+                0 => "groups",
+                2 => "full",
+                _ => "details",
+            },
             "autoCollapseAfterTurn": s.collapse_after_turn,
-            "promptCacheExpiryNotice": s.prompt_cache_notices, "confirmLinks": s.browser_confirm_links,
-            "thoughtExpand": if s.thinking_mode == 1 {"expanded"} else {"collapsed"}
+            "outlineSummaries": s.outline_summaries,
+            "promptCacheExpiryNotice": s.prompt_cache_notices,
+            "promptCacheDropNotice": s.prompt_cache_drop_notice,
+            "autoHideFloatingBoard": s.auto_hide_floating_board,
+            "confirmLinks": s.browser_confirm_links,
+            "thoughtExpand": if s.thinking_mode == 1 {"expanded"} else {"collapsed"},
+            "webLinkPreviews": s.web_link_previews
         },
         "notifications": {
             "permission": s.notify_permission, "turnEnded": s.notify_turn_done, "error": s.notify_failure,
-            "sound": s.notify_sound, "badge": s.dock_badge
+            "routines": s.notify_routines,
+            "botWork": s.notify_bot_work,
+            "updates": s.notify_updates,
+            "planLimits": s.notify_plan_limits,
+            "sound": s.notify_sound,
+            "soundTiming": if s.notify_sound_always {"always"} else {"background"},
+            // Send only the approval scenario so host mergeSettings preserves other scenarios.
+            "sounds": {"approval": approval_sound},
+            "badge": s.dock_badge
         },
         "shortcuts": {"overrides": overrides},
         "git": {
@@ -1477,5 +1567,64 @@ mod tests {
         payload["lastProject"] = json!("/work/kettu");
         let saved: Snapshot = serde_json::from_value(payload).unwrap();
         assert_eq!(saved.last_project.as_deref(), Some("/work/kettu"));
+    }
+
+    #[test]
+    fn shared_fields_round_trip_and_sound_patch_preserves_other_scenarios() {
+        let mut payload = capture(&Settings::default());
+        payload["general"]["newSessionList"] = json!("artifacts");
+        payload["appearance"]["codeBlockExpand"] = json!(true);
+        payload["thread"]["autoExpandDepth"] = json!("full");
+        payload["thread"]["outlineSummaries"] = json!(false);
+        payload["thread"]["webLinkPreviews"] = json!(false);
+        payload["thread"]["promptCacheDropNotice"] = json!(true);
+        payload["thread"]["autoHideFloatingBoard"] = json!(false);
+        payload["thread"]["thoughtExpand"] = json!("expanded");
+        payload["notifications"]["routines"] = json!(false);
+        payload["notifications"]["botWork"] = json!(true);
+        payload["notifications"]["updates"] = json!(false);
+        payload["notifications"]["planLimits"] = json!(false);
+        payload["notifications"]["soundTiming"] = json!("always");
+        payload["notifications"]["sounds"] = json!({
+            "approval": "chime",
+            "turnEnded": "tink",
+            "bot": "basso",
+            "subtask": "pop",
+            "error": "none"
+        });
+
+        let saved: Snapshot = serde_json::from_value(payload).unwrap();
+        let mut settings = Settings::default();
+        saved.install(&mut settings);
+        assert_eq!(settings.new_session_list, 1);
+        assert!(settings.expand_long_code_blocks);
+        assert_eq!(settings.auto_expand_depth, 2);
+        assert!(!settings.outline_summaries);
+        assert!(!settings.web_link_previews);
+        assert!(settings.prompt_cache_drop_notice);
+        assert!(!settings.auto_hide_floating_board);
+        assert_eq!(settings.thinking_mode, 1);
+        assert!(!settings.notify_routines);
+        assert!(settings.notify_bot_work);
+        assert!(!settings.notify_updates);
+        assert!(!settings.notify_plan_limits);
+        assert!(settings.notify_sound_always);
+        assert_eq!(settings.notify_sound_preset, 3);
+
+        let baseline = updates::canonical_snapshot(&saved);
+        assert_eq!(delta(&baseline, &capture(&settings)), None);
+
+        // Changing approval tone emits only the approval key so other scenarios stay intact.
+        settings.notify_sound_preset = 5;
+        settings.new_session_list = 2;
+        settings.auto_expand_depth = 0;
+        assert_eq!(
+            delta(&baseline, &capture(&settings)),
+            Some(json!({
+                "general": {"newSessionList": "off"},
+                "thread": {"autoExpandDepth": "groups"},
+                "notifications": {"sounds": {"approval": "none"}}
+            }))
+        );
     }
 }
