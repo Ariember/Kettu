@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { inUsageWorker } from '../testing/usage-worker'
 import { SCHEMA_VERSION, UsageDb } from './db'
 import { UsageManager } from './manager'
-import { priceFor, type LogReader, type UsageRow } from './model'
+import { priceFor, PRICES, type LogReader, type UsageRow } from './model'
 import { keepsNewer } from './rows'
 import { startUsageService } from './service'
 import { UsageStore } from './store'
@@ -77,8 +77,137 @@ describe('priceFor variant matching', () => {
     expect(priceFor('claude-opus-5-5-max')).toEqual(priceFor('claude-opus-5-5'))
     expect(priceFor('gemini-3.8-flash-n')).toEqual(priceFor('gemini-3.8-flash'))
     expect(priceFor('gemini-3.7-flash-tiered')).toEqual(priceFor('gemini-3.7-flash'))
-    expect(priceFor('gemini-3-flash-a')).toEqual(priceFor('gemini-3-flash-preview'))
+    expect(priceFor('gemini-3-flash-a')).toEqual(priceFor('gemini-3-flash'))
+    const previewOnly = Object.keys(PRICES.models).find(
+      (key) => key.endsWith('-preview') && !PRICES.models[key.slice(0, -'-preview'.length)],
+    )
+    expect(previewOnly).toBeDefined()
+    const previewBase = previewOnly!.slice(0, -'-preview'.length)
+    expect(priceFor(`${previewBase}-a`)).toEqual(priceFor(previewOnly!))
     expect(priceFor('non-existent-model-xyz')).toBeNull()
+  })
+
+  it('prices variant-suffixed models in UsageDb summary and totals across write and reopen', () => {
+    const file = tempFile()
+    const at = Date.parse('2026-12-18T10:00:00.000Z')
+    const dayStart = Date.parse('2026-12-18T00:00:00.000Z')
+    const dayEnd = Date.parse('2026-12-19T00:00:00.000Z')
+    const rows: UsageRow[] = [
+      {
+        key: 'var:opus-high',
+        source: 'log',
+        agentId: 'antigravity',
+        sessionId: 's1',
+        project: '/repo',
+        model: 'claude-opus-5-5-high',
+        at,
+        input: 1000,
+        output: 200,
+        reasoning: null,
+        cacheRead: 500,
+        cacheWrite: 0,
+        cacheWrite1h: 0,
+        turn: 0,
+      },
+      {
+        key: 'var:hydrogen-tiered',
+        source: 'log',
+        agentId: 'antigravity',
+        sessionId: 's1',
+        project: '/repo',
+        model: 'gemini-4-hydrogen-tiered-xhigh',
+        at,
+        input: 1000,
+        output: 200,
+        reasoning: null,
+        cacheRead: 500,
+        cacheWrite: 0,
+        cacheWrite1h: 0,
+        turn: 0,
+      },
+      {
+        key: 'var:neon-d',
+        source: 'log',
+        agentId: 'antigravity',
+        sessionId: 's1',
+        project: '/repo',
+        model: 'gemini-4-neon-d',
+        at,
+        input: 1000,
+        output: 200,
+        reasoning: null,
+        cacheRead: 500,
+        cacheWrite: 0,
+        cacheWrite1h: 0,
+        turn: 0,
+      },
+      {
+        key: 'var:unknown',
+        source: 'log',
+        agentId: 'antigravity',
+        sessionId: 's1',
+        project: '/repo',
+        model: 'non-existent-model-xyz',
+        at,
+        input: 300,
+        output: 100,
+        reasoning: null,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cacheWrite1h: 0,
+        turn: 0,
+      },
+    ]
+
+    const expectedFor = (model: string) => {
+      const price = priceFor(model)!
+      expect(price).not.toBeNull()
+      return 1000 * price.input + 200 * price.output + 500 * price.cacheRead
+    }
+
+    const assertSummary = (db: UsageDb) => {
+      const summary = db.summary([dayStart, dayEnd], dayStart, dayEnd, { antigravity: 'log' })
+      const byModel = new Map(summary.models.map((item) => [item.model, item]))
+      for (const model of [
+        'claude-opus-5-5-high',
+        'gemini-4-hydrogen-tiered-xhigh',
+        'gemini-4-neon-d',
+      ]) {
+        const entry = byModel.get(model)
+        expect(entry, model).toBeDefined()
+        expect(entry!.unpricedTokens, model).toBe(0)
+        expect(entry!.cost, model).toBeCloseTo(expectedFor(model), 12)
+      }
+      const unknown = byModel.get('non-existent-model-xyz')
+      expect(unknown).toBeDefined()
+      expect(unknown!.cost).toBeNull()
+      expect(unknown!.unpricedTokens).toBe(400)
+
+      const [total] = db.totals(dayStart, dayEnd, { antigravity: 'log' })
+      expect(total).toBeDefined()
+      expect(total!.unpricedTokens).toBe(400)
+      expect(total!.cost).toBeCloseTo(
+        expectedFor('claude-opus-5-5-high') +
+          expectedFor('gemini-4-hydrogen-tiered-xhigh') +
+          expectedFor('gemini-4-neon-d'),
+        12,
+      )
+    }
+
+    const first = UsageDb.open(file, () => {})
+    try {
+      first.write(rows)
+      assertSummary(first)
+    } finally {
+      first.close()
+    }
+
+    const reopened = UsageDb.open(file, () => {})
+    try {
+      assertSummary(reopened)
+    } finally {
+      reopened.close()
+    }
   })
 })
 
