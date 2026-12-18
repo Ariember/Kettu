@@ -1389,10 +1389,22 @@ fn render_file_tabbar(
                                     None
                                 }
                             };
-                            if let Some(ref p) = switched_path
-                                && this.panes.files.per_project[proj_idx].is_local()
-                            {
-                                request_local_file_preview(&mut this.panes, proj_idx, p, false, cx);
+                            if let Some(ref p) = switched_path {
+                                if this.live.is_some() {
+                                    this.live_files
+                                        .projects
+                                        .entry(proj_idx)
+                                        .or_default()
+                                        .pending_reveal = Some(p.clone());
+                                } else if this.panes.files.per_project[proj_idx].is_local() {
+                                    request_local_file_preview(
+                                        &mut this.panes,
+                                        proj_idx,
+                                        p,
+                                        false,
+                                        cx,
+                                    );
+                                }
                             }
                             cx.notify();
                         }
@@ -1462,6 +1474,9 @@ fn render_file_tabbar(
         );
     }
 
+    let tab_count = this.panes.files.per_project[proj_idx].tabs.len();
+    let is_live = this.live.is_some();
+
     row()
         .flex_none()
         .w_full()
@@ -1476,6 +1491,44 @@ fn render_file_tabbar(
             row()
                 .flex_none()
                 .gap(px(2.))
+                .when(is_live && tab_count > 1, |d| {
+                    let close_others = active_idx.map(|active| {
+                        let label = t.tr("Close other clean tabs", "关闭其他未修改标签");
+                        icon_tool_btn("files-close-others", "CancelCircleIcon", false, false, t)
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(label).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                live::close_tabs_batch(
+                                    this,
+                                    proj_idx,
+                                    active,
+                                    live::BatchCloseKind::Others,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    });
+                    let close_right = active_idx.filter(|&a| a + 1 < tab_count).map(|active| {
+                        let label = t.tr("Close clean tabs to the right", "关闭右侧未修改标签");
+                        icon_tool_btn("files-close-right", "ArrowRight01Icon", false, false, t)
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(label).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                live::close_tabs_batch(
+                                    this,
+                                    proj_idx,
+                                    active,
+                                    live::BatchCloseKind::Right,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    });
+                    d.when_some(close_others, |el, btn| el.child(btn))
+                        .when_some(close_right, |el, btn| el.child(btn))
+                })
                 .when(rail_open, |d| {
                     d.child(
                         icon_tool_btn("files-rail-width", "Layout2ColumnIcon", rail_wide, false, t)

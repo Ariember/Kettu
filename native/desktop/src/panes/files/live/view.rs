@@ -3,7 +3,9 @@ use crate::files_live::{
     MediaDoc, MediaKind, Note, PreviewReason, Row, SearchRow, SearchStatus, Visible,
     split_highlight,
 };
-use gpui::{ClipboardEntry, Div, KeyDownEvent, ObjectFit, Role, Stateful, uniform_list};
+use gpui::{
+    ClipboardEntry, Div, KeyDownEvent, ObjectFit, Role, ScrollStrategy, Stateful, uniform_list,
+};
 use gpui_component::tooltip::Tooltip;
 
 impl Failure {
@@ -206,9 +208,12 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
     };
     let markdown = is_markdown_path(path) && text.is_some_and(|doc| doc.size <= 64 * 1024);
     let preview = markdown && active.view_mode == DocViewMode::Preview;
-    let disabled = ws.busy() || text.is_some_and(|doc| doc.error == Some(Failure::Conflict));
+    let disabled = ws.busy()
+        || text
+            .is_some_and(|doc| doc.error == Some(Failure::Conflict) || doc.disk_status.is_some());
     let copied = ui.copied_path.as_ref() == Some(path);
     let copy = path.clone();
+    let reveal_path = path.clone();
     let mention_path = path.clone();
     let can_ref = can_reference_in_chat(this, index);
     let valid_ref_path = relative_path("", path).as_deref() == Some(path.as_str())
@@ -284,6 +289,19 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     12.,
                     t.c("text-tertiary"),
                 )),
+        )
+        .child(
+            tool(
+                "live-reveal-tree",
+                "Gps01Icon",
+                t.tr("Reveal in file tree", "在文件树中定位"),
+                false,
+                false,
+                t,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                reveal_in_tree(this, index, &reveal_path, window, cx);
+            })),
         )
         .child(
             tool(
@@ -540,6 +558,19 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
         && target == path
     {
         stage = stage.child(discard(index, path.clone(), *close, t, cx));
+    } else if let Some(Confirm::Overwrite {
+        path: target,
+        disk_version,
+    }) = &ws.confirm
+        && target == path
+    {
+        stage = stage.child(overwrite_prompt(
+            index,
+            path.clone(),
+            disk_version.clone(),
+            t,
+            cx,
+        ));
     }
     match doc {
         None => stage.child(empty(t.tr("Reading file…", "正在读取文件…"), t)),
@@ -692,79 +723,117 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             )
         }
         Some(Document::Text(text)) => {
-            if let Some(error) = text.error {
-                if error == Failure::Conflict {
-                    let copy_edits_path = path.clone();
-                    let reload_conflict_path = path.clone();
-                    stage = stage.child(
-                        col()
-                            .w_full()
-                            .flex_none()
-                            .px(px(10.))
-                            .py(px(7.))
-                            .gap(px(6.))
-                            .bg(t.c("bg-subtle"))
-                            .border_b_1()
-                            .border_color(t.c("border-subtle"))
-                            .child(
-                                row()
-                                    .w_full()
-                                    .gap(px(6.))
-                                    .child(icon("Alert02Icon", 13., t.c("warning")))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(12.))
-                                            .text_color(t.c("text-primary"))
-                                            .child(error.message(t)),
-                                    ),
+            if text.error == Some(Failure::Conflict) || text.disk_status.is_some() {
+                let copy_edits_path = path.clone();
+                let reload_conflict_path = path.clone();
+                let keep_path = path.clone();
+                let probe_path = path.clone();
+                let overwrite_target = text
+                    .disk_status
+                    .as_ref()
+                    .and_then(DiskStatus::overwrite_version)
+                    .filter(|_| {
+                        !saving
+                            && !ws.busy()
+                            && text.dirty
+                            && text.version.is_some()
+                            && !text.redacted
+                    })
+                    .map(str::to_owned);
+                let show_retry_probe =
+                    matches!(text.disk_status, None | Some(DiskStatus::ProbeFailed(_)))
+                        && text.dirty
+                        && !saving
+                        && !ws.probing(path);
+                let banner_msg: SharedString = match &text.disk_status {
+                    Some(DiskStatus::Probing) => t
+                        .tr("Checking disk version…", "正在检查磁盘版本…")
+                        .into(),
+                    Some(DiskStatus::Changed { disk_version, size }) => {
+                        let short = short_version(disk_version);
+                        let sz = format_bytes(*size);
+                        if t.zh {
+                            format!(
+                                "磁盘文件已更改（版本 {short} · {sz}）。可重新加载，或确认保留你的修改。"
                             )
-                            .child(
-                                row()
-                                    .gap(px(6.))
-                                    .child(
+                            .into()
+                        } else {
+                            format!(
+                                "Changed on disk ({short} · {sz}). Reload or confirm to keep your edits."
+                            )
+                            .into()
+                        }
+                    }
+                    Some(DiskStatus::ReadOnly { redacted: true }) => t
+                        .tr(
+                            "Changed on disk and now contains hidden secrets (read-only). Copy your edits.",
+                            "磁盘文件已更改且含敏感内容（只读），禁止覆盖，请先复制你的修改。",
+                        )
+                        .into(),
+                    Some(DiskStatus::ReadOnly { redacted: false }) => t
+                        .tr(
+                            "Changed on disk and is now read-only. Copy your edits before reloading.",
+                            "磁盘文件已变为只读，无法覆盖，请先复制你的修改。",
+                        )
+                        .into(),
+                    Some(DiskStatus::NonText) => t
+                        .tr(
+                            "Changed on disk to a binary or oversized file. Copy your edits.",
+                            "磁盘文件已变为二进制或超大文件，无法覆盖，请先复制你的修改。",
+                        )
+                        .into(),
+                    Some(DiskStatus::Missing) => t
+                        .tr(
+                            "File was removed on disk. Copy your edits before closing.",
+                            "磁盘文件已被移除，无法覆盖，请先复制你的修改。",
+                        )
+                        .into(),
+                    Some(DiskStatus::ProbeFailed(_)) => t
+                        .tr(
+                            "Could not check disk version. Copy your edits or retry check.",
+                            "无法检查磁盘版本，请先复制修改或重新检查。",
+                        )
+                        .into(),
+                    None => Failure::Conflict.message(t).into(),
+                };
+                stage = stage.child(
+                    col()
+                        .w_full()
+                        .flex_none()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .gap(px(6.))
+                        .bg(t.c("bg-subtle"))
+                        .border_b_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(px(6.))
+                                .child(icon("Alert02Icon", 13., t.c("warning")))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .text_color(t.c("text-primary"))
+                                        .child(banner_msg),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .when_some(overwrite_target, |d, disk_version| {
+                                    d.child(
                                         pane_btn(
-                                            "live-copy-edits",
-                                            Some("Copy01Icon"),
-                                            t.tr("Copy my edits", "复制我的修改"),
-                                            false,
+                                            "live-conflict-keep",
+                                            Some("FloppyDiskIcon"),
+                                            t.tr("Keep my edits…", "保留我的修改…"),
+                                            true,
                                             false,
                                             t,
                                         )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                if let Some(ws) =
-                                                    this.live_files.projects.get(&index)
-                                                    && let Some(Document::Text(doc)) =
-                                                        ws.documents.get(&copy_edits_path)
-                                                {
-                                                    let content =
-                                                        doc.editor.read(cx).value().to_string();
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(content),
-                                                    );
-                                                    this.notice(
-                                                        this.theme.tr(
-                                                            "Edits copied to clipboard",
-                                                            "已复制修改内容到剪贴板",
-                                                        ),
-                                                        cx,
-                                                    );
-                                                }
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        pane_btn(
-                                            "live-conflict-reload",
-                                            Some("RotateClockwiseIcon"),
-                                            t.tr("Reload from disk", "从磁盘重新加载"),
-                                            false,
-                                            false,
-                                            t,
-                                        )
-                                        .text_color(t.c("danger"))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 if this.file_project_index() != Some(index) {
@@ -775,19 +844,95 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                                                     .projects
                                                     .entry(index)
                                                     .or_default();
-                                                ws.confirm = Some(Confirm::Discard {
-                                                    path: reload_conflict_path.clone(),
-                                                    close: false,
+                                                if ws.busy() {
+                                                    return;
+                                                }
+                                                ws.confirm = Some(Confirm::Overwrite {
+                                                    path: keep_path.clone(),
+                                                    disk_version: disk_version.clone(),
                                                 });
                                                 cx.notify();
                                             }),
                                         ),
-                                    ),
-                            ),
-                    );
-                } else {
-                    stage = stage.child(hint(error.message(t), t, true));
-                }
+                                    )
+                                })
+                                .when(show_retry_probe, |d| {
+                                    d.child(
+                                        pane_btn(
+                                            "live-conflict-probe",
+                                            Some("RefreshIcon"),
+                                            t.tr("Check disk", "检查磁盘"),
+                                            false,
+                                            false,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                retry_probe(this, index, &probe_path, cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    pane_btn(
+                                        "live-copy-edits",
+                                        Some("Copy01Icon"),
+                                        t.tr("Copy my edits", "复制我的修改"),
+                                        false,
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(ws) = this.live_files.projects.get(&index)
+                                                && let Some(Document::Text(doc)) =
+                                                    ws.documents.get(&copy_edits_path)
+                                            {
+                                                let content =
+                                                    doc.editor.read(cx).value().to_string();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    content,
+                                                ));
+                                                this.notice(
+                                                    this.theme.tr(
+                                                        "Edits copied to clipboard",
+                                                        "已复制修改内容到剪贴板",
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    pane_btn(
+                                        "live-conflict-reload",
+                                        Some("RotateClockwiseIcon"),
+                                        t.tr("Reload from disk", "从磁盘重新加载"),
+                                        false,
+                                        false,
+                                        t,
+                                    )
+                                    .text_color(t.c("danger"))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if this.file_project_index() != Some(index) {
+                                                return;
+                                            }
+                                            let ws =
+                                                this.live_files.projects.entry(index).or_default();
+                                            ws.confirm = Some(Confirm::Discard {
+                                                path: reload_conflict_path.clone(),
+                                                close: false,
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            } else if let Some(error) = text.error {
+                stage = stage.child(hint(error.message(t), t, true));
             }
             if text.redacted {
                 stage = stage.child(hint(
@@ -893,6 +1038,52 @@ fn discard(index: usize, path: String, close: bool, t: Theme, cx: &mut Context<W
                     }
                     cx.notify();
                 }))))
+}
+
+fn overwrite_prompt(
+    index: usize,
+    path: String,
+    disk_version: String,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let short = short_version(&disk_version).to_owned();
+    let prompt_text = if t.zh {
+        format!("确认用你的修改覆盖磁盘版本 {short}？外部修改将被替换；若磁盘再次变化将拒绝写入。")
+    } else {
+        format!(
+            "Overwrite disk version {short} with your edits? External changes will be replaced; further disk changes will block the write."
+        )
+    };
+    col()
+        .w_full()
+        .flex_none()
+        .px(px(10.))
+        .py(px(7.))
+        .gap(px(6.))
+        .bg(t.c("bg-subtle"))
+        .border_b_1()
+        .border_color(t.c("border-subtle"))
+        .text_size(px(12.))
+        .text_color(t.c("text-primary"))
+        .child(prompt_text)
+        .child(
+            row().gap(px(6.)).child(cancel(index, t, cx)).child(
+                pane_btn(
+                    "live-overwrite-confirm",
+                    Some("FloppyDiskIcon"),
+                    t.tr("Overwrite file", "确认覆盖"),
+                    true,
+                    false,
+                    t,
+                )
+                .role(Role::Button)
+                .aria_label(t.tr("Overwrite file", "确认覆盖"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    overwrite_confirmed(this, index, &path, &disk_version, cx);
+                })),
+            ),
+        )
 }
 
 fn cancel(index: usize, t: Theme, cx: &mut Context<Workbench>) -> Stateful<Div> {
@@ -1156,6 +1347,7 @@ fn render_search_results(
             }
             let rows = rows.clone();
             let query = ws.search.query.clone();
+            let active_hit = ws.search.active_hit;
             let weak = cx.weak_entity();
             let list = uniform_list(
                 ("live-search-list", index),
@@ -1234,6 +1426,7 @@ fn render_search_results(
                                 };
                                 let weak = weak.clone();
                                 let tip = text.clone();
+                                let is_active_hit = active_hit == Some(i);
                                 div()
                                     .id(("live-search-hit", i))
                                     .role(Role::Button)
@@ -1247,12 +1440,18 @@ fn render_search_results(
                                     .gap(px(6.))
                                     .rounded(px(5.))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(t.c("bg-hover")))
+                                    .when(is_active_hit, |d| d.bg(t.c("bg-selected")))
+                                    .when(!is_active_hit, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(tip.clone()).build(window, cx)
                                     })
                                     .on_click(move |event, window, cx| {
                                         _ = weak.update(cx, |this, cx| {
+                                            if let Some(ws) =
+                                                this.live_files.projects.get_mut(&index)
+                                            {
+                                                ws.search.active_hit = Some(i);
+                                            }
                                             this.open_live_file_at_line(
                                                 &open_path,
                                                 line_no,
@@ -1424,92 +1623,180 @@ pub(crate) fn rail(
         .unwrap_or_default();
     let query = raw_query.trim().to_lowercase();
 
+    if search_mode == SearchMode::File
+        && let Some(tree) = &ws.tree
+    {
+        if ws.visible.as_ref().is_none_or(|visible| {
+            visible.expanded != ui.expanded_folders
+                || visible.query != query
+                || visible.show_ignored != ui.show_ignored
+        }) {
+            let (built, total) = rows(tree, ui, &ws.folder_errors, &query);
+            ws.filter_total = total;
+            ws.filter_cursor = if built.is_empty() {
+                0
+            } else {
+                ws.filter_cursor.min(built.len() - 1)
+            };
+            ws.visible = Some(Visible {
+                expanded: ui.expanded_folders.clone(),
+                query: query.clone(),
+                show_ignored: ui.show_ignored,
+                rows: built.into(),
+            });
+        } else if let Some(visible) = &ws.visible {
+            ws.filter_cursor = if visible.rows.is_empty() {
+                0
+            } else {
+                ws.filter_cursor.min(visible.rows.len() - 1)
+            };
+        }
+    }
+
+    let count_badge: Option<(String, bool)> = match search_mode {
+        SearchMode::File if !query.is_empty() && ws.tree.is_some() => {
+            if ws.filter_total == 0 {
+                Some(("0".to_owned(), true))
+            } else {
+                Some((
+                    format!("{}/{}", ws.filter_cursor + 1, ws.filter_total),
+                    false,
+                ))
+            }
+        }
+        SearchMode::Content => {
+            if let Some((cur, total, truncated)) = ws.search.hit_position() {
+                Some((
+                    if truncated {
+                        format!("{cur}/{total}+")
+                    } else {
+                        format!("{cur}/{total}")
+                    },
+                    false,
+                ))
+            } else if matches!(ws.search.status, SearchStatus::Ready { match_count: 0, .. })
+                && !raw_query.trim().is_empty()
+            {
+                Some(("0".to_owned(), true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
     if let Some(input) = &ui.search_input {
         let clear = input.clone();
+        let key_input = input.clone();
         let file_input = input.clone();
         let content_input = input.clone();
         rail = rail.child(
-            row().w_full().flex_none().p(px(6.)).gap(px(4.)).child(
-                row()
-                    .min_w_0()
-                    .flex_1()
-                    .h(px(28.))
-                    .pl(px(6.))
-                    .pr(px(3.))
-                    .gap(px(4.))
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(t.c("border-default"))
-                    .bg(t.c("bg-surface"))
-                    .child(icon("Search01Icon", 13., t.c("text-tertiary")))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(input)
-                                .with_size(Size::XSmall)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .text_size(px(12.))
-                                .text_color(t.c("text-primary")),
-                        ),
-                    )
-                    .when(!raw_query.is_empty(), |d| {
-                        d.child(
-                            icon_tool_btn("live-clear", "Cancel01Icon", false, false, t).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    clear.update(cx, |s, cx| s.set_value("", window, cx));
-                                    let ws = this.live_files.projects.entry(index).or_default();
-                                    ws.cancel_searches();
-                                    ws.search.clear();
-                                    cx.notify();
-                                }),
+            row()
+                .w_full()
+                .flex_none()
+                .p(px(6.))
+                .gap(px(4.))
+                .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    handle_search_keydown(this, index, &key_input, event, window, cx);
+                }))
+                .child(
+                    row()
+                        .min_w_0()
+                        .flex_1()
+                        .h(px(28.))
+                        .pl(px(6.))
+                        .pr(px(3.))
+                        .gap(px(4.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .bg(t.c("bg-surface"))
+                        .child(icon("Search01Icon", 13., t.c("text-tertiary")))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(input)
+                                    .with_size(Size::XSmall)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-primary")),
                             ),
                         )
-                    })
-                    .child(
-                        row()
-                            .flex_none()
-                            .p(px(1.5))
-                            .gap(px(1.))
-                            .rounded(px(5.))
-                            .bg(t.c("bg-hover"))
-                            .child(mode_chip(
-                                "live-mode-file",
-                                t.tr("Files", "文件"),
-                                search_mode == SearchMode::File,
-                                t,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.panes.files.per_project[index].search_mode =
-                                        SearchMode::File;
-                                    let pl = this.theme.tr(
-                                        "Filter files, or ? for content…",
-                                        "筛选文件名，或输入 ? 搜内容…",
-                                    );
-                                    file_input.update(cx, |s, cx| {
-                                        s.set_placeholder(pl, window, cx);
-                                        s.focus(window, cx);
-                                    });
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(mode_chip(
-                                "live-mode-content",
-                                t.tr("Content", "内容"),
-                                search_mode == SearchMode::Content,
-                                t,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.panes.files.per_project[index].search_mode =
-                                        SearchMode::Content;
-                                    let pl = this.theme.tr("Search in files…", "在文件内容中搜索…");
-                                    content_input.update(cx, |s, cx| {
-                                        s.set_placeholder(pl, window, cx);
-                                        s.focus(window, cx);
-                                    });
-                                    schedule_search(this, index, true, cx);
-                                }),
-                            )),
-                    ),
-            ),
+                        .when_some(count_badge, |d, (label, empty_hit)| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(3.))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
+                                    .text_color(t.c(if empty_hit {
+                                        "danger"
+                                    } else {
+                                        "text-tertiary"
+                                    }))
+                                    .child(label),
+                            )
+                        })
+                        .when(!raw_query.is_empty(), |d| {
+                            d.child(
+                                icon_tool_btn("live-clear", "Cancel01Icon", false, false, t)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        clear.update(cx, |s, cx| s.set_value("", window, cx));
+                                        let ws = this.live_files.projects.entry(index).or_default();
+                                        ws.cancel_searches();
+                                        ws.search.clear();
+                                        ws.filter_cursor = 0;
+                                        ws.filter_total = 0;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            row()
+                                .flex_none()
+                                .p(px(1.5))
+                                .gap(px(1.))
+                                .rounded(px(5.))
+                                .bg(t.c("bg-hover"))
+                                .child(mode_chip(
+                                    "live-mode-file",
+                                    t.tr("Files", "文件"),
+                                    search_mode == SearchMode::File,
+                                    t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.panes.files.per_project[index].search_mode =
+                                            SearchMode::File;
+                                        let pl = this.theme.tr(
+                                            "Filter files, or ? for content…",
+                                            "筛选文件名，或输入 ? 搜内容…",
+                                        );
+                                        file_input.update(cx, |s, cx| {
+                                            s.set_placeholder(pl, window, cx);
+                                            s.focus(window, cx);
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(mode_chip(
+                                    "live-mode-content",
+                                    t.tr("Content", "内容"),
+                                    search_mode == SearchMode::Content,
+                                    t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.panes.files.per_project[index].search_mode =
+                                            SearchMode::Content;
+                                        let pl =
+                                            this.theme.tr("Search in files…", "在文件内容中搜索…");
+                                        content_input.update(cx, |s, cx| {
+                                            s.set_placeholder(pl, window, cx);
+                                            s.focus(window, cx);
+                                        });
+                                        schedule_search(this, index, true, cx);
+                                    }),
+                                )),
+                        ),
+                ),
         );
     }
 
@@ -1725,12 +2012,16 @@ pub(crate) fn rail(
             TreeEditKind::NewFile { folder } | TreeEditKind::NewFolder { folder } => folder,
             TreeEditKind::Rename { path } => parent_folder(path),
         };
+        let draft_key_input = input.clone();
         rail = rail.child(
             col()
                 .flex_none()
                 .w_full()
                 .px(px(6.))
                 .pb(px(4.))
+                .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    handle_draft_keydown(this, index, &draft_key_input, event, window, cx);
+                }))
                 .child(
                     div()
                         .w_full()
@@ -1787,24 +2078,20 @@ pub(crate) fn rail(
             rail.child(hint(t.tr("Loading files…", "正在读取目录…"), t, false))
         };
     };
-    if ws.visible.as_ref().is_none_or(|visible| {
-        visible.expanded != ui.expanded_folders
-            || visible.query != query
-            || visible.show_ignored != ui.show_ignored
-    }) {
-        ws.visible = Some(Visible {
-            expanded: ui.expanded_folders.clone(),
-            query: query.clone(),
-            show_ignored: ui.show_ignored,
-            rows: rows(tree, ui, ws, &query).into(),
-        });
-    }
     let rows = ws
         .visible
         .as_ref()
         .expect("visible rows initialized")
         .rows
         .clone();
+    if query.is_empty()
+        && let Some(target) = ws.pending_reveal.take()
+        && let Some(pos) = rows
+            .iter()
+            .position(|item| item.entry.path.as_ref() == target)
+    {
+        ws.scroll.scroll_to_item(pos, ScrollStrategy::Center);
+    }
     if tree.truncated {
         rail = rail.child(hint(
             t.tr("Some entries were omitted.", "部分条目未显示。"),
@@ -1826,6 +2113,7 @@ pub(crate) fn rail(
     let weak = cx.weak_entity();
     let selected = ui.selected_path.clone();
     let filtered = !query.is_empty();
+    let filter_cursor = ws.filter_cursor;
     let list = uniform_list(("live-file-list", index), rows.len(), move |range, _, _| {
         range
             .map(|i| {
@@ -1837,7 +2125,11 @@ pub(crate) fn rail(
                 } else {
                     SharedString::from(file_name(&path).to_owned())
                 };
-                let active = selected.as_deref() == Some(&*path);
+                let active = if filtered {
+                    i == filter_cursor
+                } else {
+                    selected.as_deref() == Some(&*path)
+                };
                 let node = entry.kind;
                 let weak = weak.clone();
                 let retry = item.note == Some(Note::Retry);
@@ -1946,11 +2238,16 @@ pub(crate) fn rail(
     rail.child(div().flex_1().min_h_0().w_full().px(px(4.)).child(list))
 }
 
-fn rows(tree: &Tree, ui: &ProjectFilesUi, ws: &Workspace, query: &str) -> Vec<Row> {
+fn rows(
+    tree: &Tree,
+    ui: &ProjectFilesUi,
+    folder_errors: &HashMap<String, Failure>,
+    query: &str,
+) -> (Vec<Row>, usize) {
     if !query.is_empty() {
-        return tree
-            .filter(query, ui.show_ignored)
-            .cloned()
+        let (ranked, total) = tree.filter_ranked(query, ui.show_ignored, LIVE_FILTER_LIMIT);
+        let mapped = ranked
+            .into_iter()
             .map(|entry| Row {
                 entry,
                 depth: 0,
@@ -1958,6 +2255,7 @@ fn rows(tree: &Tree, ui: &ProjectFilesUi, ws: &Workspace, query: &str) -> Vec<Ro
                 note: None,
             })
             .collect();
+        return (mapped, total);
     }
     let mut out = Vec::new();
     let mut stack = Vec::new();
@@ -1970,7 +2268,7 @@ fn rows(tree: &Tree, ui: &ProjectFilesUi, ws: &Workspace, query: &str) -> Vec<Ro
         }
         let path = &*entry.path;
         let expanded = entry.kind == Kind::Folder && ui.expanded_folders.contains(path);
-        let retry = expanded && ws.folder_errors.contains_key(path);
+        let retry = expanded && folder_errors.contains_key(path);
         let note = if entry.kind == Kind::External {
             Some(Note::Outside)
         } else if retry {
@@ -1992,5 +2290,5 @@ fn rows(tree: &Tree, ui: &ProjectFilesUi, ws: &Workspace, query: &str) -> Vec<Ro
             stack.extend(children.iter().rev().map(|e| (e, depth + 1)));
         }
     }
-    out
+    (out, 0)
 }

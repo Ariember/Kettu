@@ -39,6 +39,7 @@ pub(crate) enum SearchStatus {
 pub(crate) struct SearchState {
     pub query: String,
     pub status: SearchStatus,
+    pub active_hit: Option<usize>,
     pub scroll: UniformListScrollHandle,
     pub debounce: Option<Task<()>>,
 }
@@ -47,22 +48,99 @@ impl SearchState {
     pub(crate) fn clear(&mut self) {
         self.query.clear();
         self.status = SearchStatus::Idle;
+        self.active_hit = None;
         self.debounce = None;
     }
 
     pub(crate) fn begin(&mut self, query: String) {
         self.query = query;
         self.status = SearchStatus::Searching;
+        self.active_hit = None;
     }
 
-    pub(crate) fn first_match(&self) -> Option<(SharedString, u32)> {
+    pub(crate) fn set_ready(
+        &mut self,
+        rows: Rc<Vec<SearchRow>>,
+        match_count: usize,
+        truncated: bool,
+    ) {
+        self.active_hit = rows
+            .iter()
+            .position(|row| matches!(row, SearchRow::Line { .. }));
+        self.status = SearchStatus::Ready {
+            rows,
+            match_count,
+            truncated,
+        };
+    }
+
+    pub(crate) fn current_hit(&self) -> Option<(usize, SharedString, u32)> {
         let SearchStatus::Ready { rows, .. } = &self.status else {
             return None;
         };
-        rows.iter().find_map(|row| match row {
-            SearchRow::Line { path, line, .. } => Some((path.clone(), *line)),
+        if let Some(idx) = self.active_hit
+            && let Some(SearchRow::Line { path, line, .. }) = rows.get(idx)
+        {
+            return Some((idx, path.clone(), *line));
+        }
+        rows.iter().enumerate().find_map(|(idx, row)| match row {
+            SearchRow::Line { path, line, .. } => Some((idx, path.clone(), *line)),
             SearchRow::File { .. } => None,
         })
+    }
+
+    pub(crate) fn step_hit(&mut self, forward: bool) -> Option<(usize, SharedString, u32)> {
+        let SearchStatus::Ready { rows, .. } = &self.status else {
+            return None;
+        };
+        let line_indices: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| matches!(row, SearchRow::Line { .. }).then_some(idx))
+            .collect();
+        if line_indices.is_empty() {
+            self.active_hit = None;
+            return None;
+        }
+        let next_pos = match self
+            .active_hit
+            .and_then(|cur| line_indices.iter().position(|&idx| idx == cur))
+        {
+            Some(pos) if forward => (pos + 1) % line_indices.len(),
+            Some(pos) => (pos + line_indices.len() - 1) % line_indices.len(),
+            None if forward => 0,
+            None => line_indices.len() - 1,
+        };
+        let row_idx = line_indices[next_pos];
+        self.active_hit = Some(row_idx);
+        match &rows[row_idx] {
+            SearchRow::Line { path, line, .. } => Some((row_idx, path.clone(), *line)),
+            SearchRow::File { .. } => None,
+        }
+    }
+
+    pub(crate) fn hit_position(&self) -> Option<(usize, usize, bool)> {
+        let SearchStatus::Ready {
+            rows,
+            match_count,
+            truncated,
+        } = &self.status
+        else {
+            return None;
+        };
+        if *match_count == 0 {
+            return None;
+        }
+        let mut ordinal = 0usize;
+        for (idx, row) in rows.iter().enumerate() {
+            if matches!(row, SearchRow::Line { .. }) {
+                ordinal += 1;
+                if self.active_hit == Some(idx) {
+                    return Some((ordinal, *match_count, *truncated));
+                }
+            }
+        }
+        Some((1, *match_count, *truncated))
     }
 }
 
@@ -228,6 +306,25 @@ mod tests {
                 },
             ]
         );
+
+        let mut state = SearchState::default();
+        state.set_ready(Rc::new(parsed.rows), parsed.match_count, parsed.truncated);
+        assert_eq!(state.hit_position(), Some((1, 3, false)));
+        let (idx1, path1, line1) = state.current_hit().unwrap();
+        assert_eq!((idx1, path1.as_ref(), line1), (1, "src/a.rs", 10));
+
+        let (idx2, path2, line2) = state.step_hit(true).unwrap();
+        assert_eq!((idx2, path2.as_ref(), line2), (2, "src/a.rs", 22));
+        assert_eq!(state.hit_position(), Some((2, 3, false)));
+
+        // Skips SearchRow::File header at row 3 and lands on src/b.rs at row 4.
+        let (idx3, path3, line3) = state.step_hit(true).unwrap();
+        assert_eq!((idx3, path3.as_ref(), line3), (4, "src/b.rs", 4));
+        assert_eq!(state.hit_position(), Some((3, 3, false)));
+
+        // Wraps forward back to first hit, and backward back to last hit.
+        assert_eq!(state.step_hit(true).unwrap().0, 1);
+        assert_eq!(state.step_hit(false).unwrap().0, 4);
     }
 
     #[test]

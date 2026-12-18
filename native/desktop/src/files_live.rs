@@ -1,8 +1,10 @@
 //! Project-scoped live Files state. Nothing in this module accesses the filesystem.
+mod conflict;
 mod mentions;
 mod preview;
 mod search;
 
+pub(crate) use conflict::{DiskStatus, evaluate_probe, short_version};
 pub(crate) use mentions::Matches;
 pub(crate) use preview::{
     DecodedPreview, ImageDoc, MediaDoc, MediaKind, PreviewReason, decode_preview,
@@ -34,6 +36,8 @@ impl State {
             workspace.clipboard = None;
             workspace.confirm = None;
             workspace.stale_docs.clear();
+            workspace.stale_probes.clear();
+            workspace.pending_reveal = None;
             workspace.documents.retain(|_, doc| doc.dirty());
         }
     }
@@ -55,7 +59,11 @@ pub(crate) struct Workspace {
     pub pending: HashMap<u32, Pending>,
     pub documents: HashMap<String, Document>,
     pub stale_docs: BTreeSet<String>,
+    pub stale_probes: BTreeSet<String>,
     pub pending_lines: HashMap<String, u32>,
+    pub pending_reveal: Option<String>,
+    pub filter_cursor: usize,
+    pub filter_total: usize,
     pub search: SearchState,
     pub clipboard: Option<FileClipboard>,
     pub error: Option<Failure>,
@@ -76,6 +84,7 @@ pub(crate) enum Action {
     List,
     Folder(String),
     Read(String),
+    Probe(String),
     Preview(String),
     Search(String),
     Write { path: String, sent: SharedString },
@@ -95,6 +104,10 @@ pub(crate) enum Confirm {
     Discard {
         path: String,
         close: bool,
+    },
+    Overwrite {
+        path: String,
+        disk_version: String,
     },
 }
 
@@ -174,6 +187,7 @@ pub(crate) struct Text {
     pub dirty: bool,
     pub redacted: bool,
     pub error: Option<Failure>,
+    pub disk_status: Option<DiskStatus>,
 }
 
 impl Document {
@@ -208,6 +222,7 @@ impl Workspace {
                 Action::List
                     | Action::Folder(_)
                     | Action::Read(_)
+                    | Action::Probe(_)
                     | Action::Preview(_)
                     | Action::Search(_)
             )
@@ -227,6 +242,12 @@ impl Workspace {
                 Action::Read(file) | Action::Preview(file) if file == path
             )
         })
+    }
+
+    pub fn probing(&self, path: &str) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(&p.action, Action::Probe(file) if file == path))
     }
 
     pub fn searching(&self, query: &str) -> bool {
@@ -250,11 +271,12 @@ impl Workspace {
         self.pending.retain(|_, pending| {
             !matches!(
                 &pending.action,
-                Action::Read(p) | Action::Preview(p) if inside(p, path)
+                Action::Read(p) | Action::Probe(p) | Action::Preview(p) if inside(p, path)
             )
         });
         self.documents.retain(|p, _| !inside(p, path));
         self.stale_docs.retain(|p| !inside(p, path));
+        self.stale_probes.retain(|p| !inside(p, path));
         self.pending_lines.retain(|p, _| !inside(p, path));
     }
 
@@ -267,6 +289,9 @@ impl Workspace {
         if matches!(self.confirm, Some(Confirm::Delete { .. })) {
             self.confirm = None;
             self.error = Some(Failure::Changed);
+        }
+        if matches!(self.confirm, Some(Confirm::Overwrite { .. })) {
+            self.confirm = None;
         }
         let saving_paths: BTreeSet<String> = self
             .pending
@@ -285,15 +310,23 @@ impl Workspace {
             .filter(|active| self.documents.contains_key(*active) || self.reading(active));
         self.stale_docs
             .retain(|path| keep_active.is_some_and(|active| active == path));
+        self.stale_probes
+            .retain(|path| self.documents.get(path).is_some_and(Document::dirty));
         if let Some(active) = active_path
             && !saving_paths.contains(active)
         {
-            let can_refresh_loaded = self.documents.get(active).is_some_and(|doc| {
-                !doc.dirty()
-                    && !matches!(doc, Document::Text(text) if text.error == Some(Failure::Conflict))
-            });
-            if can_refresh_loaded || self.reading(active) {
-                self.stale_docs.insert(active.to_owned());
+            if let Some(Document::Text(text)) = self.documents.get(active)
+                && text.dirty
+            {
+                self.stale_probes.insert(active.to_owned());
+            } else {
+                let can_refresh_loaded = self.documents.get(active).is_some_and(|doc| {
+                    !doc.dirty()
+                        && !matches!(doc, Document::Text(text) if text.error == Some(Failure::Conflict))
+                });
+                if can_refresh_loaded || self.reading(active) {
+                    self.stale_docs.insert(active.to_owned());
+                }
             }
         }
     }
@@ -304,6 +337,20 @@ impl Workspace {
 
     pub fn clear_stale_doc(&mut self, path: &str) {
         self.stale_docs.remove(path);
+    }
+
+    pub fn queue_probe(&mut self, path: &str) {
+        if !self.saving(path) && !self.probing(path) {
+            self.stale_probes.insert(path.to_owned());
+        }
+    }
+
+    pub fn take_stale_probe(&mut self, path: &str) -> bool {
+        self.stale_probes.remove(path)
+    }
+
+    pub fn clear_stale_probe(&mut self, path: &str) {
+        self.stale_probes.remove(path);
     }
 
     pub fn claim(&mut self, id: usize, project: &str, token: u32) -> Option<Action> {
@@ -408,6 +455,47 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(p, _)| p)
 }
 
+fn score_path(needle: &[char], lower_path: &str) -> Option<i32> {
+    let chars: Vec<char> = lower_path.chars().collect();
+    if needle.len() > chars.len() {
+        return None;
+    }
+    let name_start = chars
+        .iter()
+        .rposition(|&c| c == '/')
+        .map_or(0, |pos| pos + 1);
+    let mut at = 0usize;
+    for &ch in needle {
+        let found = chars[at..].iter().position(|&c| c == ch)?;
+        at += found + 1;
+    }
+    let mut positions = vec![0usize; needle.len()];
+    let mut back = at - 1;
+    for idx in (0..needle.len()).rev() {
+        while chars[back] != needle[idx] {
+            back -= 1;
+        }
+        positions[idx] = back;
+        if idx > 0 {
+            back -= 1;
+        }
+    }
+    let mut score = 0i32;
+    for (idx, &pos) in positions.iter().enumerate() {
+        score += 10;
+        if idx > 0 && positions[idx - 1] + 1 == pos {
+            score += 50;
+        }
+        if pos == 0 || matches!(chars[pos - 1], '/' | '-' | '_' | '.' | ' ') {
+            score += 40;
+        }
+        if pos >= name_start {
+            score += 20;
+        }
+    }
+    Some(score - (chars.len().min(500) as i32))
+}
+
 impl Tree {
     // Run in the background. A project may contain tens of thousands of paths.
     pub fn parse(value: Value, folder: Option<&str>) -> Result<Self, Failure> {
@@ -481,6 +569,47 @@ impl Tree {
         self.names.iter().filter_map(move |(name, entry)| {
             ((show_ignored || !entry.ignored) && name.contains(query)).then_some(entry)
         })
+    }
+
+    /// Ranks matching files by fuzzy subsequence score (favoring consecutive runs,
+    /// word boundaries, and basename hits) and returns `(top_entries, total_matches)`.
+    pub fn filter_ranked(
+        &self,
+        query: &str,
+        show_ignored: bool,
+        limit: usize,
+    ) -> (Vec<Entry>, usize) {
+        let needle: Vec<char> = query
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if needle.is_empty() || limit == 0 {
+            return (Vec::new(), 0);
+        }
+        let mut scored: Vec<(i32, &Entry)> = Vec::new();
+        for (lower, entry) in &self.names {
+            if entry.ignored && !show_ignored {
+                continue;
+            }
+            if let Some(score) = score_path(&needle, lower) {
+                scored.push((score, entry));
+            }
+        }
+        let total = scored.len();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+        scored.truncate(limit);
+        (
+            scored.into_iter().map(|(_, entry)| entry.clone()).collect(),
+            total,
+        )
+    }
+
+    pub fn is_ignored(&self, path: &str) -> bool {
+        self.children
+            .get(parent(path))
+            .and_then(|entries| entries.iter().find(|e| e.path.as_ref() == path))
+            .is_some_and(|e| e.ignored)
     }
 
     pub fn kind(&self, path: &str) -> Option<Kind> {
@@ -756,5 +885,49 @@ mod tests {
             ws.confirm,
             Some(Confirm::Discard { ref path, close: false }) if path == "saving.bin"
         ));
+
+        // Overwrite confirmation is invalidated when disk changes again.
+        ws.confirm = Some(Confirm::Overwrite {
+            path: "active.bin".into(),
+            disk_version: "b".repeat(64),
+        });
+        ws.mark_changed(Some("active.bin"));
+        assert!(ws.confirm.is_none());
+
+        // Controlled probe queue consumes once (no polling/refresh loop).
+        ws.queue_probe("active.bin");
+        assert!(ws.take_stale_probe("active.bin"));
+        assert!(!ws.take_stale_probe("active.bin"));
+    }
+
+    #[test]
+    fn ranked_filter_prefers_basename_and_word_boundary_matches_with_total_count() {
+        let tree = Tree::parse(
+            json!({
+                "paths": [
+                    "docs/architecture/file_notes.md",
+                    "src/panes/files/live.rs",
+                    "src/features/filter_list.rs",
+                    "src/live.rs"
+                ],
+                "folders": [],
+                "ignored": ["ignored/live.rs"],
+                "ignoredFolders": [],
+                "externalSymlinks": [],
+                "truncated": false
+            }),
+            None,
+        )
+        .unwrap();
+        let (hits, total) = tree.filter_ranked("live", false, 2);
+        assert_eq!(total, 2);
+        assert_eq!(hits[0].path, "src/live.rs");
+        assert_eq!(hits[1].path, "src/panes/files/live.rs");
+
+        // Subsequence match ("pfl" -> src/panes/files/live.rs) works and respects show_ignored.
+        let (fuzzy, fuzzy_total) = tree.filter_ranked("pfl", false, 10);
+        assert_eq!(fuzzy_total, 1);
+        assert_eq!(fuzzy[0].path, "src/panes/files/live.rs");
+        assert_eq!(tree.filter_ranked("live", true, 10).1, 3);
     }
 }

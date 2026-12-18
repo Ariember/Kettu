@@ -851,6 +851,131 @@ export async function verifyLiveFiles(FilesService) {
   releaseList()
   await assert.rejects(delayedList, blocked)
 
+  // Controlled conflict probe & strong-version overwrite flow (strictly mock, no blind writes).
+  const v3 = 'c'.repeat(64)
+  let diskState = {
+    kind: 'text',
+    version: next,
+    size: 12,
+    text: 'external edit',
+    editable: true,
+  }
+  const conflictCalls = []
+  let pauseProbe = false
+  let releaseProbe
+  const conflictBindings = new Map([[1, worktreeCwd]])
+  const conflictService = new FilesService({
+    workspace(rowId, requestedPath) {
+      const bound = conflictBindings.get(rowId)
+      if (!bound || requestedPath !== bound) throw new Error('workspace_mismatch')
+      return bound
+    },
+    project() {
+      throw new Error('must-not-use-ctx-project')
+    },
+    emit() {},
+    port: {
+      async request(method, params) {
+        conflictCalls.push([method, params])
+        if (method === 'files.read') {
+          if (pauseProbe) {
+            pauseProbe = false
+            await new Promise((resolve) => {
+              releaseProbe = resolve
+            })
+          }
+          return { path: params.path, ...diskState, private: 'private-host-field' }
+        }
+        if (method === 'files.write') {
+          if (params.version !== diskState.version) {
+            throw Object.assign(new Error('disk-changed'), { code: 'conflict' })
+          }
+          diskState = {
+            kind: 'text',
+            version: v3,
+            size: Buffer.byteLength(params.text),
+            text: params.text,
+            editable: true,
+          }
+          return { size: diskState.size, version: v3 }
+        }
+        throw new Error(`unexpected call: ${method}`)
+      },
+    },
+  })
+  let cTok = 0
+  const cSend = (action, extra = {}) =>
+    conflictService.handle(1, ++cTok, { project: worktreeCwd, action, ...extra })
+
+  // Sensitive file probe is still blocked.
+  await assert.rejects(cSend('probe', { path: '.env.local' }), blocked)
+  // Stale baseline write conflicts without mutating disk.
+  await assert.rejects(cSend('write', { path: 'src/a.ts', version, text: 'mine' }), {
+    code: 'conflict',
+  })
+  assert.equal(conflictCalls.filter(([m]) => m === 'files.write').length, 0)
+  // Blind overwrite with null version is rejected.
+  await assert.rejects(cSend('write', { path: 'src/a.ts', version: null, text: 'mine' }), invalid)
+
+  // Probe returns minimal metadata (no file body / no private fields) and latest strong version.
+  const probed = await cSend('probe', { path: 'src/a.ts' })
+  assert.deepEqual(probed, { kind: 'text', size: 12, version: next, redacted: false })
+  assert(!JSON.stringify(probed).includes('external edit'))
+  assert(!JSON.stringify(probed).includes('private-host-field'))
+
+  // Redacted or read-only files probe with version: null and remain unwritable.
+  diskState = {
+    kind: 'text',
+    version: next,
+    size: 20,
+    text: 'token=private-host-field',
+    editable: true,
+  }
+  assert.deepEqual(await cSend('probe', { path: 'src/a.ts' }), {
+    kind: 'text',
+    size: 20,
+    version: null,
+    redacted: true,
+  })
+  await assert.rejects(cSend('write', { path: 'src/a.ts', version: next, text: 'mine' }), blocked)
+
+  diskState = { kind: 'text', version: next, size: 10, text: 'readonly', editable: false }
+  assert.deepEqual(await cSend('probe', { path: 'src/a.ts' }), {
+    kind: 'text',
+    size: 10,
+    version: null,
+    redacted: false,
+  })
+  await assert.rejects(cSend('write', { path: 'src/a.ts', version: next, text: 'mine' }), blocked)
+
+  // Binary / too-large probe reports non-text metadata cleanly.
+  diskState = { kind: 'binary', size: 88 }
+  assert.deepEqual(await cSend('probe', { path: 'src/a.ts' }), { kind: 'binary', size: 88 })
+
+  // Second external change between probe (next) and confirmed write rejects again with conflict.
+  diskState = { kind: 'text', version: v3, size: 14, text: 'newer external', editable: true }
+  await assert.rejects(cSend('write', { path: 'src/a.ts', version: next, text: 'mine' }), {
+    code: 'conflict',
+  })
+  assert.equal(conflictCalls.filter(([m]) => m === 'files.write').length, 0)
+
+  // Confirmed write with the latest probed strong version (v3) succeeds.
+  const probedAgain = await cSend('probe', { path: 'src/a.ts' })
+  assert.deepEqual(probedAgain, { kind: 'text', size: 14, version: v3, redacted: false })
+  assert.deepEqual(await cSend('write', { path: 'src/a.ts', version: v3, text: 'mine' }), {
+    size: 4,
+    version: v3,
+  })
+
+  // Delayed probe rejected if row leaves workspace mid-probe.
+  pauseProbe = true
+  const delayedProbe = cSend('probe', { path: 'src/a.ts' })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  conflictBindings.set(1, mainRepo)
+  releaseProbe()
+  await assert.rejects(delayedProbe, blocked)
+  await conflictService.close()
+
   // Session summary/removal immediately prunes stale delete confirmations and watchers.
   await wsSend(1, mainRepo, 'list')
   const delAfterSummary = await wsSend(1, mainRepo, 'prepareDelete', { path: 'src/index.ts' })

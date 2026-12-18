@@ -654,6 +654,19 @@ export class FilesService {
     return this.projectNonMedia(file)
   }
 
+  private async probe(projectPath: string, path: string) {
+    const current = await this.read(projectPath, path)
+    if (current.kind === 'text') {
+      return {
+        kind: 'text' as const,
+        size: current.size,
+        version: current.version,
+        redacted: current.redacted,
+      }
+    }
+    return current
+  }
+
   private async preview(projectPath: string, path: string) {
     if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
     const file = await this.ctx.port.request('files.read', { projectPath, path, asText: false })
@@ -839,6 +852,15 @@ export class FilesService {
         case 'read':
           fields(body, 'path')
           return await this.read(projectPath, relative(body.path))
+        case 'probe': {
+          fields(body, 'path')
+          const result = await this.probe(projectPath, relative(body.path))
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          return result
+        }
         case 'preview':
           fields(body, 'path')
           return await this.preview(projectPath, relative(body.path))

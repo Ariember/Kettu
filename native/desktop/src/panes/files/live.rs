@@ -1,13 +1,16 @@
 //! Live mode shares the native tab strip and split pane but never reads demo data.
+mod navigation;
 mod view;
 
+pub(super) use navigation::{BatchCloseKind, close_tabs_batch};
+use navigation::{handle_draft_keydown, handle_search_keydown, reveal_in_tree};
 pub(super) use view::{rail, stage};
 
 use super::*;
 use crate::files_live::{
-    Action, Confirm, Content, Copied, DecodedPreview, Document, Failure, FileClipboard, Kind,
-    Pending, Saved, SearchStatus, Text, Tree, Workspace, decode_preview, inside,
-    is_media_preview_path, parse_search, relative_path,
+    Action, Confirm, Content, Copied, DecodedPreview, DiskStatus, Document, Failure, FileClipboard,
+    Kind, Pending, Saved, SearchStatus, Text, Tree, Workspace, decode_preview, evaluate_probe,
+    inside, is_media_preview_path, parse_search, relative_path, short_version,
 };
 use gpui_component::input::{Position, RopeExt as _};
 use serde_json::{Value, json};
@@ -16,6 +19,7 @@ use std::{rc::Rc, time::Duration};
 const SEARCH_DEBOUNCE_MS: u64 = 220;
 const SEARCH_QUERY_MAX_CHARS: usize = 256;
 const SEARCH_QUERY_MAX_BYTES: usize = 512;
+pub(super) const LIVE_FILTER_LIMIT: usize = 500;
 
 impl Workbench {
     pub(crate) fn open_live_file(&mut self, path: &str, pin: bool, cx: &mut Context<Self>) -> bool {
@@ -48,6 +52,7 @@ impl Workbench {
             ui.selected_path = Some(path);
         } else {
             select_tab(ui, &path, pin, false);
+            ws.pending_reveal = Some(path.clone());
             if ws.wide == Some(false) {
                 ui.rail_open = false;
             }
@@ -56,12 +61,14 @@ impl Workbench {
                 .retain(|path, _| ui.tabs.iter().any(|tab| tab.path == *path));
             ws.stale_docs
                 .retain(|path| ui.tabs.iter().any(|tab| tab.path == *path));
+            ws.stale_probes
+                .retain(|path| ui.tabs.iter().any(|tab| tab.path == *path));
             ws.pending_lines
                 .retain(|path, _| ui.tabs.iter().any(|tab| tab.path == *path));
             ws.pending.retain(|_, p| {
                 !matches!(
                     &p.action,
-                    Action::Read(path) | Action::Preview(path)
+                    Action::Read(path) | Action::Probe(path) | Action::Preview(path)
                     if !ui.tabs.iter().any(|tab| tab.path == *path)
                 )
             });
@@ -280,11 +287,8 @@ impl Workbench {
                     }
                     match parsed {
                         Ok(out) => {
-                            ws.search.status = SearchStatus::Ready {
-                                rows: Rc::new(out.rows),
-                                match_count: out.match_count,
-                                truncated: out.truncated,
-                            };
+                            ws.search
+                                .set_ready(Rc::new(out.rows), out.match_count, out.truncated);
                         }
                         Err(error) => {
                             ws.search.status = SearchStatus::Failed(error);
@@ -441,8 +445,46 @@ impl Workbench {
                     jump_to_line(&editor, line, window, cx);
                 }
             }
+            Action::Probe(path) => {
+                if ws.saving(&path) {
+                    return;
+                }
+                if let Some(Document::Text(text)) = ws.documents.get_mut(&path)
+                    && text.dirty
+                {
+                    let status = evaluate_probe(text.version.as_deref(), Ok(data));
+                    match status {
+                        None => {
+                            text.disk_status = None;
+                            if text.error == Some(Failure::Conflict) {
+                                text.error = None;
+                            }
+                            if matches!(&ws.confirm, Some(Confirm::Overwrite { path: p, .. }) if *p == path)
+                            {
+                                ws.confirm = None;
+                            }
+                        }
+                        Some(next_status) => {
+                            let next_ver = next_status.overwrite_version().map(str::to_owned);
+                            text.disk_status = Some(next_status);
+                            text.error = Some(Failure::Conflict);
+                            if matches!(
+                                &ws.confirm,
+                                Some(Confirm::Overwrite { path: p, disk_version })
+                                    if *p == path && next_ver.as_deref() != Some(disk_version.as_str())
+                            ) {
+                                ws.confirm = None;
+                            }
+                        }
+                    }
+                }
+            }
             Action::Write { path, sent } => {
                 ws.clear_stale_doc(&path);
+                ws.clear_stale_probe(&path);
+                if matches!(&ws.confirm, Some(Confirm::Overwrite { path: p, .. }) if *p == path) {
+                    ws.confirm = None;
+                }
                 if let Some(Document::Text(text)) = ws.documents.get_mut(&path) {
                     if let Ok(saved) = serde_json::from_value::<Saved>(data) {
                         text.size = saved.size;
@@ -450,6 +492,7 @@ impl Workbench {
                         text.baseline = sent;
                         text.dirty = text.editor.read(cx).value() != text.baseline;
                         text.error = None;
+                        text.disk_status = None;
                     } else {
                         text.error = Some(Failure::Failed);
                     }
@@ -786,14 +829,37 @@ impl Workspace {
                     self.documents.insert(path, Document::Failed(error));
                 }
             }
+            Action::Probe(path) => {
+                if self.saving(&path) {
+                    return;
+                }
+                if let Some(Document::Text(doc)) = self.documents.get_mut(&path)
+                    && doc.dirty
+                {
+                    let status = evaluate_probe(doc.version.as_deref(), Err(error));
+                    doc.disk_status = status;
+                    if error == Failure::Missing || doc.error == Some(Failure::Conflict) {
+                        doc.error = Some(Failure::Conflict);
+                    }
+                }
+            }
             Action::Search(query) => {
                 if self.search.query == query {
                     self.search.status = SearchStatus::Failed(error);
                 }
             }
             Action::Write { path, .. } => {
+                if matches!(&self.confirm, Some(Confirm::Overwrite { path: p, .. }) if *p == path) {
+                    self.confirm = None;
+                }
                 if let Some(Document::Text(doc)) = self.documents.get_mut(&path) {
                     doc.error = Some(error);
+                    if error == Failure::Conflict {
+                        doc.disk_status = Some(DiskStatus::Probing);
+                    }
+                }
+                if error == Failure::Conflict {
+                    self.queue_probe(&path);
                 }
             }
             Action::Create { .. } | Action::Rename { .. } if error == Failure::Conflict => {
@@ -830,6 +896,13 @@ fn install_text_document(
         if existing.dirty {
             if existing.version.as_deref() != incoming_version.as_deref() {
                 existing.error = Some(Failure::Conflict);
+                existing.disk_status = Some(match incoming_version {
+                    Some(disk_version) if !redacted => DiskStatus::Changed {
+                        disk_version,
+                        size: source.size,
+                    },
+                    _ => DiskStatus::ReadOnly { redacted },
+                });
             }
             ws.pending_lines.remove(&path);
             return None;
@@ -879,12 +952,16 @@ fn install_non_text_document(ws: &mut Workspace, path: String, doc: Document) {
     if let Some(Document::Text(existing)) = ws.documents.get_mut(&path)
         && existing.dirty
     {
-        let next_error = match doc {
-            Document::Failed(error) if error != Failure::Missing => error,
-            _ => Failure::Conflict,
+        let (next_error, next_status) = match doc {
+            Document::Failed(Failure::Missing) => (Failure::Conflict, Some(DiskStatus::Missing)),
+            Document::Failed(error) => (error, Some(DiskStatus::ProbeFailed(error))),
+            _ => (Failure::Conflict, Some(DiskStatus::NonText)),
         };
         if existing.error != Some(Failure::Conflict) {
             existing.error = Some(next_error);
+        }
+        if let Some(status) = next_status {
+            existing.disk_status = Some(status);
         }
         return;
     }
@@ -922,6 +999,12 @@ fn make_editor(
         }
         let rope = editor.read(cx).text();
         text.dirty = rope.len() != text.baseline.len() || editor.read(cx).value() != text.baseline;
+        if !text.dirty {
+            text.disk_status = None;
+            if text.error == Some(Failure::Conflict) {
+                text.error = None;
+            }
+        }
         if text.dirty
             && let Some(tab) = this.panes.files.per_project[index]
                 .tabs
@@ -942,6 +1025,7 @@ fn make_editor(
         dirty: false,
         redacted,
         error: None,
+        disk_status: None,
     })
 }
 
@@ -1115,6 +1199,13 @@ pub(super) fn prepare(
             && !ws.documents.get(&tab.path).is_some_and(Document::dirty);
         (missing || stale).then(|| tab.path.clone())
     });
+    let probe = ui.active_tab.and_then(|i| ui.tabs.get(i)).and_then(|tab| {
+        if ws.probing(&tab.path) || ws.saving(&tab.path) {
+            return None;
+        }
+        let dirty = ws.documents.get(&tab.path).is_some_and(Document::dirty);
+        (dirty && ws.stale_probes.contains(&tab.path)).then(|| tab.path.clone())
+    });
     let mut folders = Vec::new();
     if ui.show_ignored
         && let Some(tree) = &ws.tree
@@ -1154,6 +1245,22 @@ pub(super) fn prepare(
                 cx,
             );
         }
+    }
+    if let Some(path) = probe {
+        if let Some(ws) = this.live_files.projects.get_mut(&index) {
+            ws.take_stale_probe(&path);
+            if let Some(Document::Text(text)) = ws.documents.get_mut(&path)
+                && text.dirty
+            {
+                text.disk_status = Some(DiskStatus::Probing);
+            }
+        }
+        this.files_request(
+            index,
+            Action::Probe(path.clone()),
+            json!({"action":"probe","path":path}),
+            cx,
+        );
     }
     for path in folders {
         this.files_request(
@@ -1213,6 +1320,9 @@ pub(super) fn inputs(
                 if this.panes.files.per_project[index].search_mode == SearchMode::Content {
                     schedule_search(this, index, false, cx);
                 } else {
+                    if let Some(ws) = this.live_files.projects.get_mut(&index) {
+                        ws.filter_cursor = 0;
+                    }
                     cx.notify();
                 }
             } else if matches!(event, InputEvent::PressEnter { .. })
@@ -1230,11 +1340,12 @@ pub(super) fn inputs(
                             && let Some(tree) = &ws.tree
                         {
                             let ui = &this.panes.files.per_project[index];
-                            let first = tree
-                                .filter(&query, ui.show_ignored)
-                                .next()
+                            let (ranked, _) =
+                                tree.filter_ranked(&query, ui.show_ignored, LIVE_FILTER_LIMIT);
+                            let picked = ranked
+                                .get(ws.filter_cursor.min(ranked.len().saturating_sub(1)))
                                 .map(|file| file.path.clone());
-                            if let Some(path) = first {
+                            if let Some(path) = picked {
                                 this.open_live_file(&path, false, cx);
                             }
                         }
@@ -1244,13 +1355,13 @@ pub(super) fn inputs(
                         if trimmed.is_empty() {
                             return;
                         }
-                        let first = this
+                        let picked = this
                             .live_files
                             .projects
                             .get(&index)
                             .filter(|ws| ws.search.query == trimmed)
-                            .and_then(|ws| ws.search.first_match());
-                        if let Some((path, line)) = first {
+                            .and_then(|ws| ws.search.current_hit());
+                        if let Some((_, path, line)) = picked {
                             this.open_live_file_at_line(&path, line, false, window, cx);
                         } else {
                             schedule_search(this, index, true, cx);
@@ -1395,7 +1506,11 @@ fn save(this: &mut Workbench, index: usize, path: &str, cx: &mut Context<Workben
         return;
     };
     let Some(version) = &text.version else { return };
-    if !text.dirty || text.editor.read(cx).is_composing() || text.error == Some(Failure::Conflict) {
+    if !text.dirty
+        || text.editor.read(cx).is_composing()
+        || text.error == Some(Failure::Conflict)
+        || text.disk_status.is_some()
+    {
         return;
     }
     let sent = text.editor.read(cx).value();
@@ -1416,6 +1531,88 @@ fn save(this: &mut Workbench, index: usize, path: &str, cx: &mut Context<Workben
         data,
         cx,
     );
+}
+
+pub(super) fn overwrite_confirmed(
+    this: &mut Workbench,
+    index: usize,
+    path: &str,
+    expected_disk_version: &str,
+    cx: &mut Context<Workbench>,
+) {
+    if this.file_project_index() != Some(index) {
+        return;
+    }
+    let Some(ws) = this.live_files.projects.get_mut(&index) else {
+        return;
+    };
+    if ws.busy() {
+        return;
+    }
+    let Some(Document::Text(text)) = ws.documents.get_mut(path) else {
+        return;
+    };
+    if text.version.is_none() || text.redacted || !text.dirty || text.editor.read(cx).is_composing()
+    {
+        return;
+    }
+    let matches_probed = text
+        .disk_status
+        .as_ref()
+        .and_then(DiskStatus::overwrite_version)
+        == Some(expected_disk_version);
+    if !matches_probed {
+        ws.confirm = None;
+        cx.notify();
+        return;
+    }
+    let sent = text.editor.read(cx).value();
+    if sent.len() > 1024 * 1024 {
+        text.error = Some(Failure::Large);
+        ws.confirm = None;
+        cx.notify();
+        return;
+    }
+    let data = json!({
+        "action": "write",
+        "path": path,
+        "version": expected_disk_version,
+        "text": &*sent,
+    });
+    ws.confirm = None;
+    this.files_request(
+        index,
+        Action::Write {
+            path: path.into(),
+            sent,
+        },
+        data,
+        cx,
+    );
+}
+
+pub(super) fn retry_probe(
+    this: &mut Workbench,
+    index: usize,
+    path: &str,
+    cx: &mut Context<Workbench>,
+) {
+    if this.file_project_index() != Some(index) {
+        return;
+    }
+    let Some(ws) = this.live_files.projects.get_mut(&index) else {
+        return;
+    };
+    if ws.saving(path) || ws.probing(path) {
+        return;
+    }
+    if let Some(Document::Text(text)) = ws.documents.get_mut(path)
+        && text.dirty
+    {
+        text.disk_status = Some(DiskStatus::Probing);
+        ws.queue_probe(path);
+        cx.notify();
+    }
 }
 
 #[derive(Clone, Copy)]
