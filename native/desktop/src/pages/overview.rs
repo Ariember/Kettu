@@ -1,3 +1,4 @@
+mod live;
 mod review;
 use std::sync::Arc;
 
@@ -90,6 +91,7 @@ pub(crate) struct OverviewState {
     dismissed_decks: Vec<usize>,
     resolved_log: Vec<ResolvedRecord>,
     notes: Vec<(ReviewKey, Entity<InputState>)>,
+    live: live::LiveOverviewUi,
 }
 
 impl OverviewState {
@@ -105,7 +107,10 @@ impl OverviewState {
     }
 
     pub(super) fn note_inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
-        self.notes.iter().map(|(_, input)| input)
+        self.notes
+            .iter()
+            .map(|(_, input)| input)
+            .chain(self.live.reply_inputs())
     }
 }
 
@@ -349,6 +354,9 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        if self.live.is_some() {
+            return self.render_live_overview_page(width, height, window, cx);
+        }
         let t = self.theme;
         let all_items = self.collect_live_review_items();
         let resolved = self.collect_resolved_records();

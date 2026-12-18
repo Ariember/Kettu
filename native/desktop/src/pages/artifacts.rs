@@ -1,3 +1,5 @@
+mod live;
+
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
@@ -372,6 +374,9 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        if self.live.is_some() {
+            return self.render_live_artifacts_page(width, height, window, cx);
+        }
         self.ensure_artifacts_input(window, cx);
         let t = self.theme;
         let viewport = px_val(window.viewport_size().width);

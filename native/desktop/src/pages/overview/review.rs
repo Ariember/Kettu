@@ -246,6 +246,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.live.is_some() {
+            return self.live_overview_key(event, window, cx);
+        }
         let ov = &self.pages.overview;
         let Some(key) = ov.visible.get(ov.selected_idx).cloned() else {
             return false;

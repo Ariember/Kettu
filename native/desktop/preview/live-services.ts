@@ -3,11 +3,16 @@
 import type { HostEvent } from '@shared/agent-host'
 import type { Locale } from '@shared/locale'
 import { AccountService } from './live-account'
+import { ArtifactsService } from './live-artifacts'
+import { BotsService } from './live-bots'
 import { FilesService } from './live-files'
 import { GitService } from './live-git'
+import { InboxService } from './live-inbox'
+import { MarketService } from './live-market'
 import { OptionsService } from './live-options'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
+import { RoutinesService } from './live-routines'
 import { SearchService } from './live-search'
 import { SessionsService } from './live-sessions'
 import { SettingsService, type LiveSettings } from './live-settings'
@@ -89,6 +94,16 @@ export class LiveServices {
         return new ProjectsService(context)
       case 'sessions':
         return new SessionsService(context)
+      case 'inbox':
+        return new InboxService(context)
+      case 'artifacts':
+        return new ArtifactsService(context)
+      case 'routines':
+        return new RoutinesService(context)
+      case 'market':
+        return new MarketService(context)
+      case 'bots':
+        return new BotsService(context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings, runtime.agentsReady)

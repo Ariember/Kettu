@@ -32,6 +32,11 @@ const services = [
   'sessions',
   'search',
   'options',
+  'inbox',
+  'artifacts',
+  'routines',
+  'market',
+  'bots',
 ] as const
 export type ServiceName = (typeof services)[number]
 
@@ -105,6 +110,7 @@ type LiveSummary = Pick<
 > & {
   child: boolean
   background: boolean
+  unread?: boolean
   scratch?: true
   handle?: string
   worktree?: LiveWorktree
@@ -174,6 +180,7 @@ export function liveSummary(session: SessionSummary): LiveSummary {
     archivedAt: session.archivedAt,
     child: session.parentId != null,
     background: hasActiveBackgroundWork(session) || session.workPending === true,
+    ...(session.attention != null && { unread: session.attention === 'unread' }),
     ...(scratch && { scratch: true as const }),
     ...(session.worktree?.branch &&
       session.worktree.path && {

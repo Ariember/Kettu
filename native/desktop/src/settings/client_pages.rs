@@ -1517,6 +1517,14 @@ fn render_zoom_control(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         )
 }
 
+fn sidebar_page_pill_visible(idx: usize, live: bool) -> bool {
+    let page = crate::sidebar::SIDEBAR_PAGES[idx];
+    // Only the 6 pages in shared `SIDEBAR_PAGES` persist via `appearance.sidebarHidden`.
+    // Bots is not part of that schema, so hide its toggle in live mode instead of
+    // showing an unpersisted switch.
+    !live || (page.available_in_live() && page != crate::Page::Bots)
+}
+
 fn render_sidebar_page_pills(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let labels = [
@@ -1531,7 +1539,7 @@ fn render_sidebar_page_pills(this: &Workbench, cx: &mut Context<Workbench>) -> D
 
     let mut wrap = row().flex_wrap().gap(px(6.));
     for (idx, label) in labels.into_iter().enumerate() {
-        if this.live.is_some() && !crate::sidebar::SIDEBAR_PAGES[idx].available_in_live() {
+        if !sidebar_page_pill_visible(idx, this.live.is_some()) {
             continue;
         }
         let on = this.settings.sidebar_pages[idx];
@@ -3461,4 +3469,32 @@ pub(crate) fn render_browser_page(this: &mut Workbench, cx: &mut Context<Workben
             )),
             clear_ctl,
         )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sidebar_page_pill_visible;
+    use crate::{Page, sidebar::SIDEBAR_PAGES};
+
+    #[test]
+    fn live_sidebar_pills_show_only_persisted_live_pages() {
+        let live_pages: Vec<Page> = SIDEBAR_PAGES
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, page)| sidebar_page_pill_visible(idx, true).then_some(page))
+            .collect();
+        assert_eq!(
+            live_pages,
+            vec![
+                Page::Overview,
+                Page::Artifacts,
+                Page::Routines,
+                Page::Marketplace,
+                Page::Usage,
+            ]
+        );
+        for idx in 0..SIDEBAR_PAGES.len() {
+            assert!(sidebar_page_pill_visible(idx, false));
+        }
+    }
 }

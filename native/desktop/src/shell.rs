@@ -62,6 +62,9 @@ impl Render for Workbench {
         #[cfg(feature = "visual-tests")]
         crate::visual_tests::clear_targets();
         self.maybe_refresh_expired_plan_ring(cx);
+        if self.onboarding.is_none() && self.services_ready() {
+            self.ensure_live_inbox_loaded(cx);
+        }
         let viewport = window.viewport_size();
         let (w, h) = (viewport.width.as_f32(), viewport.height.as_f32());
         let t = self.theme;

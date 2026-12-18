@@ -136,6 +136,35 @@ pub(super) async fn exercise(
                         screen["action"]=json!("screen");
                         app.receive_terminal(id,0,Ok(screen),window,cx);
                     }
+                    ("inbox","list") => app.receive_inbox(id,token,Ok(json!({
+                        "action":"list",
+                        "revision":1,
+                        "status":data["status"].as_str().unwrap_or("all"),
+                        "items":[]
+                    })),window,cx),
+                    ("artifacts","list") => app.receive_artifacts(id,token,Ok(json!({
+                        "items":[],
+                        "deleted":[],
+                        "itemsTruncated":false,
+                        "deletedTruncated":false
+                    })),window,cx),
+                    ("routines","list") => app.receive_routines(id,token,Ok(json!({
+                        "routines":[],
+                        "problem":null,
+                        "timeZone":"UTC",
+                        "agents":[],
+                        "projects":[]
+                    })),window,cx),
+                    ("market","overview") => app.receive_market(id,token,Ok(json!({
+                        "action":"overview",
+                        "generatedAt":0,
+                        "cloudEnabled":false,
+                        "signedIn":false
+                    })),window,cx),
+                    ("bots","list") => app.receive_bots(id,token,Ok(json!({
+                        "bots":[],
+                        "requests":[]
+                    })),window,cx),
                     _ => return,
                 }
                 cx.notify();

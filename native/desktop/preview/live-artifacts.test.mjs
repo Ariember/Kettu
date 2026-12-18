@@ -1,0 +1,743 @@
+// Run alone with `node native/desktop/preview/live-artifacts.test.mjs` or pass the bundled class.
+import assert from 'node:assert/strict'
+import console from 'node:console'
+import path from 'node:path'
+
+const SECRET = 'secret-canary-token-7741'
+const XSS_CANARY = '<script>window.__owned_by_untrusted_html=1</script>'
+const DOC_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'
+const SLIDES_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D4'
+const SHEET_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D5'
+const WEB_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D6'
+const CANVAS_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D7'
+const BIG_DOC_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D8'
+const TRASH_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D9'
+const UNKNOWN_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2DA'
+const THREAD_1 = 'thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'
+
+const encoder = new globalThis.TextEncoder()
+
+function toBuffer(text) {
+  const bytes = encoder.encode(text)
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+}
+
+function assertClean(value) {
+  const json = JSON.stringify(value)
+  assert.ok(!json.includes(SECRET), 'Response leaked secret canary')
+  assert.ok(!json.includes(XSS_CANARY), 'Response leaked untrusted HTML/script')
+  return value
+}
+
+export async function verifyLiveArtifacts(ArtifactsService) {
+  const calls = []
+  const emitted = []
+  let failList = false
+  let malformedList = false
+  let failComments = false
+  let padActiveList = 0
+
+  const activeItems = new Map([
+    [
+      DOC_ID,
+      {
+        id: DOC_ID,
+        title: 'Architecture Spec',
+        project: '/workspace/kettu',
+        scratch: false,
+        sessionId: 'sess-1',
+        version: 2,
+        pages: 1,
+        canvas: false,
+        files: 2,
+        size: 1024,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_100_000,
+        deletedAt: null,
+        editing: [],
+        type: 'document',
+        seen: 1,
+        secretField: SECRET,
+      },
+    ],
+    [
+      SLIDES_ID,
+      {
+        id: SLIDES_ID,
+        title: 'Q4 Deck',
+        project: '/tmp/scratch-secret-' + SECRET,
+        scratch: true,
+        sessionId: 'sess-fake',
+        version: 2,
+        pages: 1,
+        canvas: false,
+        files: 1,
+        size: 2048,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_200_000,
+        deletedAt: null,
+        editing: [],
+        type: 'slides',
+        seen: 2,
+      },
+    ],
+    [
+      SHEET_ID,
+      {
+        id: SHEET_ID,
+        title: 'Metrics Sheet',
+        project: '/workspace/kettu',
+        scratch: false,
+        sessionId: '',
+        version: 1,
+        pages: 1,
+        canvas: false,
+        files: 1,
+        size: 900,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_300_000,
+        deletedAt: null,
+        editing: [],
+        type: 'sheet',
+        seen: null,
+      },
+    ],
+    [
+      WEB_ID,
+      {
+        id: WEB_ID,
+        title: 'Interactive App',
+        project: '/workspace/kettu',
+        scratch: false,
+        sessionId: 'sess-1',
+        version: 1,
+        pages: 1,
+        canvas: false,
+        files: 2,
+        size: 4096,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_400_000,
+        deletedAt: null,
+        editing: [],
+        type: null,
+        seen: 1,
+      },
+    ],
+    [
+      CANVAS_ID,
+      {
+        id: CANVAS_ID,
+        title: 'Flow Canvas',
+        project: '/workspace/kettu',
+        scratch: false,
+        sessionId: 'sess-1',
+        version: 1,
+        pages: 2,
+        canvas: true,
+        files: 3,
+        size: 8192,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_500_000,
+        deletedAt: null,
+        editing: [],
+        type: null,
+        seen: 1,
+      },
+    ],
+    [
+      BIG_DOC_ID,
+      {
+        id: BIG_DOC_ID,
+        title: 'Huge Document',
+        project: '/workspace/kettu',
+        scratch: false,
+        sessionId: 'sess-1',
+        version: 1,
+        pages: 1,
+        canvas: false,
+        files: 1,
+        size: 500_000,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_600_000,
+        deletedAt: null,
+        editing: [],
+        type: 'document',
+        seen: 1,
+      },
+    ],
+  ])
+
+  const deletedItems = new Map([
+    [
+      TRASH_ID,
+      {
+        id: TRASH_ID,
+        title: 'Old Draft',
+        project: '/workspace/kettu',
+        scratch: false,
+        sessionId: 'sess-1',
+        version: 1,
+        pages: 1,
+        canvas: false,
+        files: 1,
+        size: 400,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+        deletedAt: 1_700_100_000_000,
+        editing: [],
+        type: 'document',
+        seen: 1,
+      },
+    ],
+  ])
+
+  const threadsByArtifact = new Map([
+    [
+      DOC_ID,
+      [
+        {
+          id: THREAD_1,
+          anchor: {
+            version: 2,
+            path: 'document.md',
+            page: null,
+            offset: 12,
+            tag: 'h1',
+            text: 'Overview',
+            missing: false,
+          },
+          comments: [
+            {
+              n: 0,
+              author: { person: 'owner', session: null, email: SECRET },
+              createdAt: 1_700_000_110_000,
+              sentAt: 1_700_000_115_000,
+              body: 'Please clarify the retry section.',
+            },
+            {
+              n: 1,
+              author: { person: 'owner', session: 'sess-1' },
+              createdAt: 1_700_000_120_000,
+              sentAt: null,
+              body: 'Updated retry semantics in v2.',
+            },
+          ],
+          resolvedAt: null,
+          sentAt: 1_700_000_115_000,
+          sentTo: 'sess-1',
+        },
+      ],
+    ],
+  ])
+
+  const sessionMap = new Map([
+    ['sess-1', { id: 'sess-1', title: 'Build Artifacts UI', agentId: 'codex' }],
+    ['sess-fake', { id: 'sess-fake', title: 'Fake Run', agentId: 'fake-agent' }],
+  ])
+
+  const ctx = {
+    sessionDirectory: {
+      get: (key) => sessionMap.get(key),
+    },
+    emit(id, data) {
+      assert.equal(id, 0)
+      assertClean(data)
+      emitted.push(data)
+    },
+    port: {
+      async request(method, params) {
+        calls.push([method, params])
+        switch (method) {
+          case 'artifacts.list':
+            if (failList) throw new Error(SECRET)
+            if (malformedList) return { broken: true }
+            if (params?.deleted) return [...deletedItems.values()]
+            if (padActiveList > 0) {
+              const base = [...activeItems.values()]
+              const extra = []
+              for (let i = 0; i < padActiveList; i++) {
+                const suffix = String(i).padStart(4, '0')
+                extra.push({
+                  ...base[0],
+                  id: `art_01J9Z3K4V5W6X7Y8Z9A0B1${suffix}`,
+                  title: `Extra ${i}`,
+                })
+              }
+              return [...base, ...extra]
+            }
+            return [...activeItems.values()]
+          case 'artifacts.read': {
+            const item = activeItems.get(params.id) ?? deletedItems.get(params.id)
+            if (!item) throw new Error('missing ' + SECRET)
+            const ver = params.version ?? item.version
+            if (params.id === DOC_ID) {
+              return {
+                title: item.title,
+                version: ver,
+                html: '',
+                type: { name: 'document', format: 1 },
+                files: [
+                  { path: 'document.md', size: 120, type: 'text/markdown' },
+                  { path: 'images/diagram.png', size: 4200, type: 'image/png' },
+                ],
+              }
+            }
+            if (params.id === SLIDES_ID) {
+              return {
+                title: item.title,
+                version: ver,
+                html: '',
+                type: { name: 'slides', format: 1 },
+                files: [{ path: 'slides.json', size: 512, type: 'application/json' }],
+              }
+            }
+            if (params.id === SHEET_ID) {
+              return {
+                title: item.title,
+                version: ver,
+                html: '',
+                type: { name: 'sheet', format: 1 },
+                files: [{ path: 'workbook.json', size: 512, type: 'application/json' }],
+              }
+            }
+            if (params.id === WEB_ID) {
+              return {
+                title: item.title,
+                version: ver,
+                html: `<!doctype html><html><body>${XSS_CANARY}</body></html>`,
+                type: null,
+                files: [
+                  { path: 'index.html', size: 2048, type: 'text/html' },
+                  { path: 'app.js', size: 1024, type: 'application/javascript' },
+                ],
+              }
+            }
+            if (params.id === CANVAS_ID) {
+              return {
+                title: item.title,
+                version: ver,
+                html: XSS_CANARY,
+                type: null,
+                files: [
+                  { path: 'canvas.json', size: 300, type: 'application/json' },
+                  { path: 'home.html', size: 1200, type: 'text/html' },
+                ],
+              }
+            }
+            if (params.id === BIG_DOC_ID) {
+              return {
+                title: item.title,
+                version: ver,
+                html: '',
+                type: { name: 'document', format: 1 },
+                files: [{ path: 'document.md', size: 500_000, type: 'text/markdown' }],
+              }
+            }
+            return {
+              title: item.title,
+              version: ver,
+              html: '',
+              type: { name: 'document', format: 1 },
+              files: [{ path: 'document.md', size: 40, type: 'text/markdown' }],
+            }
+          }
+          case 'artifacts.file': {
+            if (params.id === DOC_ID && params.path === 'document.md') {
+              const md =
+                params.version === 1
+                  ? '# Architecture Spec v1\n\nInitial outline.'
+                  : '# Architecture Spec v2\n\nUpdated with native reader.'
+              return { type: 'text/markdown', bytes: toBuffer(md) }
+            }
+            if (params.id === SLIDES_ID && params.path === 'slides.json') {
+              const deck = {
+                title: 'Q4 Deck',
+                aspect: '16:9',
+                slides: [
+                  { layout: 'title', title: `Q4 Review v${params.version}`, subtitle: 'Summary' },
+                  {
+                    layout: 'bullets',
+                    title: 'Highlights',
+                    bullets: ['Retention +12%', { text: 'Desktop', bullets: ['Native GPUI'] }],
+                    notes: 'Keep pacing crisp.',
+                  },
+                ],
+              }
+              return { type: 'application/json', bytes: toBuffer(JSON.stringify(deck)) }
+            }
+            if (params.id === SHEET_ID && params.path === 'workbook.json') {
+              const book = {
+                title: 'Metrics',
+                sheets: [
+                  {
+                    name: 'Summary',
+                    cells: {
+                      A1: 'Metric',
+                      B1: 'Value',
+                      A2: 'DAU',
+                      B2: 1200,
+                      A3: 'Total',
+                      B3: { f: '=SUM(B2:B2)', v: 1200 },
+                    },
+                  },
+                ],
+              }
+              return { type: 'application/json', bytes: toBuffer(JSON.stringify(book)) }
+            }
+            if (params.id === CANVAS_ID && params.path === 'canvas.json') {
+              const doc = {
+                format: 1,
+                canvases: [{ id: 'c1', name: 'Main Flow' }],
+                pages: [
+                  {
+                    id: 'p1',
+                    canvas: 'c1',
+                    name: 'Landing',
+                    file: 'home.html',
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 800,
+                    locked: false,
+                  },
+                ],
+                notes: [{ id: 'n1', canvas: 'c1', kind: 'text', text: 'Note' }],
+              }
+              return { type: 'application/json', bytes: toBuffer(JSON.stringify(doc)) }
+            }
+            throw new Error('Unexpected artifacts.file ' + params.path)
+          }
+          case 'artifacts.versions':
+            return [
+              {
+                version: 2,
+                createdAt: 1_700_000_100_000,
+                author: 'sess-1',
+                note: 'Second revision',
+                size: 1024,
+              },
+              {
+                version: 1,
+                createdAt: 1_700_000_000_000,
+                author: null,
+                note: 'Initial draft',
+                size: 512,
+              },
+            ]
+          case 'artifacts.comments':
+            if (failComments) throw new Error(SECRET)
+            return threadsByArtifact.get(params.id) ?? []
+          case 'artifacts.seen': {
+            const item = activeItems.get(params.id)
+            if (item) item.seen = params.version
+            return { seen: params.version }
+          }
+          case 'artifacts.rename': {
+            const item = activeItems.get(params.id)
+            if (!item) throw new Error('missing')
+            item.title = params.title
+            return
+          }
+          case 'artifacts.delete': {
+            assert.equal(
+              params.permanently,
+              undefined,
+              'ArtifactsService must never invoke permanent delete',
+            )
+            const item = activeItems.get(params.id)
+            if (!item) throw new Error('missing')
+            activeItems.delete(params.id)
+            deletedItems.set(params.id, { ...item, deletedAt: 1_700_200_000_000 })
+            return
+          }
+          case 'artifacts.undelete': {
+            const item = deletedItems.get(params.id)
+            if (!item) throw new Error('missing')
+            deletedItems.delete(params.id)
+            activeItems.set(params.id, { ...item, deletedAt: null })
+            return
+          }
+          case 'artifacts.reply': {
+            const list = threadsByArtifact.get(params.id) ?? []
+            const thread = list.find((t) => t.id === params.threadId)
+            if (!thread) throw new Error('missing thread')
+            thread.comments.push({
+              n: thread.comments.length,
+              author: { person: 'owner', session: null },
+              createdAt: 1_700_000_500_000,
+              sentAt: null,
+              body: params.body,
+            })
+            return thread
+          }
+          case 'artifacts.resolve': {
+            const list = threadsByArtifact.get(params.id) ?? []
+            const thread = list.find((t) => t.id === params.threadId)
+            if (!thread) throw new Error('missing thread')
+            thread.resolvedAt = params.resolved ? 1_700_000_600_000 : null
+            return thread
+          }
+          default:
+            throw new Error('Unexpected host method: ' + method)
+        }
+      },
+    },
+  }
+
+  const service = new ArtifactsService(ctx)
+
+  // 1. Strict request validation without calling host.
+  for (const [bad, code] of [
+    [null, 'invalid_request'],
+    [[], 'invalid_request'],
+    [{}, 'invalid_request'],
+    [Object.create({ action: 'list' }), 'invalid_request'],
+    [{ action: 'erase', id: DOC_ID }, 'unsupported_op'],
+    [{ action: 'file', id: DOC_ID, path: 'index.html' }, 'unsupported_op'],
+    [{ action: 'list', extra: true }, 'unexpected_field'],
+    [{ action: 'read', id: 'bad-id' }, 'invalid_request'],
+    [{ action: 'read', id: DOC_ID, version: 0 }, 'invalid_request'],
+    [{ action: 'read', id: DOC_ID, version: 1.5 }, 'invalid_request'],
+    [{ action: 'read', id: DOC_ID, markSeen: 'yes' }, 'invalid_request'],
+    [{ action: 'rename', id: DOC_ID, title: '   ' }, 'invalid_request'],
+    [{ action: 'rename', id: DOC_ID, title: 'a'.repeat(121) }, 'invalid_request'],
+    [{ action: 'rename', id: DOC_ID, title: 'bad\nline' }, 'invalid_request'],
+    [{ action: 'trash', id: DOC_ID }, 'invalid_request'],
+    [{ action: 'trash', id: DOC_ID, confirm: false }, 'invalid_request'],
+    [{ action: 'trash', id: DOC_ID, confirm: true, permanently: true }, 'unexpected_field'],
+    [{ action: 'reply', id: DOC_ID, threadId: 'bad', body: 'hi' }, 'invalid_request'],
+    [{ action: 'reply', id: DOC_ID, threadId: THREAD_1, body: '   ' }, 'invalid_request'],
+    [
+      { action: 'reply', id: DOC_ID, threadId: THREAD_1, body: 'x'.repeat(4001) },
+      'invalid_request',
+    ],
+    [{ action: 'resolve', id: DOC_ID, threadId: THREAD_1, resolved: 'yes' }, 'invalid_request'],
+  ]) {
+    const before = calls.length
+    await assert.rejects(() => service.handle(0, 1, bad), { name: 'PreviewError', code })
+    assert.equal(calls.length, before, `Invalid input must not call host: ${JSON.stringify(bad)}`)
+  }
+
+  // 2. List returns whitelisted active + deleted artifacts without leaking secrets or scratch paths.
+  const listed = assertClean(await service.handle(0, 2, { action: 'list' }))
+  assert.equal(listed.action, 'list')
+  assert.equal(listed.items.length, 6)
+  assert.equal(listed.deleted.length, 1)
+  const docSummary = listed.items.find((i) => i.id === DOC_ID)
+  assert.equal(docSummary.kind, 'document')
+  assert.equal(docSummary.projectName, 'kettu')
+  assert.equal(docSummary.sessionTitle, 'Build Artifacts UI')
+  assert.equal(docSummary.agentId, 'codex')
+  assert.equal(docSummary.unseen, true)
+  assert.equal(docSummary.supported, true)
+  const slidesSummary = listed.items.find((i) => i.id === SLIDES_ID)
+  assert.equal(slidesSummary.project, null)
+  assert.equal(slidesSummary.projectName, null)
+  assert.equal(slidesSummary.agentId, null, 'fake-agent must not be projected')
+  const webSummary = listed.items.find((i) => i.id === WEB_ID)
+  assert.equal(webSummary.kind, 'web')
+  assert.equal(webSummary.supported, false)
+
+  // 3. Ownership checks reject unknown IDs and wrong-state mutations.
+  await assert.rejects(() => service.handle(0, 3, { action: 'read', id: UNKNOWN_ID }), {
+    name: 'PreviewError',
+    code: 'not_found',
+  })
+  await assert.rejects(() => service.handle(0, 4, { action: 'restore', id: DOC_ID }), {
+    name: 'PreviewError',
+    code: 'conflict',
+  })
+  await assert.rejects(
+    () => service.handle(0, 5, { action: 'trash', id: TRASH_ID, confirm: true }),
+    {
+      name: 'PreviewError',
+      code: 'conflict',
+    },
+  )
+
+  // 4. Read document (latest + version switching + markSeen + comments).
+  const docRead = assertClean(
+    await service.handle(0, 6, { action: 'read', id: DOC_ID, markSeen: true }),
+  )
+  assert.equal(docRead.detail.version, 2)
+  assert.equal(docRead.detail.content.kind, 'document')
+  assert.ok(docRead.detail.content.markdown.includes('Updated with native reader'))
+  assert.equal(docRead.detail.content.imageCount, 1)
+  assert.equal(docRead.detail.summary.unseen, false)
+  assert.equal(docRead.detail.versions.length, 2)
+  assert.equal(docRead.detail.comments.length, 1)
+  assert.equal(docRead.detail.comments[0].comments.length, 2)
+  assert.equal(docRead.detail.commentsError, null)
+
+  const docV1 = assertClean(await service.handle(0, 7, { action: 'read', id: DOC_ID, version: 1 }))
+  assert.equal(docV1.detail.version, 1)
+  assert.ok(docV1.detail.content.markdown.includes('Architecture Spec v1'))
+
+  // 5. Read slides and sheet structured previews.
+  const slidesRead = assertClean(
+    await service.handle(0, 8, { action: 'read', id: SLIDES_ID, version: 1 }),
+  )
+  assert.equal(slidesRead.detail.content.kind, 'slides')
+  assert.equal(slidesRead.detail.content.slides.length, 2)
+  assert.equal(slidesRead.detail.content.slides[0].title, 'Q4 Review v1')
+  assert.equal(slidesRead.detail.content.slides[1].notes, 'Keep pacing crisp.')
+
+  const sheetRead = assertClean(await service.handle(0, 9, { action: 'read', id: SHEET_ID }))
+  assert.equal(sheetRead.detail.content.kind, 'sheet')
+  assert.equal(sheetRead.detail.content.sheets[0].name, 'Summary')
+  assert.deepEqual(sheetRead.detail.content.sheets[0].headers, ['A', 'B'])
+  assert.deepEqual(sheetRead.detail.content.sheets[0].rows[1], ['DAU', '1200'])
+
+  // 6. Web and Canvas never leak or execute HTML and clearly expose unsupported state.
+  calls.length = 0
+  const webRead = assertClean(await service.handle(0, 10, { action: 'read', id: WEB_ID }))
+  assert.equal(webRead.detail.content.kind, 'unsupported')
+  assert.equal(webRead.detail.content.artifactKind, 'web')
+  assert.equal(webRead.detail.content.reason, 'webview_required')
+  assert.equal(
+    calls.some(([m]) => m === 'artifacts.file'),
+    false,
+    'Web artifact must not fetch arbitrary HTML/JS files',
+  )
+
+  const canvasRead = assertClean(await service.handle(0, 11, { action: 'read', id: CANVAS_ID }))
+  assert.equal(canvasRead.detail.content.kind, 'unsupported')
+  assert.equal(canvasRead.detail.content.artifactKind, 'canvas')
+  assert.equal(canvasRead.detail.content.pages.length, 1)
+  assert.equal(canvasRead.detail.content.pages[0].name, 'Landing')
+  assert.equal(canvasRead.detail.content.noteCount, 1)
+
+  // 7. Oversized document refuses transfer and reports tooLarge without calling artifacts.file.
+  calls.length = 0
+  const bigRead = assertClean(await service.handle(0, 12, { action: 'read', id: BIG_DOC_ID }))
+  assert.equal(bigRead.detail.content.kind, 'tooLarge')
+  assert.equal(
+    calls.some(([m]) => m === 'artifacts.file'),
+    false,
+    'Oversized artifact must not transfer bytes',
+  )
+
+  // 8. Comments failure returns null (never fake empty []) and preserves artifact content.
+  failComments = true
+  const degraded = assertClean(await service.handle(0, 13, { action: 'read', id: DOC_ID }))
+  assert.equal(degraded.detail.content.kind, 'document')
+  assert.equal(degraded.detail.comments, null)
+  assert.equal(degraded.detail.commentsError, 'request_failed')
+  failComments = false
+  const recoveredComments = assertClean(
+    await service.handle(0, 131, { action: 'comments', id: DOC_ID }),
+  )
+  assert.equal(recoveredComments.threads.length, 1)
+  assert.equal(recoveredComments.truncated, false)
+
+  // 8b. Non-array list response raises explicit request_failed instead of degrading to empty.
+  malformedList = true
+  await assert.rejects(() => service.handle(0, 132, { action: 'list' }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+  malformedList = false
+
+  // 8c. List truncation is explicitly surfaced when host returns > MAX_ARTIFACTS.
+  padActiveList = 1005
+  const truncatedList = assertClean(await service.handle(0, 133, { action: 'list' }))
+  assert.equal(truncatedList.items.length, 1000)
+  assert.equal(truncatedList.itemsTruncated, true)
+  assert.equal(truncatedList.deletedTruncated, false)
+  padActiveList = 0
+  await service.handle(0, 134, { action: 'list' })
+
+  // 9. Rename, reply, resolve, trash (reversible), and restore.
+  const renamed = assertClean(
+    await service.handle(0, 14, { action: 'rename', id: DOC_ID, title: 'Architecture Spec Final' }),
+  )
+  assert.equal(renamed.title, 'Architecture Spec Final')
+  assert.equal(renamed.items.find((i) => i.id === DOC_ID).title, 'Architecture Spec Final')
+
+  const replied = assertClean(
+    await service.handle(0, 15, {
+      action: 'reply',
+      id: DOC_ID,
+      threadId: THREAD_1,
+      body: 'Looks good now!',
+    }),
+  )
+  assert.equal(replied.thread.comments.length, 3)
+  assert.equal(replied.thread.comments[2].body, 'Looks good now!')
+
+  const resolved = assertClean(
+    await service.handle(0, 16, {
+      action: 'resolve',
+      id: DOC_ID,
+      threadId: THREAD_1,
+      resolved: true,
+    }),
+  )
+  assert.equal(resolved.thread.resolved, true)
+
+  const trashed = assertClean(
+    await service.handle(0, 17, { action: 'trash', id: DOC_ID, confirm: true }),
+  )
+  assert.equal(
+    trashed.items.some((i) => i.id === DOC_ID),
+    false,
+  )
+  assert.equal(
+    trashed.deleted.some((i) => i.id === DOC_ID),
+    true,
+  )
+
+  const restored = assertClean(await service.handle(0, 18, { action: 'restore', id: DOC_ID }))
+  assert.equal(
+    restored.items.some((i) => i.id === DOC_ID),
+    true,
+  )
+  assert.equal(
+    restored.deleted.some((i) => i.id === DOC_ID),
+    false,
+  )
+
+  // 10. Host errors are mapped to safe static error codes without leaking secrets.
+  failList = true
+  await assert.rejects(
+    () => service.handle(0, 19, { action: 'list' }),
+    (error) => {
+      assert.equal(error.name, 'PreviewError')
+      assert.equal(error.code, 'request_failed')
+      assert.ok(!error.message.includes(SECRET))
+      return true
+    },
+  )
+  failList = false
+
+  // 11. Host events emit sanitized payloads and stop after close().
+  emitted.length = 0
+  service.receive({ type: 'artifacts.changed' })
+  service.receive({ type: 'artifacts.version', id: DOC_ID, version: 3 })
+  service.receive({ type: 'artifacts.seen', id: DOC_ID, version: 3 })
+  service.receive({ type: 'artifacts.comments', id: DOC_ID })
+  service.receive({ type: 'artifacts.version', id: 'bad-id', version: 1 })
+  assert.deepEqual(
+    emitted.map((e) => e.event),
+    ['changed', 'version', 'seen', 'comments'],
+  )
+
+  await service.close()
+  emitted.length = 0
+  service.receive({ type: 'artifacts.changed' })
+  assert.equal(emitted.length, 0)
+  await assert.rejects(() => service.handle(0, 20, { action: 'list' }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+}
+
+if (import.meta.main) {
+  const { runnerImport } = await import('vite')
+  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-artifacts.ts'), {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  })
+  await verifyLiveArtifacts(module.ArtifactsService)
+  console.log('Live artifacts checks passed.')
+}

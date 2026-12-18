@@ -1,3 +1,5 @@
+pub(super) mod live;
+
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, FontWeight, Stateful, WindowControlArea, div, px};
 
@@ -214,6 +216,9 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        if self.live.is_some() {
+            return self.render_live_marketplace_root(width, height, window, cx);
+        }
         match self.catalog.market_view.clone() {
             MarketSubView::Directory => self.render_market_directory(width, height, window, cx),
             MarketSubView::BuiltinKettu => self.render_builtin_kettu_detail(width, height, cx),

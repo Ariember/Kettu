@@ -1,3 +1,5 @@
+mod live;
+
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, Div, FontWeight, Stateful, WindowControlArea, div, px,
@@ -79,6 +81,9 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        if self.live.is_some() {
+            return self.render_live_routines_root(width, height, window, cx);
+        }
         match self.catalog.routine_view.clone() {
             RoutineSubView::List => self.render_routines_list(width, height, window, cx),
             RoutineSubView::Detail(id) => {

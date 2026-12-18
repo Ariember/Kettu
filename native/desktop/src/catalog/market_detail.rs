@@ -1,3 +1,5 @@
+mod live;
+
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, FontWeight, WindowControlArea, div, px};
 

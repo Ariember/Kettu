@@ -32,10 +32,7 @@ struct Availability {
 
 impl Pane {
     pub(crate) fn available_in_live(self) -> bool {
-        !matches!(
-            self,
-            Self::Swarm | Self::Diff | Self::Artifacts | Self::Deck
-        )
+        !matches!(self, Self::Swarm | Self::Diff | Self::Deck)
     }
 }
 
@@ -650,10 +647,12 @@ mod tests {
         }
         assert_eq!(selection(&items, None, "r"), Some(Pane::Requests));
         assert!(items.iter().all(|item| item.tab.is_some()));
-        assert_eq!(selection(&items, None, "a"), None);
-        assert!(!Pane::Artifacts.available_in_live());
+        assert_eq!(selection(&items, None, "a"), Some(Pane::Artifacts));
+        assert_eq!(selection(&items, None, "A"), Some(Pane::Artifacts));
+        assert!(Pane::Artifacts.available_in_live());
         assert!(!Pane::Swarm.available_in_live());
         assert!(!Pane::Diff.available_in_live());
+        assert!(!Pane::Deck.available_in_live());
         let draft = Availability {
             live: true,
             requests: true,
@@ -664,6 +663,8 @@ mod tests {
             assert_eq!(selection(&draft, Some(tab), "enter"), None);
         }
         assert_eq!(selection(&draft, None, "home"), Some(Pane::Files));
+        assert_eq!(selection(&draft, None, "a"), Some(Pane::Artifacts));
+        assert_eq!(selection(&draft, None, "end"), Some(Pane::Artifacts));
         assert!(draft.iter().any(|item| item.id == "surface-open-project"));
         assert!(!items.iter().any(|item| item.id == "surface-open-project"));
         assert_eq!(selection(&items, None, "f"), Some(Pane::Files));

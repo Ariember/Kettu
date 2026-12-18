@@ -1,0 +1,2759 @@
+use gpui::{
+    AnyElement, Context, Div, Entity, Focusable, FontWeight, Hsla, KeyDownEvent, Window, div,
+    prelude::*, px,
+};
+use gpui_component::{
+    input::{Input, InputState},
+    scroll::ScrollableElement as _,
+};
+
+use super::{LiveReviewItem, OverviewTab, PulseSpec, ReviewKey, fact_chip, pulse_card};
+use crate::{
+    Page, Pane, Workbench,
+    host::live::mark,
+    inbox_live::{
+        InboxAnswer, InboxAnswerAction, InboxItem, InboxKind, InboxPreviewKind, MessageViewMode,
+        PrimaryActionKind, error_label, format_inbox_timestamp, now_millis,
+    },
+    keys::matches_binding,
+    pages::kit::{
+        action_btn, agent_display_name, chip_btn, empty_card, is_live_session, kbd_cap,
+        kettu_checkbox, mix, pill_badge, seg_btn, seg_track, status_dot, surface_card,
+    },
+    session::Message,
+    sidebar::agent_mark_color,
+    ui::{Theme, col, icon, row},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LiveFilter {
+    #[default]
+    All,
+    Approval,
+    Decision,
+    Report,
+    Failure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LiveQueueKey {
+    Permission(ReviewKey),
+    Inbox(String),
+}
+
+enum LiveQueueEntry<'a> {
+    Permission(LiveReviewItem),
+    Inbox(&'a InboxItem),
+}
+
+impl LiveQueueEntry<'_> {
+    fn key(&self) -> LiveQueueKey {
+        match self {
+            Self::Permission(item) => LiveQueueKey::Permission(item.key.clone()),
+            Self::Inbox(item) => LiveQueueKey::Inbox(item.id.clone()),
+        }
+    }
+
+    fn matches(&self, filter: LiveFilter) -> bool {
+        if filter == LiveFilter::All {
+            return true;
+        }
+        match self {
+            Self::Permission(_) => filter == LiveFilter::Approval,
+            Self::Inbox(item) => item_filter_bucket(item) == filter,
+        }
+    }
+}
+
+fn item_filter_bucket(item: &InboxItem) -> LiveFilter {
+    if item.kind == InboxKind::Failed {
+        return LiveFilter::Failure;
+    }
+    match item.view_mode() {
+        MessageViewMode::Approval => LiveFilter::Approval,
+        MessageViewMode::Report => LiveFilter::Report,
+        MessageViewMode::Question | MessageViewMode::Pick | MessageViewMode::Decision => {
+            LiveFilter::Decision
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LiveOverviewUi {
+    filter: LiveFilter,
+    selected: Option<LiveQueueKey>,
+    visible: Vec<LiveQueueKey>,
+    scroll: gpui::ScrollHandle,
+    reply_inputs: Vec<(String, Entity<InputState>)>,
+}
+
+impl LiveOverviewUi {
+    pub(super) fn reply_inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
+        self.reply_inputs.iter().map(|(_, input)| input)
+    }
+
+    fn reply_input(&self, item_id: &str) -> Option<&Entity<InputState>> {
+        self.reply_inputs
+            .iter()
+            .find(|(id, _)| id == item_id)
+            .map(|(_, input)| input)
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected
+            .as_ref()
+            .and_then(|sel| self.visible.iter().position(|k| k == sel))
+            .unwrap_or(0)
+    }
+}
+
+fn inbox_agent_mark(item: &InboxItem) -> &'static str {
+    if let Some(agent_id) = item.agent_id.as_deref() {
+        return mark(agent_id);
+    }
+    if let Some(harness) = item.harness.as_deref() {
+        return mark(harness);
+    }
+    "Layers01Icon"
+}
+
+fn inbox_agent_label<'a>(item: &'a InboxItem, t: Theme) -> &'a str {
+    if let Some(name) = item.agent_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        return name;
+    }
+    if let Some(agent_id) = item.agent_id.as_deref() {
+        return agent_display_name(mark(agent_id));
+    }
+    t.tr("Agent", "智能体")
+}
+
+fn inbox_kind_badge(kind: InboxKind, t: Theme) -> (&'static str, Hsla, Hsla) {
+    match kind {
+        InboxKind::HandOff => (t.tr("Hand-off", "交接"), t.c("info-tint"), t.c("info")),
+        InboxKind::DefaultChosen => (
+            t.tr("Default chosen", "按默认继续"),
+            t.c("info-tint"),
+            t.c("info"),
+        ),
+        InboxKind::Report => (t.tr("Report", "汇报"), t.c("success-tint"), t.c("success")),
+        InboxKind::Failed => (t.tr("Failed", "失败"), t.c("danger-tint"), t.c("danger")),
+    }
+}
+
+fn preview_kind_hint(kind: InboxPreviewKind, t: Theme) -> &'static str {
+    match kind {
+        InboxPreviewKind::Artifact => t.tr("Artifact preview in session", "可在会话中查看产物预览"),
+        InboxPreviewKind::Image => t.tr("Image preview in session", "可在会话中查看图片预览"),
+        InboxPreviewKind::Html => t.tr("HTML preview in session", "可在会话中查看 HTML 预览"),
+    }
+}
+
+fn primary_button_label(mode: MessageViewMode, kind: PrimaryActionKind, t: Theme) -> &'static str {
+    match kind {
+        PrimaryActionKind::Archive => t.tr("Archive", "归档"),
+        PrimaryActionKind::Approve => t.tr("Approve", "批准"),
+        PrimaryActionKind::KeepDefault => t.tr("Keep default", "保留默认"),
+        PrimaryActionKind::Send => match mode {
+            MessageViewMode::Pick | MessageViewMode::Decision => t.tr("Send choice", "发送选择"),
+            MessageViewMode::Question | MessageViewMode::Approval | MessageViewMode::Report => {
+                t.tr("Send reply", "发送回复")
+            }
+        },
+    }
+}
+
+fn live_filter_chip(
+    id: &'static str,
+    label: &'static str,
+    target: LiveFilter,
+    current: LiveFilter,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> gpui::Stateful<Div> {
+    chip_btn(id, label, current == target, t).on_click(cx.listener(move |this, _, _, cx| {
+        this.pages.overview.live.filter = target;
+        this.pages.overview.live.selected = None;
+        this.pages.overview.live.scroll.scroll_to_item(0);
+        cx.notify();
+    }))
+}
+
+impl Workbench {
+    fn collect_live_permissions(&self) -> Vec<LiveReviewItem> {
+        let t = self.theme;
+        let mut items = Vec::new();
+        for (s_idx, s) in self.sessions.iter().enumerate() {
+            if !is_live_session(s) || !s.waiting || !s.live.current() {
+                continue;
+            }
+            let project = if s.project.trim().is_empty() {
+                t.tr("No project", "无项目").to_string()
+            } else if let Some(live) = &self.live {
+                live.project_name(&s.project).to_owned()
+            } else {
+                s.project.clone()
+            };
+            for (m_idx, msg) in s.messages.iter().enumerate() {
+                if let Message::Permission {
+                    title,
+                    detail,
+                    approved: None,
+                } = msg
+                {
+                    items.push(LiveReviewItem {
+                        key: ReviewKey::Permission {
+                            session_idx: s_idx,
+                            msg_idx: m_idx,
+                            painted: self
+                                .host
+                                .as_ref()
+                                .and_then(|host| host.review(s_idx, m_idx))
+                                .cloned(),
+                        },
+                        session_idx: s_idx,
+                        project: project.clone(),
+                        session_title: s.title.clone(),
+                        agent: s.agent,
+                        prompt: title.clone(),
+                        target: detail.clone(),
+                        is_delivery: false,
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    fn inbox_project_label(&self, item: &InboxItem) -> String {
+        let t = self.theme;
+        if let Some(path) = item
+            .project_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            && let Some(live) = &self.live
+        {
+            let name = live.project_name(path);
+            if !name.is_empty() && name != path {
+                return name.to_owned();
+            }
+        }
+        if let Some(name) = item
+            .project_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return name.to_owned();
+        }
+        t.tr("No project", "无项目").to_owned()
+    }
+
+    fn ensure_live_inbox_input(
+        &mut self,
+        item_id: &str,
+        mode: MessageViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pages.overview.live.reply_input(item_id).is_some() {
+            return;
+        }
+        let t = self.theme;
+        let ph = if mode == MessageViewMode::Question {
+            t.tr("Write your reply…", "输入回复内容…")
+        } else {
+            t.tr("Optional follow-up note…", "可选补充说明…")
+        };
+        let entity = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+        self.pages
+            .overview
+            .live
+            .reply_inputs
+            .push((item_id.to_owned(), entity));
+    }
+
+    fn submit_live_inbox_primary(
+        &mut self,
+        item_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.live_inbox.item(item_id).cloned() else {
+            return;
+        };
+        let drafted_opt = self.live_inbox.drafted_option(item_id).map(str::to_owned);
+        let drafted_text = self
+            .pages
+            .overview
+            .live
+            .reply_input(item_id)
+            .map(|inp| inp.read(cx).value().to_string())
+            .unwrap_or_default();
+        let resolved = item.resolve_primary(drafted_opt.as_deref(), &drafted_text);
+        let Some(answer) = resolved.answer else {
+            let t = self.theme;
+            let nudge = if item.view_mode() == MessageViewMode::Question {
+                t.tr("Write a reply before sending.", "发送前请先输入回复内容。")
+            } else {
+                t.tr(
+                    "Choose an option before sending.",
+                    "发送前请先选择一个方案。",
+                )
+            };
+            self.notice(nudge, cx);
+            if let Some(input) = self.pages.overview.live.reply_input(item_id).cloned() {
+                let handle = input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+            }
+            return;
+        };
+        if matches!(answer, InboxAnswer::Action(InboxAnswerAction::Archive)) {
+            self.archive_live_inbox(item.id, cx);
+        } else {
+            self.answer_live_inbox(item.id, answer, cx);
+        }
+    }
+
+    pub(super) fn render_live_overview_page(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_live_inbox_loaded(cx);
+
+        if !self.live_inbox.cleared_draft_ids.is_empty() {
+            let cleared = std::mem::take(&mut self.live_inbox.cleared_draft_ids);
+            self.pages
+                .overview
+                .live
+                .reply_inputs
+                .retain(|(id, _)| !cleared.iter().any(|c| c == id));
+        }
+
+        if let Some(focus_id) = self.live_inbox.focus_item_id.take() {
+            self.pages.overview.tab = Some(OverviewTab::Review);
+            self.pages.overview.live.filter = LiveFilter::All;
+            self.pages.overview.batch_selected.clear();
+            self.pages.overview.live.selected = Some(LiveQueueKey::Inbox(focus_id));
+        }
+
+        let t = self.theme;
+        let now_ms = now_millis();
+        let permissions = self.collect_live_permissions();
+        let open_inbox: Vec<InboxItem> = self
+            .live_inbox
+            .open_items(now_ms)
+            .into_iter()
+            .cloned()
+            .collect();
+        let done_inbox: Vec<InboxItem> =
+            self.live_inbox.done_items().into_iter().cloned().collect();
+        let resolved_perms = self.collect_resolved_records();
+
+        let pending_count = permissions.len() + open_inbox.len();
+        let resolved_count = done_inbox.len() + resolved_perms.len();
+
+        let active_tab = self.pages.overview.tab.unwrap_or(if pending_count == 0 {
+            OverviewTab::Panorama
+        } else {
+            OverviewTab::Review
+        });
+
+        let entries: Vec<LiveQueueEntry<'_>> = permissions
+            .iter()
+            .cloned()
+            .map(LiveQueueEntry::Permission)
+            .chain(open_inbox.iter().map(LiveQueueEntry::Inbox))
+            .collect();
+
+        let filter = self.pages.overview.live.filter;
+        let visible_keys: Vec<LiveQueueKey> = if active_tab == OverviewTab::Review {
+            entries
+                .iter()
+                .filter(|entry| entry.matches(filter))
+                .map(LiveQueueEntry::key)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let visible_perm_keys: Vec<ReviewKey> = visible_keys
+            .iter()
+            .filter_map(|k| match k {
+                LiveQueueKey::Permission(rk) => Some(rk.clone()),
+                LiveQueueKey::Inbox(_) => None,
+            })
+            .collect();
+
+        self.pages.overview.visible = visible_perm_keys;
+        self.pages
+            .overview
+            .batch_selected
+            .retain(|k| k.batch_eligible(true) && self.pages.overview.visible.contains(k));
+        self.pages.overview.live.visible = visible_keys;
+
+        let current_selected = self
+            .pages
+            .overview
+            .live
+            .selected
+            .clone()
+            .filter(|key| self.pages.overview.live.visible.contains(key))
+            .or_else(|| self.pages.overview.live.visible.first().cloned());
+        self.pages.overview.live.selected = current_selected.clone();
+
+        if !matches!(current_selected, Some(LiveQueueKey::Permission(_))) {
+            self.pages.overview.drawer_open = false;
+        }
+
+        // Prune reply inputs for items no longer open.
+        self.pages
+            .overview
+            .live
+            .reply_inputs
+            .retain(|(id, _)| open_inbox.iter().any(|item| &item.id == id));
+
+        if active_tab == OverviewTab::Review
+            && self.pages.overview.batch_selected.is_empty()
+            && let Some(LiveQueueKey::Inbox(item_id)) = &current_selected
+            && let Some(item) = open_inbox.iter().find(|i| &i.id == item_id)
+        {
+            self.ensure_live_inbox_input(&item.id, item.view_mode(), window, cx);
+        }
+
+        let topbar =
+            self.render_live_overview_topbar(active_tab, pending_count, resolved_count, width, cx);
+
+        let body = match active_tab {
+            OverviewTab::Review => {
+                self.render_live_review_desk(&permissions, &open_inbox, now_ms, width, cx)
+            }
+            OverviewTab::Panorama => {
+                self.render_live_panorama(&permissions, &open_inbox, &done_inbox, width, cx)
+            }
+            OverviewTab::Done => self.render_live_resolved(&done_inbox, &resolved_perms, width, cx),
+        };
+
+        col()
+            .w(px(width.max(0.0)))
+            .h(px(height.max(0.0)))
+            .bg(t.c("bg-app"))
+            .overflow_hidden()
+            .child(topbar)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_live_overview_topbar(
+        &self,
+        active_tab: OverviewTab,
+        pending_count: usize,
+        resolved_count: usize,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let tight = width < 620.0;
+        let ready = self.services_ready();
+        let unread_count = self.live_inbox.unread_open_count();
+        let reports_count = self.live_inbox.archivable_reports_count();
+        let busy = self.live_inbox.bulk_busy();
+
+        let tabs = seg_track(t)
+            .child(
+                seg_btn(
+                    "ov-tab-review",
+                    t.tr("Needs review", "待评审"),
+                    (pending_count > 0).then_some(pending_count),
+                    active_tab == OverviewTab::Review,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pages.overview.tab = Some(OverviewTab::Review);
+                    cx.notify();
+                })),
+            )
+            .child(
+                seg_btn(
+                    "ov-tab-panorama",
+                    t.tr("Panorama", "全景"),
+                    None,
+                    active_tab == OverviewTab::Panorama,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pages.overview.tab = Some(OverviewTab::Panorama);
+                    cx.notify();
+                })),
+            )
+            .child(
+                seg_btn(
+                    "ov-tab-done",
+                    t.tr("Resolved", "已处理"),
+                    (resolved_count > 0).then_some(resolved_count),
+                    active_tab == OverviewTab::Done,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pages.overview.tab = Some(OverviewTab::Done);
+                    cx.notify();
+                })),
+            );
+
+        let mut right = row().flex_1().min_w_0().justify_end().gap(px(6.0));
+        if active_tab == OverviewTab::Review && !tight && ready && !busy {
+            if unread_count > 0 {
+                right = right.child(
+                    action_btn(
+                        "ov-live-mark-all-read",
+                        Some("TickDouble02Icon"),
+                        t.tr("Mark all read", "全部已读"),
+                        false,
+                        t,
+                    )
+                    .h(px(26.0))
+                    .text_size(px(11.5))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mark_all_live_inbox_read(cx);
+                    })),
+                );
+            }
+            if reports_count > 0 {
+                right = right.child(
+                    action_btn(
+                        "ov-live-archive-reports",
+                        Some("Archive01Icon"),
+                        t.tr("Archive reports", "归档汇报"),
+                        false,
+                        t,
+                    )
+                    .h(px(26.0))
+                    .text_size(px(11.5))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.archive_live_inbox_reports(cx);
+                    })),
+                );
+            }
+        }
+
+        let refreshing = self.live_inbox.loading();
+        right = right.child(
+            row()
+                .id("ov-refresh-btn")
+                .justify_center()
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_live_inbox(cx);
+                }))
+                .child(icon(
+                    "ArrowReloadHorizontalIcon",
+                    14.5,
+                    if refreshing {
+                        t.c("info")
+                    } else {
+                        t.c("text-secondary")
+                    },
+                )),
+        );
+
+        row()
+            .flex_none()
+            .justify_between()
+            .w_full()
+            .h(px(44.0))
+            .px(px(if tight { 12.0 } else { 16.0 }))
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(t.c("border-subtle"))
+            .bg(t.c("bg-app"))
+            .child(
+                row().flex_1().min_w_0().child(
+                    div()
+                        .truncate()
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("fill-ink"))
+                        .child(t.tr("Overview", "总览")),
+                ),
+            )
+            .child(tabs)
+            .child(right)
+    }
+
+    fn render_live_status_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let t = self.theme;
+        if !self.services_ready() {
+            return Some(
+                row()
+                    .flex_none()
+                    .justify_between()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .gap(px(10.0))
+                    .border_b_1()
+                    .border_color(t.c("border-subtle"))
+                    .bg(t.c("warning-tint"))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .gap(px(8.0))
+                            .child(icon("Alert02Icon", 14.0, t.c("warning")))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("warning"))
+                                    .child(t.tr(
+                                        "Local host is disconnected. Inbox actions are unavailable until reconnected.",
+                                        "本机主机已断开，恢复连接后可继续操作收件箱。",
+                                    )),
+                            ),
+                    ),
+            );
+        }
+        let code = self.live_inbox.error()?;
+        Some(
+            row()
+                .flex_none()
+                .justify_between()
+                .w_full()
+                .px(px(16.0))
+                .py(px(8.0))
+                .gap(px(10.0))
+                .border_b_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("danger-tint"))
+                .child(
+                    row()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(px(8.0))
+                        .child(icon("Alert02Icon", 14.0, t.c("danger")))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(t.c("danger"))
+                                .child(error_label(code, t)),
+                        ),
+                )
+                .child(
+                    row()
+                        .flex_none()
+                        .gap(px(6.0))
+                        .child(
+                            action_btn(
+                                "ov-live-err-retry",
+                                Some("RefreshIcon"),
+                                t.tr("Retry", "重试"),
+                                false,
+                                t,
+                            )
+                            .h(px(24.0))
+                            .text_size(px(11.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_live_inbox(cx);
+                            })),
+                        )
+                        .child(
+                            row()
+                                .id("ov-live-err-dismiss")
+                                .justify_center()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.live_inbox.clear_error();
+                                    cx.notify();
+                                }))
+                                .child(icon("Cancel01Icon", 13.0, t.c("danger"))),
+                        ),
+                ),
+        )
+    }
+
+    fn render_live_review_desk(
+        &self,
+        permissions: &[LiveReviewItem],
+        open_inbox: &[InboxItem],
+        now_ms: i64,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let banner = self.render_live_status_banner(cx);
+        let total = permissions.len() + open_inbox.len();
+
+        if total == 0 {
+            let empty_body = if !self.live_inbox.loaded() && self.live_inbox.loading() {
+                col()
+                    .max_w(px(540.0))
+                    .mx_auto()
+                    .gap(px(14.0))
+                    .items_center()
+                    .child(empty_card(
+                        "Clock01Icon",
+                        t.tr("Loading inbox…", "正在加载收件箱…"),
+                        t.tr(
+                            "Syncing pending approvals and agent inbox items from the local host.",
+                            "正在从本机主机同步待审批请求与智能体收件箱。",
+                        ),
+                        t,
+                    ))
+            } else if !self.live_inbox.loaded() && self.live_inbox.error().is_some() {
+                let code = self.live_inbox.error().unwrap_or("request_failed");
+                col()
+                    .max_w(px(540.0))
+                    .mx_auto()
+                    .gap(px(14.0))
+                    .items_center()
+                    .child(empty_card(
+                        "Alert02Icon",
+                        t.tr("Couldn’t load inbox", "收件箱加载失败"),
+                        error_label(code, t),
+                        t,
+                    ))
+                    .child(
+                        action_btn(
+                            "ov-live-empty-retry",
+                            Some("RefreshIcon"),
+                            t.tr("Retry", "重试"),
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_live_inbox(cx);
+                        })),
+                    )
+            } else {
+                col()
+                    .max_w(px(540.0))
+                    .mx_auto()
+                    .gap(px(14.0))
+                    .items_center()
+                    .child(empty_card(
+                        "CheckmarkCircle02Icon",
+                        t.tr("All clear, staying quiet", "已全部清空，保持安静"),
+                        t.tr(
+                            "Pending tool approvals, hand-offs, decisions, and agent reports across active sessions appear here.",
+                            "活跃会话中的待审批请求、交接事项、方案选择与智能体汇报会汇总在这里。",
+                        ),
+                        t,
+                    ))
+                    .child(
+                        action_btn(
+                            "ov-empty-start",
+                            Some("Add01Icon"),
+                            t.tr("New session", "新建会话"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let proj = this.live_projects().into_iter().next();
+                            this.new_session(proj, window, cx);
+                        })),
+                    )
+            };
+
+            return col()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .when_some(banner, |el, b| el.child(b))
+                .child(
+                    div()
+                        .id("ov-review-empty")
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .px(px(28.0))
+                        .py(px(44.0))
+                        .child(empty_body),
+                )
+                .into_any_element();
+        }
+
+        let entries: Vec<LiveQueueEntry<'_>> = permissions
+            .iter()
+            .cloned()
+            .map(LiveQueueEntry::Permission)
+            .chain(open_inbox.iter().map(LiveQueueEntry::Inbox))
+            .collect();
+
+        let filter = self.pages.overview.live.filter;
+        let filtered: Vec<&LiveQueueEntry<'_>> =
+            entries.iter().filter(|e| e.matches(filter)).collect();
+
+        let sel_idx = self.pages.overview.live.selected_index();
+        let compact = width < 820.0;
+        let drawer_open = self.pages.overview.drawer_open;
+        let side_drawer = drawer_open && width >= 960.0;
+        let inline_drawer = drawer_open && !side_drawer;
+
+        let queue_col = self.render_live_queue(&filtered, sel_idx, now_ms, compact, cx);
+
+        let batch_perm_refs: Vec<&LiveReviewItem> = permissions.iter().collect();
+        let selected_entry = filtered.get(sel_idx).copied();
+
+        let stage_col = if !self.pages.overview.batch_selected.is_empty() {
+            self.render_batch(&batch_perm_refs, cx)
+        } else if let Some(entry) = selected_entry {
+            match entry {
+                LiveQueueEntry::Permission(perm) => {
+                    self.render_review_stage(perm, drawer_open, inline_drawer, compact, cx)
+                }
+                LiveQueueEntry::Inbox(item) => {
+                    self.render_live_inbox_stage(item, now_ms, compact, cx)
+                }
+            }
+        } else {
+            div()
+                .flex_1()
+                .p(px(28.0))
+                .child(empty_card(
+                    "FilterIcon",
+                    t.tr("No matching items", "没有匹配的待评审项"),
+                    t.tr(
+                        "Switch back to All to inspect other pending items.",
+                        "切回“全部”查看其他待处理事项。",
+                    ),
+                    t,
+                ))
+                .into_any_element()
+        };
+
+        let desk_content = if compact {
+            col()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .overflow_hidden()
+                .child(queue_col)
+                .child(stage_col)
+                .into_any_element()
+        } else {
+            let mut desk = row()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .items_stretch()
+                .overflow_hidden()
+                .child(queue_col)
+                .child(stage_col);
+
+            if side_drawer
+                && self.pages.overview.batch_selected.is_empty()
+                && let Some(LiveQueueEntry::Permission(perm)) = selected_entry
+            {
+                desk = desk.child(self.render_overview_drawer(perm, false, cx));
+            }
+            desk.into_any_element()
+        };
+
+        col()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .when_some(banner, |el, b| el.child(b))
+            .child(desk_content)
+            .into_any_element()
+    }
+
+    fn render_live_queue(
+        &self,
+        filtered: &[&LiveQueueEntry<'_>],
+        sel_idx: usize,
+        now_ms: i64,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let filter = self.pages.overview.live.filter;
+        let batch_count = self
+            .pages
+            .overview
+            .batch_selected
+            .iter()
+            .filter(|k| matches!(k, ReviewKey::Permission { .. }))
+            .count();
+
+        let filter_row = row()
+            .flex_wrap()
+            .px(px(14.0))
+            .py(px(10.0))
+            .gap(px(6.0))
+            .border_b_1()
+            .border_color(t.c("border-subtle"))
+            .child(live_filter_chip(
+                "ov-flt-all",
+                t.tr("All", "全部"),
+                LiveFilter::All,
+                filter,
+                t,
+                cx,
+            ))
+            .child(live_filter_chip(
+                "ov-flt-approval",
+                t.tr("Approvals", "审批"),
+                LiveFilter::Approval,
+                filter,
+                t,
+                cx,
+            ))
+            .child(live_filter_chip(
+                "ov-flt-decision",
+                t.tr("Decisions", "拍板"),
+                LiveFilter::Decision,
+                filter,
+                t,
+                cx,
+            ))
+            .child(live_filter_chip(
+                "ov-flt-report",
+                t.tr("Reports", "汇报"),
+                LiveFilter::Report,
+                filter,
+                t,
+                cx,
+            ))
+            .child(live_filter_chip(
+                "ov-flt-failure",
+                t.tr("Failures", "失败"),
+                LiveFilter::Failure,
+                filter,
+                t,
+                cx,
+            ));
+
+        let mut list = col()
+            .id("ov-live-queue-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.pages.overview.live.scroll)
+            .p(px(10.0))
+            .gap(px(6.0));
+
+        for (i, entry) in filtered.iter().enumerate() {
+            let selected = i == sel_idx;
+            match entry {
+                LiveQueueEntry::Permission(item) => {
+                    let key = item.key.clone();
+                    let select_key = LiveQueueKey::Permission(key.clone());
+                    let batchable = key.batch_eligible(true);
+                    let checked = self.pages.overview.batch_selected.contains(&key);
+                    list = list.child(
+                        col()
+                            .id(("ov-live-q-item", i))
+                            .flex_shrink_0()
+                            .p(px(11.0))
+                            .gap(px(6.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .cursor_pointer()
+                            .border_color(if selected {
+                                t.c("border-strong")
+                            } else {
+                                t.c("border-subtle")
+                            })
+                            .bg(if selected {
+                                t.c("bg-selected")
+                            } else {
+                                t.c("bg-surface")
+                            })
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pages.overview.batch_selected.clear();
+                                this.pages.overview.live.selected = Some(select_key.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        row()
+                                            .min_w_0()
+                                            .gap(px(6.0))
+                                            .when(batchable, |el| {
+                                                let chk_key = key.clone();
+                                                el.child(
+                                                    div()
+                                                        .id(("ov-batch-chk", i))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(pos) = this
+                                                                    .pages
+                                                                    .overview
+                                                                    .batch_selected
+                                                                    .iter()
+                                                                    .position(|k| *k == chk_key)
+                                                                {
+                                                                    this.pages
+                                                                        .overview
+                                                                        .batch_selected
+                                                                        .remove(pos);
+                                                                } else {
+                                                                    this.pages
+                                                                        .overview
+                                                                        .batch_selected
+                                                                        .push(chk_key.clone());
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(kettu_checkbox(checked, t)),
+                                                )
+                                            })
+                                            .child(icon(
+                                                item.agent,
+                                                14.0,
+                                                agent_mark_color(item.agent, t),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.c("text-tertiary"))
+                                                    .child(item.project.clone()),
+                                            ),
+                                    )
+                                    .child(pill_badge(
+                                        t.tr("Approval", "审批"),
+                                        t.c("warning-tint"),
+                                        t.c("warning"),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-primary"))
+                                    .truncate()
+                                    .child(item.prompt.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .truncate()
+                                    .child(item.target.clone()),
+                            ),
+                    );
+                }
+                LiveQueueEntry::Inbox(item) => {
+                    let item_id = item.id.clone();
+                    let unread = item.unread;
+                    let deferred = item.is_deferred(now_ms);
+                    let agent_ic = inbox_agent_mark(item);
+                    let project = self.inbox_project_label(item);
+                    let (badge_lbl, badge_bg, badge_fg) = inbox_kind_badge(item.kind, t);
+                    let subtitle = if item.task_title.trim().is_empty() {
+                        format_inbox_timestamp(item.created_at, t.zh)
+                    } else {
+                        item.task_title.clone()
+                    };
+
+                    list = list.child(
+                        col()
+                            .id(("ov-live-q-item", i))
+                            .flex_shrink_0()
+                            .p(px(11.0))
+                            .gap(px(6.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .cursor_pointer()
+                            .border_color(if selected {
+                                t.c("border-strong")
+                            } else {
+                                t.c("border-subtle")
+                            })
+                            .bg(if selected {
+                                t.c("bg-selected")
+                            } else {
+                                t.c("bg-surface")
+                            })
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pages.overview.batch_selected.clear();
+                                this.pages.overview.live.selected =
+                                    Some(LiveQueueKey::Inbox(item_id.clone()));
+                                if unread {
+                                    this.mark_live_inbox_read(item_id.clone(), false, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        row()
+                                            .min_w_0()
+                                            .gap(px(6.0))
+                                            .when(unread, |el| {
+                                                el.child(status_dot(t.c("attention-dot"), 6.0))
+                                            })
+                                            .child(icon(
+                                                agent_ic,
+                                                14.0,
+                                                agent_mark_color(agent_ic, t),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.c("text-tertiary"))
+                                                    .child(project),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .flex_none()
+                                            .gap(px(4.0))
+                                            .when(deferred, |el| {
+                                                el.child(pill_badge(
+                                                    t.tr("Later", "稍后"),
+                                                    t.c("bg-subtle"),
+                                                    t.c("text-tertiary"),
+                                                ))
+                                            })
+                                            .child(pill_badge(badge_lbl, badge_bg, badge_fg)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(if unread {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(t.c("text-primary"))
+                                    .truncate()
+                                    .child(item.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    );
+                }
+            }
+        }
+
+        let unread_count = self.live_inbox.unread_open_count();
+        let reports_count = self.live_inbox.archivable_reports_count();
+        let ready = self.services_ready();
+        let busy = self.live_inbox.bulk_busy();
+
+        let mut rail =
+            col()
+                .flex_none()
+                .when(!compact, |el| {
+                    el.w(px(308.0))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(t.c("border-subtle"))
+                })
+                .when(compact, |el| {
+                    el.w_full()
+                        .max_h(px(210.0))
+                        .border_b_1()
+                        .border_color(t.c("border-subtle"))
+                })
+                .bg(mix(t.c("bg-app"), t.c("bg-subtle"), 0.45))
+                .child(filter_row)
+                .when(
+                    compact && ready && !busy && (unread_count > 0 || reports_count > 0),
+                    |el| {
+                        el.child(
+                            row()
+                                .flex_wrap()
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .gap(px(6.0))
+                                .border_b_1()
+                                .border_color(t.c("border-subtle"))
+                                .when(unread_count > 0, |r| {
+                                    r.child(
+                                        action_btn(
+                                            "ov-live-narrow-mark-all-read",
+                                            Some("TickDouble02Icon"),
+                                            t.tr("Mark all read", "全部已读"),
+                                            false,
+                                            t,
+                                        )
+                                        .h(px(24.0))
+                                        .text_size(px(11.5))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.mark_all_live_inbox_read(cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(reports_count > 0, |r| {
+                                    r.child(
+                                        action_btn(
+                                            "ov-live-narrow-archive-reports",
+                                            Some("Archive01Icon"),
+                                            t.tr("Archive reports", "归档汇报"),
+                                            false,
+                                            t,
+                                        )
+                                        .h(px(24.0))
+                                        .text_size(px(11.5))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.archive_live_inbox_reports(cx);
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    },
+                )
+                .child(col().relative().min_h_0().flex_1().child(list).child(
+                    crate::ui::scrollbar("overview-live-bar", &self.pages.overview.live.scroll, t),
+                ));
+
+        if batch_count > 0 {
+            let keys = self.pages.overview.batch_selected.clone();
+            rail = rail.child(
+                row()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .bg(t.c("bg-surface"))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(format!("{} {}", batch_count, t.tr("selected", "项已选"))),
+                    )
+                    .child(
+                        action_btn(
+                            "ov-batch-clear",
+                            Some("Cancel01Icon"),
+                            t.tr("Clear selection", "取消选择"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.pages.overview.batch_selected == keys {
+                                this.pages.overview.batch_selected.clear();
+                                cx.notify();
+                            }
+                        })),
+                    ),
+            );
+        }
+
+        rail.into_any_element()
+    }
+
+    fn render_live_inbox_stage(
+        &self,
+        item: &InboxItem,
+        now_ms: i64,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let ready = self.services_ready();
+        let busy = self.live_inbox.bulk_busy();
+        let item_busy = self.live_inbox.busy_item(&item.id);
+        let mark_busy = self.live_inbox.mark_read_busy(&item.id);
+        let mode = item.view_mode();
+        let agent_ic = inbox_agent_mark(item);
+        let agent_lbl = inbox_agent_label(item, t);
+        let project = self.inbox_project_label(item);
+        let time_lbl = format_inbox_timestamp(item.created_at, t.zh);
+        let (badge_lbl, badge_bg, badge_fg) = inbox_kind_badge(item.kind, t);
+
+        let drafted_opt = self.live_inbox.drafted_option(&item.id);
+        let active_opt = item.effective_option_id(drafted_opt).map(str::to_owned);
+        let reply_input = self.pages.overview.live.reply_input(&item.id);
+        let reply_text = reply_input
+            .map(|inp| inp.read(cx).value().to_string())
+            .unwrap_or_default();
+        let primary = item.resolve_primary(active_opt.as_deref(), &reply_text);
+
+        let meta_line = if item.task_title.trim().is_empty() {
+            format!("{agent_lbl} · {project} · {time_lbl}")
+        } else {
+            format!("{agent_lbl} · {project} · {} · {time_lbl}", item.task_title)
+        };
+
+        let read_id = item.id.clone();
+        let next_unread = !item.unread;
+        let sess_id_open = item.session_id.clone();
+
+        let mut header_actions = row().flex_wrap().gap(px(8.0));
+        if let Some(task_id) = item.task_id.clone() {
+            let task_session = item.session_id.clone();
+            header_actions = header_actions.child(
+                action_btn(
+                    "ov-inbox-open-task",
+                    Some("Layers01Icon"),
+                    t.tr("Task", "任务"),
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_inbox_task(&task_id, &task_session, window, cx);
+                })),
+            );
+        }
+        header_actions = header_actions
+            .child(
+                action_btn(
+                    "ov-inbox-toggle-read",
+                    Some("Mail01Icon"),
+                    if item.unread {
+                        t.tr("Mark read", "标为已读")
+                    } else {
+                        t.tr("Mark unread", "标为未读")
+                    },
+                    false,
+                    t,
+                )
+                .when(!ready || mark_busy, |el| el.opacity(0.5))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.services_ready() && !this.live_inbox.mark_read_busy(&read_id) {
+                        this.mark_live_inbox_read(read_id.clone(), next_unread, cx);
+                    }
+                })),
+            )
+            .child(
+                action_btn(
+                    "ov-inbox-open-session",
+                    Some("ArrowUpRight01Icon"),
+                    t.tr("Open session", "打开会话"),
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_inbox_session(&sess_id_open, window, cx);
+                })),
+            );
+
+        let header = row()
+            .flex_wrap()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                row()
+                    .min_w_0()
+                    .max_w_full()
+                    .gap(px(8.0))
+                    .child(icon(agent_ic, 16.0, agent_mark_color(agent_ic, t)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-secondary"))
+                            .child(meta_line),
+                    ),
+            )
+            .child(header_actions);
+
+        let title_row = row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(pill_badge(badge_lbl, badge_bg, badge_fg))
+            .when(item.bot_id.is_some(), |el| {
+                el.child(pill_badge(
+                    t.tr("Bot", "机器人"),
+                    t.c("bg-subtle"),
+                    t.c("text-secondary"),
+                ))
+            })
+            .when(item.is_deferred(now_ms), |el| {
+                el.child(pill_badge(
+                    t.tr("Snoozed", "已稍后"),
+                    t.c("warning-tint"),
+                    t.c("warning"),
+                ))
+            });
+
+        let mut content = col()
+            .max_w(px(680.0))
+            .w_full()
+            .mx_auto()
+            .gap(px(14.0))
+            .child(header)
+            .child(title_row)
+            .child(
+                div()
+                    .font_family("Manrope")
+                    .text_size(px(19.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("text-primary"))
+                    .child(item.title.clone()),
+            );
+
+        if let Some(context) = item.context.as_deref() {
+            content = content.child(
+                surface_card(t).p(px(15.0)).child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(px(t.ui))
+                        .line_height(px(21.0))
+                        .text_color(t.c("text-secondary"))
+                        .child(context.to_owned()),
+                ),
+            );
+        }
+
+        if item.kind == InboxKind::DefaultChosen {
+            content = content.child(
+                row()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .gap(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(t.c("info-tint"))
+                    .child(icon("Clock01Icon", 14.0, t.c("info")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(t.c("info"))
+                            .child(t.tr(
+                                "The agent continued with the recommended default. Confirming keeps it silently; choosing another option or adding a note sends a follow-up.",
+                                "智能体已按推荐默认继续执行。确认默认会静默归档；改选其他方案或添加说明会通知会话调整。",
+                            )),
+                    ),
+            );
+        }
+
+        if let Some(link) = &item.link {
+            let url = link.url.clone();
+            let sub = link.subtitle.clone().unwrap_or_else(|| link.url.clone());
+            content = content.child(
+                row()
+                    .id("ov-inbox-link-card")
+                    .justify_between()
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .gap(px(10.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .bg(t.c("bg-surface"))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.request_link(&url, window, cx);
+                    }))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(10.0))
+                            .child(icon("Link01Icon", 15.0, t.c("info")))
+                            .child(
+                                col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .child(link.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(sub),
+                                    ),
+                            ),
+                    )
+                    .child(icon("ArrowUpRight01Icon", 14.0, t.c("text-tertiary"))),
+            );
+        }
+
+        if !item.options.is_empty()
+            && matches!(mode, MessageViewMode::Pick | MessageViewMode::Decision)
+        {
+            let mut opts_col = col().gap(px(8.0));
+            for (idx, opt) in item.options.iter().enumerate() {
+                let checked = active_opt.as_deref() == Some(opt.id.as_str());
+                let pick_item_id = item.id.clone();
+                let pick_opt_id = opt.id.clone();
+
+                let mut opt_card = col()
+                    .id(("ov-inbox-opt", idx))
+                    .p(px(12.0))
+                    .gap(px(6.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .cursor_pointer()
+                    .border_color(if checked {
+                        t.c("focus")
+                    } else {
+                        t.c("border-subtle")
+                    })
+                    .bg(if checked {
+                        t.c("bg-selected")
+                    } else {
+                        t.c("bg-surface")
+                    })
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.live_inbox
+                            .set_draft_option(pick_item_id.clone(), pick_opt_id.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                row()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(px(8.0))
+                                    .child(
+                                        row()
+                                            .flex_none()
+                                            .justify_center()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded(px(999.0))
+                                            .bg(if checked {
+                                                t.c("primary-from")
+                                            } else {
+                                                t.c("bg-subtle")
+                                            })
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if checked {
+                                                t.c("primary-foreground")
+                                            } else {
+                                                t.c("text-secondary")
+                                            })
+                                            .child((idx + 1).to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .whitespace_normal()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-primary"))
+                                            .child(opt.title.clone()),
+                                    ),
+                            )
+                            .when(opt.recommended, |el| {
+                                el.child(pill_badge(
+                                    t.tr("Recommended", "推荐"),
+                                    t.c("success-tint"),
+                                    t.c("success"),
+                                ))
+                            }),
+                    );
+
+                if let Some(summary) = &opt.summary {
+                    opt_card = opt_card.child(
+                        div()
+                            .pl(px(28.0))
+                            .whitespace_normal()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(summary.clone()),
+                    );
+                }
+
+                if !opt.pros.is_empty() || !opt.cons.is_empty() {
+                    let mut notes = col().pl(px(28.0)).gap(px(3.0));
+                    for pro in opt.pros.iter().take(3) {
+                        notes = notes.child(
+                            div()
+                                .whitespace_normal()
+                                .text_size(px(11.5))
+                                .text_color(t.c("success"))
+                                .child(format!("+ {pro}")),
+                        );
+                    }
+                    for con in opt.cons.iter().take(3) {
+                        notes = notes.child(
+                            div()
+                                .whitespace_normal()
+                                .text_size(px(11.5))
+                                .text_color(t.c("danger"))
+                                .child(format!("- {con}")),
+                        );
+                    }
+                    opt_card = opt_card.child(notes);
+                }
+
+                if let Some(preview_kind) = opt.preview_kind {
+                    opt_card = opt_card.child(
+                        div()
+                            .pl(px(28.0))
+                            .text_size(px(11.0))
+                            .text_color(t.c("text-tertiary"))
+                            .child(preview_kind_hint(preview_kind, t)),
+                    );
+                }
+
+                opts_col = opts_col.child(opt_card);
+            }
+            content = content.child(opts_col);
+        }
+
+        if !item.facts.is_empty() {
+            let mut facts_card = surface_card(t).p(px(12.0)).gap(px(8.0));
+            for fact in &item.facts {
+                let mut val = div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(12.0))
+                    .text_color(t.c("text-primary"))
+                    .child(fact.value.clone());
+                if fact.mono {
+                    val = val.font_family("JetBrains Mono");
+                }
+                facts_card = facts_card.child(
+                    row()
+                        .gap(px(10.0))
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(if compact { 88.0 } else { 120.0 }))
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-tertiary"))
+                                .child(fact.label.clone()),
+                        )
+                        .child(val),
+                );
+            }
+            content = content.child(facts_card);
+        }
+
+        if !item.artifacts.is_empty() {
+            let mut chips = row().flex_wrap().gap(px(6.0));
+            for (idx, art) in item.artifacts.iter().enumerate() {
+                let art_sess = item.session_id.clone();
+                let mut label = art.title.clone();
+                if let Some(ver) = art.version {
+                    label = format!("{label} v{ver}");
+                }
+                if let Some(kind) = &art.kind {
+                    label = format!("{label} · {kind}");
+                }
+                chips = chips.child(
+                    action_btn(("ov-inbox-art", idx), Some("File01Icon"), label, false, t)
+                        .h(px(26.0))
+                        .text_size(px(11.5))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(s_idx) = this.sessions.iter().position(|s| {
+                                !s.archived && s.live.session_key() == Some(art_sess.as_str())
+                            }) {
+                                this.open_session(s_idx, window, cx);
+                                this.show_pane(Some(Pane::Artifacts), cx);
+                            } else {
+                                this.open_inbox_session(&art_sess, window, cx);
+                            }
+                        })),
+                );
+            }
+            content = content.child(chips);
+        }
+
+        if mode == MessageViewMode::Question && !item.suggestions.is_empty() {
+            let mut sugg_row = row().flex_wrap().gap(px(6.0));
+            for (idx, suggestion) in item.suggestions.iter().take(6).enumerate() {
+                let text = suggestion.clone();
+                let target_id = item.id.clone();
+                let active = reply_text.trim() == suggestion;
+                sugg_row = sugg_row.child(
+                    chip_btn(("ov-inbox-sugg", idx), suggestion.clone(), active, t).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(inp) =
+                                this.pages.overview.live.reply_input(&target_id).cloned()
+                            {
+                                inp.update(cx, |state, cx| {
+                                    state.set_value(text.clone(), window, cx);
+                                });
+                                let handle = inp.read(cx).focus_handle(cx);
+                                handle.focus(window, cx);
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                );
+            }
+            content = content.child(sugg_row);
+        }
+
+        if let Some(inp) = reply_input {
+            let input_wrap = row()
+                .min_h(px(if mode == MessageViewMode::Question {
+                    44.0
+                } else {
+                    36.0
+                }))
+                .px(px(11.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .bg(t.c("bg-surface"))
+                .child(
+                    Input::new(inp)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .w_full()
+                        .text_size(px(12.5))
+                        .text_color(t.c("text-primary"))
+                        .px_0()
+                        .py_0(),
+                );
+            content = content.child(input_wrap);
+        }
+
+        let later_id = item.id.clone();
+        let archive_id = item.id.clone();
+        let decline_id = item.id.clone();
+        let submit_id = item.id.clone();
+
+        let mut left_actions = row().flex_wrap().gap(px(8.0)).child(
+            action_btn(
+                "ov-inbox-later",
+                Some("Clock01Icon"),
+                t.tr("Later", "稍后"),
+                false,
+                t,
+            )
+            .when(!ready || busy, |el| el.opacity(0.5))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.later_live_inbox(later_id.clone(), cx);
+            })),
+        );
+
+        if mode == MessageViewMode::Approval {
+            left_actions = left_actions.child(
+                action_btn(
+                    "ov-inbox-decline",
+                    Some("Cancel01Icon"),
+                    t.tr("Decline", "拒绝"),
+                    false,
+                    t,
+                )
+                .when(!ready || busy, |el| el.opacity(0.5))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.answer_live_inbox(
+                        decline_id.clone(),
+                        InboxAnswer::Action(InboxAnswerAction::Decline),
+                        cx,
+                    );
+                })),
+            );
+        } else if mode != MessageViewMode::Report {
+            left_actions = left_actions.child(
+                action_btn(
+                    "ov-inbox-archive",
+                    Some("Archive01Icon"),
+                    t.tr("Archive", "归档"),
+                    false,
+                    t,
+                )
+                .when(!ready || busy, |el| el.opacity(0.5))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.archive_live_inbox(archive_id.clone(), cx);
+                })),
+            );
+        }
+
+        let primary_label = if item_busy {
+            t.tr("Submitting…", "正在提交…")
+        } else {
+            primary_button_label(mode, primary.kind, t)
+        };
+        let primary_ready = ready && !busy && primary.answer.is_some();
+
+        let right_actions = row()
+            .gap(px(8.0))
+            .when(!compact, |el| {
+                el.child(kbd_cap(
+                    if cfg!(target_os = "macos") {
+                        "⌘ Enter"
+                    } else {
+                        "Ctrl Enter"
+                    },
+                    t,
+                ))
+            })
+            .child(
+                action_btn(
+                    "ov-inbox-primary",
+                    Some("Tick02Icon"),
+                    primary_label,
+                    true,
+                    t,
+                )
+                .when(!primary_ready, |el| el.opacity(0.55))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.submit_live_inbox_primary(&submit_id, window, cx);
+                })),
+            );
+
+        content = content.child(
+            row()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(10.0))
+                .pt(px(4.0))
+                .child(left_actions)
+                .child(right_actions),
+        );
+
+        div()
+            .id("ov-live-stage-scroll")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .px(px(if compact { 16.0 } else { 28.0 }))
+            .py(px(if compact { 14.0 } else { 24.0 }))
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_live_panorama(
+        &self,
+        permissions: &[LiveReviewItem],
+        open_inbox: &[InboxItem],
+        done_inbox: &[InboxItem],
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let narrow = width < 720.0;
+        let banner = self.render_live_status_banner(cx);
+        let live_indices = self.live_session_indices();
+        let running_indices: Vec<usize> = live_indices
+            .iter()
+            .copied()
+            .filter(|&i| self.sessions[i].running)
+            .collect();
+        let pending_count = permissions.len() + open_inbox.len();
+        let unread_count = self.live_inbox.unread_open_count();
+
+        let max_quota: Option<f64> = self
+            .live_usage
+            .plan_cards()
+            .iter()
+            .flat_map(|card| card.limits.iter())
+            .filter_map(|limit| limit.used_percent)
+            .filter(|pct| pct.is_finite())
+            .fold(None, |acc, pct| Some(acc.map_or(pct, |a| a.max(pct))));
+
+        let inbox_card = if !self.services_ready() {
+            pulse_card(
+                PulseSpec {
+                    id: "ov-pulse-inbox",
+                    label: t.tr("Agent inbox", "收件箱"),
+                    figure: "—".to_owned(),
+                    unit: None,
+                    hint: t.tr("Host disconnected", "主机已断开"),
+                    dot: Some(t.c("danger")),
+                },
+                narrow,
+                t,
+            )
+        } else if !self.live_inbox.loaded() && self.live_inbox.error().is_some() {
+            pulse_card(
+                PulseSpec {
+                    id: "ov-pulse-inbox",
+                    label: t.tr("Agent inbox", "收件箱"),
+                    figure: "!".to_owned(),
+                    unit: None,
+                    hint: t.tr("Load failed · Click to retry", "加载失败 · 点击重试"),
+                    dot: Some(t.c("danger")),
+                },
+                narrow,
+                t,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.refresh_live_inbox(cx);
+            }))
+        } else if !self.live_inbox.loaded() && self.live_inbox.loading() {
+            pulse_card(
+                PulseSpec {
+                    id: "ov-pulse-inbox",
+                    label: t.tr("Agent inbox", "收件箱"),
+                    figure: "…".to_owned(),
+                    unit: None,
+                    hint: t.tr("Syncing local host…", "正在同步本机主机…"),
+                    dot: Some(t.c("info")),
+                },
+                narrow,
+                t,
+            )
+        } else {
+            pulse_card(
+                PulseSpec {
+                    id: "ov-pulse-inbox",
+                    label: t.tr("Agent inbox", "收件箱"),
+                    figure: open_inbox.len().to_string(),
+                    unit: Some(t.tr("open items", "条待处理")),
+                    hint: if unread_count > 0 {
+                        t.tr("Has unread agent messages ›", "有未读智能体消息 ›")
+                    } else if open_inbox.is_empty() {
+                        t.tr("No open inbox items", "收件箱已清空")
+                    } else {
+                        t.tr("All open items read ›", "待处理条目均已阅读 ›")
+                    },
+                    dot: Some(if unread_count > 0 {
+                        t.c("attention-dot")
+                    } else {
+                        t.c("thread-done")
+                    }),
+                },
+                narrow,
+                t,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.pages.overview.tab = Some(OverviewTab::Review);
+                cx.notify();
+            }))
+        };
+
+        let pulse_row = row()
+            .flex_wrap()
+            .w_full()
+            .gap(px(10.0))
+            .child(
+                pulse_card(
+                    PulseSpec {
+                        id: "ov-pulse-review",
+                        label: t.tr("Needs review", "待评审"),
+                        figure: pending_count.to_string(),
+                        unit: Some(t.tr("items waiting", "项待拍板")),
+                        hint: if pending_count == 0 {
+                            t.tr("All clear, staying quiet", "已全部清空，保持安静")
+                        } else {
+                            t.tr("Open decision desk ›", "前往待评审拍板 ›")
+                        },
+                        dot: Some(if pending_count == 0 {
+                            t.c("thread-done")
+                        } else {
+                            t.c("attention-dot")
+                        }),
+                    },
+                    narrow,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pages.overview.tab = Some(OverviewTab::Review);
+                    cx.notify();
+                })),
+            )
+            .child(pulse_card(
+                PulseSpec {
+                    id: "ov-pulse-running",
+                    label: t.tr("Running now", "正在并行"),
+                    figure: running_indices.len().to_string(),
+                    unit: Some(t.tr("active jobs", "个作业")),
+                    hint: if running_indices.is_empty() {
+                        t.tr("All agents are currently idle", "所有智能体当前空闲")
+                    } else {
+                        t.tr("Streaming turns in progress", "后台对话轮次正在运行")
+                    },
+                    dot: None,
+                },
+                narrow,
+                t,
+            ))
+            .child(inbox_card)
+            .child(
+                pulse_card(
+                    PulseSpec {
+                        id: "ov-pulse-quota",
+                        label: t.tr("Quota level", "额度水位"),
+                        figure: max_quota.map_or_else(
+                            || "—".to_owned(),
+                            |pct| format!("{}%", pct.round().clamp(0.0, 100.0) as i64),
+                        ),
+                        unit: None,
+                        hint: if max_quota.is_some() {
+                            t.tr(
+                                "Peak active window · View usage ›",
+                                "最高活跃窗口 · 查看用量 ›",
+                            )
+                        } else {
+                            t.tr(
+                                "No plan window readings · View usage ›",
+                                "暂无套餐窗口读数 · 查看用量 ›",
+                            )
+                        },
+                        dot: None,
+                    },
+                    narrow,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.navigate(Page::Usage, window, cx);
+                })),
+            );
+
+        let mut running_section = col().gap(px(10.0)).child(
+            row()
+                .items_baseline()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(18.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("fill-ink"))
+                        .child(t.tr("Running now", "正在进行")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(t.c("text-tertiary"))
+                        .child(running_indices.len().to_string()),
+                ),
+        );
+
+        if running_indices.is_empty() {
+            running_section = running_section.child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .min_h(px(46.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .gap(px(10.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .bg(t.c("bg-surface"))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(t.tr("No jobs running right now", "当前没有正在运行的作业")),
+                    )
+                    .child(
+                        action_btn(
+                            "ov-pano-new-session",
+                            Some("Add01Icon"),
+                            t.tr("New session", "新建会话"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let proj = this.live_projects().into_iter().next();
+                            this.new_session(proj, window, cx);
+                        })),
+                    ),
+            );
+        } else {
+            let mut list_card = col()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-surface"))
+                .overflow_hidden();
+            for (pos, &s_idx) in running_indices.iter().enumerate() {
+                let s = &self.sessions[s_idx];
+                list_card = list_card.child(self.render_pano_session_row(s_idx, s, pos > 0, cx));
+            }
+            running_section = running_section.child(list_card);
+        }
+
+        let mut recent_inbox: Vec<&InboxItem> =
+            open_inbox.iter().chain(done_inbox.iter()).collect();
+        recent_inbox.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        recent_inbox.truncate(6);
+
+        let idle_sessions: Vec<usize> = live_indices
+            .iter()
+            .copied()
+            .filter(|&i| !self.sessions[i].running && !self.sessions[i].waiting)
+            .take(8)
+            .collect();
+
+        let mut recent_section = col().gap(px(10.0)).child(
+            row()
+                .flex_wrap()
+                .items_baseline()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(18.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("fill-ink"))
+                        .child(t.tr("Recent inbox & sessions", "近期收件与会话")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr(
+                            "Live host updates from active sessions",
+                            "来自本机活跃会话的真实动态",
+                        )),
+                ),
+        );
+
+        if recent_inbox.is_empty() && idle_sessions.is_empty() {
+            recent_section = recent_section.child(
+                row()
+                    .min_h(px(46.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .bg(t.c("bg-surface"))
+                    .text_size(px(12.5))
+                    .line_height(px(18.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(t.tr(
+                        "No recent inbox items or completed sessions yet.",
+                        "暂无近期收件记录或已完成会话。",
+                    )),
+            );
+        } else {
+            let mut list_card = col()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-surface"))
+                .overflow_hidden();
+            let mut row_count = 0usize;
+            for (idx, item) in recent_inbox.iter().enumerate() {
+                let agent_ic = inbox_agent_mark(item);
+                let project = self.inbox_project_label(item);
+                let time_lbl = format_inbox_timestamp(item.updated_at, t.zh);
+                let (lbl, bg, fg) = inbox_kind_badge(item.kind, t);
+                let is_open = item.status == crate::inbox_live::InboxStatus::Open;
+                let item_id = item.id.clone();
+                let sess_id = item.session_id.clone();
+
+                list_card = list_card.child(
+                    row()
+                        .id(("ov-pano-inbox", idx))
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(11.0))
+                        .gap(px(12.0))
+                        .cursor_pointer()
+                        .when(row_count > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .hover(|st| st.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if is_open {
+                                this.pages.overview.tab = Some(OverviewTab::Review);
+                                this.pages.overview.live.filter = LiveFilter::All;
+                                this.pages.overview.live.selected =
+                                    Some(LiveQueueKey::Inbox(item_id.clone()));
+                                cx.notify();
+                            } else {
+                                this.open_inbox_session(&sess_id, window, cx);
+                            }
+                        }))
+                        .child(
+                            row()
+                                .min_w_0()
+                                .gap(px(10.0))
+                                .child(icon(agent_ic, 16.0, agent_mark_color(agent_ic, t)))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .child(item.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(format!("{project} · {time_lbl}")),
+                                        ),
+                                ),
+                        )
+                        .child(pill_badge(lbl, bg, fg)),
+                );
+                row_count += 1;
+            }
+            for s_idx in idle_sessions {
+                let s = &self.sessions[s_idx];
+                list_card =
+                    list_card.child(self.render_pano_session_row(s_idx, s, row_count > 0, cx));
+                row_count += 1;
+            }
+            recent_section = recent_section.child(list_card);
+        }
+
+        col()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .when_some(banner, |el, b| el.child(b))
+            .child(
+                div()
+                    .id("ov-pano-scroll")
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .px(if narrow { px(16.0) } else { px(32.0) })
+                    .pt(if narrow { px(16.0) } else { px(22.0) })
+                    .pb(px(48.0))
+                    .child(
+                        col()
+                            .w_full()
+                            .max_w(px(1040.0))
+                            .mx_auto()
+                            .gap(px(24.0))
+                            .child(pulse_row)
+                            .child(running_section)
+                            .child(recent_section),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_live_resolved(
+        &self,
+        done_inbox: &[InboxItem],
+        resolved_perms: &[super::ResolvedRecord],
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let narrow = width < 720.0;
+        let ready = self.services_ready();
+        let busy = self.live_inbox.bulk_busy();
+        let banner = self.render_live_status_banner(cx);
+
+        let inner = if done_inbox.is_empty() && resolved_perms.is_empty() {
+            if !self.live_inbox.loaded() && self.live_inbox.loading() {
+                col()
+                    .max_w(px(540.0))
+                    .mx_auto()
+                    .pt(px(24.0))
+                    .child(empty_card(
+                        "Clock01Icon",
+                        t.tr("Loading resolved history…", "正在加载已处理记录…"),
+                        t.tr(
+                            "Reading completed inbox records from the local host.",
+                            "正在从本机主机读取已处理的收件箱记录。",
+                        ),
+                        t,
+                    ))
+            } else {
+                col()
+                    .max_w(px(540.0))
+                    .mx_auto()
+                    .pt(px(24.0))
+                    .child(empty_card(
+                        "CheckmarkCircle02Icon",
+                        t.tr("No resolved decisions yet", "还没有已处理的记录"),
+                        t.tr(
+                            "Answered inbox items, archived reports, and resolved tool approvals appear here.",
+                            "已作答的收件条目、归档的汇报与已处理的工具审批会记录在这里。",
+                        ),
+                        t,
+                    ))
+            }
+        } else {
+            let mut card = surface_card(t).overflow_hidden();
+            let mut row_count = 0usize;
+
+            for (i, item) in done_inbox.iter().enumerate() {
+                let agent_ic = inbox_agent_mark(item);
+                let agent_lbl = inbox_agent_label(item, t);
+                let project = self.inbox_project_label(item);
+                let outcome_lbl = item.done_summary_label(t);
+                let declined = item.done_declined();
+                let (bg, fg) = if declined {
+                    (t.c("danger-tint"), t.c("danger"))
+                } else {
+                    (t.c("success-tint"), t.c("success"))
+                };
+                let at = item.done.as_ref().map_or(item.updated_at, |d| d.at);
+                let time_lbl = format_inbox_timestamp(at, t.zh);
+                let mut meta = format!("{agent_lbl} · {project} · {time_lbl}");
+                if let Some(outcome) = item
+                    .done
+                    .as_ref()
+                    .and_then(|d| d.outcome.as_deref())
+                    .filter(|s| !s.trim().is_empty() && *s != outcome_lbl)
+                {
+                    meta = format!("{meta} · {outcome}");
+                }
+                if let Some(note) = item.done_note() {
+                    meta = format!("{meta} · “{note}”");
+                }
+                let done_arts = item.done.as_ref().map_or(0, |d| d.artifacts.len());
+
+                let reopen_id = item.id.clone();
+                let sess_id = item.session_id.clone();
+                let item_busy = self.live_inbox.busy_item(&item.id);
+
+                card = card.child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .gap(px(12.0))
+                        .when(row_count > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(10.0))
+                                .child(icon(agent_ic, 16.0, agent_mark_color(agent_ic, t)))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .child(item.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(meta),
+                                        )
+                                        .when(done_arts > 0, |el| {
+                                            el.child(fact_chip(
+                                                t.tr("Artifacts", "产物"),
+                                                &done_arts.to_string(),
+                                                t,
+                                            ))
+                                        }),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(pill_badge(outcome_lbl, bg, fg))
+                                .child(
+                                    action_btn(
+                                        ("ov-res-reopen", i),
+                                        Some("ArrowTurnBackwardIcon"),
+                                        if item_busy {
+                                            t.tr("Reopening…", "重开中…")
+                                        } else {
+                                            t.tr("Reopen", "重开")
+                                        },
+                                        false,
+                                        t,
+                                    )
+                                    .when(!ready || busy, |el| el.opacity(0.5))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.reopen_live_inbox(reopen_id.clone(), cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    action_btn(
+                                        ("ov-res-inbox-open", i),
+                                        None,
+                                        t.tr("View session", "查看会话"),
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_inbox_session(&sess_id, window, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+                row_count += 1;
+            }
+
+            for (i, rec) in resolved_perms.iter().enumerate() {
+                let s_idx = rec.session_idx;
+                let (lbl, bg, fg) = if rec.approved {
+                    (
+                        t.tr("Approved", "已批准"),
+                        t.c("success-tint"),
+                        t.c("success"),
+                    )
+                } else {
+                    (
+                        t.tr("Declined", "已拒绝"),
+                        t.c("danger-tint"),
+                        t.c("danger"),
+                    )
+                };
+                let project = if let Some(live) = &self.live {
+                    live.project_name(&rec.project).to_owned()
+                } else {
+                    rec.project.clone()
+                };
+                card = card.child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .gap(px(12.0))
+                        .when(row_count > 0, |el| {
+                            el.border_t_1().border_color(t.c("border-subtle"))
+                        })
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(10.0))
+                                .child(icon(rec.agent, 16.0, agent_mark_color(rec.agent, t)))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("text-primary"))
+                                                .child(rec.summary.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(format!(
+                                                    "{project} · {}",
+                                                    rec.session_title
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            row().gap(px(10.0)).child(pill_badge(lbl, bg, fg)).child(
+                                action_btn(
+                                    ("ov-res-perm-open", i),
+                                    None,
+                                    t.tr("View session", "查看会话"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_session(s_idx, window, cx);
+                                    },
+                                )),
+                            ),
+                        ),
+                );
+                row_count += 1;
+            }
+
+            col()
+                .w_full()
+                .max_w(px(960.0))
+                .mx_auto()
+                .gap(px(12.0))
+                .child(card)
+        };
+
+        col()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .when_some(banner, |el, b| el.child(b))
+            .child(
+                div()
+                    .id("ov-resolved-scroll")
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .px(if narrow { px(16.0) } else { px(28.0) })
+                    .pt(px(24.0))
+                    .pb(px(48.0))
+                    .child(inner),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn live_overview_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(selected) = self.pages.overview.live.selected.clone() else {
+            return false;
+        };
+        let matches = |name| matches_binding(&event.keystroke, name);
+        let batch = !self.pages.overview.batch_selected.is_empty();
+
+        match selected {
+            LiveQueueKey::Permission(key) => {
+                if !self.focus.is_focused(window) {
+                    return false;
+                }
+                let submit = matches("Mod+Enter")
+                    || (matches("Enter") && !batch && !key.requires_modifier());
+                let cancel = matches("Esc");
+                if (submit || cancel) && event.is_held {
+                    return true;
+                }
+                if cancel {
+                    if self.pages.overview.drawer_open {
+                        self.pages.overview.drawer_open = false;
+                    } else if batch {
+                        self.pages.overview.batch_selected.clear();
+                    } else if !key.needs_card() {
+                        self.resolve_review_key(&key, false, window, cx);
+                    } else {
+                        return false;
+                    }
+                } else if submit && batch {
+                    let keys = self.pages.overview.batch_selected.clone();
+                    self.resolve_batch(&keys, true, window, cx);
+                } else if submit && !key.needs_card() {
+                    self.resolve_review_key(&key, true, window, cx);
+                    self.focus.focus(window, cx);
+                } else if (matches("E") || (submit && key.needs_card()))
+                    && let ReviewKey::Permission {
+                        session_idx,
+                        msg_idx,
+                        ..
+                    } = key
+                {
+                    self.open_session(session_idx, window, cx);
+                    self.sessions[session_idx].reveal(msg_idx);
+                } else if matches("I") && !batch {
+                    if !event.is_held {
+                        self.pages.overview.drawer_open = !self.pages.overview.drawer_open;
+                    }
+                } else if matches("J") || matches("Down") {
+                    self.move_live_overview_selection(1);
+                } else if matches("K") || matches("Up") {
+                    self.move_live_overview_selection(-1);
+                } else {
+                    return false;
+                }
+                cx.notify();
+                true
+            }
+            LiveQueueKey::Inbox(item_id) => {
+                let input = self.pages.overview.live.reply_input(&item_id).cloned();
+                let typing = input
+                    .as_ref()
+                    .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window));
+                if typing
+                    && input
+                        .as_ref()
+                        .is_some_and(|inp| inp.read(cx).is_composing())
+                {
+                    return false;
+                }
+                if !typing && !self.focus.is_focused(window) {
+                    return false;
+                }
+                let submit = matches("Mod+Enter");
+                let cancel = matches("Esc");
+                if (submit || cancel) && event.is_held {
+                    return true;
+                }
+                if cancel {
+                    if typing {
+                        self.focus.focus(window, cx);
+                    } else {
+                        return false;
+                    }
+                } else if submit {
+                    self.submit_live_inbox_primary(&item_id, window, cx);
+                } else if typing {
+                    return false;
+                } else if matches("J") || matches("Down") {
+                    self.move_live_overview_selection(1);
+                } else if matches("K") || matches("Up") {
+                    self.move_live_overview_selection(-1);
+                } else if matches("L") {
+                    self.later_live_inbox(item_id, cx);
+                } else if matches("E")
+                    && let Some(sess_id) =
+                        self.live_inbox.item(&item_id).map(|i| i.session_id.clone())
+                {
+                    self.open_inbox_session(&sess_id, window, cx);
+                } else if (matches("R") || matches("/"))
+                    && let Some(inp) = input
+                {
+                    let handle = inp.read(cx).focus_handle(cx);
+                    handle.focus(window, cx);
+                } else if let Some(digit) = if matches("1") {
+                    Some(0usize)
+                } else if matches("2") {
+                    Some(1)
+                } else if matches("3") {
+                    Some(2)
+                } else if matches("4") {
+                    Some(3)
+                } else {
+                    None
+                } {
+                    if let Some(opt_id) = self
+                        .live_inbox
+                        .item(&item_id)
+                        .and_then(|item| item.options.get(digit))
+                        .map(|opt| opt.id.clone())
+                    {
+                        self.live_inbox.set_draft_option(item_id, opt_id);
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    fn move_live_overview_selection(&mut self, delta: isize) {
+        let len = self.pages.overview.live.visible.len();
+        if len == 0 {
+            return;
+        }
+        let current = self.pages.overview.live.selected_index();
+        let next = if delta > 0 {
+            (current + 1).min(len - 1)
+        } else {
+            current.saturating_sub(1)
+        };
+        self.pages.overview.live.selected = self.pages.overview.live.visible.get(next).cloned();
+        self.pages.overview.live.scroll.scroll_to_item(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox_live::{InboxRenderKind, InboxStatus};
+
+    fn make_inbox_item(
+        kind: InboxKind,
+        render_kind: InboxRenderKind,
+        auto_generated: bool,
+    ) -> InboxItem {
+        InboxItem {
+            id: "ibx-test".into(),
+            session_id: "sess-1".into(),
+            task_id: None,
+            project_path: None,
+            project_name: None,
+            agent_id: Some("codex".into()),
+            agent_name: Some("Codex".into()),
+            harness: Some("codex".into()),
+            bot_id: None,
+            kind,
+            render_kind,
+            title: "Test".into(),
+            context: None,
+            task_title: String::new(),
+            created_at: 1,
+            updated_at: 2,
+            unread: true,
+            later_at: None,
+            status: InboxStatus::Open,
+            options: Vec::new(),
+            facts: Vec::new(),
+            suggestions: Vec::new(),
+            link: None,
+            artifacts: Vec::new(),
+            done: None,
+            auto_generated,
+        }
+    }
+
+    #[test]
+    fn filter_buckets_partition_inbox_kinds_cleanly() {
+        let failed = make_inbox_item(InboxKind::Failed, InboxRenderKind::Question, false);
+        assert_eq!(item_filter_bucket(&failed), LiveFilter::Failure);
+
+        let report = make_inbox_item(InboxKind::Report, InboxRenderKind::Report, false);
+        assert_eq!(item_filter_bucket(&report), LiveFilter::Report);
+
+        let auto_rep = make_inbox_item(InboxKind::Report, InboxRenderKind::Approval, true);
+        assert_eq!(item_filter_bucket(&auto_rep), LiveFilter::Report);
+
+        let approval = make_inbox_item(InboxKind::Report, InboxRenderKind::Approval, false);
+        assert_eq!(item_filter_bucket(&approval), LiveFilter::Approval);
+
+        let hand_off = make_inbox_item(InboxKind::HandOff, InboxRenderKind::Question, false);
+        assert_eq!(item_filter_bucket(&hand_off), LiveFilter::Decision);
+    }
+}

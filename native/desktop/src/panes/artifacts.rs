@@ -6,7 +6,10 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 
 use crate::{
-    Pane, Workbench,
+    Page, Pane, Workbench,
+    artifacts_live::{ArtifactSummary, artifact_error_label},
+    host::live as host_live,
+    pages::kit::{action_btn, status_dot},
     session::ExampleArtifact,
     settings::host_os_mark,
     ui::{Theme, col, icon, row, scrollbar, test_target},
@@ -435,6 +438,251 @@ fn empty_state(
     empty
 }
 
+fn live_entry_row(
+    item: &ArtifactSummary,
+    index: usize,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Stateful<Div> {
+    let (fg, bg) = item.kind.colors(t);
+    let title: gpui::SharedString = item.title.clone().into();
+    let tip = title.clone();
+    let art_id = item.id.clone();
+    row()
+        .id(("panel-live-artifacts-row", index))
+        .role(Role::Button)
+        .aria_label(title.clone())
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| {
+            s.bg(t.c("bg-hover")).shadow(vec![
+                BoxShadow::new(px(0.), px(0.), t.c("control-on"))
+                    .spread_radius(px(2.))
+                    .inset(),
+            ])
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(t.c("bg-hover")))
+        .w_full()
+        .flex_none()
+        .h(px(36.))
+        .px(px(10.))
+        .gap(px(10.))
+        .rounded(px(6.))
+        .child(
+            row()
+                .justify_center()
+                .flex_none()
+                .size(px(20.))
+                .rounded(px(5.))
+                .bg(bg)
+                .child(icon(item.kind.icon_name(), 12., fg)),
+        )
+        .when(item.unseen, |el| {
+            el.child(status_dot(t.c("attention-dot"), 6.))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.5))
+                .text_color(t.c("text-primary"))
+                .child(title),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(t.c("text-tertiary"))
+                .child(format!("v{}", item.version)),
+        )
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.composer.is_composing(cx) {
+                return;
+            }
+            this.page = Page::Artifacts;
+            this.open_live_artifact(art_id.clone(), cx);
+            cx.notify();
+        }))
+}
+
+fn live_scoped_items<'a>(
+    items: &'a [ArtifactSummary],
+    scope: Scope,
+    session_key: Option<&str>,
+    project: &str,
+) -> (Vec<&'a ArtifactSummary>, usize) {
+    let mut visible = Vec::new();
+    let mut project_count = 0;
+    for item in items {
+        let same_project = !project.trim().is_empty() && item.project.as_deref() == Some(project);
+        project_count += usize::from(same_project);
+        let keep = match scope {
+            Scope::Session => session_key.is_some() && item.session_id.as_deref() == session_key,
+            Scope::Project => same_project,
+            Scope::Computer | Scope::All => true,
+        };
+        if keep {
+            visible.push(item);
+        }
+    }
+    (visible, project_count)
+}
+
+fn live_panel_list(
+    app: &mut Workbench,
+    scope: Scope,
+    started: bool,
+    project: &str,
+    session_key: Option<&str>,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let mut list = col()
+        .w_full()
+        .flex_none()
+        .px(px(6.))
+        .pb(px(12.))
+        .gap(px(4.));
+    if let Some(reason) = app.live.as_ref().and_then(|l| l.error.as_deref()) {
+        return list.child(
+            col()
+                .p(px(14.))
+                .gap(px(8.))
+                .items_center()
+                .text_center()
+                .child(icon("Alert02Icon", 18., t.c("danger")))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-primary"))
+                        .child(t.tr("Local services unavailable", "本机服务不可用")),
+                )
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-secondary"))
+                        .child(host_live::label(reason, t)),
+                )
+                .child(
+                    action_btn(
+                        "panel-arts-reconnect",
+                        Some("RefreshIcon"),
+                        t.tr("Reconnect", "重新连接"),
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.retry_live(this.active, window, cx);
+                    })),
+                ),
+        );
+    }
+    if let Some(code) = app.live_artifacts.list_error.as_deref() {
+        return list.child(
+            col()
+                .p(px(14.))
+                .gap(px(8.))
+                .items_center()
+                .text_center()
+                .child(icon("Alert02Icon", 18., t.c("danger")))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-primary"))
+                        .child(t.tr("Artifacts could not be loaded", "无法加载产物")),
+                )
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-secondary"))
+                        .child(artifact_error_label(code, t)),
+                )
+                .child(
+                    action_btn(
+                        "panel-arts-retry",
+                        Some("RefreshIcon"),
+                        t.tr("Retry", "重试"),
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.request_live_artifacts_list(cx);
+                    })),
+                ),
+        );
+    }
+    if !app.live_artifacts.loaded {
+        return list.child(
+            div()
+                .pt(px(80.))
+                .text_center()
+                .text_size(px(12.5))
+                .text_color(t.c("text-tertiary"))
+                .child(t.tr("Loading artifacts…", "正在加载产物…")),
+        );
+    }
+
+    let (visible, project_count) =
+        live_scoped_items(&app.live_artifacts.items, scope, session_key, project);
+    if visible.is_empty() {
+        let count = if scope == Scope::Session {
+            project_count
+        } else {
+            0
+        };
+        return list.child(empty_state(scope.empty(started, project, t), count, t, cx));
+    }
+
+    if app.live_artifacts.items_truncated {
+        list = list.child(
+            div()
+                .px(px(10.))
+                .py(px(4.))
+                .text_size(px(11.5))
+                .text_color(t.c("settings-warn-ink"))
+                .child(t.tr("Showing first 1,000 artifacts.", "仅展示前 1,000 个产物。")),
+        );
+    }
+    if scope == Scope::All {
+        list = list.child(
+            row()
+                .w_full()
+                .h(px(30.))
+                .px(px(10.))
+                .gap(px(7.))
+                .text_size(px(12.))
+                .text_color(t.c("text-secondary"))
+                .child(icon(host_os_mark(), 13., t.c("text-secondary")))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(Scope::Computer.label(t)),
+                )
+                .child(
+                    div()
+                        .text_color(t.c("text-tertiary"))
+                        .child(visible.len().to_string()),
+                ),
+        );
+    }
+    let rows: Vec<Stateful<Div>> = visible
+        .iter()
+        .enumerate()
+        .map(|(i, item)| live_entry_row(item, i, t, cx))
+        .collect();
+    list.children(rows)
+}
+
 pub(crate) fn content(
     app: &mut Workbench,
     width: f32,
@@ -443,67 +691,78 @@ pub(crate) fn content(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = app.theme;
-    let session = &app.sessions[app.active];
-    let started = !session.messages.is_empty();
-    let project = session.project.as_str();
+    let started = !app.sessions[app.active].messages.is_empty()
+        || app.sessions[app.active].live.session_key().is_some();
+    let project = app.sessions[app.active].project.clone();
+    let session_key = app.sessions[app.active]
+        .live
+        .session_key()
+        .map(str::to_owned);
     app.artifact_panel
-        .sync(app.active, Scope::initial(started, project));
+        .sync(app.active, Scope::initial(started, &project));
     let focus = app
         .artifact_panel
         .focus
         .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
         .clone();
     let scope = app.artifact_panel.scope;
-    let sources = if app.demo {
-        app.sessions.as_slice()
+
+    let list = if app.live.is_some() {
+        app.ensure_live_artifacts_loaded(cx);
+        live_panel_list(app, scope, started, &project, session_key.as_deref(), t, cx)
     } else {
-        &[]
-    };
-    let (entries, project_count) = scoped_entries(
-        sources.iter().enumerate().filter_map(|(index, s)| {
-            let example = app.live_example_artifact(s)?;
-            Some((Entry { index, example }, s.project.as_str()))
-        }),
-        scope,
-        app.active,
-        project,
-    );
-    let mut list = col().w_full().flex_none().px(px(6.)).pb(px(12.));
-    if entries.is_empty() {
-        let count = if scope == Scope::Session {
-            project_count
+        let sources = if app.demo {
+            app.sessions.as_slice()
         } else {
-            0
+            &[]
         };
-        list = list.child(empty_state(scope.empty(started, project, t), count, t, cx));
-    } else {
-        if scope == Scope::All {
-            list = list.child(
-                row()
-                    .w_full()
-                    .h(px(30.))
-                    .px(px(10.))
-                    .gap(px(7.))
-                    .text_size(px(12.))
-                    .text_color(t.c("text-secondary"))
-                    .child(icon(host_os_mark(), 13., t.c("text-secondary")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(Scope::Computer.label(t)),
-                    )
-                    .child(
-                        div()
-                            .text_color(t.c("text-tertiary"))
-                            .child(entries.len().to_string()),
-                    ),
-            );
+        let (entries, project_count) = scoped_entries(
+            sources.iter().enumerate().filter_map(|(index, s)| {
+                let example = app.live_example_artifact(s)?;
+                Some((Entry { index, example }, s.project.as_str()))
+            }),
+            scope,
+            app.active,
+            &project,
+        );
+        let mut list = col().w_full().flex_none().px(px(6.)).pb(px(12.));
+        if entries.is_empty() {
+            let count = if scope == Scope::Session {
+                project_count
+            } else {
+                0
+            };
+            list = list.child(empty_state(scope.empty(started, &project, t), count, t, cx));
+        } else {
+            if scope == Scope::All {
+                list = list.child(
+                    row()
+                        .w_full()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .gap(px(7.))
+                        .text_size(px(12.))
+                        .text_color(t.c("text-secondary"))
+                        .child(icon(host_os_mark(), 13., t.c("text-secondary")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(Scope::Computer.label(t)),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.c("text-tertiary"))
+                                .child(entries.len().to_string()),
+                        ),
+                );
+            }
+            list = list.children(entries.into_iter().map(|entry| entry_row(entry, t, cx)));
         }
-        list = list.children(entries.into_iter().map(|entry| entry_row(entry, t, cx)));
-    }
+        list
+    };
     let scroll = &app.artifact_panel.scroll;
     col()
         .id("panel-artifacts-body")

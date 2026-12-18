@@ -278,7 +278,35 @@ pub(crate) fn page_icon(page: Page) -> &'static str {
         Page::Usage => "PieChartIcon",
         Page::Settings => "Settings01Icon",
         Page::RemoteDesktop => "ComputerIcon",
-        Page::Bots => "Add01Icon",
+        Page::Bots => "BotIcon",
+    }
+}
+
+fn show_top_nav_page(
+    page: Page,
+    enabled: bool,
+    live: bool,
+    demo: bool,
+    current_page: Page,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    if live {
+        return page.available_in_live();
+    }
+    match page {
+        Page::Bots => false,
+        Page::RemoteDesktop => demo && current_page == Page::RemoteDesktop,
+        _ => true,
+    }
+}
+
+fn overview_badge_count(live: bool, approvals: usize, unread_open_inbox: usize) -> usize {
+    if live {
+        approvals.saturating_add(unread_open_inbox)
+    } else {
+        approvals
     }
 }
 
@@ -709,6 +737,11 @@ impl Workbench {
         let m = Metrics::new(window.scale_factor());
 
         let (real_indices, total_stats, approvals) = rows::visible_rows(&self.sessions);
+        let overview_waiting = overview_badge_count(
+            self.live.is_some(),
+            approvals,
+            self.live_inbox.unread_open_count(),
+        );
         let has_real = !real_indices.is_empty();
         let demo_signed_in = self.demo && has_real;
         let signed_in = demo_signed_in || (self.live.is_some() && self.live_account_signed_in());
@@ -761,14 +794,16 @@ impl Workbench {
         child_ix += 1;
 
         for (p_idx, nav_page) in SIDEBAR_PAGES.into_iter().enumerate() {
-            if !self.settings.sidebar_pages[p_idx]
-                || (self.live.is_some() && !nav_page.available_in_live())
-                || nav_page == Page::Bots
-                || (nav_page == Page::RemoteDesktop && !(self.demo && self.page == nav_page))
-            {
+            if !show_top_nav_page(
+                nav_page,
+                self.settings.sidebar_pages[p_idx],
+                self.live.is_some(),
+                self.demo,
+                self.page,
+            ) {
                 continue;
             }
-            let end = self.render_nav_page_end(nav_page, demo_signed_in, approvals);
+            let end = self.render_nav_page_end(nav_page, demo_signed_in, overview_waiting);
             scroller = scroller.child(self.render_top_nav_item(
                 ("top-nav", p_idx + 1),
                 page_icon(nav_page),
@@ -2929,7 +2964,8 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::dot_opacity;
+    use super::{SIDEBAR_PAGES, dot_opacity, overview_badge_count, page_icon, show_top_nav_page};
+    use crate::Page;
 
     #[test]
     fn working_dots_travel_clockwise_with_a_dim_centre_and_fading_tail() {
@@ -2940,5 +2976,78 @@ mod tests {
         }
         assert_eq!(dot_opacity(3, 0.), 0.76);
         assert_eq!(dot_opacity(0, 0.5), 0.22);
+    }
+
+    #[test]
+    fn sidebar_pages_follow_upstream_order_and_live_visibility_rules() {
+        assert_eq!(
+            SIDEBAR_PAGES,
+            [
+                Page::Overview,
+                Page::Artifacts,
+                Page::Routines,
+                Page::Marketplace,
+                Page::Usage,
+                Page::RemoteDesktop,
+                Page::Bots,
+            ]
+        );
+        assert_eq!(page_icon(Page::Bots), "BotIcon");
+
+        let live_visible: Vec<Page> = SIDEBAR_PAGES
+            .into_iter()
+            .filter(|&page| show_top_nav_page(page, true, true, false, Page::Chat))
+            .collect();
+        assert_eq!(
+            live_visible,
+            vec![
+                Page::Overview,
+                Page::Artifacts,
+                Page::Routines,
+                Page::Marketplace,
+                Page::Usage,
+                Page::Bots,
+            ]
+        );
+        for page in SIDEBAR_PAGES {
+            assert!(!show_top_nav_page(page, false, true, false, page));
+        }
+
+        let demo_visible: Vec<Page> = SIDEBAR_PAGES
+            .into_iter()
+            .filter(|&page| show_top_nav_page(page, true, false, true, Page::Chat))
+            .collect();
+        assert_eq!(
+            demo_visible,
+            vec![
+                Page::Overview,
+                Page::Artifacts,
+                Page::Routines,
+                Page::Marketplace,
+                Page::Usage,
+            ]
+        );
+        assert!(show_top_nav_page(
+            Page::RemoteDesktop,
+            true,
+            false,
+            true,
+            Page::RemoteDesktop,
+        ));
+        assert!(!show_top_nav_page(
+            Page::RemoteDesktop,
+            true,
+            true,
+            false,
+            Page::RemoteDesktop,
+        ));
+    }
+
+    #[test]
+    fn overview_badge_includes_live_unread_inbox_items_without_changing_demo() {
+        assert_eq!(overview_badge_count(true, 0, 0), 0);
+        assert_eq!(overview_badge_count(true, 1, 0), 1);
+        assert_eq!(overview_badge_count(true, 1, 3), 4);
+        assert_eq!(overview_badge_count(false, 2, 5), 2);
     }
 }

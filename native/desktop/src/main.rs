@@ -5,7 +5,9 @@
 
 mod account_live;
 mod actions;
+mod artifacts_live;
 mod board;
+mod bots_live;
 mod catalog;
 mod channels;
 mod composer;
@@ -14,14 +16,17 @@ mod export;
 mod files_live;
 mod git_live;
 mod host;
+mod inbox_live;
 mod keys;
 mod layout;
 mod links;
+mod market_live;
 mod onboarding;
 mod pages;
 mod panes;
 mod queue;
 mod requests;
+mod routines_live;
 mod search;
 mod session;
 mod settings;
@@ -241,8 +246,13 @@ struct Workbench {
     shutdown: host::Shutdown,
     live: Option<host::live::Live>,
     live_account: account_live::State,
+    live_artifacts: artifacts_live::State,
+    live_bots: bots_live::State,
     live_files: files_live::State,
     live_git: git_live::State,
+    live_inbox: inbox_live::State,
+    live_market: market_live::State,
+    live_routines: routines_live::State,
     live_settings: settings_live::State,
     live_terminal: terminal_live::State,
     live_usage: usage_live::State,
@@ -364,8 +374,13 @@ impl Workbench {
             live: matches!(options.scene, Scene::Live | Scene::Local)
                 .then(host::live::Live::default),
             live_account: Default::default(),
+            live_artifacts: Default::default(),
+            live_bots: Default::default(),
             live_files: Default::default(),
             live_git: Default::default(),
+            live_inbox: Default::default(),
+            live_market: Default::default(),
+            live_routines: Default::default(),
             live_settings: settings_live::State::new(options),
             live_terminal: Default::default(),
             live_usage: Default::default(),

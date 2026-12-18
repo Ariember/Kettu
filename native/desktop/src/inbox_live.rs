@@ -1,0 +1,1516 @@
+//! Live Overview inbox state, host service responses, and pure view-model helpers
+//! for GPUI `--live` mode (`agentInbox.*`).
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui::{Context, Window};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::{OffsetDateTime, UtcOffset};
+
+use crate::{Page, Workbench, ui::Theme};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InboxKind {
+    HandOff,
+    DefaultChosen,
+    Report,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InboxRenderKind {
+    Question,
+    Pick,
+    Approval,
+    Decision,
+    Report,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InboxStatus {
+    Open,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InboxPreviewKind {
+    Artifact,
+    Image,
+    Html,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxOption {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) summary: Option<String>,
+    #[serde(default)]
+    pub(crate) recommended: bool,
+    #[serde(default)]
+    pub(crate) pros: Vec<String>,
+    #[serde(default)]
+    pub(crate) cons: Vec<String>,
+    #[serde(default)]
+    pub(crate) preview_kind: Option<InboxPreviewKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxFact {
+    pub(crate) label: String,
+    pub(crate) value: String,
+    #[serde(default)]
+    pub(crate) mono: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxLink {
+    pub(crate) label: String,
+    pub(crate) url: String,
+    #[serde(default)]
+    pub(crate) subtitle: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxArtifact {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    #[serde(default)]
+    pub(crate) version: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum InboxAnswer {
+    Action(InboxAnswerAction),
+    Reply(InboxAnswerReply),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InboxAnswerAction {
+    Approve,
+    Decline,
+    Archive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxAnswerReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) option: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxDone {
+    pub(crate) answer: InboxAnswer,
+    pub(crate) at: i64,
+    #[serde(default)]
+    pub(crate) label: Option<String>,
+    #[serde(default)]
+    pub(crate) outcome: Option<String>,
+    #[serde(default)]
+    pub(crate) artifacts: Vec<InboxArtifact>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxItem {
+    pub(crate) id: String,
+    pub(crate) session_id: String,
+    /// Preserved for future Tasks page integration.
+    #[serde(default)]
+    pub(crate) task_id: Option<String>,
+    #[serde(default)]
+    pub(crate) project_path: Option<String>,
+    #[serde(default)]
+    pub(crate) project_name: Option<String>,
+    #[serde(default)]
+    pub(crate) agent_id: Option<String>,
+    #[serde(default)]
+    pub(crate) agent_name: Option<String>,
+    #[serde(default)]
+    pub(crate) harness: Option<String>,
+    #[serde(default)]
+    pub(crate) bot_id: Option<String>,
+    pub(crate) kind: InboxKind,
+    pub(crate) render_kind: InboxRenderKind,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) context: Option<String>,
+    #[serde(default)]
+    pub(crate) task_title: String,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+    pub(crate) unread: bool,
+    #[serde(default)]
+    pub(crate) later_at: Option<i64>,
+    pub(crate) status: InboxStatus,
+    #[serde(default)]
+    pub(crate) options: Vec<InboxOption>,
+    #[serde(default)]
+    pub(crate) facts: Vec<InboxFact>,
+    #[serde(default)]
+    pub(crate) suggestions: Vec<String>,
+    #[serde(default)]
+    pub(crate) link: Option<InboxLink>,
+    #[serde(default)]
+    pub(crate) artifacts: Vec<InboxArtifact>,
+    #[serde(default)]
+    pub(crate) done: Option<InboxDone>,
+    #[serde(default)]
+    pub(crate) auto_generated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MessageViewMode {
+    Report,
+    Approval,
+    Question,
+    Pick,
+    Decision,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimaryActionKind {
+    Archive,
+    Approve,
+    KeepDefault,
+    Send,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrimaryResolution {
+    pub(crate) kind: PrimaryActionKind,
+    pub(crate) answer: Option<InboxAnswer>,
+}
+
+impl InboxItem {
+    pub(crate) fn is_deferred(&self, now_ms: i64) -> bool {
+        self.status == InboxStatus::Open && self.later_at.is_some_and(|until| until > now_ms)
+    }
+
+    pub(crate) fn is_archivable_report(&self) -> bool {
+        self.status == InboxStatus::Open && self.kind == InboxKind::Report
+    }
+
+    pub(crate) fn view_mode(&self) -> MessageViewMode {
+        if !self.options.is_empty() {
+            return if self.render_kind == InboxRenderKind::Pick {
+                MessageViewMode::Pick
+            } else {
+                MessageViewMode::Decision
+            };
+        }
+        if self.render_kind == InboxRenderKind::Report
+            || (self.kind == InboxKind::Report && self.auto_generated)
+        {
+            return MessageViewMode::Report;
+        }
+        if self.render_kind == InboxRenderKind::Approval {
+            return MessageViewMode::Approval;
+        }
+        if self.render_kind == InboxRenderKind::Question || self.kind == InboxKind::HandOff {
+            return MessageViewMode::Question;
+        }
+        MessageViewMode::Decision
+    }
+
+    pub(crate) fn default_option_id(&self) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|opt| opt.recommended)
+            .or_else(|| self.options.first())
+            .map(|opt| opt.id.as_str())
+    }
+
+    pub(crate) fn effective_option_id<'a>(&'a self, drafted: Option<&'a str>) -> Option<&'a str> {
+        if let Some(id) = drafted
+            && self.options.iter().any(|opt| opt.id == id)
+        {
+            return Some(id);
+        }
+        self.default_option_id()
+    }
+
+    pub(crate) fn resolve_primary(
+        &self,
+        drafted_option: Option<&str>,
+        drafted_text: &str,
+    ) -> PrimaryResolution {
+        let mode = self.view_mode();
+        let text = drafted_text.trim();
+        match mode {
+            MessageViewMode::Report => {
+                if !text.is_empty() {
+                    PrimaryResolution {
+                        kind: PrimaryActionKind::Send,
+                        answer: Some(InboxAnswer::Reply(InboxAnswerReply {
+                            option: None,
+                            text: Some(text.to_owned()),
+                        })),
+                    }
+                } else {
+                    PrimaryResolution {
+                        kind: PrimaryActionKind::Archive,
+                        answer: Some(InboxAnswer::Action(InboxAnswerAction::Archive)),
+                    }
+                }
+            }
+            MessageViewMode::Approval => {
+                if !text.is_empty() {
+                    PrimaryResolution {
+                        kind: PrimaryActionKind::Send,
+                        answer: Some(InboxAnswer::Reply(InboxAnswerReply {
+                            option: None,
+                            text: Some(text.to_owned()),
+                        })),
+                    }
+                } else {
+                    PrimaryResolution {
+                        kind: PrimaryActionKind::Approve,
+                        answer: Some(InboxAnswer::Action(InboxAnswerAction::Approve)),
+                    }
+                }
+            }
+            MessageViewMode::Question => {
+                if text.is_empty() {
+                    PrimaryResolution {
+                        kind: PrimaryActionKind::Send,
+                        answer: None,
+                    }
+                } else {
+                    PrimaryResolution {
+                        kind: PrimaryActionKind::Send,
+                        answer: Some(InboxAnswer::Reply(InboxAnswerReply {
+                            option: None,
+                            text: Some(text.to_owned()),
+                        })),
+                    }
+                }
+            }
+            MessageViewMode::Pick | MessageViewMode::Decision => {
+                let option = self.effective_option_id(drafted_option);
+                if option.is_none() && text.is_empty() {
+                    return PrimaryResolution {
+                        kind: PrimaryActionKind::Send,
+                        answer: None,
+                    };
+                }
+                let keeping_default = self.kind == InboxKind::DefaultChosen
+                    && text.is_empty()
+                    && option.is_some_and(|picked| {
+                        self.options
+                            .iter()
+                            .any(|opt| opt.recommended && opt.id == picked)
+                    });
+                PrimaryResolution {
+                    kind: if keeping_default {
+                        PrimaryActionKind::KeepDefault
+                    } else {
+                        PrimaryActionKind::Send
+                    },
+                    answer: Some(InboxAnswer::Reply(InboxAnswerReply {
+                        option: option.map(str::to_owned),
+                        text: (!text.is_empty()).then(|| text.to_owned()),
+                    })),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn done_summary_label(&self, t: Theme) -> String {
+        if let Some(done) = &self.done {
+            if let Some(label) = done.label.as_deref().filter(|s| !s.trim().is_empty()) {
+                return label.to_owned();
+            }
+            return match &done.answer {
+                InboxAnswer::Action(InboxAnswerAction::Archive) => {
+                    t.tr("Archived", "已归档").to_owned()
+                }
+                InboxAnswer::Action(InboxAnswerAction::Approve) => {
+                    if self.kind == InboxKind::DefaultChosen {
+                        t.tr("Kept default", "已保留默认").to_owned()
+                    } else {
+                        t.tr("Approved", "已批准").to_owned()
+                    }
+                }
+                InboxAnswer::Action(InboxAnswerAction::Decline) => {
+                    t.tr("Declined", "已拒绝").to_owned()
+                }
+                InboxAnswer::Reply(reply) => {
+                    if let Some(opt_id) = reply.option.as_deref()
+                        && let Some(opt) = self.options.iter().find(|o| o.id == opt_id)
+                    {
+                        return opt.title.clone();
+                    }
+                    reply
+                        .text
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| t.tr("Replied", "已回复"))
+                        .to_owned()
+                }
+            };
+        }
+        t.tr("Resolved", "已处理").to_owned()
+    }
+
+    pub(crate) fn done_note(&self) -> Option<&str> {
+        let done = self.done.as_ref()?;
+        match &done.answer {
+            InboxAnswer::Reply(reply) => reply.text.as_deref().filter(|s| !s.trim().is_empty()),
+            InboxAnswer::Action(_) => None,
+        }
+    }
+
+    pub(crate) fn done_declined(&self) -> bool {
+        self.done
+            .as_ref()
+            .is_some_and(|d| matches!(d.answer, InboxAnswer::Action(InboxAnswerAction::Decline)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListResponse {
+    revision: u64,
+    #[serde(default)]
+    items: Vec<InboxItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemResponse {
+    revision: u64,
+    item: InboxItem,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CountResponse {
+    revision: u64,
+    count: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushChangedEvent {
+    event: String,
+    revision: u64,
+    #[serde(default)]
+    item: Option<InboxItem>,
+    #[serde(default)]
+    removed_id: Option<String>,
+    #[serde(default)]
+    all_read: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingList {
+    id: usize,
+    token: u32,
+    manual: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ActionOp {
+    Answer { item_id: String },
+    Later { item_id: String },
+    Reopen { item_id: String },
+    Archive { item_id: String },
+    MarkAllRead,
+    ArchiveReports,
+}
+
+impl ActionOp {
+    fn item_id(&self) -> Option<&str> {
+        match self {
+            Self::Answer { item_id }
+            | Self::Later { item_id }
+            | Self::Reopen { item_id }
+            | Self::Archive { item_id } => Some(item_id.as_str()),
+            Self::MarkAllRead | Self::ArchiveReports => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingAction {
+    id: usize,
+    token: u32,
+    op: ActionOp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingMarkRead {
+    id: usize,
+    token: u32,
+    item_id: String,
+    unread: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiveOutcome {
+    Ignored,
+    Updated {
+        reload: bool,
+        cleared_draft_id: Option<String>,
+        notice: Option<NoticeKind>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    Refreshed,
+    Answered,
+    Archived,
+    Snoozed,
+    Reopened,
+    MarkedAllRead(usize),
+    ArchivedReports(usize),
+    StaleItem,
+    ActionFailed,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    items: BTreeMap<String, InboxItem>,
+    revision: u64,
+    loaded: bool,
+    dirty: bool,
+    list_in_flight: Option<PendingList>,
+    action_in_flight: Option<PendingAction>,
+    mark_read_in_flight: Option<PendingMarkRead>,
+    error: Option<String>,
+    /// Selected option id per open inbox item (falls back to recommended/first option).
+    draft_options: BTreeMap<String, String>,
+    /// Recently reopened item id waiting for the Overview page to focus/select it.
+    pub(crate) focus_item_id: Option<String>,
+    /// Item ids whose reply input draft should be cleared on the next Overview render.
+    pub(crate) cleared_draft_ids: Vec<String>,
+}
+
+impl State {
+    pub(crate) fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        self.list_in_flight.is_some()
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(crate) fn busy_item(&self, item_id: &str) -> bool {
+        self.action_in_flight
+            .as_ref()
+            .and_then(|pending| pending.op.item_id())
+            == Some(item_id)
+    }
+
+    pub(crate) fn bulk_busy(&self) -> bool {
+        self.action_in_flight.is_some()
+    }
+
+    pub(crate) fn mark_read_busy(&self, item_id: &str) -> bool {
+        self.mark_read_in_flight
+            .as_ref()
+            .is_some_and(|pending| pending.item_id == item_id)
+    }
+
+    pub(crate) fn item(&self, id: &str) -> Option<&InboxItem> {
+        self.items.get(id)
+    }
+
+    pub(crate) fn drafted_option(&self, id: &str) -> Option<&str> {
+        self.draft_options.get(id).map(String::as_str)
+    }
+
+    pub(crate) fn set_draft_option(&mut self, item_id: String, option_id: String) {
+        self.draft_options.insert(item_id, option_id);
+    }
+
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    pub(crate) fn open_items(&self, now_ms: i64) -> Vec<&InboxItem> {
+        let mut open: Vec<&InboxItem> = self
+            .items
+            .values()
+            .filter(|item| item.status == InboxStatus::Open)
+            .collect();
+        open.sort_by(|a, b| {
+            let a_def = a.is_deferred(now_ms);
+            let b_def = b.is_deferred(now_ms);
+            a_def.cmp(&b_def).then_with(|| {
+                if a_def {
+                    a.later_at
+                        .unwrap_or(0)
+                        .cmp(&b.later_at.unwrap_or(0))
+                        .then_with(|| a.updated_at.cmp(&b.updated_at))
+                        .then_with(|| a.id.cmp(&b.id))
+                } else {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                        .then_with(|| b.id.cmp(&a.id))
+                }
+            })
+        });
+        open
+    }
+
+    pub(crate) fn done_items(&self) -> Vec<&InboxItem> {
+        let mut done: Vec<&InboxItem> = self
+            .items
+            .values()
+            .filter(|item| item.status == InboxStatus::Done)
+            .collect();
+        done.sort_by(|a, b| {
+            let a_at = a.done.as_ref().map_or(a.updated_at, |d| d.at);
+            let b_at = b.done.as_ref().map_or(b.updated_at, |d| d.at);
+            b_at.cmp(&a_at)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        done
+    }
+
+    pub(crate) fn unread_open_count(&self) -> usize {
+        self.items
+            .values()
+            .filter(|item| item.status == InboxStatus::Open && item.unread)
+            .count()
+    }
+
+    pub(crate) fn archivable_reports_count(&self) -> usize {
+        self.items
+            .values()
+            .filter(|item| item.is_archivable_report())
+            .count()
+    }
+
+    /// Seam for future Tasks page to query live inbox items tied to a workflow task.
+    #[allow(dead_code)]
+    pub(crate) fn items_for_task(&self, task_id: &str) -> Vec<&InboxItem> {
+        let mut out: Vec<&InboxItem> = self
+            .items
+            .values()
+            .filter(|item| item.task_id.as_deref() == Some(task_id))
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    fn needs_initial_load(&self) -> bool {
+        self.list_in_flight.is_none() && ((!self.loaded && self.error.is_none()) || self.dirty)
+    }
+
+    fn prune_stale_drafts(&mut self) {
+        self.draft_options.retain(|item_id, opt_id| {
+            self.items.get(item_id).is_some_and(|item| {
+                item.status == InboxStatus::Open && item.options.iter().any(|o| &o.id == opt_id)
+            })
+        });
+    }
+
+    fn apply_response(
+        &mut self,
+        id: usize,
+        token: u32,
+        active_row: usize,
+        result: Result<Value, String>,
+    ) -> ReceiveOutcome {
+        if token == 0 {
+            if id != 0 || (!self.loaded && self.list_in_flight.is_none()) {
+                return ReceiveOutcome::Ignored;
+            }
+            let Ok(value) = result else {
+                return ReceiveOutcome::Ignored;
+            };
+            let Ok(push) = serde_json::from_value::<PushChangedEvent>(value) else {
+                return ReceiveOutcome::Ignored;
+            };
+            if push.event != "changed" || push.revision <= self.revision {
+                return ReceiveOutcome::Ignored;
+            }
+            self.revision = push.revision;
+            if push.all_read {
+                for item in self.items.values_mut() {
+                    item.unread = false;
+                }
+            } else if let Some(removed_id) = push.removed_id {
+                self.items.remove(&removed_id);
+                self.draft_options.remove(&removed_id);
+            } else if let Some(item) = push.item {
+                if item.status == InboxStatus::Done {
+                    self.draft_options.remove(&item.id);
+                }
+                self.items.insert(item.id.clone(), item);
+                self.prune_stale_drafts();
+            } else {
+                return ReceiveOutcome::Ignored;
+            }
+            return ReceiveOutcome::Updated {
+                reload: false,
+                cleared_draft_id: None,
+                notice: None,
+            };
+        }
+
+        if let Some(pending) = self
+            .list_in_flight
+            .take_if(|p| p.token == token && p.id == id)
+        {
+            if id != active_row {
+                self.dirty = true;
+                return ReceiveOutcome::Updated {
+                    reload: true,
+                    cleared_draft_id: None,
+                    notice: None,
+                };
+            }
+            return match result {
+                Ok(value) => match serde_json::from_value::<ListResponse>(value) {
+                    Ok(resp) => {
+                        if resp.revision >= self.revision {
+                            self.revision = resp.revision;
+                            self.items.clear();
+                            for item in resp.items {
+                                self.items.insert(item.id.clone(), item);
+                            }
+                            self.prune_stale_drafts();
+                        }
+                        self.loaded = true;
+                        self.dirty = false;
+                        self.error = None;
+                        ReceiveOutcome::Updated {
+                            reload: false,
+                            cleared_draft_id: None,
+                            notice: pending.manual.then_some(NoticeKind::Refreshed),
+                        }
+                    }
+                    Err(_) => {
+                        self.error = Some("invalid_response".to_owned());
+                        ReceiveOutcome::Updated {
+                            reload: false,
+                            cleared_draft_id: None,
+                            notice: None,
+                        }
+                    }
+                },
+                Err(code) => {
+                    self.error = Some(code);
+                    ReceiveOutcome::Updated {
+                        reload: false,
+                        cleared_draft_id: None,
+                        notice: None,
+                    }
+                }
+            };
+        }
+
+        if let Some(pending) = self
+            .mark_read_in_flight
+            .take_if(|p| p.token == token && p.id == id)
+        {
+            if id != active_row {
+                self.dirty = true;
+                return ReceiveOutcome::Updated {
+                    reload: true,
+                    cleared_draft_id: None,
+                    notice: None,
+                };
+            }
+            return match result {
+                Ok(value) => match serde_json::from_value::<ItemResponse>(value) {
+                    Ok(resp) => {
+                        if resp.revision >= self.revision {
+                            self.revision = resp.revision;
+                            self.items.insert(resp.item.id.clone(), resp.item);
+                        }
+                        self.error = None;
+                        ReceiveOutcome::Updated {
+                            reload: false,
+                            cleared_draft_id: None,
+                            notice: None,
+                        }
+                    }
+                    Err(_) => {
+                        self.error = Some("invalid_response".to_owned());
+                        ReceiveOutcome::Updated {
+                            reload: false,
+                            cleared_draft_id: None,
+                            notice: None,
+                        }
+                    }
+                },
+                Err(code) => {
+                    let stale = is_stale_error(&code);
+                    if stale {
+                        self.dirty = true;
+                    } else if pending.unread {
+                        self.error = Some(code);
+                    }
+                    ReceiveOutcome::Updated {
+                        reload: stale,
+                        cleared_draft_id: None,
+                        notice: stale.then_some(NoticeKind::StaleItem),
+                    }
+                }
+            };
+        }
+
+        let Some(pending) = self
+            .action_in_flight
+            .take_if(|p| p.token == token && p.id == id)
+        else {
+            return ReceiveOutcome::Ignored;
+        };
+
+        if id != active_row {
+            // Never replay a write after switching rows; sync the real state instead.
+            self.dirty = true;
+            return ReceiveOutcome::Updated {
+                reload: true,
+                cleared_draft_id: None,
+                notice: None,
+            };
+        }
+
+        match (pending.op, result) {
+            (ActionOp::MarkAllRead, Ok(value)) => {
+                match serde_json::from_value::<CountResponse>(value) {
+                    Ok(resp) => {
+                        if resp.revision >= self.revision {
+                            self.revision = resp.revision;
+                            for item in self.items.values_mut() {
+                                item.unread = false;
+                            }
+                        }
+                        self.error = None;
+                        ReceiveOutcome::Updated {
+                            reload: false,
+                            cleared_draft_id: None,
+                            notice: Some(NoticeKind::MarkedAllRead(resp.count)),
+                        }
+                    }
+                    Err(_) => {
+                        self.error = Some("invalid_response".to_owned());
+                        ReceiveOutcome::Updated {
+                            reload: false,
+                            cleared_draft_id: None,
+                            notice: Some(NoticeKind::ActionFailed),
+                        }
+                    }
+                }
+            }
+            (ActionOp::ArchiveReports, Ok(value)) => {
+                match serde_json::from_value::<CountResponse>(value) {
+                    Ok(resp) => {
+                        if resp.revision >= self.revision {
+                            self.revision = resp.revision;
+                        }
+                        self.error = None;
+                        let reload = resp.count > 0;
+                        if reload {
+                            self.dirty = true;
+                        }
+                        ReceiveOutcome::Updated {
+                            reload,
+                            cleared_draft_id: None,
+                            notice: Some(NoticeKind::ArchivedReports(resp.count)),
+                        }
+                    }
+                    Err(_) => {
+                        self.error = Some("invalid_response".to_owned());
+                        ReceiveOutcome::Updated {
+                            reload: false,
+                            cleared_draft_id: None,
+                            notice: Some(NoticeKind::ActionFailed),
+                        }
+                    }
+                }
+            }
+            (op, Ok(value)) => match serde_json::from_value::<ItemResponse>(value) {
+                Ok(resp) => {
+                    let item_id = resp.item.id.clone();
+                    if resp.revision >= self.revision {
+                        self.revision = resp.revision;
+                        self.items.insert(item_id.clone(), resp.item);
+                    }
+                    self.error = None;
+                    let (cleared_draft_id, notice) = match op {
+                        ActionOp::Answer { .. } => {
+                            self.draft_options.remove(&item_id);
+                            (Some(item_id), Some(NoticeKind::Answered))
+                        }
+                        ActionOp::Archive { .. } => {
+                            self.draft_options.remove(&item_id);
+                            (Some(item_id), Some(NoticeKind::Archived))
+                        }
+                        ActionOp::Later { .. } => (None, Some(NoticeKind::Snoozed)),
+                        ActionOp::Reopen { .. } => {
+                            self.draft_options.remove(&item_id);
+                            self.focus_item_id = Some(item_id.clone());
+                            (Some(item_id), Some(NoticeKind::Reopened))
+                        }
+                        ActionOp::MarkAllRead | ActionOp::ArchiveReports => (None, None),
+                    };
+                    self.prune_stale_drafts();
+                    ReceiveOutcome::Updated {
+                        reload: false,
+                        cleared_draft_id,
+                        notice,
+                    }
+                }
+                Err(_) => {
+                    self.error = Some("invalid_response".to_owned());
+                    ReceiveOutcome::Updated {
+                        reload: false,
+                        cleared_draft_id: None,
+                        notice: Some(NoticeKind::ActionFailed),
+                    }
+                }
+            },
+            (_, Err(code)) => {
+                let stale = is_stale_error(&code);
+                self.error = Some(code);
+                if stale {
+                    self.dirty = true;
+                }
+                ReceiveOutcome::Updated {
+                    reload: stale,
+                    cleared_draft_id: None,
+                    notice: Some(if stale {
+                        NoticeKind::StaleItem
+                    } else {
+                        NoticeKind::ActionFailed
+                    }),
+                }
+            }
+        }
+    }
+}
+
+fn is_stale_error(code: &str) -> bool {
+    matches!(
+        code,
+        "permission_already_answered" | "permission_option_missing" | "conflict" | "not_found"
+    )
+}
+
+pub(crate) fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
+}
+
+pub(crate) fn format_inbox_timestamp(ms: i64, zh: bool) -> String {
+    let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000) else {
+        return String::new();
+    };
+    let local = UtcOffset::current_local_offset()
+        .map(|offset| utc.to_offset(offset))
+        .unwrap_or(utc);
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    if local.date() == now.date() {
+        format!("{:02}:{:02}", local.hour(), local.minute())
+    } else if zh {
+        format!(
+            "{}月{}日 {:02}:{:02}",
+            local.month() as u8,
+            local.day(),
+            local.hour(),
+            local.minute()
+        )
+    } else {
+        format!(
+            "{:02}-{:02} {:02}:{:02}",
+            local.month() as u8,
+            local.day(),
+            local.hour(),
+            local.minute()
+        )
+    }
+}
+
+pub(crate) fn error_label(code: &str, t: Theme) -> &'static str {
+    match code {
+        "permission_already_answered" => t.tr(
+            "This inbox item was already answered. Synced with latest state.",
+            "该收件条目已被作答，已重新同步最新状态。",
+        ),
+        "permission_option_missing" => t.tr(
+            "Selected option is no longer available on this item.",
+            "所选方案在该条目上已失效，请刷新后重试。",
+        ),
+        "conflict" => t.tr(
+            "This inbox item changed on the host. Refreshed to latest state.",
+            "该收件条目已在主机端更新，已刷新最新状态。",
+        ),
+        "not_found" => t.tr("This inbox item no longer exists.", "该收件条目已不存在。"),
+        "session_busy" => t.tr(
+            "The backing session is currently busy. Try again shortly.",
+            "所属会话当前正忙，请稍后再试。",
+        ),
+        "auth_required" => t.tr(
+            "Agent sign-in is required before delivering a follow-up.",
+            "需要先完成智能体登录，才能发送后续回复。",
+        ),
+        "agent_unavailable" => t.tr(
+            "The backing agent is unavailable on this computer.",
+            "该条目所属智能体在当前电脑上不可用。",
+        ),
+        "operation_restricted" => t.tr(
+            "This inbox operation is not permitted.",
+            "当前不允许执行此收件箱操作。",
+        ),
+        "invalid_request" => t.tr(
+            "The inbox request was rejected as invalid.",
+            "收件箱请求参数无效。",
+        ),
+        _ => t.tr(
+            "Couldn’t sync the inbox with the local host. Try again.",
+            "未能与本机主机同步收件箱，请重试。",
+        ),
+    }
+}
+
+impl Workbench {
+    pub(crate) fn ensure_live_inbox_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || !self.live_inbox.needs_initial_load() {
+            return;
+        }
+        self.request_live_inbox_list(false, cx);
+    }
+
+    pub(crate) fn refresh_live_inbox(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            self.notice(
+                self.theme.tr(
+                    "Local host is disconnected. Cannot refresh inbox.",
+                    "本机主机已断开，无法刷新收件箱。",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.live_inbox.error = None;
+        self.request_live_inbox_list(true, cx);
+    }
+
+    fn request_live_inbox_list(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let id = self.active;
+        let payload = json!({ "action": "list", "status": "all" });
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.list_in_flight = Some(PendingList { id, token, manual });
+            self.live_inbox.dirty = false;
+        } else {
+            self.live_inbox.dirty = false;
+            self.live_inbox.error = Some("request_failed".to_owned());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn answer_live_inbox(
+        &mut self,
+        item_id: String,
+        answer: InboxAnswer,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_inbox.bulk_busy() {
+            return;
+        }
+        let Some(item) = self.live_inbox.item(&item_id) else {
+            return;
+        };
+        if item.status != InboxStatus::Open {
+            self.notice(error_label("permission_already_answered", self.theme), cx);
+            self.request_live_inbox_list(false, cx);
+            return;
+        }
+        let expected_updated_at = item.updated_at;
+        let id = self.active;
+        let payload = json!({
+            "action": "answer",
+            "id": item_id,
+            "answer": answer,
+            "expectedUpdatedAt": expected_updated_at,
+        });
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.error = None;
+            self.live_inbox.action_in_flight = Some(PendingAction {
+                id,
+                token,
+                op: ActionOp::Answer { item_id },
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn mark_live_inbox_read(
+        &mut self,
+        item_id: String,
+        unread: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_inbox.mark_read_in_flight.is_some()
+        {
+            return;
+        }
+        let Some(item) = self.live_inbox.item(&item_id) else {
+            return;
+        };
+        if item.unread == unread {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({
+            "action": "markRead",
+            "id": item_id,
+            "unread": unread,
+        });
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.mark_read_in_flight = Some(PendingMarkRead {
+                id,
+                token,
+                item_id,
+                unread,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn mark_all_live_inbox_read(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_inbox.bulk_busy()
+            || self.live_inbox.unread_open_count() == 0
+        {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({ "action": "markAllRead" });
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.error = None;
+            self.live_inbox.action_in_flight = Some(PendingAction {
+                id,
+                token,
+                op: ActionOp::MarkAllRead,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn later_live_inbox(&mut self, item_id: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_inbox.bulk_busy() {
+            return;
+        }
+        let Some(item) = self.live_inbox.item(&item_id) else {
+            return;
+        };
+        if item.status != InboxStatus::Open {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({ "action": "later", "id": item_id });
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.error = None;
+            self.live_inbox.action_in_flight = Some(PendingAction {
+                id,
+                token,
+                op: ActionOp::Later { item_id },
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reopen_live_inbox(&mut self, item_id: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_inbox.bulk_busy() {
+            return;
+        }
+        if self.live_inbox.item(&item_id).is_none() {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({ "action": "reopen", "id": item_id });
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.error = None;
+            self.live_inbox.action_in_flight = Some(PendingAction {
+                id,
+                token,
+                op: ActionOp::Reopen { item_id },
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn archive_live_inbox(&mut self, item_id: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_inbox.bulk_busy() {
+            return;
+        }
+        if self.live_inbox.item(&item_id).is_none() {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({ "action": "archive", "id": item_id });
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.error = None;
+            self.live_inbox.action_in_flight = Some(PendingAction {
+                id,
+                token,
+                op: ActionOp::Archive { item_id },
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn archive_live_inbox_reports(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.live_inbox.bulk_busy()
+            || self.live_inbox.archivable_reports_count() == 0
+        {
+            return;
+        }
+        let id = self.active;
+        let payload = json!({ "action": "archiveReports", "autoGeneratedOnly": false });
+        if let Some(token) = self.send_service("inbox", id, payload, cx) {
+            self.live_inbox.error = None;
+            self.live_inbox.action_in_flight = Some(PendingAction {
+                id,
+                token,
+                op: ActionOp::ArchiveReports,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_inbox_session(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self
+            .sessions
+            .iter()
+            .position(|s| !s.archived && s.live.session_key() == Some(session_id))
+        {
+            self.open_session(index, window, cx);
+            return;
+        }
+        self.notice(
+            self.theme.tr(
+                "This session is archived or not loaded in the sidebar.",
+                "该会话已归档或当前未加载到侧栏中。",
+            ),
+            cx,
+        );
+    }
+
+    /// Seam for future Tasks page navigation; opens the backing session until Tasks lands.
+    pub(crate) fn open_inbox_task(
+        &mut self,
+        _task_id: &str,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_inbox_session(session_id, window, cx);
+    }
+
+    pub(crate) fn receive_inbox(
+        &mut self,
+        id: usize,
+        token: u32,
+        result: Result<Value, String>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = self
+            .live_inbox
+            .apply_response(id, token, self.active, result);
+        let ReceiveOutcome::Updated {
+            reload,
+            cleared_draft_id,
+            notice,
+        } = outcome
+        else {
+            return;
+        };
+
+        if let Some(draft_id) = cleared_draft_id {
+            self.live_inbox.cleared_draft_ids.push(draft_id);
+        }
+
+        if let Some(kind) = notice {
+            let t = self.theme;
+            let text = match kind {
+                NoticeKind::Refreshed => t.tr("Inbox refreshed.", "收件箱已刷新。").to_owned(),
+                NoticeKind::Answered => t.tr("Response recorded.", "回复已提交。").to_owned(),
+                NoticeKind::Archived => t.tr("Item archived.", "条目已归档。").to_owned(),
+                NoticeKind::Snoozed => t.tr("Moved to later.", "已移至稍后处理。").to_owned(),
+                NoticeKind::Reopened => t
+                    .tr("Reopened in Needs review.", "已重开并移回待评审。")
+                    .to_owned(),
+                NoticeKind::MarkedAllRead(count) => {
+                    if t.zh {
+                        format!("已将 {count} 条消息标为已读。")
+                    } else {
+                        format!("Marked {count} item(s) read.")
+                    }
+                }
+                NoticeKind::ArchivedReports(count) => {
+                    if t.zh {
+                        format!("已归档 {count} 条汇报。")
+                    } else {
+                        format!("Archived {count} report(s).")
+                    }
+                }
+                NoticeKind::StaleItem => {
+                    let code = self.live_inbox.error().unwrap_or("conflict");
+                    error_label(code, t).to_owned()
+                }
+                NoticeKind::ActionFailed => {
+                    let code = self.live_inbox.error().unwrap_or("request_failed");
+                    error_label(code, t).to_owned()
+                }
+            };
+            self.notice(text, cx);
+        }
+
+        if reload && self.page == Page::Overview && self.services_ready() {
+            self.request_live_inbox_list(false, cx);
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(id: &str, status: &str, updated_at: i64) -> Value {
+        let mut obj = json!({
+            "id": id,
+            "sessionId": "sess-1",
+            "taskId": "task-7",
+            "projectPath": "/repo/app",
+            "projectName": "app",
+            "agentId": "codex",
+            "agentName": "Codex",
+            "kind": "default_chosen",
+            "renderKind": "pick",
+            "title": "Pick cache",
+            "context": "Used LRU by default.",
+            "taskTitle": "Cache refactor",
+            "createdAt": 1000,
+            "updatedAt": updated_at,
+            "unread": status == "open",
+            "status": status,
+            "options": [
+                {"id": "lru", "title": "LRU", "recommended": true},
+                {"id": "redis", "title": "Redis"}
+            ]
+        });
+        if status == "done" {
+            obj["done"] = json!({
+                "answer": "archive",
+                "at": updated_at,
+                "label": "Archived"
+            });
+        }
+        obj
+    }
+
+    #[test]
+    fn validates_token_and_row_and_ignores_stale_row_writes() {
+        let mut state = State::default();
+        state.list_in_flight = Some(PendingList {
+            id: 2,
+            token: 10,
+            manual: false,
+        });
+
+        // Wrong token is ignored.
+        assert_eq!(
+            state.apply_response(2, 99, 2, Ok(json!({"revision": 1, "items": []}))),
+            ReceiveOutcome::Ignored
+        );
+        assert!(state.list_in_flight.is_some());
+
+        // Row switched before list returned -> marks dirty and asks for reload without trusting old row.
+        assert_eq!(
+            state.apply_response(
+                2,
+                10,
+                3,
+                Ok(json!({"revision": 1, "items": [sample_item("ibx-1", "open", 2000)]}))
+            ),
+            ReceiveOutcome::Updated {
+                reload: true,
+                cleared_draft_id: None,
+                notice: None,
+            }
+        );
+        assert!(!state.loaded());
+        assert!(state.items.is_empty());
+
+        // Matching row & token loads cleanly.
+        state.list_in_flight = Some(PendingList {
+            id: 3,
+            token: 11,
+            manual: false,
+        });
+        let outcome = state.apply_response(
+            3,
+            11,
+            3,
+            Ok(json!({"revision": 2, "items": [sample_item("ibx-1", "open", 2000)]})),
+        );
+        assert!(matches!(
+            outcome,
+            ReceiveOutcome::Updated { reload: false, .. }
+        ));
+        assert!(state.loaded());
+        assert_eq!(state.open_items(3000).len(), 1);
+
+        // Older push revision is ignored; newer push updates item.
+        assert_eq!(
+            state.apply_response(
+                0,
+                0,
+                3,
+                Ok(json!({"event": "changed", "revision": 1, "removedId": "ibx-1"}))
+            ),
+            ReceiveOutcome::Ignored
+        );
+        assert!(state.item("ibx-1").is_some());
+
+        assert!(matches!(
+            state.apply_response(
+                0,
+                0,
+                3,
+                Ok(json!({"event": "changed", "revision": 3, "removedId": "ibx-1"}))
+            ),
+            ReceiveOutcome::Updated { .. }
+        ));
+        assert!(state.item("ibx-1").is_none());
+    }
+
+    #[test]
+    fn stale_answer_error_triggers_reload_and_primary_resolution_tracks_options() {
+        let mut state = State::default();
+        state.list_in_flight = Some(PendingList {
+            id: 0,
+            token: 1,
+            manual: false,
+        });
+        state.apply_response(
+            0,
+            1,
+            0,
+            Ok(json!({"revision": 1, "items": [sample_item("ibx-1", "open", 2000)]})),
+        );
+
+        let item = state.item("ibx-1").unwrap();
+        // Recommended default with no text -> KeepDefault.
+        let primary = item.resolve_primary(None, "");
+        assert_eq!(primary.kind, PrimaryActionKind::KeepDefault);
+        assert_eq!(
+            primary.answer,
+            Some(InboxAnswer::Reply(InboxAnswerReply {
+                option: Some("lru".into()),
+                text: None,
+            }))
+        );
+        // Unknown drafted option falls back safely to recommended default.
+        assert_eq!(item.effective_option_id(Some("deleted-opt")), Some("lru"));
+        // Picking non-default switches to Send.
+        let alt = item.resolve_primary(Some("redis"), "with TTL");
+        assert_eq!(alt.kind, PrimaryActionKind::Send);
+        assert_eq!(
+            alt.answer,
+            Some(InboxAnswer::Reply(InboxAnswerReply {
+                option: Some("redis".into()),
+                text: Some("with TTL".into()),
+            }))
+        );
+
+        // Stale conflict triggers reload and StaleItem notice.
+        state.action_in_flight = Some(PendingAction {
+            id: 0,
+            token: 2,
+            op: ActionOp::Answer {
+                item_id: "ibx-1".into(),
+            },
+        });
+        assert_eq!(
+            state.apply_response(0, 2, 0, Err("permission_already_answered".into())),
+            ReceiveOutcome::Updated {
+                reload: true,
+                cleared_draft_id: None,
+                notice: Some(NoticeKind::StaleItem),
+            }
+        );
+        assert!(state.dirty);
+    }
+
+    #[test]
+    fn open_items_order_deferred_last_and_task_seam_filters_by_task_id() {
+        let mut state = State::default();
+        state.list_in_flight = Some(PendingList {
+            id: 0,
+            token: 1,
+            manual: false,
+        });
+        let mut deferred = sample_item("ibx-later", "open", 5000);
+        deferred["createdAt"] = json!(9000);
+        deferred["laterAt"] = json!(50_000);
+        let mut fresh = sample_item("ibx-fresh", "open", 4000);
+        fresh["createdAt"] = json!(4000);
+        fresh["taskId"] = json!("task-other");
+
+        state.apply_response(
+            0,
+            1,
+            0,
+            Ok(json!({"revision": 1, "items": [deferred, fresh]})),
+        );
+        let ordered: Vec<&str> = state
+            .open_items(10_000)
+            .into_iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ordered, vec!["ibx-fresh", "ibx-later"]);
+        assert_eq!(state.items_for_task("task-7").len(), 1);
+        assert_eq!(state.items_for_task("task-other").len(), 1);
+    }
+}

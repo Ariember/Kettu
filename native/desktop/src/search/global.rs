@@ -247,6 +247,7 @@ pub(super) enum GlobalAction {
     OpenArtifacts,
     OpenRoutines,
     OpenMarketplace,
+    OpenBots,
     OpenRemoteDesktop,
     OpenSettings,
     ShowShortcuts,
@@ -255,7 +256,7 @@ pub(super) enum GlobalAction {
 }
 
 impl GlobalAction {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::NewSession,
         Self::NewBot,
         Self::NewWorkflow,
@@ -263,10 +264,11 @@ impl GlobalAction {
         Self::NewRole,
         Self::OpenProject,
         Self::OpenOverview,
-        Self::OpenUsage,
         Self::OpenArtifacts,
         Self::OpenRoutines,
         Self::OpenMarketplace,
+        Self::OpenUsage,
+        Self::OpenBots,
         Self::OpenRemoteDesktop,
         Self::OpenSettings,
         Self::ShowShortcuts,
@@ -280,7 +282,11 @@ impl GlobalAction {
             Self::NewSession
                 | Self::OpenProject
                 | Self::OpenOverview
+                | Self::OpenArtifacts
+                | Self::OpenRoutines
+                | Self::OpenMarketplace
                 | Self::OpenUsage
+                | Self::OpenBots
                 | Self::OpenSettings
                 | Self::ShowShortcuts
                 | Self::ToggleSidebar
@@ -300,6 +306,7 @@ impl GlobalAction {
             Self::OpenArtifacts => t.tr("Open Artifacts", "打开产物"),
             Self::OpenRoutines => t.tr("Open Routines", "打开定时任务"),
             Self::OpenMarketplace => t.tr("Open Marketplace", "打开市场"),
+            Self::OpenBots => t.tr("Open Bots", "打开 Bots"),
             Self::OpenRemoteDesktop => t.tr("Open Remote Desktop", "打开远程桌面"),
             Self::OpenSettings => t.tr("Open Settings", "打开设置"),
             Self::ShowShortcuts => t.tr("Show keyboard shortcuts", "显示快捷键"),
@@ -320,6 +327,7 @@ impl GlobalAction {
             Self::OpenArtifacts => "StackStarIcon",
             Self::OpenRoutines => "TimeScheduleIcon",
             Self::OpenMarketplace => "Store01Icon",
+            Self::OpenBots => "BotIcon",
             Self::OpenRemoteDesktop => "ComputerIcon",
             Self::OpenSettings => "Settings02Icon",
             Self::ShowShortcuts => "KeyboardIcon",
@@ -336,11 +344,14 @@ impl GlobalAction {
             Self::ManageRoles => "persona prompt system 角色管理",
             Self::NewRole => "persona prompt create 创建角色",
             Self::OpenProject => "folder directory repo workspace 打开文件夹 仓库",
-            Self::OpenOverview => "kanban review inbox board 看板 审批",
-            Self::OpenUsage => "tokens cost quota chart 额度 统计",
-            Self::OpenArtifacts => "slides deck doc canvas sheet 幻灯片 文档 画布",
-            Self::OpenRoutines => "schedule cron timer 计划 定时",
-            Self::OpenMarketplace => "plugins skills mcp themes 插件 技能 主题",
+            Self::OpenOverview => "overview kanban review inbox board 总览 看板 审批 收件箱",
+            Self::OpenUsage => "usage tokens cost quota chart 用量 额度 统计",
+            Self::OpenArtifacts => "artifacts slides deck doc canvas sheet 产物 幻灯片 文档 画布",
+            Self::OpenRoutines => "routines schedule cron timer 定时任务 计划 定时",
+            Self::OpenMarketplace => {
+                "marketplace market plugins skills mcp themes 市场 插件 技能 主题"
+            }
+            Self::OpenBots => "bots bot agent assistant automation 机器人 助手",
             Self::OpenRemoteDesktop => "computer ssh screen 远程控制",
             Self::OpenSettings => "preferences config options 偏好 配置",
             Self::ShowShortcuts => "hotkeys keybindings 热键 按键",
@@ -1306,9 +1317,12 @@ impl Workbench {
             GlobalAction::OpenArtifacts => self.navigate(Page::Artifacts, window, cx),
             GlobalAction::OpenRoutines => self.navigate(Page::Routines, window, cx),
             GlobalAction::OpenMarketplace => {
-                self.catalog.market_view = MarketSubView::Directory;
+                if self.live.is_none() {
+                    self.catalog.market_view = MarketSubView::Directory;
+                }
                 self.navigate(Page::Marketplace, window, cx);
             }
+            GlobalAction::OpenBots => self.navigate(Page::Bots, window, cx),
             GlobalAction::OpenRemoteDesktop => self.navigate(Page::RemoteDesktop, window, cx),
             GlobalAction::OpenSettings => self.navigate(Page::Settings, window, cx),
             GlobalAction::ShowShortcuts => self.open_shortcuts(window, cx),
@@ -2089,7 +2103,63 @@ mod tests {
         assert_eq!(All.step(-1, true), Settings);
         assert_eq!(Sessions.step(1, false), Bots);
         assert_eq!(Conversations.step(1, false), Artifacts);
-        assert!(!GlobalAction::OpenRoutines.available_live());
-        assert!(GlobalAction::OpenUsage.available_live());
+    }
+
+    #[test]
+    fn live_actions_open_enabled_pages_and_distinguish_open_bots_from_new_bot() {
+        for act in [
+            GlobalAction::OpenOverview,
+            GlobalAction::OpenArtifacts,
+            GlobalAction::OpenRoutines,
+            GlobalAction::OpenMarketplace,
+            GlobalAction::OpenUsage,
+            GlobalAction::OpenBots,
+            GlobalAction::OpenSettings,
+        ] {
+            assert!(act.available_live(), "{act:?} should be available in live");
+        }
+        for act in [
+            GlobalAction::NewBot,
+            GlobalAction::NewWorkflow,
+            GlobalAction::OpenRemoteDesktop,
+            GlobalAction::StarKettu,
+        ] {
+            assert!(
+                !act.available_live(),
+                "{act:?} should stay disabled in live"
+            );
+        }
+        assert_eq!(GlobalAction::OpenBots.icon(), "BotIcon");
+        assert_eq!(GlobalAction::NewBot.icon(), "Add01Icon");
+
+        for zh in [false, true] {
+            let t = Theme {
+                dark: false,
+                zh,
+                ui: 13.,
+                prose: 14.,
+                reduce_motion: false,
+                reduce_transparency: false,
+            };
+            for (act, query) in [
+                (GlobalAction::OpenOverview, "overview"),
+                (GlobalAction::OpenOverview, "总览"),
+                (GlobalAction::OpenArtifacts, "artifacts"),
+                (GlobalAction::OpenArtifacts, "产物"),
+                (GlobalAction::OpenRoutines, "routines"),
+                (GlobalAction::OpenRoutines, "定时任务"),
+                (GlobalAction::OpenMarketplace, "marketplace"),
+                (GlobalAction::OpenMarketplace, "市场"),
+                (GlobalAction::OpenBots, "bots"),
+                (GlobalAction::OpenBots, "机器人"),
+            ] {
+                let hay = fold_str(&format!("{} {}", act.label(t), act.keywords()));
+                let words = query_words(query);
+                assert!(
+                    matches_all_words(&hay, &words),
+                    "{act:?} should match {query:?} (zh={zh})"
+                );
+            }
+        }
     }
 }

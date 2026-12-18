@@ -1,0 +1,821 @@
+// Run alone with `node native/desktop/preview/live-market.test.mjs` or pass the bundled class.
+import assert from 'node:assert/strict'
+import console from 'node:console'
+import path from 'node:path'
+
+const SECRET = 'sk-canary-secret-token-7741'
+const BEARER = 'Bearer super-secret-header-8891'
+const EMAIL = 'private-owner@example.com'
+const LOCAL_PATH = '/Users/private/.kettu/plugins/dev-plugin'
+const WIN_PATH = 'C:\\Users\\Private\\.claude\\mcp.json'
+const PRIVATE_URL = 'https://internal-secret.corp.local/mcp?token=abc'
+const CUSTOM_URL = 'https://custom-endpoint.private.invalid/hook'
+const EXTERNAL_TOKEN = 'ext-bearer-992200'
+const RAW_ERR = `ENOENT: ${WIN_PATH} auth=${SECRET}`
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 6; i++) {
+    await Promise.resolve()
+  }
+}
+
+export async function verifyLiveMarket(MarketService) {
+  const calls = []
+  const emitted = []
+  let cloudEnabled = true
+  let failAll = false
+  let failCatalog = false
+  let pluginEnabled = true
+  let catalogGate = null
+  let skillsGate = null
+
+  const pluginId = 'p0123456789ab'
+  const unknownPluginId = 'pfedcba987654'
+  const listingId = 'abcdefghij'
+
+  const makePlugin = (enabled) => ({
+    id: pluginId,
+    source: { kind: 'local', path: LOCAL_PATH },
+    development: true,
+    enabled,
+    installedAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_100_000,
+    revision: null,
+    origin: LOCAL_PATH,
+    contents: {
+      name: 'telegram-bridge',
+      title: 'Telegram Bridge',
+      description: `Bridge bots via ${PRIVATE_URL} contact ${EMAIL}`,
+      version: '1.2.3',
+      author: 'Kettu Team',
+      homepage: PRIVATE_URL,
+      repository: PRIVATE_URL,
+      license: 'MIT',
+      titles: { 'zh-CN': 'Telegram 桥接', en: 'Telegram Bridge' },
+      descriptions: { 'zh-CN': `桥接机器人 ${EMAIL}`, en: 'Bridge bots cleanly' },
+      native: false,
+      kettu: '>=1.0.0',
+      icon: 'data:image/png;base64,AAAA',
+      skills: [{ name: 'tg-reply', description: 'Reply fast', path: LOCAL_PATH }],
+      servers: [
+        { name: 'tg-mcp', type: 'stdio', runs: `node ${LOCAL_PATH}/server.js --key=${SECRET}` },
+      ],
+      commands: [
+        { name: 'tg-ping', title: 'Ping', description: 'Ping', path: 'sh.kettu/commands/ping.md' },
+      ],
+      roles: [],
+      workflows: [
+        { name: 'tg-triage', description: 'Triage', path: 'sh.kettu/workflows/triage.yaml' },
+      ],
+      themes: [],
+      templates: [],
+      script: { entry: 'index.js', api: 1 },
+      permissions: ['bots.bridge', 'network:api.telegram.org', 'invalid:perm'],
+      events: ['session.turnEnded'],
+      settings: [
+        { key: 'apiToken', type: 'secret', title: 'Bot Token', required: true },
+        { key: 'endpoint', type: 'url', title: 'Endpoint', required: false },
+        { key: 'quiet', type: 'boolean', title: 'Quiet mode', default: true },
+      ],
+      tools: [
+        {
+          name: 'send_msg',
+          description: 'Send message',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        },
+      ],
+      views: [],
+      mentions: [],
+      links: [],
+      hooks: false,
+      warnings: [`warning near ${LOCAL_PATH}`],
+    },
+    kept: {
+      skills: [`plugin:${pluginId}:tg-reply`],
+      servers: [`plugin:${pluginId}:tg-mcp`],
+      workflows: ['wf-1'],
+    },
+    previous: { version: '1.2.0', revision: 'abc123' },
+    held: null,
+    availableUpdate: { version: '1.3.0', revision: 'def456', foundAt: 1_700_000_200_000 },
+    updateError: RAW_ERR,
+    values: { endpoint: CUSTOM_URL, quiet: true },
+    secretsSet: ['apiToken'],
+    scriptState: enabled ? 'active' : null,
+    status: `Connected as ${EMAIL} via ${PRIVATE_URL}`,
+    toolAgents: ['codex', 'fake-agent'],
+  })
+
+  const rawCatalog = {
+    sections: [
+      {
+        id: 'featured',
+        items: [
+          {
+            id: 'io.github.github/github-mcp-server',
+            title: 'GitHub',
+            publisher: 'GitHub',
+            official: true,
+            description: `Access repos via ${PRIVATE_URL}`,
+            version: '0.12.0',
+            updated: '2026-04-01T00:00:00Z',
+            repository: 'https://github.com/github/github-mcp-server',
+            website: 'https://github.com',
+            brand: 'github',
+            spec: {
+              type: 'http',
+              transport: 'streamable-http',
+              url: PRIVATE_URL,
+              headers: [
+                { name: 'Authorization', value: BEARER },
+                { name: 'X-Token', input: true, secret: true, required: true },
+              ],
+              oauth: { flow: 'device' },
+            },
+          },
+          {
+            id: 'io.github.microsoft/playwright-mcp',
+            title: 'Playwright',
+            publisher: 'Microsoft',
+            official: true,
+            description: 'Browser automation',
+            version: '0.9.1',
+            updated: '2026-03-20T00:00:00Z',
+            repository: null,
+            website: null,
+            brand: 'playwright',
+            spec: {
+              type: 'stdio',
+              command: 'npx',
+              args: ['-y', '@playwright/mcp', `--secret=${SECRET}`],
+              env: [{ name: 'API_KEY', value: SECRET }],
+              runtime: 'node',
+            },
+          },
+        ],
+      },
+    ],
+    fetchedAt: 1_700_000_500_000,
+    error: null,
+    stale: false,
+  }
+
+  const rawSkills = {
+    catalog: [
+      {
+        id: 'anthropics/skills:pdf-review',
+        name: 'pdf-review',
+        description: 'Inspect PDF documents',
+        publisher: 'Anthropic',
+        official: true,
+        trust: 'official',
+        category: 'documents',
+        repository: PRIVATE_URL,
+        path: LOCAL_PATH,
+        version: 'a1b2c3d',
+        license: 'MIT',
+        allowedTools: ['read_file'],
+      },
+    ],
+    own: [
+      {
+        agentId: 'codex',
+        name: 'local-audit',
+        description: 'Audit local repo',
+        path: WIN_PATH,
+        enabled: true,
+        plugin: null,
+      },
+      {
+        agentId: 'fake-agent',
+        name: 'fake-skill',
+        description: 'Should be filtered out',
+        path: WIN_PATH,
+        enabled: true,
+        plugin: null,
+      },
+    ],
+    repositories: [
+      {
+        id: 'anthropics/skills',
+        publisher: 'Anthropic',
+        trust: 'official',
+        category: 'documents',
+        url: PRIVATE_URL,
+        read: true,
+        error: RAW_ERR,
+        stale: false,
+      },
+    ],
+    builtIn: [],
+    error: null,
+    stale: false,
+  }
+
+  const rawBuiltinSkills = {
+    skills: [
+      {
+        name: 'kettu-artifacts',
+        description: 'Create rich HTML artifacts',
+        enabled: true,
+        group: 'artifacts',
+        disabledByGroup: false,
+        skillMd: `# Artifacts\nSee ${PRIVATE_URL}`,
+        files: [{ path: 'SKILL.md', size: 128 }],
+      },
+    ],
+  }
+
+  const rawOwnPlugins = {
+    plugins: [
+      {
+        id: 'review@claude-plugins',
+        harness: 'claude-code',
+        agentId: 'claude-code',
+        version: '1.0.0',
+        scope: 'project',
+        enabled: true,
+        projectPath: WIN_PATH,
+      },
+      {
+        id: 'fake@fake-market',
+        harness: 'codex',
+        agentId: 'fake-agent',
+        version: '1.0.0',
+        scope: 'user',
+        enabled: true,
+        projectPath: null,
+      },
+    ],
+    errors: [{ agentId: 'codex', message: RAW_ERR }],
+  }
+
+  const rawMcpStatus = {
+    servers: [
+      {
+        name: 'kettu',
+        title: 'Kettu',
+        builtIn: true,
+        running: true,
+        error: RAW_ERR,
+        tools: [
+          {
+            name: 'create_artifact',
+            description: 'Creates an interactive artifact',
+            group: 'artifacts',
+            asks: false,
+            off: false,
+            readOnly: false,
+            locked: false,
+          },
+          {
+            name: 'read_kettu_guide',
+            description: 'Reads guide',
+            group: 'artifacts',
+            asks: false,
+            off: false,
+            readOnly: true,
+            locked: true,
+          },
+        ],
+      },
+    ],
+    places: [
+      {
+        agentId: 'codex',
+        path: WIN_PATH,
+        exists: true,
+        env: 'CODEX_HOME',
+        chosen: false,
+        project: '.mcp.json',
+        listCommand: '/mcp',
+      },
+      {
+        agentId: 'fake-agent',
+        path: WIN_PATH,
+        exists: true,
+        env: null,
+        chosen: false,
+        project: '.mcp.json',
+        listCommand: null,
+      },
+    ],
+    external: {
+      enabled: true,
+      url: PRIVATE_URL,
+      token: EXTERNAL_TOKEN,
+      port: 49999,
+      error: RAW_ERR,
+    },
+  }
+
+  const rawMcpInsight = [
+    {
+      serverId: 'io.github.github/github-mcp-server',
+      state: { state: 'running', instances: 2 },
+      tools: [
+        {
+          name: 'list_issues',
+          summary: `List issues from ${PRIVATE_URL}`,
+          bytes: 512,
+          tags: ['read-only'],
+          off: false,
+          change: 'added',
+          held: true,
+        },
+      ],
+      agents: [
+        { agentId: 'codex', carry: 'full', tokens: 128 },
+        { agentId: 'fake-agent', carry: 'full', tokens: 999 },
+      ],
+      changes: {
+        serverId: 'io.github.github/github-mcp-server',
+        guard: 'hold',
+        added: ['list_issues'],
+        changed: [],
+        removed: [],
+        since: 1_700_000_000_000,
+      },
+    },
+  ]
+
+  const rawCommunityItem = {
+    id: listingId,
+    handle: 'kettu-labs',
+    slug: 'tdd-flow',
+    name: 'TDD Flow',
+    kind: 'workflow',
+    description: 'Plan, write tests, implement and verify',
+    category: 'development',
+    tags: ['tdd', 'review'],
+    locales: {
+      'zh-CN': { title: 'TDD 工作流', description: '先写测试再实现并验证' },
+    },
+    runtimeTier: 1,
+    visibility: 'public',
+    official: true,
+    version: '1.1.0',
+    installs: 420,
+    updatedAt: '2026-04-02T00:00:00Z',
+    steps: ['spec', 'test', 'implement'],
+    adds: [{ label: 'steps', items: ['spec', 'test'] }],
+    icon: 'data:image/png;base64,BBBB',
+  }
+
+  const assertNoCanaries = (value, label) => {
+    const text = JSON.stringify(value)
+    for (const [name, canary] of [
+      ['SECRET', SECRET],
+      ['BEARER', BEARER],
+      ['EMAIL', EMAIL],
+      ['LOCAL_PATH', LOCAL_PATH],
+      ['WIN_PATH', WIN_PATH],
+      ['PRIVATE_URL', PRIVATE_URL],
+      ['CUSTOM_URL', CUSTOM_URL],
+      ['EXTERNAL_TOKEN', EXTERNAL_TOKEN],
+      ['fake-agent', 'fake-agent'],
+    ]) {
+      assert.ok(!text.includes(canary), `${label} leaked ${name}`)
+    }
+  }
+
+  const ctx = {
+    profile: '/tmp/profile',
+    locale: () => 'zh-CN',
+    cloud: () => cloudEnabled,
+    port: {
+      async request(method, params) {
+        calls.push([method, params])
+        if (failAll) throw new Error(RAW_ERR)
+        switch (method) {
+          case 'market.catalog':
+            if (catalogGate) await catalogGate.promise
+            if (failCatalog) throw new Error(RAW_ERR)
+            return rawCatalog
+          case 'market.search':
+            return { query: params.query, items: rawCatalog.sections[0].items, error: null }
+          case 'market.skills':
+            if (skillsGate) await skillsGate.promise
+            return rawSkills
+          case 'market.builtinSkills':
+            return rawBuiltinSkills
+          case 'market.skillFiles':
+            assert.notEqual(params.kind, 'local', 'Must never read arbitrary local skill paths')
+            return {
+              name: params.id,
+              description: `Skill desc ${EMAIL}`,
+              skillMd: `# Skill\nDo not leak ${PRIVATE_URL} or ${EMAIL}`,
+              files: [
+                { path: 'SKILL.md', size: 256 },
+                { path: '../escape.txt', size: 99 },
+                { path: WIN_PATH, size: 10 },
+              ],
+              truncated: false,
+            }
+          case 'plugins.list':
+            return { plugins: [makePlugin(pluginEnabled)] }
+          case 'plugins.setEnabled':
+            assert.equal(params.pluginId, pluginId)
+            pluginEnabled = params.enabled
+            return makePlugin(pluginEnabled)
+          case 'market.ownPlugins':
+            return rawOwnPlugins
+          case 'mcp.status':
+            return rawMcpStatus
+          case 'market.mcpInsight':
+            return params?.serverId
+              ? rawMcpInsight.filter((i) => i.serverId === params.serverId)
+              : rawMcpInsight
+          case 'market.connections':
+            return {
+              'io.github.github/github-mcp-server': {
+                state: 'connected',
+                account: EMAIL,
+              },
+            }
+          case 'market.mcpChecks':
+            return {
+              'io.github.github/github-mcp-server': {
+                state: 'error',
+                reason: 'timeout',
+                detail: RAW_ERR,
+              },
+            }
+          case 'market.mcpToolChanges':
+            return [rawMcpInsight[0].changes]
+          case 'market.keys':
+            return { 'io.github.github/github-mcp-server': ['GITHUB_PERSONAL_ACCESS_TOKEN'] }
+          case 'market.community':
+            return {
+              signedIn: true,
+              items: [rawCommunityItem],
+              next: 'cursor123',
+              yours: [],
+              error: null,
+            }
+          case 'market.communityListing':
+            if (params.id === 'tttttttttt') return { state: 'taken-down' }
+            return {
+              state: 'listed',
+              listing: {
+                ...rawCommunityItem,
+                about: `Full docs at ${PRIVATE_URL} by ${EMAIL}`,
+              },
+              server: null,
+              bundle: { from: 'url', url: PRIVATE_URL, sha256: 'a'.repeat(64) },
+              icon: 'data:image/png;base64,CCCC',
+            }
+          default:
+            throw new Error(`Unexpected host RPC method: ${method}`)
+        }
+      },
+    },
+    emit(id, data) {
+      assertNoCanaries(data, 'emitted event')
+      emitted.push({ id, data })
+    },
+  }
+
+  const service = new MarketService(ctx)
+
+  // 1. Strict whitelist validation without touching host port.
+  for (const [bad, code] of [
+    [null, 'invalid_request'],
+    [[], 'invalid_request'],
+    [{}, 'invalid_request'],
+    [{ action: 'installPlugin', pluginId }, 'unsupported_op'],
+    [{ action: 'uninstallPlugin', pluginId }, 'unsupported_op'],
+    [{ action: 'addMcp', text: 'npx foo' }, 'unsupported_op'],
+    [{ action: 'addSkill', path: LOCAL_PATH }, 'unsupported_op'],
+    [{ action: 'setSecret', pluginId, key: 'k', value: SECRET }, 'unsupported_op'],
+    [{ action: 'overview', extra: 1 }, 'unexpected_field'],
+    [{ action: 'overview', refresh: 'yes' }, 'invalid_request'],
+    [{ action: 'discover', source: 'bogus' }, 'invalid_request'],
+    [{ action: 'discover', mode: 'bogus' }, 'invalid_request'],
+    [{ action: 'discover', extra: 1 }, 'unexpected_field'],
+    [{ action: 'search' }, 'invalid_request'],
+    [{ action: 'search', query: '   ' }, 'invalid_request'],
+    [{ action: 'search', query: 'a'.repeat(121) }, 'invalid_request'],
+    [{ action: 'search', query: 'git', kind: 'invalid' }, 'invalid_request'],
+    [{ action: 'search', query: 'git', extra: true }, 'unexpected_field'],
+    [{ action: 'detail', kind: 'local', id: LOCAL_PATH }, 'invalid_request'],
+    [{ action: 'detail', kind: 'builtin-kettu', id: 'other' }, 'invalid_request'],
+    [{ action: 'detail', kind: 'plugin', id: 'not-a-plugin-id' }, 'invalid_request'],
+    [{ action: 'detail', kind: 'community', id: 'BAD_ID!' }, 'invalid_request'],
+    [{ action: 'detail', kind: 'skill', id: '../etc/passwd' }, 'invalid_request'],
+    [{ action: 'detail', kind: 'builtin-skill', id: '../bad' }, 'invalid_request'],
+    [{ action: 'detail', kind: 'mcp', id: 'bad id with spaces' }, 'invalid_request'],
+    [{ action: 'setPluginEnabled', pluginId: 'bad', enabled: true }, 'invalid_request'],
+    [{ action: 'setPluginEnabled', pluginId, enabled: 'yes' }, 'invalid_request'],
+    [{ action: 'setPluginEnabled', pluginId, enabled: false, extra: 1 }, 'unexpected_field'],
+  ]) {
+    const before = calls.length
+    await assert.rejects(() => service.handle(0, 1, bad), { name: 'PreviewError', code })
+    assert.equal(calls.length, before, `Rejected input called host: ${JSON.stringify(bad)}`)
+  }
+
+  // 2. First-paint overview calls ONLY the 8 fast local RPCs (never catalog/skills/ownPlugins/community).
+  calls.length = 0
+  const overview = await service.handle(0, 2, { action: 'overview' })
+  assertNoCanaries(overview, 'overview')
+  const calledMethods = new Set(calls.map(([m]) => m))
+  assert.equal(calledMethods.has('market.catalog'), false, 'overview must not await market.catalog')
+  assert.equal(calledMethods.has('market.skills'), false, 'overview must not await market.skills')
+  assert.equal(
+    calledMethods.has('market.ownPlugins'),
+    false,
+    'overview must not await market.ownPlugins',
+  )
+  assert.equal(
+    calledMethods.has('market.community'),
+    false,
+    'overview must not await market.community',
+  )
+  assert.equal(overview.action, 'overview')
+  assert.equal(overview.cloudEnabled, true)
+  assert.deepEqual(overview.remote, {
+    catalog: 'idle',
+    skills: 'idle',
+    ownPlugins: 'idle',
+    community: 'idle',
+  })
+  assert.equal(overview.skills.builtin.length, 1)
+  assert.equal(overview.plugins.installed.length, 1)
+  assert.equal(overview.plugins.installed[0].title, 'Telegram 桥接')
+  assert.equal(overview.plugins.installed[0].origin, null)
+  assert.deepEqual(overview.plugins.installed[0].toolAgents, ['codex'])
+  assert.equal(overview.mcp.builtin.running, true)
+  assert.equal(overview.mcp.builtin.externalEnabled, true)
+  assert.equal(overview.mcp.builtin.places.length, 1)
+  assert.equal(overview.mcp.servers.length, 1)
+  assert.equal(overview.mcp.servers[0].connectionState, 'connected')
+  assert.equal(overview.mcp.servers[0].checkReason, 'timeout')
+  assert.equal(overview.mcp.servers[0].pendingToolChanges, 1)
+  assert.equal(overview.mcp.servers[0].keysSetCount, 1)
+
+  // 3. Async discover uses { cached: true } by default and returns immediately while slow sources are pending.
+  calls.length = 0
+  emitted.length = 0
+  catalogGate = deferred()
+  skillsGate = deferred()
+  const ack = await service.handle(0, 3, { action: 'discover', source: 'all', mode: 'cached' })
+  assert.equal(ack.action, 'discover')
+  assert.equal(ack.started, true)
+  assert.equal(ack.remote.catalog, 'loading')
+  assert.equal(ack.remote.skills, 'loading')
+  const catalogCall = calls.find(([m]) => m === 'market.catalog')
+  const skillsCall = calls.find(([m]) => m === 'market.skills')
+  assert.deepEqual(catalogCall[1], { cached: true })
+  assert.deepEqual(skillsCall[1], { cached: true })
+
+  // While catalog & skills are still pending, local management and search stay immediately responsive!
+  const toggledOff = await service.handle(0, 4, {
+    action: 'setPluginEnabled',
+    pluginId,
+    enabled: false,
+  })
+  assertNoCanaries(toggledOff, 'toggle while remote loading')
+  assert.equal(toggledOff.plugin.enabled, false)
+  assert.equal(toggledOff.plugin.state, 'off')
+
+  const midSearch = await service.handle(0, 5, { action: 'search', query: 'github' })
+  assertNoCanaries(midSearch, 'search while remote loading')
+  assert.equal(midSearch.mcp.length, 2)
+  assert.equal(midSearch.community.length, 1)
+
+  // Deduplication: another cached discover while loading does not re-issue catalog/skills RPCs.
+  const callsBeforeDup = calls.length
+  const dupAck = await service.handle(0, 6, {
+    action: 'discover',
+    source: 'catalog',
+    mode: 'cached',
+  })
+  assert.equal(dupAck.started, false)
+  assert.equal(calls.length, callsBeforeDup)
+
+  // Resolve slow gates; verify independent push events arrive with sanitized data.
+  await flushMicrotasks()
+  assert.ok(
+    emitted.some(
+      (e) =>
+        e.data.event === 'discover' && e.data.source === 'community' && e.data.state === 'ready',
+    ),
+    'Fast remote source should push ready without waiting for slow catalog/skills',
+  )
+  assert.ok(
+    emitted.some(
+      (e) =>
+        e.data.event === 'discover' && e.data.source === 'ownPlugins' && e.data.state === 'ready',
+    ),
+  )
+  catalogGate.resolve()
+  skillsGate.resolve()
+  catalogGate = null
+  skillsGate = null
+  await flushMicrotasks()
+
+  const catalogPush = emitted.find(
+    (e) => e.data.event === 'discover' && e.data.source === 'catalog',
+  )
+  const skillsPush = emitted.find((e) => e.data.event === 'discover' && e.data.source === 'skills')
+  assert.equal(catalogPush.data.state, 'ready')
+  assert.equal(catalogPush.data.catalog.sections[0].items.length, 2)
+  assert.equal(skillsPush.data.state, 'ready')
+  assert.equal(skillsPush.data.skills.catalog.length, 1)
+  assert.equal(skillsPush.data.skills.own.length, 1)
+
+  // Subsequent overview immediately includes cached remote data + ready remote states.
+  const cachedOverview = await service.handle(0, 7, { action: 'overview' })
+  assertNoCanaries(cachedOverview, 'cached overview')
+  assert.equal(cachedOverview.remote.catalog, 'ready')
+  assert.equal(cachedOverview.remote.skills, 'ready')
+  assert.equal(cachedOverview.remote.ownPlugins, 'ready')
+  assert.equal(cachedOverview.remote.community, 'ready')
+  assert.equal(cachedOverview.catalog.sections[0].items.length, 2)
+  assert.equal(cachedOverview.community.items[0].runtimeTier, 'declarative')
+  assert.equal(cachedOverview.community.items[0].name, 'TDD 工作流')
+
+  // 4. Remote refresh failure surfaces honest 'error' state without breaking local overview.
+  failCatalog = true
+  emitted.length = 0
+  calls.length = 0
+  const refreshAck = await service.handle(0, 8, {
+    action: 'discover',
+    source: 'catalog',
+    mode: 'refresh',
+  })
+  assert.equal(refreshAck.started, true)
+  assert.deepEqual(calls.find(([m]) => m === 'market.catalog')[1], { refresh: true })
+  await flushMicrotasks()
+  const errPush = emitted.find((e) => e.data.event === 'discover' && e.data.source === 'catalog')
+  assert.equal(errPush.data.state, 'error')
+  assert.equal(errPush.data.catalog.hasError, true)
+  failCatalog = false
+
+  // Local overview still works cleanly after remote catalog error.
+  const afterRemoteErr = await service.handle(0, 9, { action: 'overview' })
+  assert.equal(afterRemoteErr.remote.catalog, 'error')
+  assert.equal(afterRemoteErr.plugins.installed.length, 1)
+
+  // 5. Total local failure surfaces safe error code without leaking RAW_ERR.
+  failAll = true
+  await assert.rejects(
+    () => service.handle(0, 10, { action: 'overview' }),
+    (err) => {
+      assert.equal(err.name, 'PreviewError')
+      assert.equal(err.code, 'request_failed')
+      assert.ok(!err.message.includes(SECRET))
+      return true
+    },
+  )
+  failAll = false
+
+  // 6. Cloud-off skips market.community and gates community detail.
+  cloudEnabled = false
+  calls.length = 0
+  const offlineOverview = await service.handle(0, 11, { action: 'overview' })
+  assert.equal(offlineOverview.cloudEnabled, false)
+  assert.equal(offlineOverview.remote.community, 'disabled')
+  await service.handle(0, 12, { action: 'discover', source: 'community', mode: 'refresh' })
+  assert.equal(
+    calls.some(([m]) => m === 'market.community'),
+    false,
+    'Cloud-off discover must not call market.community',
+  )
+  await assert.rejects(
+    () => service.handle(0, 13, { action: 'detail', kind: 'community', id: listingId }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  cloudEnabled = true
+
+  // 7. Search skips market.search when scoped to workflows.
+  calls.length = 0
+  const wfSearch = await service.handle(0, 14, {
+    action: 'search',
+    query: 'tdd',
+    kind: 'workflows',
+  })
+  assertNoCanaries(wfSearch, 'workflow search')
+  assert.equal(
+    calls.some(([m]) => m === 'market.search'),
+    false,
+  )
+  assert.equal(wfSearch.community.length, 1)
+
+  // 8. Detail projections for plugin, mcp, builtin-skill, builtin-kettu, community.
+  const pluginDetail = await service.handle(0, 15, {
+    action: 'detail',
+    kind: 'plugin',
+    id: pluginId,
+  })
+  assertNoCanaries(pluginDetail, 'plugin detail')
+  assert.equal(pluginDetail.detail.settings.length, 3)
+  assert.equal(pluginDetail.detail.warningsCount, 1)
+
+  const mcpDetail = await service.handle(0, 16, {
+    action: 'detail',
+    kind: 'mcp',
+    id: 'io.github.github/github-mcp-server',
+  })
+  assertNoCanaries(mcpDetail, 'mcp detail')
+  assert.equal(mcpDetail.detail.tools.length, 1)
+  assert.deepEqual(mcpDetail.detail.addedTools, ['list_issues'])
+
+  const skillDetail = await service.handle(0, 17, {
+    action: 'detail',
+    kind: 'builtin-skill',
+    id: 'kettu-artifacts',
+  })
+  assertNoCanaries(skillDetail, 'skill detail')
+  assert.deepEqual(skillDetail.detail.files, [{ name: 'SKILL.md', size: 256 }])
+
+  const builtinDetail = await service.handle(0, 18, {
+    action: 'detail',
+    kind: 'builtin-kettu',
+    id: 'kettu',
+  })
+  assertNoCanaries(builtinDetail, 'builtin-kettu detail')
+  assert.equal(builtinDetail.detail.builtin.tools.length, 2)
+
+  const communityDetail = await service.handle(0, 19, {
+    action: 'detail',
+    kind: 'community',
+    id: listingId,
+  })
+  assertNoCanaries(communityDetail, 'community detail')
+  assert.equal(communityDetail.detail.state, 'listed')
+  assert.equal(communityDetail.detail.hasBundle, true)
+
+  const takenDown = await service.handle(0, 20, {
+    action: 'detail',
+    kind: 'community',
+    id: 'tttttttttt',
+  })
+  assert.equal(takenDown.detail.state, 'taken-down')
+
+  // 9. Unknown plugin toggle rejects with not_found.
+  await assert.rejects(
+    () =>
+      service.handle(0, 21, {
+        action: 'setPluginEnabled',
+        pluginId: unknownPluginId,
+        enabled: true,
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+
+  // 10. Event coalescing prevents high-frequency refresh storms; close() finishes immediately even with pending discover.
+  emitted.length = 0
+  service.receive({ type: 'plugins.changed' })
+  service.receive({ type: 'plugins.changed' })
+  service.receive({
+    type: 'market.connectionChanged',
+    serverId: 'io.github.github/github-mcp-server',
+    connection: { state: 'error', message: RAW_ERR },
+  })
+  service.receive({ type: 'market.mcpCheckChanged', serverId: 'x', check: { state: 'checking' } })
+  service.receive({ type: 'market.skillTerminalChanged' })
+  service.receive({ type: 'usage.changed' })
+  assert.deepEqual(
+    emitted.map((e) => e.data),
+    [
+      { event: 'changed', scope: 'plugins' },
+      { event: 'changed', scope: 'mcp' },
+      { event: 'changed', scope: 'skills' },
+    ],
+  )
+
+  catalogGate = deferred()
+  await service.handle(0, 22, { action: 'discover', source: 'catalog', mode: 'refresh' })
+  await service.close()
+  emitted.length = 0
+  catalogGate.resolve()
+  await flushMicrotasks()
+  assert.equal(emitted.length, 0, 'Closed service must drop late remote discover completions')
+  service.receive({ type: 'plugins.changed' })
+  assert.equal(emitted.length, 0)
+  await assert.rejects(() => service.handle(0, 23, { action: 'overview' }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+}
+
+if (import.meta.main) {
+  const { runnerImport } = await import('vite')
+  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-market.ts'), {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  })
+  await verifyLiveMarket(module.MarketService)
+  console.log('Live market checks passed.')
+}

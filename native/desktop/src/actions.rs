@@ -23,7 +23,14 @@ impl Page {
     pub(crate) fn available_in_live(self) -> bool {
         matches!(
             self,
-            Self::Chat | Self::Overview | Self::Usage | Self::Settings
+            Self::Chat
+                | Self::Overview
+                | Self::Artifacts
+                | Self::Routines
+                | Self::Marketplace
+                | Self::Usage
+                | Self::Settings
+                | Self::Bots
         )
     }
 }
@@ -54,7 +61,11 @@ impl Workbench {
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
         self.layout.maximized = false;
-        self.page = place.page;
+        self.page = if self.live.is_some() && !place.page.available_in_live() {
+            Page::Chat
+        } else {
+            place.page
+        };
         self.split.navigate(place.session);
         if place.session != self.active {
             let previous = self.active;
@@ -523,5 +534,27 @@ impl Workbench {
                 cx,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_pages_open_new_surfaces_while_keeping_remote_desktop_closed() {
+        for page in [
+            Page::Chat,
+            Page::Overview,
+            Page::Artifacts,
+            Page::Routines,
+            Page::Marketplace,
+            Page::Usage,
+            Page::Settings,
+            Page::Bots,
+        ] {
+            assert!(page.available_in_live(), "{page:?} should be open in live");
+        }
+        assert!(!Page::RemoteDesktop.available_in_live());
     }
 }

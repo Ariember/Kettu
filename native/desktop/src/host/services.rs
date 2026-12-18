@@ -10,10 +10,15 @@ use serde_json::Value;
 #[serde(rename_all = "lowercase")]
 enum Service {
     Account,
+    Artifacts,
+    Bots,
     Files,
     Git,
+    Inbox,
+    Market,
     Options,
     Projects,
+    Routines,
     Search,
     Sessions,
     Settings,
@@ -81,10 +86,15 @@ impl Workbench {
         let result = error.map_or(Ok(data), Err);
         match service {
             Service::Account => self.receive_account(id, token, result, window, cx),
+            Service::Artifacts => self.receive_artifacts(id, token, result, window, cx),
+            Service::Bots => self.receive_bots(id, token, result, window, cx),
             Service::Files => self.receive_files(id, token, result, window, cx),
             Service::Git => self.receive_git(id, token, result, window, cx),
+            Service::Inbox => self.receive_inbox(id, token, result, window, cx),
+            Service::Market => self.receive_market(id, token, result, window, cx),
             Service::Options => self.receive_options(id, token, result, window, cx),
             Service::Projects => self.receive_projects(id, token, result, cx),
+            Service::Routines => self.receive_routines(id, token, result, window, cx),
             Service::Search => self.receive_search(id, token, result, window, cx),
             Service::Sessions => self.receive_sessions(id, token, result, window, cx),
             Service::Settings => self.receive_settings(id, token, result, window, cx),
@@ -106,6 +116,11 @@ impl Workbench {
         self.live_files.disconnect();
         self.live_terminal = Default::default();
         self.live_usage = Default::default();
+        self.live_inbox = Default::default();
+        self.live_artifacts = Default::default();
+        self.live_routines = Default::default();
+        self.live_market = Default::default();
+        self.live_bots = Default::default();
     }
 }
 
@@ -149,5 +164,43 @@ mod tests {
         assert!(
             matches!(failure.update, Update::Service(Frame{token:31,error:Some(e),..}) if e == "invalid_path")
         );
+    }
+
+    #[test]
+    fn service_pipe_accepts_new_live_services_and_rejects_unlisted_names() {
+        for (name, expected) in [
+            ("inbox", Service::Inbox),
+            ("artifacts", Service::Artifacts),
+            ("routines", Service::Routines),
+            ("market", Service::Market),
+            ("bots", Service::Bots),
+        ] {
+            let frame: Response = serde_json::from_value(json!({
+                "v": 1,
+                "op": "service",
+                "service": name,
+                "id": 0,
+                "token": 9,
+                "data": {"ok": true}
+            }))
+            .unwrap();
+            assert!(matches!(
+                frame.update,
+                Update::Service(Frame { service, token: 9, id: 0, error: None, .. }) if service == expected
+            ));
+        }
+        for bad in ["inbox.list", "bots.create", "marketplace", "remote_desktop"] {
+            assert!(
+                serde_json::from_value::<Response>(json!({
+                    "v": 1,
+                    "op": "service",
+                    "service": bad,
+                    "id": 0,
+                    "token": 1,
+                    "data": {}
+                }))
+                .is_err()
+            );
+        }
     }
 }

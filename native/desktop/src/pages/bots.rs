@@ -1,3 +1,5 @@
+mod live;
+
 use gpui::{AnyElement, Div, Entity, FontWeight, SharedString, div, prelude::*, px};
 use gpui_component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -180,6 +182,10 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        if self.live.is_some() {
+            return self.render_live_bots_page(width, height, window, cx);
+        }
+
         self.ensure_bots_inputs(window, cx);
         let t = self.theme;
         let pad_x = if width < 680.0 { 16.0 } else { 32.0 };
