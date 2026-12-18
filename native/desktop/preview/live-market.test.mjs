@@ -61,7 +61,7 @@ export async function verifyLiveMarket(MarketService) {
   let mcpHasActiveSession = true
   let mcpToolDiffMode = 'normal'
   let mcpAcceptHostConflict = false
-  let lastAcceptMcpParams = null
+  let lastAcceptMcpParams
   let mcpAcceptedTools = []
   let mcpToolDiffs = [
     {

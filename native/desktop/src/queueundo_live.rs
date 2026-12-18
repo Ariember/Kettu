@@ -64,6 +64,7 @@ pub(crate) enum QueueSendAction {
 /// - `Mod+Enter` across all send settings
 /// - `Mod+Shift+Enter` additionally when `sendKey === 'mod-enter'` (`!send_with_enter`)
 ///   and `runningSend === 'queue'` (`queue_while_running`).
+///
 /// Uses `keys::is_ime_preedit` instead of GPUI's `is_ime_in_progress` directly so
 /// Windows Enter without `key_char` is not falsely treated as IME composition.
 pub(crate) fn is_queue_send_now_shortcut(
