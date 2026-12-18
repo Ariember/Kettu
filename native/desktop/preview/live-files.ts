@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import nodePath from 'node:path'
-import { platform } from 'node:process'
+import { platform, stderr } from 'node:process'
 import type { HostEvent } from '@shared/agent-host'
 import {
   FILE_MATCH_CHARS,
@@ -20,7 +20,7 @@ import { portErrorCode } from '@shared/port-rpc'
 import { modelImageType } from '../../../src/agent-host/attachments'
 import { isInside, samePath } from '../../../src/agent-host/paths'
 import type { ServiceContext } from './live-services'
-import { PreviewError, toSafeErrorCode } from './protocol'
+import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import { workingPath } from './working'
 
 export const IMAGE_PREVIEW_LIMIT = 4 * 1024 * 1024
@@ -563,12 +563,20 @@ interface Confirmation {
 
 export interface FilesServiceOptions {
   readBytes?: PreviewBytesReader
+  onUnwatchError?: (code: SafeErrorCode) => void
+}
+
+function defaultReportUnwatchError(code: SafeErrorCode): void {
+  stderr.write(`Files unwatch failed (${code}).\n`)
 }
 
 export class FilesService {
   private readonly confirmations = new Map<number, Confirmation>()
   private readonly watches = new Map<string, Set<number>>()
+  private readonly pendingUnwatch = new Set<string>()
+  private readonly unwatching = new Map<string, Promise<void>>()
   private readonly readBytes: PreviewBytesReader
+  private readonly reportUnwatchError: (code: SafeErrorCode) => void
   private closed = false
 
   constructor(
@@ -576,6 +584,7 @@ export class FilesService {
     options: FilesServiceOptions = {},
   ) {
     this.readBytes = options.readBytes ?? readProjectPreviewBytes
+    this.reportUnwatchError = options.onUnwatchError ?? defaultReportUnwatchError
   }
 
   private rowMatchesWorkspace(id: number, projectPath: string): boolean {
@@ -586,8 +595,39 @@ export class FilesService {
     }
   }
 
-  private unwatchQuietly(projectPath: string): void {
-    void this.ctx.port.request('files.unwatch', { projectPath }).catch(() => {})
+  private scheduleUnwatch(projectPath: string): void {
+    if (this.watches.has(projectPath)) {
+      this.pendingUnwatch.delete(projectPath)
+      return
+    }
+    if (this.unwatching.has(projectPath)) {
+      return
+    }
+    this.pendingUnwatch.add(projectPath)
+    const task = this.ctx.port
+      .request('files.unwatch', { projectPath })
+      .then(
+        () => {
+          if (!this.watches.has(projectPath)) {
+            this.pendingUnwatch.delete(projectPath)
+          }
+        },
+        (error: unknown) => {
+          const code = toSafeErrorCode(error, 'cleanup_failed')
+          if (this.watches.has(projectPath)) {
+            this.pendingUnwatch.delete(projectPath)
+          } else {
+            this.pendingUnwatch.add(projectPath)
+          }
+          this.reportUnwatchError(code)
+        },
+      )
+      .finally(() => {
+        if (this.unwatching.get(projectPath) === task) {
+          this.unwatching.delete(projectPath)
+        }
+      })
+    this.unwatching.set(projectPath, task)
   }
 
   private pruneWatchers(projectPath: string): Set<number> | undefined {
@@ -600,7 +640,7 @@ export class FilesService {
     }
     if (watchers.size === 0) {
       this.watches.delete(projectPath)
-      this.unwatchQuietly(projectPath)
+      this.scheduleUnwatch(projectPath)
       return undefined
     }
     return watchers
@@ -613,7 +653,7 @@ export class FilesService {
         watchers.delete(id)
         if (watchers.size === 0) {
           this.watches.delete(watchedPath)
-          this.unwatchQuietly(watchedPath)
+          this.scheduleUnwatch(watchedPath)
         }
       }
     }
@@ -815,18 +855,27 @@ export class FilesService {
       switch (body.action) {
         case 'list': {
           fields(body)
+          const inflightUnwatch = this.unwatching.get(projectPath)
+          if (inflightUnwatch) {
+            await inflightUnwatch
+            if (this.closed) throw new PreviewError('session_closed')
+            if (!this.rowMatchesWorkspace(id, projectPath)) {
+              throw new PreviewError('operation_restricted')
+            }
+          }
           const startedWatch = !this.watches.has(projectPath)
           if (startedWatch) {
             await port.request('files.watch', { projectPath })
           }
           if (this.closed) {
-            if (startedWatch && !this.watches.has(projectPath)) this.unwatchQuietly(projectPath)
+            if (startedWatch && !this.watches.has(projectPath)) this.scheduleUnwatch(projectPath)
             throw new PreviewError('session_closed')
           }
           if (!this.rowMatchesWorkspace(id, projectPath)) {
-            if (startedWatch && !this.watches.has(projectPath)) this.unwatchQuietly(projectPath)
+            if (startedWatch && !this.watches.has(projectPath)) this.scheduleUnwatch(projectPath)
             throw new PreviewError('operation_restricted')
           }
+          this.pendingUnwatch.delete(projectPath)
           let watchers = this.watches.get(projectPath)
           if (!watchers) {
             watchers = new Set()
@@ -991,13 +1040,25 @@ export class FilesService {
   async close(): Promise<void> {
     this.closed = true
     this.confirmations.clear()
-    const projects = [...this.watches.keys()]
+    const active = [...this.watches.keys()]
     this.watches.clear()
-    try {
-      await Promise.all(
-        projects.map((projectPath) => this.ctx.port.request('files.unwatch', { projectPath })),
-      )
-    } catch {
+    if (this.unwatching.size > 0) {
+      await Promise.allSettled([...this.unwatching.values()])
+    }
+    const projects = [...new Set([...active, ...this.pendingUnwatch])]
+    this.pendingUnwatch.clear()
+    if (projects.length === 0) return
+    const results = await Promise.allSettled(
+      projects.map((projectPath) => this.ctx.port.request('files.unwatch', { projectPath })),
+    )
+    let failed = false
+    for (let i = 0; i < results.length; i += 1) {
+      if (results[i]?.status === 'rejected') {
+        failed = true
+        this.pendingUnwatch.add(projects[i]!)
+      }
+    }
+    if (failed) {
       throw new PreviewError('cleanup_failed')
     }
   }

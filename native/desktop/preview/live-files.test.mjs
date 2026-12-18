@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 
 const TINY_PNG = Buffer.from(
   '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
@@ -975,6 +976,187 @@ export async function verifyLiveFiles(FilesService) {
   releaseProbe()
   await assert.rejects(delayedProbe, blocked)
   await conflictService.close()
+
+  // Unwatch failure visibility, pending-unwatch release on close, re-watch protection,
+  // and no automatic retry/polling loop.
+  const dirA = 'E:\\secret-workspace\\alpha'
+  const dirB = 'E:\\secret-workspace\\beta'
+  const leakSecret = 'token=ghp_super_secret_unwatch_canary'
+  const uwCalls = []
+  const uwErrors = []
+  const uwBindings = new Map([
+    [1, dirA],
+    [2, dirB],
+  ])
+  let failUnwatchFor = new Set([dirA])
+  let pauseUnwatch = false
+  let releaseUnwatch
+  const uwService = new FilesService(
+    {
+      workspace(rowId, requestedPath) {
+        const bound = uwBindings.get(rowId)
+        if (!bound || requestedPath !== bound) throw new Error('workspace_mismatch')
+        return bound
+      },
+      project() {
+        throw new Error('must-not-use-ctx-project')
+      },
+      emit() {},
+      port: {
+        async request(method, params) {
+          uwCalls.push([method, params])
+          if (method === 'files.watch') return
+          if (method === 'files.list') {
+            return {
+              paths: ['a.txt'],
+              folders: [],
+              ignoredFolders: [],
+              externalSymlinks: [],
+              truncated: false,
+            }
+          }
+          if (method === 'files.unwatch') {
+            if (pauseUnwatch) {
+              pauseUnwatch = false
+              await new Promise((resolve) => {
+                releaseUnwatch = resolve
+              })
+            }
+            if (failUnwatchFor.has(params.projectPath)) {
+              throw new Error(`unwatch failed for ${params.projectPath} (${leakSecret})`)
+            }
+            return
+          }
+          throw new Error(`unexpected call: ${method}`)
+        },
+      },
+    },
+    {
+      onUnwatchError(code) {
+        uwErrors.push(code)
+      },
+    },
+  )
+  let uwTok = 0
+  const uwSend = (rowId, targetPath, action) =>
+    uwService.handle(rowId, ++uwTok, { project: targetPath, action })
+
+  // 1. Row 1 watches dirA then switches to dirB; dirA background unwatch fails with visible safe code
+  //    (no raw path / secret) and stays pending without auto-retry polling until close().
+  await uwSend(1, dirA, 'list')
+  uwBindings.set(1, dirB)
+  await uwSend(1, dirB, 'list')
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.deepEqual(uwErrors, ['cleanup_failed'])
+  assert(!JSON.stringify(uwErrors).includes(dirA))
+  assert(!JSON.stringify(uwErrors).includes(leakSecret))
+  assert.equal(
+    uwCalls.filter(([m, p]) => m === 'files.unwatch' && p.projectPath === dirA).length,
+    1,
+    'must not auto-retry/poll failed unwatch in background',
+  )
+
+  // 2. Re-watching dirA while it is in pendingUnwatch clears stale cleanup so dirA stays watched,
+  //    and in-flight unwatch settles before a new watch starts (never unwatches re-watched dir).
+  uwBindings.set(2, dirA)
+  await uwSend(2, dirA, 'list')
+  assert.equal(uwCalls.filter(([m, p]) => m === 'files.watch' && p.projectPath === dirA).length, 2)
+  // Trigger an in-flight unwatch for dirA, then immediately re-watch dirA before unwatch finishes.
+  failUnwatchFor = new Set()
+  pauseUnwatch = true
+  uwBindings.set(2, null)
+  uwService.receive({ type: 'session.summary', summary: { id: 's2' } })
+  uwBindings.set(2, dirA)
+  const rewatchPromise = uwSend(2, dirA, 'list')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const watchCountBeforeRelease = uwCalls.filter(
+    ([m, p]) => m === 'files.watch' && p.projectPath === dirA,
+  ).length
+  releaseUnwatch()
+  await rewatchPromise
+  assert.equal(
+    uwCalls.filter(([m, p]) => m === 'files.watch' && p.projectPath === dirA).length,
+    watchCountBeforeRelease + 1,
+    're-watch must run after in-flight unwatch settles',
+  )
+  const dirAEvents = uwCalls
+    .filter(([, p]) => p.projectPath === dirA && p.projectPath)
+    .map(([m]) => m)
+  assert.equal(dirAEvents.at(-2), 'files.watch')
+  assert.equal(dirAEvents.at(-1), 'files.list')
+
+  // 3. Failed background unwatch on dirB is retained and released on close();
+  //    if close() also fails unwatch, close() surfaces PreviewError('cleanup_failed').
+  failUnwatchFor = new Set([dirB])
+  uwBindings.set(1, null)
+  uwService.receive({ type: 'session.summary', summary: { id: 's1' } })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(uwErrors, ['cleanup_failed', 'cleanup_failed'])
+
+  // Allow dirB unwatch to succeed at close(): both active dirA and pending dirB are released.
+  failUnwatchFor = new Set()
+  const callsBeforeClose = uwCalls.length
+  await uwService.close()
+  const closeUnwatches = uwCalls
+    .slice(callsBeforeClose)
+    .filter(([m]) => m === 'files.unwatch')
+    .map(([, p]) => p.projectPath)
+    .sort()
+  assert.deepEqual(closeUnwatches, [dirA, dirB].sort())
+
+  // 4. Default stderr error reporter never leaks raw paths or credentials, and close() reports cleanup_failed.
+  const stderrChunks = []
+  const origStderrWrite = process.stderr.write.bind(process.stderr)
+  process.stderr.write = (chunk) => {
+    stderrChunks.push(String(chunk))
+    return true
+  }
+  try {
+    const leakBindings = new Map([[1, dirA]])
+    const leakService = new FilesService({
+      workspace(rowId, requestedPath) {
+        const bound = leakBindings.get(rowId)
+        if (!bound || requestedPath !== bound) throw new Error('workspace_mismatch')
+        return bound
+      },
+      project() {
+        throw new Error('must-not-use-ctx-project')
+      },
+      emit() {},
+      port: {
+        async request(method, params) {
+          if (method === 'files.watch') return
+          if (method === 'files.list') {
+            return {
+              paths: [],
+              folders: [],
+              ignoredFolders: [],
+              externalSymlinks: [],
+              truncated: false,
+            }
+          }
+          if (method === 'files.unwatch') {
+            throw new Error(`boom ${params.projectPath} ${leakSecret}`)
+          }
+          throw new Error(`unexpected: ${method}`)
+        },
+      },
+    })
+    await leakService.handle(1, 1, { project: dirA, action: 'list' })
+    leakBindings.set(1, null)
+    leakService.receive({ type: 'session.summary', summary: { id: 's-leak' } })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const written = stderrChunks.join('')
+    assert(
+      written.includes('cleanup_failed'),
+      `expected safe error code in stderr, got: ${written}`,
+    )
+    assert(!written.includes(dirA), 'stderr must never include raw projectPath')
+    assert(!written.includes(leakSecret), 'stderr must never include credentials')
+    await assert.rejects(leakService.close(), { code: 'cleanup_failed' })
+  } finally {
+    process.stderr.write = origStderrWrite
+  }
 
   // Session summary/removal immediately prunes stale delete confirmations and watchers.
   await wsSend(1, mainRepo, 'list')
