@@ -173,9 +173,59 @@ pub(super) async fn exercise(
         })
     })?;
     frame(path, "usage-picker", cx).await?;
-    cx.update(|window, cx| {
+    cx.update(|_, cx| {
         view.update(cx, |app, cx| {
             app.live_usage.picker = None;
+            // The test host reports no pooled account, so the frame adds one.
+            if let Some(snapshot) = app.live_usage.snapshot.as_mut() {
+                let limit = |window: &str, label: &str, used: f64, pool: &str| {
+                    crate::usage_live::PlanLimit {
+                        window: window.into(),
+                        label: label.into(),
+                        state: "ok".into(),
+                        used_percent: Some(used),
+                        resets_at: None,
+                        pool: Some(pool.into()),
+                    }
+                };
+                snapshot.limits.insert(
+                    0,
+                    crate::usage_live::PlanCard {
+                        agent_id: "antigravity".into(),
+                        harness_id: "antigravity".into(),
+                        name: "Google Antigravity".into(),
+                        tier: Some("AI Ultra".into()),
+                        limits: vec![
+                            limit("five_hour_gemini", "5-hour · Gemini", 7.0, "Gemini"),
+                            limit(
+                                "five_hour_claude",
+                                "5-hour · Claude & GPT",
+                                0.0,
+                                "Claude & GPT",
+                            ),
+                            limit("seven_day_gemini", "Weekly · Gemini", 65.0, "Gemini"),
+                            limit(
+                                "seven_day_claude",
+                                "Weekly · Claude & GPT",
+                                52.0,
+                                "Claude & GPT",
+                            ),
+                        ],
+                    },
+                );
+            }
+            app.open_plan_popover(true, cx);
+        })
+    })?;
+    frame(path, "plan-popover", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.open_plan_popover(false, cx);
+            if let Some(snapshot) = app.live_usage.snapshot.as_mut() {
+                snapshot
+                    .limits
+                    .retain(|card| card.agent_id != "antigravity");
+            }
             app.navigate(Page::Chat, window, cx);
             app.show_pane(Some(Pane::Surfaces), cx);
             app.focus_surfaces(window, cx);

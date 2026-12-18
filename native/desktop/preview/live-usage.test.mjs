@@ -120,6 +120,52 @@ export async function verifyLiveUsage(UsageService) {
       ],
     },
     {
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      harnessId: 'antigravity',
+      harnessName: 'Google Antigravity',
+      isDefault: true,
+      registered: true,
+      hidden: false,
+      disabled: false,
+      state: 'ready',
+      account: { kind: 'account', label: 'AI Ultra', email: EMAIL },
+      limits: [
+        {
+          window: 'five_hour_gemini_models',
+          label: '5-hour · Gemini Models',
+          usedPercent: 7,
+          resetsAt: 1_900_000_000_000,
+          state: 'ok',
+          observedAt: 1_800_000_000_000,
+        },
+        {
+          window: 'seven_day_gemini_models',
+          label: 'Weekly · Gemini Models',
+          usedPercent: 65,
+          resetsAt: 1_900_000_000_000,
+          state: 'ok',
+          observedAt: 1_800_000_000_000,
+        },
+        {
+          window: 'five_hour_claude_and_gpt_models',
+          label: '5-hour · Claude and GPT Models',
+          usedPercent: 0,
+          resetsAt: 1_900_000_000_000,
+          state: 'ok',
+          observedAt: 1_800_000_000_000,
+        },
+        {
+          window: 'seven_day_claude_and_gpt_models',
+          label: 'Weekly · Claude and GPT Models',
+          usedPercent: 52,
+          resetsAt: 1_900_000_000_000,
+          state: 'ok',
+          observedAt: 1_800_000_000_000,
+        },
+      ],
+    },
+    {
       id: 'fake-agent',
       name: 'Fake',
       harnessId: 'fake-agent',
@@ -245,8 +291,21 @@ export async function verifyLiveUsage(UsageService) {
   assert.ok(todayRes.hoursSummary !== null)
   assert.ok(todayRes.sameTimeSummary !== null)
   assert.deepEqual(todayRes.summary.agents, ['codex'])
-  assert.equal(todayRes.limits.length, 1)
+  assert.equal(todayRes.limits.length, 2)
   assert.equal(todayRes.limits[0].name, 'Codex')
+  assert.deepEqual(
+    todayRes.limits[0].limits.map((l) => l.pool),
+    [null, null],
+  )
+  assert.deepEqual(
+    todayRes.limits[1].limits.map((l) => [l.window, l.pool]),
+    [
+      ['five_hour_gemini_models', 'Gemini'],
+      ['five_hour_claude_and_gpt_models', 'Claude & GPT'],
+      ['seven_day_gemini_models', 'Gemini'],
+      ['seven_day_claude_and_gpt_models', 'Claude & GPT'],
+    ],
+  )
   assert.equal(todayRes.limits[0].tier, 'ChatGPT Plus')
   assert.deepEqual(
     todayRes.limits[0].limits.map((l) => l.window),
@@ -322,7 +381,7 @@ export async function verifyLiveUsage(UsageService) {
   service.receive({ type: 'usage.changed' })
   service.receive({ type: 'usage.status', status: rawStatus })
   service.receive({ type: 'agent.status', status: rawAgents[0] })
-  service.receive({ type: 'agent.status', status: rawAgents[1] })
+  service.receive({ type: 'agent.status', status: rawAgents[2] })
   assert.deepEqual(
     emitted.map((e) => e.data.event),
     ['changed', 'status', 'limits'],

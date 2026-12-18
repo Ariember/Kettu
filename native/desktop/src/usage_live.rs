@@ -276,10 +276,15 @@ pub(crate) struct UsageStatus {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanLimit {
+    #[serde(default)]
+    pub(crate) window: String,
     pub(crate) label: String,
     pub(crate) state: String,
     pub(crate) used_percent: Option<f64>,
     pub(crate) resets_at: Option<i64>,
+    /// The model pool column, such as Antigravity's "Gemini"; none for a single-ring card.
+    #[serde(default)]
+    pub(crate) pool: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
