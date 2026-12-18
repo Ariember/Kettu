@@ -1622,12 +1622,14 @@ mod tests {
 
     #[test]
     fn rejects_mismatched_token_or_row_switch_without_corrupting_state() {
-        let mut state = State::default();
-        state.overview_pending = Some(PendingOverview {
-            id: 1,
-            token: 10,
-            manual: false,
-        });
+        let mut state = State {
+            overview_pending: Some(PendingOverview {
+                id: 1,
+                token: 10,
+                manual: false,
+            }),
+            ..State::default()
+        };
 
         // Wrong token is ignored.
         let ignored = state.apply_response(1, 99, 1, Ok(sample_overview_json(1)));
@@ -1645,12 +1647,14 @@ mod tests {
 
     #[test]
     fn overview_reconciles_authorized_project_and_query_paginates_without_dupes() {
-        let mut state = State::default();
-        state.overview_pending = Some(PendingOverview {
-            id: 0,
-            token: 1,
-            manual: false,
-        });
+        let mut state = State {
+            overview_pending: Some(PendingOverview {
+                id: 0,
+                token: 1,
+                manual: false,
+            }),
+            ..State::default()
+        };
         let fx = state.apply_response(0, 1, 0, Ok(sample_overview_json(2)));
         assert!(fx.changed);
         assert!(fx.reload_query);
@@ -1717,9 +1721,11 @@ mod tests {
 
     #[test]
     fn push_changed_invalidates_only_when_revision_advances() {
-        let mut state = State::default();
-        state.overview_loaded = true;
-        state.revision = 5;
+        let mut state = State {
+            overview_loaded: true,
+            revision: 5,
+            ..State::default()
+        };
 
         let stale = state.apply_response(0, 0, 0, Ok(json!({ "event": "changed", "revision": 5 })));
         assert!(!stale.changed);

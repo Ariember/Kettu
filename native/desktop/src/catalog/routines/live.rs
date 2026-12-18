@@ -1333,10 +1333,9 @@ impl Workbench {
             .map(|run| (r.id.clone(), run.id.clone()));
 
         let last_run_summary = r
-            .active_run
-            .is_none()
-            .then(|| r.last_run.as_ref())
-            .flatten()
+            .last_run
+            .as_ref()
+            .filter(|_| r.active_run.is_none())
             .map(|last| {
                 let outcome = match last.status.as_str() {
                     "succeeded" => t.tr("Last: succeeded", "上次：成功"),

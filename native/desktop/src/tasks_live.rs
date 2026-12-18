@@ -330,13 +330,9 @@ impl Workbench {
             return;
         }
 
-        let resolved_outcome = outcome.or_else(|| {
-            if outcome_count == 1 && !first_outcome.is_empty() {
-                Some(first_outcome)
-            } else {
-                None
-            }
-        });
+        let fallback_outcome =
+            (outcome_count == 1 && !first_outcome.is_empty()).then_some(first_outcome);
+        let resolved_outcome = outcome.or(fallback_outcome);
         let Some(chosen_outcome) = resolved_outcome else {
             self.live_tasks.action_error = Some("invalid_request".into());
             self.notice(error_label("invalid_request", self.theme), cx);

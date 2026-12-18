@@ -769,14 +769,14 @@ struct MutationPayload {
 #[serde(tag = "event", rename_all = "camelCase")]
 enum PushEvent {
     Changed {
-        routine: WireRoutine,
+        routine: Box<WireRoutine>,
     },
     Removed {
         #[serde(rename = "routineId")]
         routine_id: String,
     },
     Run {
-        run: WireRun,
+        run: Box<WireRun>,
     },
 }
 
@@ -882,17 +882,18 @@ impl State {
         };
         match event {
             PushEvent::Changed { routine } => {
+                let routine = *routine;
                 let is_open_clean = match &self.view {
                     LiveView::Detail(id) if id == &routine.id => self
                         .routine(&routine.id)
                         .is_none_or(|prev| !self.draft.is_dirty(prev)),
                     _ => false,
                 };
-                self.upsert_routine(routine.clone());
                 if is_open_clean {
                     self.draft = LiveDraft::from_routine(&routine);
                     fx.sync_inputs = true;
                 }
+                self.upsert_routine(routine);
                 fx.changed = true;
             }
             PushEvent::Removed { routine_id } => {
@@ -908,6 +909,7 @@ impl State {
                 fx.changed = true;
             }
             PushEvent::Run { run } => {
+                let run = *run;
                 if let Some(r) = self.routines.iter_mut().find(|r| r.id == run.routine_id) {
                     if run.is_active() {
                         r.active_run = Some(run.clone());
@@ -1500,9 +1502,10 @@ impl Workbench {
             copy.every_from = None;
             copy
         } else {
-            let mut d = LiveDraft::default();
-            d.agent_id = self.live_routines.default_agent_id();
-            d
+            LiveDraft {
+                agent_id: self.live_routines.default_agent_id(),
+                ..LiveDraft::default()
+            }
         };
         if draft.agent_id.is_empty() {
             draft.agent_id = self.live_routines.default_agent_id();
@@ -2001,8 +2004,10 @@ mod tests {
 
     #[test]
     fn token_and_row_validation_rejects_stale_and_row_switched_responses() {
-        let mut state = State::default();
-        state.list_pending = Some(PendingList { id: 0, token: 7 });
+        let mut state = State {
+            list_pending: Some(PendingList { id: 0, token: 7 }),
+            ..State::default()
+        };
 
         // Wrong token or wrong row id is ignored.
         let ignored = state.apply_response(0, 8, 0, Ok(json!({ "routines": [] })));
@@ -2029,13 +2034,15 @@ mod tests {
 
     #[test]
     fn post_write_refresh_failure_surfaces_error_and_exits_new_draft() {
-        let mut state = State::default();
-        state.view = LiveView::NewDraft;
-        state.mutation_pending = Some(PendingMutation {
-            id: 0,
-            token: 12,
-            kind: MutationKind::Create,
-        });
+        let mut state = State {
+            view: LiveView::NewDraft,
+            mutation_pending: Some(PendingMutation {
+                id: 0,
+                token: 12,
+                kind: MutationKind::Create,
+            }),
+            ..State::default()
+        };
         let created = sample_routine();
         let fx = state.apply_response(
             0,

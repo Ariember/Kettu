@@ -322,17 +322,17 @@ fn format_mime(format: ImageFormat) -> &'static str {
 
 fn decode_base64(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
     let raw = input.as_bytes();
-    if raw.is_empty() || !raw.len().is_multiple_of(4) {
+    let (chunks, remainder) = raw.as_chunks::<4>();
+    if chunks.is_empty() || !remainder.is_empty() {
         return None;
     }
     let max_encoded = max_bytes.div_ceil(3) * 4;
     if raw.len() > max_encoded {
         return None;
     }
-    let mut out = Vec::with_capacity((raw.len() / 4) * 3);
-    let chunks = raw.chunks_exact(4);
+    let mut out = Vec::with_capacity(chunks.len() * 3);
     let total_chunks = chunks.len();
-    for (idx, chunk) in chunks.enumerate() {
+    for (idx, chunk) in chunks.iter().enumerate() {
         let last = idx + 1 == total_chunks;
         let a = b64_val(chunk[0])?;
         let b = b64_val(chunk[1])?;

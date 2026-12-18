@@ -366,7 +366,7 @@ pub(crate) enum Page {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Request {
+pub(crate) enum Operation {
     Status,
     Branches,
     Graph,
@@ -383,7 +383,9 @@ pub(crate) enum Request {
     Push,
 }
 
-impl Request {
+pub(crate) type Request = Operation;
+
+impl Operation {
     fn is_write(self) -> bool {
         matches!(
             self,

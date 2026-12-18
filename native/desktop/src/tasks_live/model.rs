@@ -460,7 +460,7 @@ struct TaskResponse {
 enum PushEvent {
     Changed {
         revision: u64,
-        task: TaskView,
+        task: Box<TaskView>,
     },
     Removed {
         revision: u64,
@@ -631,7 +631,7 @@ impl State {
                     }
                     self.last_revision = revision;
                     self.loaded = true;
-                    self.apply_view(task);
+                    self.apply_view(*task);
                     return ReceiveOutcome::Updated {
                         reload_detail: None,
                         clear_inputs: false,
@@ -1184,12 +1184,14 @@ mod tests {
 
     #[test]
     fn stale_row_or_token_responses_are_ignored() {
-        let mut state = State::default();
-        state.pending_list = Some(PendingList {
-            id: 0,
-            token: 10,
-            manual: false,
-        });
+        let mut state = State {
+            pending_list: Some(PendingList {
+                id: 0,
+                token: 10,
+                manual: false,
+            }),
+            ..Default::default()
+        };
         // Wrong token ignored.
         let ignored = state.apply_response(
             0,
@@ -1214,13 +1216,15 @@ mod tests {
 
     #[test]
     fn detail_switch_drops_previous_task_response_and_push_removal_clears_selection() {
-        let mut state = State::default();
-        state.selected_task_id = Some("t2".into());
-        state.pending_detail = Some(PendingDetail {
-            id: 0,
-            token: 5,
-            task_id: "t1".into(),
-        });
+        let mut state = State {
+            selected_task_id: Some("t2".into()),
+            pending_detail: Some(PendingDetail {
+                id: 0,
+                token: 5,
+                task_id: "t1".into(),
+            }),
+            ..Default::default()
+        };
         let dropped = state.apply_response(
             0,
             5,
@@ -1263,14 +1267,16 @@ mod tests {
 
     #[test]
     fn action_conflict_triggers_detail_reload() {
-        let mut state = State::default();
-        state.selected_task_id = Some("t1".into());
-        state.pending_action = Some(PendingAction {
-            id: 0,
-            token: 7,
-            task_id: "t1".into(),
-            kind: ActionKind::ReviewApprove,
-        });
+        let mut state = State {
+            selected_task_id: Some("t1".into()),
+            pending_action: Some(PendingAction {
+                id: 0,
+                token: 7,
+                task_id: "t1".into(),
+                kind: ActionKind::ReviewApprove,
+            }),
+            ..Default::default()
+        };
         let outcome = state.apply_response(0, 7, 0, Err("conflict".into()));
         assert_eq!(
             outcome,

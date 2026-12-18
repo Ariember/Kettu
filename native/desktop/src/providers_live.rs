@@ -817,13 +817,15 @@ mod tests {
 
     #[test]
     fn receive_errors_never_pretend_empty_success() {
-        let mut state = State::default();
-        state.pending = Some(Pending {
-            id: 0,
-            project: "/proj/a".to_owned(),
-            token: 3,
-            kind: PendingKind::Load,
-        });
+        let mut state = State {
+            pending: Some(Pending {
+                id: 0,
+                project: "/proj/a".to_owned(),
+                token: 3,
+                kind: PendingKind::Load,
+            }),
+            ..State::default()
+        };
         assert!(state.receive(0, 3, Some("/proj/a"), Err("request_failed".to_owned())));
         assert!(state.failed);
         assert!(state.snapshot.is_none());
