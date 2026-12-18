@@ -16,11 +16,10 @@ use crate::{
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar},
 };
 
-pub(crate) use catalog::SectionId;
 use catalog::{
-    ALL_SECTIONS, APP_SECTIONS, CLIENT_SECTIONS, HOST_SECTIONS, SearchResults, SubPage,
-    search_catalog,
+    ALL_SECTIONS, APP_SECTIONS, CLIENT_SECTIONS, HOST_SECTIONS, SearchResults, search_catalog,
 };
+pub(crate) use catalog::{SectionId, SubPage};
 use controls::{RowState, card, empty_state_card, ghost_btn, page_header};
 pub(crate) use shortcuts_page::{SHORTCUT_DEFS, combo_to_caps};
 use shortcuts_page::{ShortcutsState, render_shortcuts_page};
@@ -94,8 +93,10 @@ pub(crate) enum FontScale {
 pub(crate) enum EffortStyle {
     #[default]
     Dial,
+    Vernier,
     Spectrum,
     Wave,
+    Classic,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -160,6 +161,7 @@ pub(crate) struct Settings {
     pub(crate) effort_preview: EffortLevel,
     pub(crate) effort_ambient_glow: bool,
     pub(crate) app_icon_style: usize,
+    pub(crate) tray_icon_visible: bool,
     pub(crate) tray_icon_style: usize,
     pub(crate) zoom_pct: u16,
     pub(crate) text_scale: FontScale,
@@ -167,66 +169,113 @@ pub(crate) struct Settings {
     pub(crate) ui_font_idx: usize,
     pub(crate) prose_font_idx: usize,
     pub(crate) code_font_idx: usize,
+    pub(crate) toolbar_items: [bool; 8],
     pub(crate) hover_open_sidebar: bool,
     pub(crate) auto_follow_turns: bool,
     pub(crate) collapse_empty_panel: bool,
+    pub(crate) sidebar_pins_global: bool,
     pub(crate) sidebar_pages: [bool; 7],
 
     pub(crate) send_with_enter: bool,
     pub(crate) queue_while_running: bool,
     pub(crate) restore_cancelled_prompt: bool,
     pub(crate) restore_cancelled_attachments: bool,
+    pub(crate) new_session_list: usize,
     pub(crate) guided_questions: bool,
     pub(crate) thinking_mode: usize,
     pub(crate) auto_expand_tools: bool,
+    pub(crate) auto_expand_tools_mode: usize,
+    pub(crate) auto_expand_depth: usize,
     pub(crate) collapse_after_turn: bool,
+    pub(crate) outline_summaries: bool,
+    pub(crate) web_link_previews: bool,
+    pub(crate) prompt_cache_drop_notice: bool,
     pub(crate) prompt_cache_notices: bool,
     pub(crate) conversation_width: usize,
     pub(crate) wrap_code_blocks: bool,
+    pub(crate) expand_long_code_blocks: bool,
+    pub(crate) board_placement_floating: bool,
+    pub(crate) auto_hide_floating_board: bool,
+    pub(crate) new_session_board: usize,
 
     pub(crate) test_notifications_sent: usize,
     pub(crate) notify_turn_done: bool,
     pub(crate) notify_permission: bool,
+    pub(crate) notify_routines: bool,
     pub(crate) notify_failure: bool,
+    pub(crate) notify_bot_work: bool,
+    pub(crate) notify_updates: bool,
+    pub(crate) notify_plan_limits: bool,
     pub(crate) notify_sound: bool,
+    pub(crate) notify_sound_always: bool,
     pub(crate) notify_sound_preset: usize,
     pub(crate) dock_badge: bool,
 
     pub(crate) shortcuts: ShortcutsState,
 
     pub(crate) use_kettu_cloud: bool,
-    pub(crate) cloud_sync_items: [bool; 3],
+    pub(crate) sync_core_domains: [bool; 12],
+    pub(crate) sync_optional_domains: [bool; 4],
+    pub(crate) sync_auto_trust_handoff: bool,
+    pub(crate) sync_executable_gate: bool,
     pub(crate) browser_builtin: bool,
+    pub(crate) browser_engine_mode: usize,
     pub(crate) browser_isolate_projects: bool,
     pub(crate) browser_idle_idx: usize,
+    pub(crate) browser_open_links_in: usize,
     pub(crate) browser_confirm_links: bool,
     pub(crate) confirm_clear_browser: bool,
 
     pub(crate) remote_access: bool,
+    pub(crate) remote_prevent_sleep: usize,
+    pub(crate) remote_direct: bool,
+    pub(crate) remote_direct_web: bool,
+    pub(crate) remote_allow_forwards: bool,
+    pub(crate) remote_allow_lan_forwards: bool,
+    pub(crate) remote_inbox_confirm: bool,
+    pub(crate) remote_discoverable: bool,
+    pub(crate) remote_relay_push: bool,
+    pub(crate) remote_this_computer_name_mode: usize,
     pub(crate) default_agent_idx: usize,
     pub(crate) agent_model_idx: [usize; 3],
     pub(crate) agent_autocompact_pct: [u8; 3],
     pub(crate) auto_session_titles: bool,
+    pub(crate) light_model_mode: usize,
+    pub(crate) localize_upstream_titles: bool,
+    pub(crate) thinking_translation_mode: usize,
     pub(crate) prompt_suggestions: bool,
+    pub(crate) idle_release_mode: usize,
+    pub(crate) auto_archive_finished_sessions: bool,
     pub(crate) plan_limit_fallback: bool,
+    pub(crate) auto_switch_account_on_limit: bool,
     pub(crate) custom_roles: Vec<(String, String, String, String)>,
     pub(crate) harness_enabled: [bool; 6],
     pub(crate) memory_enabled: bool,
-    pub(crate) memory_auto_save: bool,
-    pub(crate) workflow_skills: bool,
-    pub(crate) workflow_hot_reload: bool,
+    pub(crate) bot_memory_enabled: bool,
+    pub(crate) workflows_enabled: bool,
+    pub(crate) workflows_suggest: bool,
+    pub(crate) workflows_max_steps: u8,
+    pub(crate) workflows_default_step_agent: usize,
+    pub(crate) workflows_auto_agents: [bool; 3],
     pub(crate) bot_concurrency: u8,
     pub(crate) bot_handoff_blocked: bool,
     pub(crate) bot_auto_archive: bool,
     pub(crate) git_background_fetch: bool,
-    pub(crate) git_autostage_untracked: bool,
+    pub(crate) new_session_workspace: usize,
+    pub(crate) autofix_max_failures: u8,
     pub(crate) terminal_shell_idx: usize,
+    pub(crate) terminal_font_idx: usize,
     pub(crate) terminal_font_size: u8,
     pub(crate) terminal_ctrl_c_copy: bool,
-    pub(crate) permission_policy: usize,
+    pub(crate) ssh_enabled: bool,
     pub(crate) strict_command_guard: bool,
+    pub(crate) computer_use_enabled: bool,
+    pub(crate) computer_use_remote_agent: bool,
+    pub(crate) computer_use_pause_on_use: bool,
+    pub(crate) agent_passwords: bool,
     pub(crate) artifacts_builtin_mcp: bool,
     pub(crate) artifacts_mirror_workspace: bool,
+    pub(crate) artifacts_auto_publish: bool,
     pub(crate) usage_local_scan: bool,
     pub(crate) usage_sidebar_mode: usize,
     pub(crate) usage_show_left: bool,
@@ -237,7 +286,8 @@ pub(crate) struct Settings {
     pub(crate) usage_sync_count: usize,
     pub(crate) scratch_cleared: bool,
     pub(crate) proxy_mode: ProxyMode,
-    pub(crate) proxy_apply_browser: bool,
+    pub(crate) browser_proxy_mode: usize,
+    pub(crate) record_steps_active: bool,
     pub(crate) detailed_diagnostics: bool,
     pub(crate) debug_mode: bool,
     pub(crate) beta_channel: bool,
@@ -286,6 +336,7 @@ impl Default for Settings {
             effort_preview: EffortLevel::High,
             effort_ambient_glow: false,
             app_icon_style: 0,
+            tray_icon_visible: true,
             tray_icon_style: 0,
             zoom_pct: 100,
             text_scale: FontScale::Default,
@@ -293,66 +344,113 @@ impl Default for Settings {
             ui_font_idx: 0,
             prose_font_idx: 0,
             code_font_idx: 0,
+            toolbar_items: [true; 8],
             hover_open_sidebar: true,
             auto_follow_turns: true,
             collapse_empty_panel: false,
+            sidebar_pins_global: false,
             sidebar_pages: [true; 7],
 
             send_with_enter: true,
             queue_while_running: true,
             restore_cancelled_prompt: false,
             restore_cancelled_attachments: false,
+            new_session_list: 0,
             guided_questions: false,
             thinking_mode: 2,
             auto_expand_tools: false,
+            auto_expand_tools_mode: 0,
+            auto_expand_depth: 0,
             collapse_after_turn: false,
+            outline_summaries: true,
+            web_link_previews: true,
+            prompt_cache_drop_notice: true,
             prompt_cache_notices: true,
             conversation_width: 1,
             wrap_code_blocks: false,
+            expand_long_code_blocks: false,
+            board_placement_floating: true,
+            auto_hide_floating_board: true,
+            new_session_board: 1,
 
             test_notifications_sent: 0,
             notify_turn_done: true,
             notify_permission: true,
+            notify_routines: true,
             notify_failure: true,
+            notify_bot_work: false,
+            notify_updates: true,
+            notify_plan_limits: true,
             notify_sound: false,
+            notify_sound_always: false,
             notify_sound_preset: 0,
             dock_badge: true,
 
             shortcuts: ShortcutsState::default(),
 
             use_kettu_cloud: true,
-            cloud_sync_items: [true, true, false],
+            sync_core_domains: [true; 12],
+            sync_optional_domains: [false; 4],
+            sync_auto_trust_handoff: true,
+            sync_executable_gate: false,
             browser_builtin: true,
+            browser_engine_mode: 0,
             browser_isolate_projects: true,
             browser_idle_idx: 1,
+            browser_open_links_in: 0,
             browser_confirm_links: true,
             confirm_clear_browser: false,
 
             remote_access: false,
+            remote_prevent_sleep: 1,
+            remote_direct: true,
+            remote_direct_web: false,
+            remote_allow_forwards: true,
+            remote_allow_lan_forwards: false,
+            remote_inbox_confirm: true,
+            remote_discoverable: true,
+            remote_relay_push: true,
+            remote_this_computer_name_mode: 0,
             default_agent_idx: 0,
             agent_model_idx: [0, 0, 0],
             agent_autocompact_pct: [85, 85, 85],
             auto_session_titles: true,
+            light_model_mode: 0,
+            localize_upstream_titles: true,
+            thinking_translation_mode: 0,
             prompt_suggestions: true,
+            idle_release_mode: 0,
+            auto_archive_finished_sessions: true,
             plan_limit_fallback: false,
+            auto_switch_account_on_limit: false,
             custom_roles: Vec::new(),
             harness_enabled: [true, true, true, true, true, true],
             memory_enabled: true,
-            memory_auto_save: true,
-            workflow_skills: true,
-            workflow_hot_reload: true,
+            bot_memory_enabled: true,
+            workflows_enabled: true,
+            workflows_suggest: true,
+            workflows_max_steps: 3,
+            workflows_default_step_agent: 0,
+            workflows_auto_agents: [true, true, false],
             bot_concurrency: 2,
             bot_handoff_blocked: true,
-            bot_auto_archive: true,
+            bot_auto_archive: false,
             git_background_fetch: false,
-            git_autostage_untracked: false,
+            new_session_workspace: 0,
+            autofix_max_failures: 3,
             terminal_shell_idx: 0,
+            terminal_font_idx: 0,
             terminal_font_size: 13,
             terminal_ctrl_c_copy: false,
-            permission_policy: 0,
+            ssh_enabled: false,
             strict_command_guard: true,
+            computer_use_enabled: false,
+            computer_use_remote_agent: false,
+            computer_use_pause_on_use: true,
+            agent_passwords: false,
             artifacts_builtin_mcp: true,
             artifacts_mirror_workspace: false,
+            artifacts_auto_publish: false,
             usage_local_scan: true,
             usage_sidebar_mode: 0,
             usage_show_left: false,
@@ -363,7 +461,8 @@ impl Default for Settings {
             usage_sync_count: 0,
             scratch_cleared: false,
             proxy_mode: ProxyMode::System,
-            proxy_apply_browser: true,
+            browser_proxy_mode: 0,
+            record_steps_active: false,
             detailed_diagnostics: false,
             debug_mode: false,
             beta_channel: false,
@@ -1070,31 +1169,40 @@ impl Workbench {
                     .child(t.tr("Settings for", "设置对象")),
             )
             .child(
-                controls::select_button(t, "btn-settings-host-picker", t.tr("Settings for this computer", "设置对象，本机"), picker_open)
-                    .track_focus(&picker_focus)
-                    .min_w(px(160.))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.open_menu = None;
-                        this.settings.host_picker_open = !this.settings.host_picker_open;
-                        this.settings.nav_scroll.scroll_to_item(HOST_PICKER_INDEX);
-                        cx.notify();
-                    }))
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(8.))
-                            .child(row().size(px(16.)).justify_center().child(icon(host_mark, 14., t.c("shell-faint"))))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(t.ui))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(t.c("shell-ink"))
-                                    .child(t.tr("This computer", "本机")),
-                            ),
-                    )
-                    .child(icon("ArrowDown01Icon", 14., t.c("shell-faint"))),
+                controls::select_button(
+                    t,
+                    "btn-settings-host-picker",
+                    t.tr("Settings for this computer", "设置对象，本机"),
+                    picker_open,
+                )
+                .track_focus(&picker_focus)
+                .min_w(px(160.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.open_menu = None;
+                    this.settings.host_picker_open = !this.settings.host_picker_open;
+                    this.settings.nav_scroll.scroll_to_item(HOST_PICKER_INDEX);
+                    cx.notify();
+                }))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(row().size(px(16.)).justify_center().child(icon(
+                            host_mark,
+                            14.,
+                            t.c("shell-faint"),
+                        )))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(t.ui))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(t.c("shell-ink"))
+                                .child(t.tr("This computer", "本机")),
+                        ),
+                )
+                .child(icon("ArrowDown01Icon", 14., t.c("shell-faint"))),
             )
             .when(picker_open, |el| {
                 el.child(
@@ -1113,7 +1221,9 @@ impl Workbench {
                                 .aria_selected(true)
                                 .focusable()
                                 .tab_stop(true)
-                                .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
+                                .focus_visible(|s| {
+                                    s.border_1().border_color(t.c("focus-ring-color"))
+                                })
                                 .cursor_pointer()
                                 .h(px(30.))
                                 .px(px(8.))
@@ -1144,7 +1254,7 @@ impl Workbench {
                                 )
                                 .child(icon("Tick02Icon", 13., t.c("control-on"))),
                         )
-                        .when(self.live.is_none(), |el| el.child(
+                        .child(
                             row()
                                 .id("host-opt-add-remote")
                                 .role(gpui::Role::Button)
@@ -1160,11 +1270,6 @@ impl Workbench {
                                 .hover(|s| s.bg(t.c("bg-hover")))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.open_section(SectionId::Remote);
-                                    let msg = this.theme.tr(
-                                        "Opened Remote control — remote pairing is isolated in local preview.",
-                                        "已跳转至「远程控制」— 本地隔离模式不连接外部远程电脑。",
-                                    );
-                                    this.notice(msg, cx);
                                     cx.notify();
                                 }))
                                 .child(icon("Add01Icon", 13., t.c("shell-muted")))
@@ -1174,7 +1279,7 @@ impl Workbench {
                                         .text_color(t.c("shell-muted"))
                                         .child(t.tr("Add computer…", "添加电脑…")),
                                 ),
-                        )),
+                        ),
                 )
             });
 
@@ -1276,24 +1381,17 @@ impl Workbench {
             })
             .flex_shrink_0()
             .mt(px(gap))
-            .when(
-                sec == if self.live.is_some() {
-                    SectionId::About
-                } else {
-                    APP_SECTIONS[0]
-                },
-                |s| {
-                    s.mt(px(12.)).relative().child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .top(px(-6.))
-                            .h(px(0.5))
-                            .bg(t.c("border-subtle")),
-                    )
-                },
-            )
+            .when(sec == APP_SECTIONS[0], |s| {
+                s.mt(px(12.)).relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(-6.))
+                        .h(px(0.5))
+                        .bg(t.c("border-subtle")),
+                )
+            })
             .cursor_pointer()
             .h(px(height))
             .px(px(6.))
@@ -1596,31 +1694,30 @@ mod tests {
     }
 
     #[test]
-    fn live_search_excludes_unavailable_sections_and_browser_engine_controls() {
+    fn live_search_keeps_all_sections_and_excludes_unsupported_shortcuts() {
         for query in ["global hotkey", "toggleSwarm"] {
             assert!(!search_catalog(query, false).hits.is_empty());
             assert!(
                 search_catalog(query, true)
                     .hits
                     .iter()
-                    .all(|hit| { !matches!(hit.row_id, "shortcut-global-toggle" | "toggleSwarm") })
+                    .all(|hit| !matches!(hit.row_id, "shortcut-global-toggle" | "toggleSwarm"))
             );
         }
-        for query in ["Remote", "WebView", "Updates", "代理", "usage", "设置"] {
-            let results = search_catalog(query, true);
+        for query in [
+            "Remote",
+            "Updates",
+            "代理",
+            "usage",
+            "工作流",
+            "工作树",
+            "SSH",
+        ] {
             assert!(
-                results
-                    .hits
-                    .iter()
-                    .all(|row| row.section.available_in_live() && row.row_id != "browser-engine")
+                !search_catalog(query, true).hits.is_empty(),
+                "expected live search hit for {query}"
             );
         }
-        assert!(
-            search_catalog("WebView", false)
-                .hits
-                .iter()
-                .any(|row| row.row_id == "browser-engine")
-        );
         assert!(
             search_catalog("许可证", true)
                 .hits

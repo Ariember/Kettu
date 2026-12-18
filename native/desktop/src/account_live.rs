@@ -681,8 +681,121 @@ impl Workbench {
                 },
             ));
         }
+        let enabled_sync_count = self
+            .settings
+            .sync_core_domains
+            .iter()
+            .filter(|&&v| v)
+            .count();
+        let sync_meta = if !cloud {
+            t.tr("Off", "已关闭").to_owned()
+        } else if t.zh {
+            format!("{enabled_sync_count}/12 项")
+        } else {
+            format!("{enabled_sync_count}/12 enabled")
+        };
+        let other_connections = [
+            (t.tr("Updates & themes", "更新和主题"), "GitHub"),
+            (
+                t.tr("Agent & marketplace installs", "智能体和市场的安装"),
+                t.tr("npm and publishers", "npm 和各发布者"),
+            ),
+            (
+                t.tr("Site icons next to links", "链接前的网站图标"),
+                "Google",
+            ),
+            (
+                t.tr("Your agents", "你的智能体"),
+                t.tr("Their own providers", "它们自己的服务商"),
+            ),
+        ];
+        let mut others_list = col().gap(px(6.)).mt(px(6.));
+        for (name, source) in other_connections {
+            others_list = others_list.child(
+                row()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-ink"))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(source),
+                    ),
+            );
+        }
+        let others_row = col()
+            .px(px(16.))
+            .py(px(12.))
+            .border_t(px(0.5))
+            .border_color(t.c("border-subtle"))
+            .child(title(t, t.tr("Other connections", "其他连接")))
+            .child(detail(
+                t,
+                t.tr(
+                    "Not controlled by Kettu cloud; these work regardless:",
+                    "不归 Kettu 云服务管，开关都照常：",
+                ),
+            ))
+            .child(others_list);
+        let sync_card = surface_card(t)
+            .mt(px(12.))
+            .bg(t.c("shell-card"))
+            .overflow_hidden()
+            .child(
+                row()
+                    .id("live-nav-cloud-sync")
+                    .role(gpui::Role::Button)
+                    .aria_label(t.tr("Cloud sync", "云同步"))
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .min_h(px(60.))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .gap(px(12.))
+                    .justify_between()
+                    .hover(|s| s.bg(t.c("shell-hover")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.subpage = Some(crate::settings::SubPage::CloudSync);
+                        this.settings.scroll_epoch += 1;
+                        cx.notify();
+                    }))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(12.))
+                            .child(icon("CloudUploadIcon", 18., t.c("shell-ink")))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(title(t, t.tr("Cloud sync", "云同步")))
+                                    .child(detail(
+                                        t,
+                                        t.tr(
+                                            "Sync settings, themes, skills, roles, memory, and secrets end-to-end encrypted.",
+                                            "端到端加密同步设置、主题、技能、角色、记忆与凭据库。",
+                                        ),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(detail(t, sync_meta))
+                            .child(icon("ArrowRight01Icon", 15., t.c("shell-faint"))),
+                    ),
+            );
         page = page
-            .child(card.child(cloud_row))
+            .child(card.child(cloud_row).child(others_row))
+            .child(sync_card)
             .child(
                 title(t, t.tr("Local CLI accounts", "本机 CLI 账号"))
                     .mt(px(24.))

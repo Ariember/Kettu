@@ -175,15 +175,22 @@ impl Snapshot {
         s.effort_ambient_glow = a.effort_glow;
         s.always_reduce_motion = a.reduce_motion == "always";
         s.effort_style = match a.effort_style.as_str() {
+            "vernier" => EffortStyle::Vernier,
             "spectrum" => EffortStyle::Spectrum,
             "harmonic" => EffortStyle::Wave,
+            "classic" => EffortStyle::Classic,
             _ => EffortStyle::Dial,
         };
         let th = &self.thread;
         s.restore_cancelled_prompt = th.restore_prompt_on_cancel;
         s.restore_cancelled_attachments = th.restore_attachments_on_cancel;
         s.guided_questions = th.guided_questions;
-        s.auto_expand_tools = th.auto_expand_tools == "all";
+        s.auto_expand_tools_mode = match th.auto_expand_tools.as_str() {
+            "all" => 2,
+            "failed" => 1,
+            _ => 0,
+        };
+        s.auto_expand_tools = s.auto_expand_tools_mode == 2;
         s.collapse_after_turn = th.auto_collapse_after_turn;
         s.prompt_cache_notices = th.prompt_cache_expiry_notice;
         s.browser_confirm_links = th.confirm_links;
@@ -262,14 +269,22 @@ pub(crate) fn capture(s: &Settings) -> Value {
             "closeSidePanelWithLastTab": s.collapse_empty_panel, "sidebarHidden": hidden,
             "fonts": {"ui": s.ui_family(), "prose": s.prose_family(), "code": s.code_family()},
             "effortGlow": s.effort_ambient_glow, "effortStyle": match s.effort_style {
-                EffortStyle::Dial => "morph", EffortStyle::Spectrum => "spectrum", EffortStyle::Wave => "harmonic"
+                EffortStyle::Dial => "morph",
+                EffortStyle::Vernier => "vernier",
+                EffortStyle::Spectrum => "spectrum",
+                EffortStyle::Wave => "harmonic",
+                EffortStyle::Classic => "classic",
             },
         },
         "thread": {
             "restorePromptOnCancel": s.restore_cancelled_prompt,
             "restoreAttachmentsOnCancel": s.restore_cancelled_attachments,
             "guidedQuestions": s.guided_questions,
-            "autoExpandTools": if s.auto_expand_tools {"all"} else {"none"},
+            "autoExpandTools": match s.auto_expand_tools_mode {
+                2 => "all",
+                1 => "failed",
+                _ => if s.auto_expand_tools { "all" } else { "none" },
+            },
             "autoCollapseAfterTurn": s.collapse_after_turn,
             "promptCacheExpiryNotice": s.prompt_cache_notices, "confirmLinks": s.browser_confirm_links,
             "thoughtExpand": if s.thinking_mode == 1 {"expanded"} else {"collapsed"}
