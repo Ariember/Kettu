@@ -13,6 +13,11 @@ import {
 } from '@shared/workflow'
 import type { ServiceContext } from './live-services'
 import {
+  handleSessionSearch,
+  parseSessionSearchRequest,
+  type SessionSearchRequest,
+} from './live-search-session'
+import {
   messageAnchor,
   parseEntryId,
   parseU32,
@@ -48,7 +53,9 @@ const VALID_WORKFLOW_APPROVALS: ReadonlySet<string> = new Set<string>([
 
 type ResourceKind = 'tasks' | 'workflows'
 type ParsedRequest =
-  { action: 'search'; query: string } | { action: 'resources'; kinds: ResourceKind[] }
+  | { action: 'search'; query: string }
+  | { action: 'resources'; kinds: ResourceKind[] }
+  | SessionSearchRequest
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -79,6 +86,8 @@ function parseRequest(data: unknown): ParsedRequest {
     }
     return { action: 'resources', kinds }
   }
+  const sessionReq = parseSessionSearchRequest(data)
+  if (sessionReq) return sessionReq
   throw new PreviewError('unsupported_op')
 }
 
@@ -319,9 +328,12 @@ export class SearchService {
     }
   }
 
-  async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
+  async handle(id: number, token: number, data: unknown): Promise<unknown> {
     if (this.closing) throw new PreviewError('request_failed')
     const req = parseRequest(data)
+    if (req.action === 'sessionFind' || req.action === 'sessionOutline') {
+      return handleSessionSearch(this.ctx, id, token, req, () => this.closing)
+    }
     if (req.action === 'resources') {
       const wantTasks = req.kinds.includes('tasks')
       const wantWorkflows = req.kinds.includes('workflows')

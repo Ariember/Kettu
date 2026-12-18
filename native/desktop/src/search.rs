@@ -1,5 +1,6 @@
 mod find;
 mod global;
+mod history_hits;
 mod index;
 mod live;
 mod outline;
@@ -32,7 +33,9 @@ pub(crate) struct Search {
     resources: resources::LiveResources,
     reveal: Option<live::Reveal>,
     find: FindState,
+    session_find: history_hits::SessionFindState,
     outline: OutlineState,
+    session_outline: history_hits::SessionOutlineState,
 }
 
 impl Workbench {
@@ -123,6 +126,8 @@ impl Workbench {
         self.ensure_finder_inputs(window, cx);
         self.finder.history = Default::default();
         self.finder.reveal = None;
+        self.finder.session_find.clear_locator();
+        self.finder.session_outline.clear_locator();
         self.sidebar.close_popups();
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
@@ -146,6 +151,7 @@ impl Workbench {
                 if let Some(inp) = self.finder.find_input.clone() {
                     if switched_session {
                         self.finder.find.cursor = None;
+                        self.finder.session_find.reset();
                         inp.update(cx, |s, cx| {
                             s.set_value(String::new(), window, cx);
                             s.focus(window, cx);
@@ -163,6 +169,15 @@ impl Workbench {
                 }
             }
             Mode::Outline => {
+                let active = self.active;
+                let key = self
+                    .sessions
+                    .get(active)
+                    .and_then(history_hits::bound_session_key)
+                    .map(str::to_owned);
+                self.finder
+                    .session_outline
+                    .mark_stale_for_open(active, key.as_deref());
                 self.finder.outline.invalidate();
                 if let Some(inp) = self.finder.outline_input.clone() {
                     inp.update(cx, |s, cx| {
@@ -170,13 +185,8 @@ impl Workbench {
                         s.focus(window, cx);
                     });
                 }
-                let active = self.active;
-                let t = self.theme;
-                if let Some(session) = self.sessions.get(active) {
-                    self.finder
-                        .outline
-                        .sync(active, session, "", t, &mut self.finder.index);
-                }
+                let _ = self.sync_session_outline(cx);
+                self.sync_outline_state(active, "");
                 let reading_msg = self.current_reading_user_msg(active);
                 self.finder.outline.align_to_reading(reading_msg);
             }

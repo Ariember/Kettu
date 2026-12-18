@@ -371,6 +371,260 @@ export async function verifyLiveSearch(SearchService) {
   await assert.rejects(resourceService.handle(0, 5, { action: 'resources', kinds: ['tasks'] }), {
     code: 'request_failed',
   })
+
+  // Session-scoped read-only find (`sessions.find`) and stored outline (`sessions.outline`).
+  // Must resolve bound row session strictly, never call `sessions.outlineTitles`, redact secrets,
+  // convert entry IDs to opaque anchors, bound responses, and map legacy/permission errors safely.
+  const sessionAnchor = (sessionId, entryId) =>
+    createHash('sha256')
+      .update(JSON.stringify([sessionId, entryId]))
+      .digest('hex')
+  const sessionCalls = []
+  const sessionBindings = new Map([
+    [1, 'sess-live'],
+    [2, 'sess-archived'],
+    [3, 'sess-fake'],
+    [4, 'sess-subagent'],
+  ])
+  const sessionListed = new Set(['sess-live', 'sess-fake', 'sess-subagent'])
+  const sessionSummaries = new Map([
+    ['sess-live', { id: 'sess-live', agentId: 'claude-code', archivedAt: null }],
+    ['sess-archived', { id: 'sess-archived', agentId: 'claude-code', archivedAt: 1700000000000 }],
+    ['sess-fake', { id: 'sess-fake', agentId: 'fake-agent', archivedAt: null }],
+    ['sess-subagent', { id: 'sess-subagent', agentId: 'codex', archivedAt: null }],
+  ])
+  const sessionViews = new Map([
+    [1, { id: 'sess-live', agentId: 'claude-code', origin: 'user' }],
+    [4, { id: 'sess-subagent', agentId: 'codex', origin: 'subagent' }],
+  ])
+  let findAnswer = () => ({ matches: [], capped: false, indexing: null })
+  let outlineAnswer = () => ({ entries: [] })
+  const sessionService = new SearchService({
+    listed: (key) => sessionListed.has(key),
+    session: (rowId) => {
+      const key = sessionBindings.get(rowId)
+      if (!key) {
+        const err = new Error('session_not_started')
+        err.name = 'PreviewError'
+        err.code = 'session_not_started'
+        throw err
+      }
+      return key
+    },
+    sessionDirectory: {
+      get: (key) => sessionSummaries.get(key),
+    },
+    recoverySession: (rowId) => sessionViews.get(rowId),
+    port: {
+      async request(method, params) {
+        sessionCalls.push([method, params])
+        if (method === 'sessions.find') return findAnswer()
+        if (method === 'sessions.outline') return outlineAnswer()
+        assert.fail(`Forbidden or unexpected host method: ${method}`)
+      },
+    },
+  })
+
+  // Reject malformed payloads, extra fields, bad row/token, unbound/archived/fake/subagent rows.
+  for (const bad of [
+    { action: 'sessionFind', query: 'hello', sessionId: 'sess-live' },
+    { action: 'sessionFind', query: 'hello', limit: 10 },
+    { action: 'sessionFind', query: '' },
+    { action: 'sessionFind', query: 'a' },
+    { action: 'sessionFind', query: 'ab\ncd' },
+    { action: 'sessionFind', query: '\ud800x' },
+    { action: 'sessionOutline', generate: true },
+    { action: 'sessionOutline', sessionId: 'sess-live' },
+  ]) {
+    await assert.rejects(sessionService.handle(1, 10, bad), { name: 'PreviewError' })
+  }
+  await assert.rejects(
+    sessionService.handle(1, 10, { action: 'sessionFind', query: '🌍'.repeat(100) + 'a' }),
+    { code: 'text_too_long' },
+  )
+  await assert.rejects(sessionService.handle(1, 0, { action: 'sessionOutline' }), {
+    code: 'invalid_token',
+  })
+  await assert.rejects(sessionService.handle(-1, 10, { action: 'sessionOutline' }), {
+    code: 'invalid_session_id',
+  })
+  await assert.rejects(sessionService.handle(99, 10, { action: 'sessionFind', query: 'hello' }), {
+    code: 'session_not_started',
+  })
+  await assert.rejects(sessionService.handle(2, 10, { action: 'sessionFind', query: 'hello' }), {
+    code: 'session_closed',
+  })
+  await assert.rejects(sessionService.handle(3, 10, { action: 'sessionOutline' }), {
+    code: 'operation_restricted',
+  })
+  await assert.rejects(sessionService.handle(4, 10, { action: 'sessionOutline' }), {
+    code: 'operation_restricted',
+  })
+  assert.deepEqual(sessionCalls, [])
+
+  // Valid sessionFind projects opaque anchors, deduplicates, drops pos/entryId, maps indexing.
+  findAnswer = () => ({
+    matches: [
+      { pos: 1, entryId: 'u-1', role: 'user', occurrences: 2, extra: 'drop-me' },
+      { pos: 1, entryId: 'u-1', role: 'user', occurrences: 2 },
+      { pos: 4, entryId: 'a-4', role: 'agent' },
+    ],
+    capped: false,
+    indexing: { done: 3, total: 9 },
+  })
+  assert.deepEqual(
+    await sessionService.handle(1, 11, { action: 'sessionFind', query: '  alpha beta  ' }),
+    {
+      action: 'sessionFind',
+      matches: [
+        { anchor: sessionAnchor('sess-live', 'u-1'), role: 'user', occurrences: 2 },
+        { anchor: sessionAnchor('sess-live', 'a-4'), role: 'agent' },
+      ],
+      capped: false,
+      indexing: true,
+    },
+  )
+  assert.deepEqual(sessionCalls, [
+    ['sessions.find', { sessionId: 'sess-live', query: 'alpha beta' }],
+  ])
+
+  // Caps matches > 500 and marks capped: true.
+  findAnswer = () => ({
+    matches: Array.from({ length: 505 }, (_, i) => ({
+      pos: i,
+      entryId: `e-${i}`,
+      role: i % 2 === 0 ? 'user' : 'agent',
+      occurrences: 1,
+    })),
+    capped: false,
+    indexing: null,
+  })
+  const cappedFind = await sessionService.handle(1, 12, {
+    action: 'sessionFind',
+    query: 'alpha',
+  })
+  assert.equal(cappedFind.capped, true)
+  assert.equal(cappedFind.indexing, false)
+  assert.equal(cappedFind.matches.length, 500)
+
+  // Rejects malformed sessionFind payloads.
+  for (const invalid of [
+    null,
+    { matches: 'nope', capped: false },
+    { matches: [], capped: 'nope' },
+    { matches: [{ pos: 0, entryId: '', role: 'user' }], capped: false },
+    { matches: [{ pos: 0, entryId: 'u-1', role: 'tool' }], capped: false },
+    { matches: [{ pos: 0, entryId: 'u-1', role: 'user', occurrences: 0 }], capped: false },
+  ]) {
+    findAnswer = () => invalid
+    await assert.rejects(sessionService.handle(1, 13, { action: 'sessionFind', query: 'alpha' }), {
+      code: 'request_failed',
+    })
+  }
+
+  // Legacy host unknown_method maps cleanly to unsupported_op.
+  const unknownMethodErr = Object.assign(new Error('Unknown method: sessions.find'), {
+    name: 'PortRequestError',
+    code: 'unknown_method',
+  })
+  findAnswer = () => {
+    throw unknownMethodErr
+  }
+  await assert.rejects(sessionService.handle(1, 14, { action: 'sessionFind', query: 'alpha' }), {
+    code: 'unsupported_op',
+  })
+
+  // Session switched mid-flight fails with conflict instead of leaking stale hits.
+  let resolveFind
+  findAnswer = () =>
+    new Promise((done) => {
+      resolveFind = done
+    })
+  const inflightFind = sessionService.handle(1, 15, { action: 'sessionFind', query: 'alpha' })
+  sessionBindings.set(1, 'sess-other')
+  resolveFind({ matches: [{ pos: 0, entryId: 'u-1', role: 'user' }], capped: false })
+  await assert.rejects(inflightFind, { code: 'conflict' })
+  sessionBindings.set(1, 'sess-live')
+
+  // Valid sessionOutline reads stored titles only via sessions.outline (never sessions.outlineTitles),
+  // redacts credentials, strips control/bidi/surrogate chars, drops raw pos/entryId/at.
+  sessionCalls.length = 0
+  outlineAnswer = () => ({
+    entries: [
+      {
+        pos: 0,
+        entryId: 'u-1',
+        text: 'First\nline token=secret-1',
+        title: 'Stored summary token=secret-2',
+        body: 'First\nline token=secret-1\nmore detail \u202e \ud800 end',
+        at: 1700000000000,
+      },
+      {
+        pos: 0,
+        entryId: 'u-1',
+        text: 'duplicate',
+        title: null,
+      },
+      {
+        pos: 2,
+        entryId: 'u-2',
+        text: 'Second prompt',
+        title: null,
+        body: 'Second prompt',
+      },
+    ],
+  })
+  assert.deepEqual(await sessionService.handle(1, 16, { action: 'sessionOutline' }), {
+    action: 'sessionOutline',
+    entries: [
+      {
+        anchor: sessionAnchor('sess-live', 'u-1'),
+        text: 'First line token=<redacted>',
+        title: 'Stored summary token=<redacted>',
+        body: 'First line token=<redacted> more detail \uFFFD end',
+      },
+      {
+        anchor: sessionAnchor('sess-live', 'u-2'),
+        text: 'Second prompt',
+        title: null,
+      },
+    ],
+    truncated: false,
+  })
+  assert.deepEqual(sessionCalls, [['sessions.outline', { sessionId: 'sess-live' }]])
+
+  // Caps outline entries > 1000 and marks truncated: true.
+  outlineAnswer = () => ({
+    entries: Array.from({ length: 1005 }, (_, i) => ({
+      pos: i * 2,
+      entryId: `u-${i}`,
+      text: `Turn ${i}`,
+      title: null,
+    })),
+  })
+  const cappedOutline = await sessionService.handle(1, 17, { action: 'sessionOutline' })
+  assert.equal(cappedOutline.truncated, true)
+  assert.equal(cappedOutline.entries.length, 1000)
+
+  // Maps legacy host unknown_method on outline to unsupported_op and rejects malformed outline.
+  outlineAnswer = () => {
+    throw Object.assign(new Error('Unknown method: sessions.outline'), {
+      name: 'PortRequestError',
+      code: 'unknown_method',
+    })
+  }
+  await assert.rejects(sessionService.handle(1, 18, { action: 'sessionOutline' }), {
+    code: 'unsupported_op',
+  })
+  outlineAnswer = () => ({ entries: [{ pos: 0, entryId: 'u-1', text: 'ok', title: 123 }] })
+  await assert.rejects(sessionService.handle(1, 19, { action: 'sessionOutline' }), {
+    code: 'request_failed',
+  })
+
+  await sessionService.close()
+  await assert.rejects(sessionService.handle(1, 20, { action: 'sessionOutline' }), {
+    code: 'request_failed',
+  })
 }
 
 if (import.meta.main) {

@@ -18,6 +18,7 @@ use crate::{
 
 use super::{
     Mode,
+    history_hits::{LocatorStatus, SessionFindHit, SessionFindRole, SessionNotice},
     index::{
         IndexStore, MAX_FIND_OCCURRENCES, MAX_SPANS_PER_ENTRY, MsgRole, SessionStamp,
         count_folded_spans, long_enough, marked_text, matches_all_words, query_words,
@@ -216,6 +217,21 @@ impl FindState {
         true
     }
 
+    pub(super) fn select_message_index(&mut self, msg_ix: usize) -> bool {
+        let Some(slot) = self.matches.iter().position(|m| m.msg_ix == msg_ix) else {
+            return false;
+        };
+        self.cursor = Some(FindCursor {
+            match_slot: slot,
+            occurrence: 0,
+        });
+        if let Some(global_ix) = self.resolved_global_index() {
+            self.scroll
+                .scroll_to_item(global_ix, ScrollStrategy::Nearest);
+        }
+        true
+    }
+
     pub(super) fn step(&mut self, direction: isize) -> Option<(usize, usize)> {
         if self.matches.is_empty() {
             return None;
@@ -274,6 +290,20 @@ impl FindState {
     }
 }
 
+struct FindStatusArgs<'a> {
+    active: usize,
+    empty_session: bool,
+    ready: bool,
+    total: usize,
+    page: &'a crate::host::OlderPageState,
+    locator: &'a LocatorStatus,
+    live_notice: Option<SessionNotice>,
+    live_indexing: bool,
+    live_capped: bool,
+    has_live_results: bool,
+    input: &'a Entity<InputState>,
+}
+
 fn find_icon_btn(
     id: &'static str,
     glyph: &'static str,
@@ -327,6 +357,8 @@ impl Workbench {
         let Some(input) = self.finder.find_input.clone() else {
             return;
         };
+        self.finder.session_find.clear_locator();
+        self.cancel_session_reveal_for(Mode::Find);
         let query = input.read(cx).value().to_string();
         let active = self.active;
         let changed = if let Some(session) = self.sessions.get(active) {
@@ -412,7 +444,10 @@ impl Workbench {
     ) -> AnyElement {
         let t = self.theme;
         let active = self.active;
-        let query_raw = input.read(cx).value().to_string();
+        let (query_raw, composing) = {
+            let state = input.read(cx);
+            (state.value().to_string(), state.is_composing())
+        };
         let trimmed = query_raw.trim();
         let empty_session = self
             .sessions
@@ -424,6 +459,28 @@ impl Workbench {
                 .find
                 .sync(active, session, &query_raw, &mut self.finder.index);
         }
+
+        let live_notice = self.sync_session_find(trimmed, composing, cx);
+        let (unloaded_hits, live_indexing, live_capped, has_live_results) =
+            if let Some(results) = self.finder.session_find.results() {
+                let hits: Vec<SessionFindHit> = results
+                    .matches
+                    .iter()
+                    .filter(|hit| {
+                        self.host
+                            .as_ref()
+                            .and_then(|host| host.message_index(active, &hit.anchor))
+                            .is_none()
+                    })
+                    .cloned()
+                    .collect();
+                (hits, results.indexing, results.capped, true)
+            } else {
+                (Vec::new(), false, false, false)
+            };
+        let locator = self.finder.session_find.locator.clone();
+        let unloaded_count = unloaded_hits.len();
+        let searching_history = matches!(live_notice, Some(SessionNotice::Loading));
 
         let pane = if self.page == Page::Chat {
             self.pane
@@ -458,11 +515,24 @@ impl Workbench {
 
         let (count_label, is_none_state) = if !ready {
             (String::new(), false)
-        } else if total == 0 {
-            (t.tr("No results", "无结果").to_owned(), true)
-        } else {
+        } else if total > 0 {
             let plus = if capped { "+" } else { "" };
-            (format!("{current_num} / {total}{plus}"), false)
+            if unloaded_count > 0 {
+                let hist_plus = if live_capped { "+" } else { "" };
+                (
+                    format!("{current_num} / {total}{plus} (+{unloaded_count}{hist_plus})"),
+                    false,
+                )
+            } else {
+                (format!("{current_num} / {total}{plus}"), false)
+            }
+        } else if unloaded_count > 0 {
+            let hist_plus = if live_capped { "+" } else { "" };
+            (format!("+{unloaded_count}{hist_plus}"), false)
+        } else if searching_history {
+            ("…".to_owned(), false)
+        } else {
+            (t.tr("No results", "无结果").to_owned(), true)
         };
 
         let note: Option<&'static str> = if empty_session {
@@ -515,6 +585,8 @@ impl Workbench {
                                 state.focus(window, cx);
                             });
                             this.finder.find.cursor = None;
+                            this.finder.session_find.reset();
+                            this.cancel_session_reveal_for(Mode::Find);
                             cx.notify();
                         }))
                         .child(icon("CancelCircleIcon", 13., t.c("text-disabled"))),
@@ -578,8 +650,23 @@ impl Workbench {
             );
 
         let page = self.older_page_state(active);
-        let show_scope_banner =
-            !empty_session && (page.has_more || page.loading || page.error.is_some());
+        let status_strip = self.build_find_status_strip(
+            FindStatusArgs {
+                active,
+                empty_session,
+                ready,
+                total,
+                page: &page,
+                locator: &locator,
+                live_notice,
+                live_indexing,
+                live_capped,
+                has_live_results,
+                input,
+            },
+            cx,
+        );
+        let show_scope_banner = status_strip.is_some();
 
         let mut container = col()
             .id("finder-find-panel")
@@ -596,44 +683,563 @@ impl Workbench {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(bar);
 
-        if show_scope_banner {
-            let load_input = input.clone();
-            let scope_strip = if page.loading {
-                let label = t.tr("Loading earlier messages…", "正在加载更早的消息…");
-                row()
-                    .id("find-scope-strip")
-                    .role(gpui::Role::Status)
-                    .aria_label(label)
-                    .w_full()
-                    .px(px(10.))
+        if let Some(scope_strip) = status_strip {
+            container = container.child(scope_strip);
+        }
+
+        if let Some(note_text) = note {
+            container = container.child(
+                row().justify_end().child(
+                    div()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(8.))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .shadow(floating_shadow(t))
+                        .text_size(px(12.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(note_text),
+                ),
+            );
+        } else {
+            let list_offset = if show_scope_banner { 126. } else { 88. };
+            let avail_h = (h - top - list_offset).clamp(132., 340.);
+            let has_earlier = ready && !unloaded_hits.is_empty();
+            let local_budget = if has_earlier {
+                (avail_h * 0.56).clamp(96., 210.)
+            } else {
+                avail_h.min(286.)
+            };
+
+            if ready && total > 0 {
+                let rows = self.finder.find.rows.clone();
+                let words = Rc::new(self.finder.find.words.clone());
+                let active_global = self.finder.find.resolved_global_index();
+                let row_h = 44.0f32;
+                let list_h = (rows.len() as f32 * row_h).min(local_budget);
+                let weak = cx.weak_entity();
+                let passive_mark = t.c("match");
+                let active_mark = t
+                    .c("attention-dot")
+                    .opacity(if t.dark { 0.36 } else { 0.28 });
+
+                let list_el = uniform_list("find-matches-list", rows.len(), move |range, _, _| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for ix in range {
+                        let item = &rows[ix];
+                        let is_active = active_global == Some(ix);
+                        let (role_icon, role_label) = role_meta(item.role, t);
+                        let weak_click = weak.clone();
+                        let snippet_el = marked_text(
+                            &item.snippet,
+                            &words,
+                            passive_mark,
+                            is_active.then_some(item.active_span_in_snippet).flatten(),
+                            Some(active_mark),
+                        );
+                        let occ_tag = if item.entry_occurrences > 1 {
+                            format!(
+                                "#{} · {}/{}",
+                                item.msg_ix + 1,
+                                item.occurrence_ix + 1,
+                                item.entry_occurrences
+                            )
+                        } else {
+                            format!("#{}", item.msg_ix + 1)
+                        };
+
+                        out.push(
+                            col()
+                                .id(("find-hit", ix))
+                                .w_full()
+                                .h(px(row_h))
+                                .px(px(10.))
+                                .justify_center()
+                                .gap(px(2.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .when(is_active, |s| s.bg(t.c("bg-selected")))
+                                .when(!is_active, |s| s.hover(|h| h.bg(t.c("bg-hover"))))
+                                .on_click(move |ev: &gpui::ClickEvent, window, cx| {
+                                    let close_after = ev.click_count() >= 2;
+                                    let _ = weak_click.update(cx, |this, cx| {
+                                        this.pick_find_row(ix, close_after, window, cx);
+                                    });
+                                })
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            row()
+                                                .gap(px(5.))
+                                                .child(icon(
+                                                    role_icon,
+                                                    12.,
+                                                    if is_active {
+                                                        t.c("attention")
+                                                    } else {
+                                                        t.c("text-tertiary")
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(if is_active {
+                                                            FontWeight::MEDIUM
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_active {
+                                                            t.c("shell-ink")
+                                                        } else {
+                                                            t.c("text-tertiary")
+                                                        })
+                                                        .child(role_label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(t.c("text-disabled"))
+                                                .child(SharedString::from(occ_tag)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(if is_active {
+                                            t.c("shell-ink")
+                                        } else {
+                                            t.c("text-secondary")
+                                        })
+                                        .child(snippet_el),
+                                ),
+                        );
+                    }
+                    out
+                })
+                .track_scroll(&self.finder.find.scroll)
+                .h(px(list_h));
+
+                container = container.child(
+                    col()
+                        .w_full()
+                        .p(px(4.))
+                        .rounded(px(12.))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .shadow(floating_shadow(t))
+                        .overflow_hidden()
+                        .child(list_el),
+                );
+            }
+
+            if has_earlier {
+                let earlier_budget = if total > 0 {
+                    (avail_h - local_budget - 34.).clamp(68., 150.)
+                } else {
+                    avail_h.min(240.)
+                };
+                let hits = Rc::new(unloaded_hits);
+                let row_h = 34.0f32;
+                let list_h = (hits.len() as f32 * row_h).min(earlier_budget);
+                let locating_anchor = match &locator {
+                    LocatorStatus::Loading { anchor } => Some(anchor.clone()),
+                    _ => None,
+                };
+                let header_label = if t.zh {
+                    format!("更早历史中的匹配（{}）", hits.len())
+                } else {
+                    format!("Earlier in history ({})", hits.len())
+                };
+                let weak = cx.weak_entity();
+                let list_el =
+                    uniform_list("find-history-hits-list", hits.len(), move |range, _, _| {
+                        let mut out = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let hit = &hits[ix];
+                            let is_locating =
+                                locating_anchor.as_deref() == Some(hit.anchor.as_str());
+                            let (role_icon, role_label) = match hit.role {
+                                SessionFindRole::User => ("Message01Icon", t.tr("You", "用户")),
+                                SessionFindRole::Agent => ("BubbleChatIcon", t.tr("Reply", "回复")),
+                            };
+                            let status_text = if is_locating {
+                                t.tr("Locating…", "正在定位…")
+                            } else {
+                                t.tr("Earlier message", "更早消息")
+                            };
+                            let occ_label =
+                                hit.occurrences.filter(|&n| n > 1).map(|n| format!("×{n}"));
+                            let anchor = hit.anchor.clone();
+                            let weak_click = weak.clone();
+
+                            out.push(
+                                row()
+                                    .id(("find-history-hit", ix))
+                                    .w_full()
+                                    .h(px(row_h))
+                                    .px(px(10.))
+                                    .gap(px(6.))
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .when(is_locating, |s| s.bg(t.c("bg-selected")))
+                                    .when(!is_locating, |s| s.hover(|h| h.bg(t.c("bg-hover"))))
+                                    .on_click(move |ev: &gpui::ClickEvent, window, cx| {
+                                        let keep_overlay = ev.click_count() < 2;
+                                        let anchor = anchor.clone();
+                                        let _ = weak_click.update(cx, |this, cx| {
+                                            this.locate_session_find_anchor(
+                                                active,
+                                                anchor,
+                                                keep_overlay,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(icon(
+                                        role_icon,
+                                        12.,
+                                        if is_locating {
+                                            t.c("attention")
+                                        } else {
+                                            t.c("text-tertiary")
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_locating {
+                                                t.c("shell-ink")
+                                            } else {
+                                                t.c("text-secondary")
+                                            })
+                                            .child(role_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(t.c("text-tertiary"))
+                                            .child(status_text),
+                                    )
+                                    .when_some(occ_label, |el, badge| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.))
+                                                .text_color(t.c("text-disabled"))
+                                                .child(SharedString::from(badge)),
+                                        )
+                                    }),
+                            );
+                        }
+                        out
+                    })
+                    .track_scroll(&self.finder.session_find.scroll)
+                    .h(px(list_h));
+
+                container = container.child(
+                    col()
+                        .w_full()
+                        .p(px(4.))
+                        .gap(px(2.))
+                        .rounded(px(12.))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .shadow(floating_shadow(t))
+                        .overflow_hidden()
+                        .child(
+                            row()
+                                .w_full()
+                                .px(px(8.))
+                                .pt(px(3.))
+                                .pb(px(2.))
+                                .gap(px(5.))
+                                .child(icon("Clock01Icon", 11., t.c("text-tertiary")))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(SharedString::from(header_label)),
+                                ),
+                        )
+                        .child(list_el),
+                );
+            }
+        }
+
+        container.into_any_element()
+    }
+
+    fn build_find_status_strip(
+        &self,
+        args: FindStatusArgs<'_>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let FindStatusArgs {
+            active,
+            empty_session,
+            ready,
+            total,
+            page,
+            locator,
+            live_notice,
+            live_indexing,
+            live_capped,
+            has_live_results,
+            input,
+        } = args;
+        let t = self.theme;
+        let strip_base = |id: &'static str, is_alert: bool, label: SharedString| {
+            row()
+                .id(id)
+                .role(if is_alert {
+                    gpui::Role::Alert
+                } else {
+                    gpui::Role::Status
+                })
+                .aria_label(label)
+                .w_full()
+                .px(px(10.))
+                .py(px(5.))
+                .gap(px(6.))
+                .rounded(px(9.))
+                .bg(t.c("bg-surface"))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .shadow(floating_shadow(t))
+                .text_size(px(11.5))
+        };
+
+        match locator {
+            LocatorStatus::Loading { .. } => {
+                let label = t.tr("Locating earlier match…", "正在定位更早匹配…");
+                let cancel = t.tr("Cancel", "取消");
+                return Some(
+                    strip_base("find-scope-strip", false, SharedString::from(label))
+                        .child(icon("Clock01Icon", 12., t.c("text-tertiary")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.c("text-tertiary"))
+                                .child(label),
+                        )
+                        .child(
+                            row()
+                                .id("find-locator-cancel")
+                                .role(gpui::Role::Button)
+                                .aria_label(cancel)
+                                .h(px(20.))
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-secondary"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_find_locator(cx);
+                                }))
+                                .child(cancel),
+                        )
+                        .into_any_element(),
+                );
+            }
+            LocatorStatus::Paused {
+                anchor,
+                pages_loaded,
+            } => {
+                let msg = if t.zh {
+                    format!("已加载 {pages_loaded} 页更早消息，匹配更靠前")
+                } else {
+                    format!("Loaded {pages_loaded} earlier pages; match is further back")
+                };
+                let cont = t.tr("Continue loading", "继续加载");
+                let cancel = t.tr("Cancel", "取消");
+                let anchor_continue = anchor.clone();
+                return Some(
+                    strip_base("find-scope-strip", false, SharedString::from(msg.clone()))
+                        .child(icon("Clock01Icon", 12., t.c("text-tertiary")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.c("text-tertiary"))
+                                .child(SharedString::from(msg)),
+                        )
+                        .child(
+                            row()
+                                .id("find-locator-continue")
+                                .role(gpui::Role::Button)
+                                .aria_label(cont)
+                                .h(px(20.))
+                                .px(px(7.))
+                                .rounded(px(5.))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .active(|s| s.bg(t.c("bg-selected")))
+                                .text_size(px(11.5))
+                                .text_color(t.c("control-on"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.locate_session_find_anchor(
+                                        active,
+                                        anchor_continue.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(cont),
+                        )
+                        .child(
+                            row()
+                                .id("find-locator-cancel")
+                                .role(gpui::Role::Button)
+                                .aria_label(cancel)
+                                .h(px(20.))
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-secondary"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_find_locator(cx);
+                                }))
+                                .child(cancel),
+                        )
+                        .into_any_element(),
+                );
+            }
+            LocatorStatus::Failed { anchor, code } => {
+                let msg = code
+                    .as_deref()
+                    .map(|c| crate::host::page_error_label(c, t))
+                    .unwrap_or_else(|| {
+                        t.tr("Could not load earlier messages.", "无法加载更早的消息。")
+                    });
+                let retry = t.tr("Retry", "重试");
+                let anchor_retry = anchor.clone();
+                return Some(
+                    strip_base("find-scope-strip", true, SharedString::from(msg))
+                        .child(icon("AlertCircleIcon", 12., t.c("danger")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.c("danger"))
+                                .child(msg),
+                        )
+                        .child(
+                            row()
+                                .id("find-locator-retry")
+                                .role(gpui::Role::Button)
+                                .aria_label(retry)
+                                .h(px(20.))
+                                .px(px(7.))
+                                .rounded(px(5.))
+                                .flex_shrink_0()
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-primary"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.locate_session_find_anchor(
+                                        active,
+                                        anchor_retry.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(retry),
+                        )
+                        .into_any_element(),
+                );
+            }
+            LocatorStatus::NotFound => {
+                let msg = t.tr(
+                    "Could not locate that message in history.",
+                    "未能在会话历史中定位该消息。",
+                );
+                let dismiss_tip = t.tr("Dismiss", "关闭提示");
+                return Some(
+                    strip_base("find-scope-strip", false, SharedString::from(msg))
+                        .child(icon("InformationCircleIcon", 12., t.c("text-tertiary")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.c("text-tertiary"))
+                                .child(msg),
+                        )
+                        .child(
+                            row()
+                                .id("find-locator-dismiss")
+                                .role(gpui::Role::Button)
+                                .aria_label(dismiss_tip)
+                                .size(px(20.))
+                                .justify_center()
+                                .rounded(px(5.))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_find_locator(cx);
+                                }))
+                                .child(icon("Cancel01Icon", 11., t.c("text-tertiary"))),
+                        )
+                        .into_any_element(),
+                );
+            }
+            LocatorStatus::Idle => {}
+        }
+
+        let load_input = input.clone();
+        if !empty_session && page.loading {
+            let label = t.tr("Loading earlier messages…", "正在加载更早的消息…");
+            return Some(
+                strip_base("find-scope-strip", false, SharedString::from(label))
                     .py(px(6.))
-                    .gap(px(6.))
-                    .rounded(px(9.))
-                    .bg(t.c("bg-surface"))
-                    .border_1()
-                    .border_color(t.c("border-subtle"))
-                    .shadow(floating_shadow(t))
-                    .text_size(px(11.5))
                     .text_color(t.c("text-tertiary"))
                     .child(icon("Clock01Icon", 12., t.c("text-tertiary")))
                     .child(div().flex_1().min_w_0().truncate().child(label))
-            } else if let Some(err) = page.error.as_deref() {
-                let msg = crate::host::page_error_label(err, t);
-                let retry = t.tr("Retry", "重试");
-                row()
-                    .id("find-scope-strip")
-                    .role(gpui::Role::Alert)
-                    .aria_label(msg)
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(5.))
+                    .into_any_element(),
+            );
+        }
+        if !empty_session && let Some(err) = page.error.as_deref() {
+            let msg = crate::host::page_error_label(err, t);
+            let retry = t.tr("Retry", "重试");
+            return Some(
+                strip_base("find-scope-strip", true, SharedString::from(msg))
                     .gap(px(8.))
-                    .rounded(px(9.))
-                    .bg(t.c("bg-surface"))
-                    .border_1()
-                    .border_color(t.c("border-subtle"))
-                    .shadow(floating_shadow(t))
-                    .text_size(px(11.5))
                     .child(
                         div()
                             .flex_1()
@@ -664,27 +1270,163 @@ impl Workbench {
                             }))
                             .child(retry),
                     )
-            } else {
-                let hint = if ready && total == 0 {
-                    t.tr("Not found in loaded messages", "已加载消息中无匹配")
-                } else {
-                    t.tr("Searching loaded messages only", "仅在已加载消息中查找")
-                };
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(notice) = live_notice {
+            let msg = notice.find_label(t);
+            let is_err = notice.is_error();
+            let mut strip = strip_base("find-scope-strip", is_err, SharedString::from(msg))
+                .child(icon(
+                    if is_err {
+                        "AlertCircleIcon"
+                    } else {
+                        "Clock01Icon"
+                    },
+                    12.,
+                    if is_err {
+                        t.c("danger")
+                    } else {
+                        t.c("text-tertiary")
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if is_err {
+                            t.c("danger")
+                        } else {
+                            t.c("text-tertiary")
+                        })
+                        .child(msg),
+                );
+            if notice.retryable() {
+                let retry = t.tr("Retry", "重试");
+                let focus_input = input.clone();
+                strip = strip.child(
+                    row()
+                        .id("find-history-retry")
+                        .role(gpui::Role::Button)
+                        .aria_label(retry)
+                        .h(px(20.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .flex_shrink_0()
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-primary"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.retry_session_find(cx);
+                            focus_input.update(cx, |state, cx| state.focus(window, cx));
+                        }))
+                        .child(retry),
+                );
+            } else if matches!(
+                notice,
+                SessionNotice::Unsupported | SessionNotice::Restricted | SessionNotice::Offline
+            ) && page.has_more
+            {
                 let action = t.tr("Load earlier", "加载更早");
-                row()
-                    .id("find-scope-strip")
-                    .role(gpui::Role::Status)
-                    .aria_label(hint)
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(5.))
+                strip = strip.child(
+                    row()
+                        .id("find-load-older")
+                        .role(gpui::Role::Button)
+                        .aria_label(action)
+                        .h(px(20.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .text_size(px(11.5))
+                        .text_color(t.c("control-on"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.load_older_page(active, cx);
+                            load_input.update(cx, |state, cx| state.focus(window, cx));
+                        }))
+                        .child(action),
+                );
+            }
+            return Some(strip.into_any_element());
+        }
+
+        if live_indexing {
+            let msg = t.tr(
+                "History index is updating; results may be incomplete.",
+                "历史索引正在更新，结果可能不完整。",
+            );
+            let refresh = t.tr("Refresh", "刷新");
+            let focus_input = input.clone();
+            return Some(
+                strip_base("find-scope-strip", false, SharedString::from(msg))
+                    .child(icon("Clock01Icon", 12., t.c("text-tertiary")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.c("text-tertiary"))
+                            .child(msg),
+                    )
+                    .child(
+                        row()
+                            .id("find-history-refresh")
+                            .role(gpui::Role::Button)
+                            .aria_label(refresh)
+                            .h(px(20.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .text_size(px(11.5))
+                            .text_color(t.c("control-on"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.retry_session_find(cx);
+                                focus_input.update(cx, |state, cx| state.focus(window, cx));
+                            }))
+                            .child(refresh),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if live_capped {
+            let msg = t.tr(
+                "Showing the first 500 earlier matches.",
+                "仅显示前 500 条更早匹配。",
+            );
+            return Some(
+                strip_base("find-scope-strip", false, SharedString::from(msg))
+                    .child(icon("InformationCircleIcon", 12., t.c("text-tertiary")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.c("text-tertiary"))
+                            .child(msg),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if !empty_session && page.has_more && !has_live_results {
+            let hint = if ready && total == 0 {
+                t.tr("Not found in loaded messages", "已加载消息中无匹配")
+            } else {
+                t.tr("Searching loaded messages only", "仅在已加载消息中查找")
+            };
+            let action = t.tr("Load earlier", "加载更早");
+            return Some(
+                strip_base("find-scope-strip", false, SharedString::from(hint))
                     .gap(px(8.))
-                    .rounded(px(9.))
-                    .bg(t.c("bg-surface"))
-                    .border_1()
-                    .border_color(t.c("border-subtle"))
-                    .shadow(floating_shadow(t))
-                    .text_size(px(11.5))
                     .child(
                         div()
                             .flex_1()
@@ -713,157 +1455,11 @@ impl Workbench {
                             }))
                             .child(action),
                     )
-            };
-            container = container.child(scope_strip);
-        }
-
-        if let Some(note_text) = note {
-            container = container.child(
-                row().justify_end().child(
-                    div()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(8.))
-                        .bg(t.c("bg-surface"))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .shadow(floating_shadow(t))
-                        .text_size(px(12.))
-                        .text_color(t.c("text-tertiary"))
-                        .child(note_text),
-                ),
-            );
-        } else if ready && total > 0 {
-            let rows = self.finder.find.rows.clone();
-            let words = Rc::new(self.finder.find.words.clone());
-            let active_global = self.finder.find.resolved_global_index();
-            let row_h = 44.0f32;
-            let list_offset = if show_scope_banner { 126. } else { 88. };
-            let max_list_h = (h - top - list_offset).clamp(132., 286.);
-            let list_h = (rows.len() as f32 * row_h).min(max_list_h);
-            let weak = cx.weak_entity();
-            let passive_mark = t.c("match");
-            let active_mark = t
-                .c("attention-dot")
-                .opacity(if t.dark { 0.36 } else { 0.28 });
-
-            let list_el = uniform_list("find-matches-list", rows.len(), move |range, _, _| {
-                let mut out = Vec::with_capacity(range.len());
-                for ix in range {
-                    let item = &rows[ix];
-                    let is_active = active_global == Some(ix);
-                    let (role_icon, role_label) = role_meta(item.role, t);
-                    let weak_click = weak.clone();
-                    let snippet_el = marked_text(
-                        &item.snippet,
-                        &words,
-                        passive_mark,
-                        is_active.then_some(item.active_span_in_snippet).flatten(),
-                        Some(active_mark),
-                    );
-                    let occ_tag = if item.entry_occurrences > 1 {
-                        format!(
-                            "#{} · {}/{}",
-                            item.msg_ix + 1,
-                            item.occurrence_ix + 1,
-                            item.entry_occurrences
-                        )
-                    } else {
-                        format!("#{}", item.msg_ix + 1)
-                    };
-
-                    out.push(
-                        col()
-                            .id(("find-hit", ix))
-                            .w_full()
-                            .h(px(row_h))
-                            .px(px(10.))
-                            .justify_center()
-                            .gap(px(2.))
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .when(is_active, |s| s.bg(t.c("bg-selected")))
-                            .when(!is_active, |s| s.hover(|h| h.bg(t.c("bg-hover"))))
-                            .on_click(move |ev: &gpui::ClickEvent, window, cx| {
-                                let close_after = ev.click_count() >= 2;
-                                let _ = weak_click.update(cx, |this, cx| {
-                                    this.pick_find_row(ix, close_after, window, cx);
-                                });
-                            })
-                            .child(
-                                row()
-                                    .w_full()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        row()
-                                            .gap(px(5.))
-                                            .child(icon(
-                                                role_icon,
-                                                12.,
-                                                if is_active {
-                                                    t.c("attention")
-                                                } else {
-                                                    t.c("text-tertiary")
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .font_weight(if is_active {
-                                                        FontWeight::MEDIUM
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .text_color(if is_active {
-                                                        t.c("shell-ink")
-                                                    } else {
-                                                        t.c("text-tertiary")
-                                                    })
-                                                    .child(role_label),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(t.c("text-disabled"))
-                                            .child(SharedString::from(occ_tag)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(if is_active {
-                                        t.c("shell-ink")
-                                    } else {
-                                        t.c("text-secondary")
-                                    })
-                                    .child(snippet_el),
-                            ),
-                    );
-                }
-                out
-            })
-            .track_scroll(&self.finder.find.scroll)
-            .h(px(list_h));
-
-            container = container.child(
-                col()
-                    .w_full()
-                    .p(px(4.))
-                    .rounded(px(12.))
-                    .bg(t.c("bg-surface"))
-                    .border_1()
-                    .border_color(t.c("border-default"))
-                    .shadow(floating_shadow(t))
-                    .overflow_hidden()
-                    .child(list_el),
+                    .into_any_element(),
             );
         }
 
-        container.into_any_element()
+        None
     }
 }
 

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     Mode,
+    history_hits::{LocatorStatus, bound_session_key},
     index::{long_enough, query_words},
 };
 use crate::{Page, Session, Theme, Workbench, actions::Overlay};
@@ -333,6 +334,14 @@ impl Workbench {
             }
             return;
         }
+        if self.finder.session_find.matches_pending(id, token) {
+            self.receive_session_find(id, token, result, cx);
+            return;
+        }
+        if self.finder.session_outline.matches_pending(id, token) {
+            self.receive_session_outline(id, token, result, cx);
+            return;
+        }
         if self
             .finder
             .resources
@@ -345,9 +354,12 @@ impl Workbench {
 
     pub(crate) fn disconnect_search(&mut self) {
         self.finder.history = History::default();
+        self.finder.session_find.reset();
+        self.finder.session_outline.reset();
         self.finder.resources.disconnect();
         self.finder.reveal = None;
         self.finder.global.clear_results();
+        self.finder.outline.invalidate();
     }
 
     pub(super) fn open_history_hit(
@@ -377,15 +389,45 @@ impl Workbench {
         };
         self.disconnect_search();
         self.open_session(id, window, cx);
+        self.finder.reveal = Some(Reveal::for_global(id, hit));
+        if self.sessions[id].live.current() {
+            self.search_thread_loaded(id, 0, cx);
+        }
+    }
+
+    pub(super) fn start_session_reveal(
+        &mut self,
+        id: usize,
+        session_id: String,
+        anchor: String,
+        target: RevealTarget,
+        cx: &mut Context<Self>,
+    ) {
         self.finder.reveal = Some(Reveal {
             id,
-            hit,
+            session_id,
+            anchor,
+            target,
             started: Instant::now(),
             pages: 0,
             previous_len: None,
         });
-        if self.sessions[id].live.current() {
+        if self.sessions.get(id).is_some_and(|s| s.live.current()) {
             self.search_thread_loaded(id, 0, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_session_reveal_for(&mut self, mode: Mode) {
+        let should_clear = self.finder.reveal.as_ref().is_some_and(|pending| {
+            matches!(
+                (mode, pending.target),
+                (Mode::Find, RevealTarget::SessionFind { .. })
+                    | (Mode::Outline, RevealTarget::SessionOutline)
+            )
+        });
+        if should_clear {
+            self.finder.reveal = None;
         }
     }
 
@@ -397,7 +439,13 @@ impl Workbench {
     }
 
     pub(crate) fn clear_search_reveal(&mut self) {
-        self.finder.reveal = None;
+        if let Some(pending) = self.finder.reveal.take() {
+            match pending.target {
+                RevealTarget::Global => {}
+                RevealTarget::SessionFind { .. } => self.finder.session_find.clear_locator(),
+                RevealTarget::SessionOutline => self.finder.session_outline.clear_locator(),
+            }
+        }
     }
 
     pub(crate) fn search_page_failed(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
@@ -409,14 +457,35 @@ impl Workbench {
         if !matches {
             return false;
         }
-        self.finder.reveal = None;
-        self.notice(
-            self.theme.tr(
-                "Could not load older messages to locate the match.",
-                "无法加载更早的消息以定位匹配内容。",
-            ),
-            cx,
-        );
+        let Some(pending) = self.finder.reveal.take() else {
+            return false;
+        };
+        let code = self.older_page_state(id).error;
+        match pending.target {
+            RevealTarget::Global => {
+                self.notice(
+                    self.theme.tr(
+                        "Could not load older messages to locate the match.",
+                        "无法加载更早的消息以定位匹配内容。",
+                    ),
+                    cx,
+                );
+            }
+            RevealTarget::SessionFind { .. } => {
+                self.finder.session_find.locator = LocatorStatus::Failed {
+                    anchor: pending.anchor,
+                    code,
+                };
+                cx.notify();
+            }
+            RevealTarget::SessionOutline => {
+                self.finder.session_outline.locator = LocatorStatus::Failed {
+                    anchor: pending.anchor,
+                    code,
+                };
+                cx.notify();
+            }
+        }
         true
     }
 
@@ -426,56 +495,158 @@ impl Workbench {
         let Some(mut pending) = self.finder.reveal.take() else {
             return;
         };
-        if self.active != pending.id || self.page != Page::Chat || self.overlay.is_some() {
+        let valid_view = self.active == pending.id
+            && self.page == Page::Chat
+            && match pending.target {
+                RevealTarget::Global => self.overlay.is_none(),
+                RevealTarget::SessionFind { .. } => self.overlay == Some(Overlay::Find(Mode::Find)),
+                RevealTarget::SessionOutline => self.overlay == Some(Overlay::Find(Mode::Outline)),
+            };
+        if !valid_view {
+            match pending.target {
+                RevealTarget::Global => {}
+                RevealTarget::SessionFind { .. } => self.finder.session_find.clear_locator(),
+                RevealTarget::SessionOutline => self.finder.session_outline.clear_locator(),
+            }
             return;
         }
         if id != pending.id || from != 0 {
             self.finder.reveal = Some(pending);
             return;
         }
-        let session = &self.sessions[id];
-        if !session.live.current() || listed_key(session) != Some(pending.hit.session_id.as_str()) {
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let key_matches = match pending.target {
+            RevealTarget::Global => listed_key(session) == Some(pending.session_id.as_str()),
+            RevealTarget::SessionFind { .. } | RevealTarget::SessionOutline => {
+                bound_session_key(session) == Some(pending.session_id.as_str())
+            }
+        };
+        if !session.live.current() || !key_matches {
+            match pending.target {
+                RevealTarget::Global => {}
+                RevealTarget::SessionFind { .. } => self.finder.session_find.clear_locator(),
+                RevealTarget::SessionOutline => self.finder.session_outline.clear_locator(),
+            }
             return;
         }
         let loaded = session.messages.len();
-        if pending.started.elapsed() <= REVEAL_WINDOW {
-            if let Some(index) = self
-                .host
-                .as_ref()
-                .and_then(|host| host.message_index(id, &pending.hit.anchor))
-            {
-                self.thread.request_reveal(id, index);
+        if let Some(index) = self
+            .host
+            .as_ref()
+            .and_then(|host| host.message_index(id, &pending.anchor))
+        {
+            match pending.target {
+                RevealTarget::Global => {
+                    self.thread.request_reveal(id, index);
+                }
+                RevealTarget::SessionFind { keep_overlay } => {
+                    self.finder.session_find.clear_locator();
+                    if let Some(input) = self.finder.find_input.clone()
+                        && let Some(session) = self.sessions.get(id)
+                    {
+                        let query = input.read(cx).value().to_string();
+                        self.finder
+                            .find
+                            .sync(id, session, &query, &mut self.finder.index);
+                    }
+                    let _ = self.finder.find.select_message_index(index);
+                    self.thread.request_reveal(id, index);
+                    if !keep_overlay {
+                        self.overlay = None;
+                    }
+                }
+                RevealTarget::SessionOutline => {
+                    self.finder.session_outline.clear_locator();
+                    self.overlay = None;
+                    self.thread.request_reveal(id, index);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if self.is_loading_older_page(id) {
+            self.finder.reveal = Some(pending);
+            return;
+        }
+        let has_more = self.older_page_state(id).has_more;
+        if pending.started.elapsed() <= REVEAL_WINDOW
+            && has_more
+            && pending.next_page(loaded)
+            && self.load_older_page(id, cx)
+        {
+            self.finder.reveal = Some(pending);
+            return;
+        }
+        match pending.target {
+            RevealTarget::Global => {
+                self.notice(
+                    self.theme.tr(
+                        "Session opened. Could not locate the match in the loaded messages.",
+                        "会话已打开，未能在已加载的消息中定位匹配内容。",
+                    ),
+                    cx,
+                );
+            }
+            RevealTarget::SessionFind { .. } => {
+                let made_progress = pending.previous_len.is_none_or(|len| loaded > len);
+                self.finder.session_find.locator = if has_more && made_progress {
+                    LocatorStatus::Paused {
+                        anchor: pending.anchor,
+                        pages_loaded: pending.pages.max(1),
+                    }
+                } else {
+                    LocatorStatus::NotFound
+                };
                 cx.notify();
-                return;
             }
-            if self.is_loading_older_page(id) {
-                self.finder.reveal = Some(pending);
-                return;
-            }
-            if self.has_older_page() && pending.next_page(loaded) && self.load_older_page(id, cx) {
-                self.finder.reveal = Some(pending);
-                return;
+            RevealTarget::SessionOutline => {
+                let made_progress = pending.previous_len.is_none_or(|len| loaded > len);
+                self.finder.session_outline.locator = if has_more && made_progress {
+                    LocatorStatus::Paused {
+                        anchor: pending.anchor,
+                        pages_loaded: pending.pages.max(1),
+                    }
+                } else {
+                    LocatorStatus::NotFound
+                };
+                cx.notify();
             }
         }
-        self.notice(
-            self.theme.tr(
-                "Session opened. Could not locate the match in the loaded messages.",
-                "会话已打开，未能在已加载的消息中定位匹配内容。",
-            ),
-            cx,
-        );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RevealTarget {
+    Global,
+    SessionFind { keep_overlay: bool },
+    SessionOutline,
 }
 
 pub(super) struct Reveal {
     id: usize,
-    hit: Hit,
+    session_id: String,
+    anchor: String,
+    target: RevealTarget,
     started: Instant,
     pages: usize,
     previous_len: Option<usize>,
 }
 
 impl Reveal {
+    fn for_global(id: usize, hit: Hit) -> Self {
+        Self {
+            id,
+            session_id: hit.session_id,
+            anchor: hit.anchor,
+            target: RevealTarget::Global,
+            started: Instant::now(),
+            pages: 0,
+            previous_len: None,
+        }
+    }
+
     fn next_page(&mut self, loaded: usize) -> bool {
         if self.pages >= MAX_PAGES || self.previous_len.is_some_and(|len| loaded <= len) {
             return false;
@@ -567,13 +738,7 @@ mod tests {
 
     #[test]
     fn older_page_requests_stop_at_the_limit_or_on_no_progress() {
-        let mut reveal = Reveal {
-            id: 1,
-            hit: hit("old"),
-            started: Instant::now(),
-            pages: 0,
-            previous_len: None,
-        };
+        let mut reveal = Reveal::for_global(1, hit("old"));
         assert!(reveal.next_page(10));
         assert!(!reveal.next_page(10));
         for i in 1..MAX_PAGES {

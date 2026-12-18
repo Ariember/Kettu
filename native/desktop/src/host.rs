@@ -638,6 +638,7 @@ impl Workbench {
             .expect("unhandled visual fixture");
     }
 
+    #[cfg(feature = "visual-tests")]
     pub(crate) fn has_older_page(&self) -> bool {
         self.host.as_ref().is_some_and(|h| h.has_more(self.active))
     }
