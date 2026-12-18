@@ -1348,7 +1348,7 @@ impl Workbench {
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
         let interaction_layer =
-            self.build_selection_interaction_canvas(&list_state, &focus_handle, cx);
+            self.build_selection_interaction_canvas(session_ix, &list_state, &focus_handle, cx);
         let fade_layer = build_scroll_fade_canvas(list_state.clone(), t.c("bg-app"));
 
         let pointer_moved = self.thread.selection.borrow().pointer_moved;
@@ -1909,6 +1909,7 @@ impl Workbench {
 
     fn build_selection_interaction_canvas(
         &self,
+        session_ix: usize,
         list_state: &ListState,
         focus_handle: &FocusHandle,
         cx: &mut Context<Self>,
@@ -2097,7 +2098,9 @@ impl Workbench {
                         };
 
                         if let Some(url) = clicked_link {
-                            entity.update(app, |this, cx| this.request_link(&url, window, cx));
+                            entity.update(app, |this, cx| {
+                                this.request_thread_link(session_ix, &url, window, cx)
+                            });
                         } else if was_dragging || !is_click {
                             entity.update(app, |_, cx| cx.notify());
                         }

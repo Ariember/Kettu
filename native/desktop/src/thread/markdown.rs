@@ -417,6 +417,7 @@ struct InlineAcc {
     italic_depth: usize,
     strike_depth: usize,
     link_stack: Vec<SharedString>,
+    image_stack: Vec<(usize, SharedString)>,
 }
 
 impl InlineAcc {
@@ -738,7 +739,10 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                     dest_url, title, ..
                 } => {
                     if let Some(inline) = active_inline(&mut stack) {
-                        inline.link_stack.push(dest_url.to_string().into());
+                        let url: SharedString = dest_url.to_string().into();
+                        let start = inline.buf.len();
+                        inline.link_stack.push(url.clone());
+                        inline.image_stack.push((start, url));
                         if !title.is_empty() {
                             inline.push_styled(&format!("[Image: {title}]"), false);
                         }
@@ -919,8 +923,19 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                         inline.strike_depth = inline.strike_depth.saturating_sub(1);
                     }
                 }
-                TagEnd::Link | TagEnd::Image => {
+                TagEnd::Link => {
                     if let Some(inline) = active_inline(&mut stack) {
+                        inline.link_stack.pop();
+                    }
+                }
+                TagEnd::Image => {
+                    if let Some(inline) = active_inline(&mut stack) {
+                        if let Some((start, url)) = inline.image_stack.pop()
+                            && inline.buf.len() == start
+                        {
+                            let fallback = image_fallback_label(url.as_ref());
+                            inline.push_styled(&fallback, false);
+                        }
                         inline.link_stack.pop();
                     }
                 }
@@ -1860,20 +1875,51 @@ fn render_code_frame(
             .border_b_1()
             .border_color(t.c("border-subtle"))
             .when_some(code.filename.clone(), |d, file| {
-                d.child(
-                    row()
-                        .gap(px(5.0))
-                        .min_w_0()
-                        .child(icon("File01Icon", 13.0, t.c("icon-default")))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("text-primary"))
-                                .truncate()
-                                .child(file),
-                        ),
-                )
+                let is_file_link = crate::links::is_explicit_code_file_path(file.as_ref());
+                let file_row = row()
+                    .gap(px(5.0))
+                    .min_w_0()
+                    .child(icon("File01Icon", 13.0, t.c("icon-default")))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(file.clone()),
+                    );
+                if is_file_link {
+                    let session_ix = rctx.session_ix;
+                    let file_target = file;
+                    d.child(
+                        file_row
+                            .id((
+                                "code-file",
+                                ((session_ix as u64) << 32)
+                                    | ((node.msg_ix as u64) << 16)
+                                    | (code_ix as u64),
+                            ))
+                            .h(px(24.0))
+                            .px(px(5.0))
+                            .mx(px(-5.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_color(t.c("text-primary"))
+                            .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("link")))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.request_code_file_link(
+                                    session_ix,
+                                    file_target.as_ref(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                } else {
+                    d.child(file_row.text_color(t.c("text-primary")))
+                }
             })
             .when(!code.lang.is_empty(), |d| {
                 d.child(
@@ -2078,4 +2124,59 @@ fn streaming_caret(msg_ix: usize, t: Theme) -> AnyElement {
             },
         )
         .into_any_element()
+}
+
+fn image_fallback_label(raw: &str) -> String {
+    let without_suffix = raw
+        .trim()
+        .split(['#', '?'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['/', '\\']);
+    let candidate = without_suffix
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let clean: String = candidate
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let clean = clean.trim();
+    if !clean.is_empty() && clean != "." && clean != ".." {
+        format!("[Image: {clean}]")
+    } else {
+        "[Image]".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MdBlockKind, parse_markdown_slice};
+
+    #[test]
+    fn empty_alt_image_emits_clickable_fallback_link_span() {
+        let blocks = parse_markdown_slice("![](docs/arch.png)", 0);
+        assert_eq!(blocks.len(), 1);
+        let MdBlockKind::Paragraph(rich) = &blocks[0].kind else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(rich.raw_text.as_ref(), "[Image: arch.png]");
+        assert_eq!(rich.links.len(), 1);
+        assert_eq!(rich.links[0].url.as_ref(), "docs/arch.png");
+        assert_eq!(rich.links[0].range, 0..rich.raw_text.len());
+    }
+
+    #[test]
+    fn named_alt_image_keeps_alt_text_and_link_span() {
+        let blocks = parse_markdown_slice("![Diagram](docs/arch.png)", 0);
+        assert_eq!(blocks.len(), 1);
+        let MdBlockKind::Paragraph(rich) = &blocks[0].kind else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(rich.raw_text.as_ref(), "Diagram");
+        assert_eq!(rich.links.len(), 1);
+        assert_eq!(rich.links[0].url.as_ref(), "docs/arch.png");
+    }
 }

@@ -2,6 +2,9 @@
 //! service, so visits and explicit site preferences live in this window.
 mod browser;
 mod dialog;
+mod local;
+
+pub(crate) use local::is_explicit_code_file_path;
 
 use std::collections::VecDeque;
 
@@ -175,6 +178,162 @@ impl Links {
 }
 
 impl Workbench {
+    pub(crate) fn request_thread_link(
+        &mut self,
+        session_ix: usize,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.links.showing() || self.overlay.is_some() {
+            return;
+        }
+        match local::classify_link(raw) {
+            local::LinkIntent::Web => {
+                if !self.focus_link_session(session_ix, window, cx) {
+                    return;
+                }
+                self.request_link(raw, window, cx);
+            }
+            local::LinkIntent::Local(target) => {
+                self.open_session_local_target(session_ix, &target, window, cx);
+            }
+            local::LinkIntent::Rejected(reason) => {
+                self.notice(local::reject_message(reason, self.theme), cx);
+            }
+        }
+    }
+
+    pub(crate) fn request_code_file_link(
+        &mut self,
+        session_ix: usize,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.links.showing() || self.overlay.is_some() {
+            return;
+        }
+        let Some(target) = local::parse_explicit_code_file(raw) else {
+            return;
+        };
+        self.open_session_local_target(session_ix, &target, window, cx);
+    }
+
+    fn focus_link_session(
+        &mut self,
+        session_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if session_ix != self.active && !self.split.contains(session_ix) {
+            return false;
+        }
+        let Some(session) = self.sessions.get(session_ix) else {
+            return false;
+        };
+        if session.archived || !session.session_available() {
+            return false;
+        }
+        if session_ix != self.active {
+            self.focus_split(session_ix, window, cx);
+        }
+        self.active == session_ix
+    }
+
+    fn open_session_local_target(
+        &mut self,
+        session_ix: usize,
+        target: &local::LocalTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active && !self.split.contains(session_ix) {
+            return;
+        }
+        let Some(live) = self.live.as_ref() else {
+            self.notice(
+                local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
+                cx,
+            );
+            return;
+        };
+        if !self.services_ready() {
+            self.notice(
+                local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
+                cx,
+            );
+            return;
+        }
+        let Some(session) = self.sessions.get(session_ix) else {
+            return;
+        };
+        if session.archived
+            || !session.session_available()
+            || !session.live.current()
+            || session.live.changing()
+        {
+            self.notice(
+                local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
+                cx,
+            );
+            return;
+        }
+        let project_authorized = live
+            .projects
+            .iter()
+            .any(|project| project.path == session.project && !project.missing);
+        let Some(workspace) = session
+            .workspace_folder()
+            .filter(|_| project_authorized)
+            .map(str::to_owned)
+        else {
+            self.notice(
+                local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
+                cx,
+            );
+            return;
+        };
+
+        let resolved = match local::resolve_in_workspace(target, &workspace) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                self.notice(local::reject_message(reason, self.theme), cx);
+                return;
+            }
+        };
+
+        if session_ix != self.active {
+            self.focus_split(session_ix, window, cx);
+            if self.active != session_ix
+                || self
+                    .sessions
+                    .get(session_ix)
+                    .and_then(|s| s.workspace_folder())
+                    != Some(workspace.as_str())
+            {
+                self.notice(
+                    local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
+                    cx,
+                );
+                return;
+            }
+        }
+
+        let opened = match resolved.line {
+            Some(line) => {
+                self.open_live_file_at_line(&resolved.relative_path, line, true, window, cx)
+            }
+            None => self.open_live_file(&resolved.relative_path, true, cx),
+        };
+        if !opened {
+            self.notice(
+                local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
+                cx,
+            );
+        }
+    }
+
     pub(crate) fn request_link(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.links.showing() || self.overlay.is_some() {
             return;
