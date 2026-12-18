@@ -12,7 +12,7 @@ use super::{
     Mode,
     index::{long_enough, query_words},
 };
-use crate::{Page, Session, Theme, Workbench, actions::Overlay, host::Request};
+use crate::{Page, Session, Theme, Workbench, actions::Overlay};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const QUERY_UNITS: usize = 200;
@@ -389,6 +389,37 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn search_reveal_active(&self, id: usize) -> bool {
+        self.finder
+            .reveal
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+    }
+
+    pub(crate) fn clear_search_reveal(&mut self) {
+        self.finder.reveal = None;
+    }
+
+    pub(crate) fn search_page_failed(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
+        let matches = self
+            .finder
+            .reveal
+            .as_ref()
+            .is_some_and(|pending| pending.id == id);
+        if !matches {
+            return false;
+        }
+        self.finder.reveal = None;
+        self.notice(
+            self.theme.tr(
+                "Could not load older messages to locate the match.",
+                "无法加载更早的消息以定位匹配内容。",
+            ),
+            cx,
+        );
+        true
+    }
+
     // Full snapshots and older pages start at zero. Ignore incremental updates
     // while a page is in flight so streaming cannot enqueue additional pages.
     pub(crate) fn search_thread_loaded(&mut self, id: usize, from: usize, cx: &mut Context<Self>) {
@@ -406,6 +437,7 @@ impl Workbench {
         if !session.live.current() || listed_key(session) != Some(pending.hit.session_id.as_str()) {
             return;
         }
+        let loaded = session.messages.len();
         if pending.started.elapsed() <= REVEAL_WINDOW {
             if let Some(index) = self
                 .host
@@ -416,10 +448,12 @@ impl Workbench {
                 cx.notify();
                 return;
             }
-            if self.has_older_page() && pending.next_page(session.messages.len()) {
-                if self.send_host_for(id, Request::Page, cx) {
-                    self.finder.reveal = Some(pending);
-                }
+            if self.is_loading_older_page(id) {
+                self.finder.reveal = Some(pending);
+                return;
+            }
+            if self.has_older_page() && pending.next_page(loaded) && self.load_older_page(id, cx) {
+                self.finder.reveal = Some(pending);
                 return;
             }
         }

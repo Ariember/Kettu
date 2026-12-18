@@ -684,26 +684,110 @@ impl Workbench {
         } else {
             available_height -= 24.;
             stage = stage.pb(px(24.));
-            if focused && self.has_older_page() {
-                available_height -= 26.;
-                stage = stage.child(
+            let page = self.older_page_state(index);
+            if focused && (page.loading || page.error.is_some() || page.has_more) {
+                available_height -= 28.;
+                let bar = if page.loading {
+                    let label = t.tr("Loading earlier messages…", "正在加载更早的消息…");
                     row()
-                        .justify_center()
-                        .h(px(26.))
                         .id("older")
+                        .role(gpui::Role::Status)
+                        .aria_label(label)
+                        .h(px(28.))
+                        .px(px(10.))
+                        .gap(px(6.))
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(t.c("text-tertiary"))
+                        .child(icon("Clock01Icon", 13., t.c("text-tertiary")))
+                        .child(label)
+                } else if let Some(err) = page.error.as_deref() {
+                    let msg = crate::host::page_error_label(err, t);
+                    let retry = t.tr("Retry", "重试");
+                    row()
+                        .id("older-error")
+                        .role(gpui::Role::Alert)
+                        .aria_label(msg)
+                        .max_w(px(column))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .justify_center()
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.c("danger"))
+                                .child(msg),
+                        )
+                        .child(
+                            row()
+                                .id("older")
+                                .role(gpui::Role::Button)
+                                .aria_label(retry)
+                                .h(px(22.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .flex_shrink_0()
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .bg(t.c("bg-surface"))
+                                .cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .active(|s| s.bg(t.c("bg-selected")))
+                                .text_size(px(12.))
+                                .text_color(t.c("text-primary"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.load_older_page(index, cx);
+                                }))
+                                .child(retry),
+                        )
+                } else {
+                    let label = t.tr("Load earlier messages", "加载更早的消息");
+                    row()
+                        .id("older")
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .justify_center()
                         .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .active(|s| s.bg(t.c("bg-selected")))
+                        .text_size(px(12.))
                         .text_color(t.c("control-on"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.send_host(crate::host::Request::Page, cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.load_older_page(index, cx);
                         }))
-                        .child(t.tr("Load earlier messages", "加载更早的消息")),
-                );
+                        .child(label)
+                };
+                stage = stage.child(bar);
             }
             let mut thread = div()
+                .id(("chat-thread-wrap", index))
                 .relative()
                 .min_h_0()
                 .flex_1()
                 .w_full()
+                .when(focused, |el| {
+                    el.on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
+                        let dy = match event.delta {
+                            gpui::ScrollDelta::Lines(delta) => delta.y,
+                            gpui::ScrollDelta::Pixels(delta) => delta.y.as_f32(),
+                        };
+                        if dy > 0.01 {
+                            this.maybe_auto_load_older_page(index, cx);
+                        }
+                    }))
+                })
                 .child(self.render_thread(index, column, window, cx));
             if focused && available > 480. {
                 thread = thread

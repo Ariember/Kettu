@@ -20,6 +20,26 @@ use crate::{Message, Page, Session, Workbench};
 
 const VERSION: u8 = 1;
 pub(crate) const MAX_PROMPT_UNITS: usize = 256 * 1024;
+const AUTO_PAGE_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(350);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OlderPageState {
+    pub(crate) has_more: bool,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) fn page_error_label(code: &str, t: crate::Theme) -> &'static str {
+    match code {
+        "session_closed"
+        | "session_busy"
+        | "not_found"
+        | "Agent host disconnected"
+        | "Agent host write failed"
+        | "Agent host read failed" => live::label(code, t),
+        _ => live::label("page_failed", t),
+    }
+}
 
 pub(crate) fn draft_limit_notice(t: crate::Theme) -> &'static str {
     t.tr(
@@ -291,6 +311,10 @@ struct RemoteSession {
     selections: HashMap<String, ReviewState>,
     answering: HashMap<String, String>,
     more: bool,
+    page_loading: bool,
+    page_error: Option<String>,
+    page_auto_loaded_at: Option<usize>,
+    page_auto_cooldown: Option<std::time::Instant>,
     prompt: Option<crate::composer::Submission>,
 }
 
@@ -300,6 +324,48 @@ struct ThreadChange {
 }
 
 impl RemoteSession {
+    fn page_state(&self) -> OlderPageState {
+        OlderPageState {
+            has_more: self.more,
+            loading: self.page_loading,
+            error: self.page_error.clone(),
+        }
+    }
+
+    fn finish_page(&mut self, from: usize, now: std::time::Instant) {
+        if from == 0 {
+            if self.page_loading {
+                self.page_auto_cooldown = Some(now + AUTO_PAGE_COOLDOWN);
+            }
+            self.page_loading = false;
+            self.page_error = None;
+        }
+    }
+
+    fn fail_page(&mut self, error: &str) -> bool {
+        if !self.page_loading {
+            return false;
+        }
+        self.page_loading = false;
+        self.page_error = Some(error.to_owned());
+        true
+    }
+
+    fn clear_page(&mut self) {
+        self.page_loading = false;
+        self.page_error = None;
+        self.page_auto_loaded_at = None;
+        self.page_auto_cooldown = None;
+    }
+
+    fn can_auto_load(&self, msg_count: usize, now: std::time::Instant) -> bool {
+        self.more
+            && !self.page_loading
+            && self.page_error.is_none()
+            && self.page_auto_loaded_at != Some(msg_count)
+            && self.page_auto_cooldown.is_none_or(|until| now >= until)
+    }
+
     fn map_rows(&mut self, from: usize, rows: Vec<WireRow>) -> Vec<WireMessage> {
         self.anchors.truncate(from);
         rows.into_iter()
@@ -510,6 +576,19 @@ impl Host {
         self.sessions.get(&id).is_some_and(|session| session.more)
     }
 
+    pub(crate) fn page_state(&self, id: usize) -> OlderPageState {
+        self.sessions
+            .get(&id)
+            .map(RemoteSession::page_state)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn is_loading_page(&self, id: usize) -> bool {
+        self.sessions
+            .get(&id)
+            .is_some_and(|session| session.page_loading)
+    }
+
     pub(crate) fn message_index(&self, id: usize, anchor: &str) -> Option<usize> {
         self.sessions
             .get(&id)?
@@ -561,6 +640,122 @@ impl Workbench {
 
     pub(crate) fn has_older_page(&self) -> bool {
         self.host.as_ref().is_some_and(|h| h.has_more(self.active))
+    }
+
+    pub(crate) fn is_loading_older_page(&self, id: usize) -> bool {
+        self.host.as_ref().is_some_and(|h| h.is_loading_page(id))
+    }
+
+    pub(crate) fn older_page_state(&self, id: usize) -> OlderPageState {
+        self.host
+            .as_ref()
+            .map(|h| h.page_state(id))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn load_older_page(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
+        let can_request = self.host.as_ref().is_some_and(|h| {
+            let state = h.page_state(id);
+            (state.has_more || state.error.is_some()) && !state.loading
+        });
+        if !can_request {
+            return false;
+        }
+        if let Some(state) = self
+            .host
+            .as_mut()
+            .and_then(|host| host.sessions.get_mut(&id))
+        {
+            state.page_auto_loaded_at = None;
+            state.page_auto_cooldown = None;
+        }
+        self.send_host_for(id, Request::Page, cx)
+    }
+
+    pub(crate) fn maybe_auto_load_older_page(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
+        if self.active != id || self.page != Page::Chat || self.search_reveal_active(id) {
+            return false;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        if session.is_draft()
+            || session.messages.is_empty()
+            || (self.live.is_some() && !session.live.current())
+        {
+            return false;
+        }
+        let msg_count = session.messages.len();
+        let list = &session.list;
+        let max_y = list.max_offset_for_scrollbar().y;
+        let near_top = if max_y > gpui::px(2.0) {
+            if list.is_following_tail() {
+                return false;
+            }
+            let cur_y = -list.scroll_px_offset_for_scrollbar().y;
+            cur_y <= gpui::px(160.0) || list.logical_scroll_top().item_ix <= 1
+        } else {
+            // Short non-scrollable thread: allow one older page on explicit upward scroll.
+            true
+        };
+        if !near_top {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let can_auto = self.host.as_ref().is_some_and(|host| {
+            host.sessions
+                .get(&id)
+                .is_some_and(|state| state.can_auto_load(msg_count, now))
+        });
+        if !can_auto {
+            return false;
+        }
+        if self.send_host_for(id, Request::Page, cx) {
+            if let Some(state) = self
+                .host
+                .as_mut()
+                .and_then(|host| host.sessions.get_mut(&id))
+            {
+                state.page_auto_loaded_at = Some(msg_count);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn clear_page_state(&mut self, id: usize) {
+        if let Some(state) = self
+            .host
+            .as_mut()
+            .and_then(|host| host.sessions.get_mut(&id))
+        {
+            state.clear_page();
+        }
+    }
+
+    pub(super) fn page_failed(&mut self, id: usize, error: &str, cx: &mut Context<Self>) {
+        let live_current = self.live.is_none()
+            || self
+                .sessions
+                .get(id)
+                .is_some_and(|session| session.live.current());
+        if !live_current {
+            return;
+        }
+        let Some(state) = self
+            .host
+            .as_mut()
+            .and_then(|host| host.sessions.get_mut(&id))
+        else {
+            return;
+        };
+        if !state.fail_page(error) {
+            return;
+        }
+        let reveal_handled = self.search_page_failed(id, cx);
+        if !reveal_handled && (self.active != id || self.page != Page::Chat) {
+            self.notice(page_error_label(error, self.theme), cx);
+        }
     }
 
     pub(crate) fn connect_host(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -662,7 +857,11 @@ impl Workbench {
                                 if let Some(host) = &mut this.host {
                                     host.ready = false;
                                     host.connection.close();
+                                    for state in host.sessions.values_mut() {
+                                        state.clear_page();
+                                    }
                                 }
+                                this.clear_search_reveal();
                                 this.requests.disconnected();
                                 this.working_diff_disconnected();
                                 if this.live.is_some() {
@@ -826,8 +1025,15 @@ impl Workbench {
                             state.review_failed(&entry, session);
                         }
                     } else {
+                        let page_failed = host
+                            .sessions
+                            .get_mut(&id)
+                            .is_some_and(|state| state.fail_page(&error));
                         session.stash.discard_interrupted();
                         self.restore_prompt(id, window, cx);
+                        if page_failed {
+                            let _ = self.search_page_failed(id, cx);
+                        }
                     }
                 }
                 self.notice(
@@ -884,6 +1090,7 @@ impl Workbench {
                 let finished = session.running && !running;
                 let messages = state.map_rows(from, messages);
                 let change = state.replace(session, from, messages, running, more)?;
+                state.finish_page(from, std::time::Instant::now());
                 let pending = self
                     .live
                     .is_some()
@@ -896,6 +1103,9 @@ impl Workbench {
                 self.thread.changed(id, change.from, change.prepended);
                 if finished && (self.active != id || self.page != Page::Chat) {
                     session.unread = true;
+                }
+                if change.prepended > 0 {
+                    self.find_messages_prepended(id, change.prepended);
                 }
                 if finished {
                     self.finish_interruption(id, window, cx);
@@ -1003,6 +1213,10 @@ impl Workbench {
             None
         };
         let cancelling = matches!(&request, Request::Cancel);
+        let paging = matches!(&request, Request::Page);
+        if paging && host.is_loading_page(id) {
+            return false;
+        }
         let answering = match &request {
             Request::Choose { entry, request, .. } => Some((entry.clone(), request.clone())),
             _ => None,
@@ -1038,6 +1252,11 @@ impl Workbench {
             self.sessions[id]
                 .list
                 .set_follow_mode(self.settings.follow_mode());
+        }
+        if paging {
+            state.page_loading = true;
+            state.page_error = None;
+            cx.notify();
         }
         if cancelling && let Some(key) = self.sessions[id].live.session_key() {
             host.notifications.mark_cancelled(key);
@@ -1334,5 +1553,49 @@ mod tests {
         assert!(session.running && session.waiting);
         assert_eq!(state.permissions, BTreeMap::from([(0, "a".into())]));
         assert_eq!(session.messages.len(), 1);
+    }
+
+    #[test]
+    fn page_state_deduplicates_fails_recovers_and_guards_auto_load() {
+        let (mut state, _) = thread();
+        let start = std::time::Instant::now();
+        state.more = true;
+        assert!(state.can_auto_load(10, start));
+
+        // Stale failures are ignored when no page request is in flight.
+        assert!(!state.fail_page("page_failed"));
+        assert_eq!(state.page_error, None);
+
+        // In-flight page blocks auto-load and ignores incremental tail patches (from > 0).
+        state.page_loading = true;
+        state.page_auto_loaded_at = Some(10);
+        assert!(!state.can_auto_load(10, start));
+        state.finish_page(3, start);
+        assert!(state.page_loading);
+
+        // Failure transitions cleanly to retryable error and disables auto-load until retry.
+        assert!(state.fail_page("page_failed"));
+        assert!(!state.page_loading);
+        assert_eq!(state.page_error.as_deref(), Some("page_failed"));
+        assert!(!state.can_auto_load(10, start));
+
+        // Manual retry succeeds on full snapshot/prepended page (from == 0) and arms cooldown.
+        state.page_loading = true;
+        state.page_error = None;
+        state.finish_page(0, start);
+        assert!(!state.page_loading);
+        assert_eq!(state.page_error, None);
+        // Zero-growth page or active cooldown prevents chained auto-loading.
+        assert!(!state.can_auto_load(10, start + AUTO_PAGE_COOLDOWN));
+        assert!(!state.can_auto_load(25, start));
+        assert!(state.can_auto_load(25, start + AUTO_PAGE_COOLDOWN));
+
+        // Disconnect/snapshot reset clears all pagination latches.
+        state.page_loading = true;
+        state.page_error = Some("page_failed".into());
+        state.clear_page();
+        assert!(!state.page_loading);
+        assert_eq!(state.page_error, None);
+        assert!(state.can_auto_load(10, start));
     }
 }

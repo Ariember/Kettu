@@ -845,6 +845,7 @@ impl Workbench {
                 row.finish_context_read(true);
                 row.side_chat.detached();
                 self.requests.watch_failed(id);
+                self.clear_page_state(id);
             }
             "create" => {
                 if row.live.epoch != epoch || row.live.key.is_some() {
@@ -894,7 +895,11 @@ impl Workbench {
                 return Ok(());
             }
             "cancel" => row.stash.discard_interrupted(),
-            "addproject" | "detach" | "sendnow" | "page" | "resume" | "retry" => {}
+            "page" => {
+                self.page_failed(id, &error, cx);
+                return Ok(());
+            }
+            "addproject" | "detach" | "sendnow" | "resume" | "retry" => {}
             _ => return Err("unsupported_version"),
         }
         self.notice(

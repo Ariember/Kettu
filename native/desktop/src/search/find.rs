@@ -74,6 +74,22 @@ impl FindState {
         self.cache_key = None;
     }
 
+    pub(super) fn shift_for_prepended(&mut self, session_ix: usize, prepended: usize) {
+        if prepended == 0 || self.session_ix != Some(session_ix) {
+            return;
+        }
+        // Keep cache_key so the next sync treats the query as unchanged and
+        // preserves the active match cursor on the shifted message index.
+        for entry in &mut self.matches {
+            entry.msg_ix += prepended;
+        }
+        if let Some(rows) = Rc::get_mut(&mut self.rows) {
+            for row in rows {
+                row.msg_ix += prepended;
+            }
+        }
+    }
+
     pub(super) fn resolved_global_index(&self) -> Option<usize> {
         let cur = self.cursor?;
         if cur.match_slot >= self.matches.len() {
@@ -303,6 +319,10 @@ fn floating_shadow(t: Theme) -> Vec<BoxShadow> {
 }
 
 impl Workbench {
+    pub(crate) fn find_messages_prepended(&mut self, session_ix: usize, prepended: usize) {
+        self.finder.find.shift_for_prepended(session_ix, prepended);
+    }
+
     pub(super) fn on_find_query_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.finder.find_input.clone() else {
             return;
@@ -557,6 +577,10 @@ impl Workbench {
                 })),
             );
 
+        let page = self.older_page_state(active);
+        let show_scope_banner =
+            !empty_session && (page.has_more || page.loading || page.error.is_some());
+
         let mut container = col()
             .id("finder-find-panel")
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -571,6 +595,127 @@ impl Workbench {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(bar);
+
+        if show_scope_banner {
+            let load_input = input.clone();
+            let scope_strip = if page.loading {
+                let label = t.tr("Loading earlier messages…", "正在加载更早的消息…");
+                row()
+                    .id("find-scope-strip")
+                    .role(gpui::Role::Status)
+                    .aria_label(label)
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .gap(px(6.))
+                    .rounded(px(9.))
+                    .bg(t.c("bg-surface"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .shadow(floating_shadow(t))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(icon("Clock01Icon", 12., t.c("text-tertiary")))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+            } else if let Some(err) = page.error.as_deref() {
+                let msg = crate::host::page_error_label(err, t);
+                let retry = t.tr("Retry", "重试");
+                row()
+                    .id("find-scope-strip")
+                    .role(gpui::Role::Alert)
+                    .aria_label(msg)
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .gap(px(8.))
+                    .rounded(px(9.))
+                    .bg(t.c("bg-surface"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .shadow(floating_shadow(t))
+                    .text_size(px(11.5))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.c("danger"))
+                            .child(msg),
+                    )
+                    .child(
+                        row()
+                            .id("find-load-older")
+                            .role(gpui::Role::Button)
+                            .aria_label(retry)
+                            .h(px(20.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .flex_shrink_0()
+                            .border_1()
+                            .border_color(t.c("border-default"))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .active(|s| s.bg(t.c("bg-selected")))
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-primary"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.load_older_page(active, cx);
+                                load_input.update(cx, |state, cx| state.focus(window, cx));
+                            }))
+                            .child(retry),
+                    )
+            } else {
+                let hint = if ready && total == 0 {
+                    t.tr("Not found in loaded messages", "已加载消息中无匹配")
+                } else {
+                    t.tr("Searching loaded messages only", "仅在已加载消息中查找")
+                };
+                let action = t.tr("Load earlier", "加载更早");
+                row()
+                    .id("find-scope-strip")
+                    .role(gpui::Role::Status)
+                    .aria_label(hint)
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .gap(px(8.))
+                    .rounded(px(9.))
+                    .bg(t.c("bg-surface"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .shadow(floating_shadow(t))
+                    .text_size(px(11.5))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.c("text-tertiary"))
+                            .child(hint),
+                    )
+                    .child(
+                        row()
+                            .id("find-load-older")
+                            .role(gpui::Role::Button)
+                            .aria_label(action)
+                            .h(px(20.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")))
+                            .active(|s| s.bg(t.c("bg-selected")))
+                            .text_size(px(11.5))
+                            .text_color(t.c("control-on"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.load_older_page(active, cx);
+                                load_input.update(cx, |state, cx| state.focus(window, cx));
+                            }))
+                            .child(action),
+                    )
+            };
+            container = container.child(scope_strip);
+        }
 
         if let Some(note_text) = note {
             container = container.child(
@@ -593,7 +738,8 @@ impl Workbench {
             let words = Rc::new(self.finder.find.words.clone());
             let active_global = self.finder.find.resolved_global_index();
             let row_h = 44.0f32;
-            let max_list_h = (h - top - 88.).clamp(132., 286.);
+            let list_offset = if show_scope_banner { 126. } else { 88. };
+            let max_list_h = (h - top - list_offset).clamp(132., 286.);
             let list_h = (rows.len() as f32 * row_h).min(max_list_h);
             let weak = cx.weak_entity();
             let passive_mark = t.c("match");
@@ -718,5 +864,58 @@ impl Workbench {
         }
 
         container.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{FAKE_AGENT, Message, Session};
+
+    #[test]
+    fn prepending_older_page_preserves_current_match_cursor_and_discovers_older_matches() {
+        let mut session = Session::new(
+            "/repo".into(),
+            "Long thread",
+            FAKE_AGENT,
+            vec![
+                Message::User("recent alpha one".into()),
+                Message::Assistant("recent alpha two".into()),
+            ],
+        );
+        let mut store = IndexStore::default();
+        let mut find = FindState {
+            session_ix: Some(0),
+            ..Default::default()
+        };
+
+        assert!(find.sync(0, &session, "alpha", &mut store));
+        assert_eq!(find.matches.len(), 2);
+        // Step back from newest (msg 1) to msg 0.
+        assert_eq!(find.step(-1), Some((0, 0)));
+
+        // Simulate prepending 2 older messages, one of which also matches "alpha".
+        session.invalidate_messages(0);
+        session.messages.splice(
+            0..0,
+            vec![
+                Message::User("earlier alpha zero".into()),
+                Message::Assistant("unrelated older reply".into()),
+            ],
+        );
+        find.shift_for_prepended(0, 2);
+
+        assert!(find.sync(0, &session, "alpha", &mut store));
+        assert_eq!(find.matches.len(), 3);
+        // Cursor stays on the same message ("recent alpha one"), now at msg_ix 2 (slot 1).
+        assert_eq!(
+            find.cursor,
+            Some(FindCursor {
+                match_slot: 1,
+                occurrence: 0,
+            })
+        );
+        assert_eq!(find.matches[1].msg_ix, 2);
+        assert_eq!(find.matches[0].msg_ix, 0);
     }
 }
