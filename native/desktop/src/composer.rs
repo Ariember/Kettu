@@ -802,6 +802,7 @@ impl Composer {
                                 this.sync_inline_trigger_menu(&text, window, cx);
                             }
                         }
+                        this.note_live_draft_edited(this.active, cx);
                     }
                     cx.notify();
                 }
@@ -3668,6 +3669,7 @@ impl Workbench {
             }
         }
 
+        self.schedule_live_draft_load(index, cx);
         let trays = [
             self.recovery_tray(index, width, cx),
             rewind_tray,

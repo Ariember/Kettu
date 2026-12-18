@@ -55,6 +55,7 @@ const services = [
   'queueundo',
   'board',
   'linkpreview',
+  'drafts',
 ] as const
 export type ServiceName = (typeof services)[number]
 

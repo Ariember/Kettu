@@ -16,6 +16,7 @@ enum Service {
     Board,
     Bots,
     Commands,
+    Drafts,
     Files,
     Git,
     Handoff,
@@ -110,6 +111,7 @@ impl Workbench {
             Service::Board => self.receive_board(id, token, result, window, cx),
             Service::Bots => self.receive_bots(id, token, result, window, cx),
             Service::Commands => self.receive_commands(id, token, result, window, cx),
+            Service::Drafts => self.receive_drafts(id, token, result, window, cx),
             Service::Files => self.receive_files(id, token, result, window, cx),
             Service::Git => self.receive_git(id, token, result, window, cx),
             Service::Handoff => self.receive_handoff(id, token, result, window, cx),
@@ -171,6 +173,7 @@ impl Workbench {
         self.live_sideagents = Default::default();
         self.live_admin = Default::default();
         self.live_commands = Default::default();
+        self.live_drafts = Default::default();
         self.live_rewind = Default::default();
         self.live_queueundo = Default::default();
         self.live_board = Default::default();
@@ -245,6 +248,7 @@ mod tests {
             ("rewind", Service::Rewind),
             ("queueundo", Service::Queueundo),
             ("board", Service::Board),
+            ("drafts", Service::Drafts),
             ("linkpreview", Service::Linkpreview),
         ] {
             let frame: Response = serde_json::from_value(json!({

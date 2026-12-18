@@ -2163,6 +2163,81 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       const legacyNoBoard = new LiveSettings(boardProfile, 'en')
       await legacyNoBoard.load()
       assert.equal((await legacyNoBoard.handle(0, 1, get)).boardView, null)
+
+      // W24-T: restoreLastSession cleanup handler runs on committed true->false and before
+      // persisted false->true re-enable (guarding cross-process failed purges), never on no-ops
+      // or rolled-back writes, and surfaces failures explicitly.
+      let disableCalls = 0
+      let failDisable = false
+      const unsubRestore = boardSettings.onRestoreLastSessionDisable(async () => {
+        disableCalls += 1
+        if (failDisable) throw new Error('purge failed')
+      })
+      // boardSettings starts at restoreLastSession=false -> re-enabling runs pre-enable cleanup once.
+      await boardSettings.handle(0, 100, {
+        action: 'patch',
+        patch: { general: { restoreLastSession: true } },
+      })
+      assert.equal(disableCalls, 1)
+      // Normal enabled true->true patch (e.g. changing language) must never purge drafts.
+      await boardSettings.handle(0, 1001, {
+        action: 'patch',
+        patch: { general: { language: 'en', restoreLastSession: true } },
+      })
+      assert.equal(disableCalls, 1)
+      await boardSettings.handle(0, 101, {
+        action: 'patch',
+        patch: { general: { restoreLastSession: false } },
+      })
+      assert.equal(disableCalls, 2)
+      // No-op false->false does not re-run.
+      await boardSettings.handle(0, 102, {
+        action: 'patch',
+        patch: { general: { restoreLastSession: false } },
+      })
+      assert.equal(disableCalls, 2)
+      // Failure on false->true keeps restoreLastSession=false and rejects explicitly.
+      failDisable = true
+      await assert.rejects(
+        () =>
+          boardSettings.handle(0, 103, {
+            action: 'patch',
+            patch: { general: { restoreLastSession: true } },
+          }),
+        { code: 'request_failed' },
+      )
+      assert.equal(disableCalls, 3)
+      assert.equal(boardSettings.snapshot().general.restoreLastSession, false)
+      // Once cleanup succeeds, re-enable commits true, then a failing true->false keeps false and rejects.
+      failDisable = false
+      await boardSettings.handle(0, 1031, {
+        action: 'patch',
+        patch: { general: { restoreLastSession: true } },
+      })
+      assert.equal(disableCalls, 4)
+      assert.equal(boardSettings.snapshot().general.restoreLastSession, true)
+      failDisable = true
+      await assert.rejects(
+        () =>
+          boardSettings.handle(0, 104, {
+            action: 'patch',
+            patch: { general: { restoreLastSession: false } },
+          }),
+        { code: 'request_failed' },
+      )
+      assert.equal(disableCalls, 5)
+      assert.equal(boardSettings.snapshot().general.restoreLastSession, false)
+      failDisable = false
+      unsubRestore()
+      await boardSettings.handle(0, 105, {
+        action: 'patch',
+        patch: { general: { restoreLastSession: true } },
+      })
+      await boardSettings.handle(0, 106, {
+        action: 'patch',
+        patch: { general: { restoreLastSession: false } },
+      })
+      assert.equal(disableCalls, 5)
     } finally {
       await boardClient.close()
       await rm(boardProfile, { recursive: true, force: true, maxRetries: 3 })

@@ -381,7 +381,9 @@ impl Workbench {
         } else {
             let state = self.composer.drafts.get_mut(self.active, id);
             if self.live.is_none() || (state.selecting.is_none() && state.attachments.is_empty()) {
-                return self.return_draft(id, message.text, window, cx);
+                self.return_draft(id, message.text, window, cx);
+                self.note_live_draft_recovered(id, cx);
+                return;
             }
             ReturnedDraft {
                 text: message.text,
@@ -400,6 +402,7 @@ impl Workbench {
             } else {
                 self.sessions[id].draft = text;
             }
+            self.note_live_draft_recovered(id, cx);
         }
         cx.notify();
     }

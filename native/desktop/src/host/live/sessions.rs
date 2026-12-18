@@ -843,6 +843,7 @@ impl Workbench {
     }
 
     fn mark_session_missing(&mut self, id: usize) {
+        self.live_drafts.drop_row(id);
         let removed_key = self.sessions[id].live.key.clone();
         let row = &mut self.sessions[id];
         row.live.unlisted = true;
@@ -917,6 +918,7 @@ impl Workbench {
             self.composer.open_menu = None;
         }
         if self.sessions[id].archived {
+            self.live_drafts.drop_row(id);
             if !was_archived {
                 self.leave_removed_session(id, window, cx);
                 if self.live.as_ref().unwrap().archives.visible {
@@ -926,6 +928,7 @@ impl Workbench {
             return Ok(());
         }
         if was_archived {
+            self.live_drafts.drop_row(id);
             self.live
                 .as_mut()
                 .unwrap()

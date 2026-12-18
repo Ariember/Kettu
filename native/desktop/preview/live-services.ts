@@ -10,6 +10,7 @@ import { ArtifactsService } from './live-artifacts'
 import { BoardService } from './live-board'
 import { BotsService } from './live-bots'
 import { CommandsService } from './live-commands'
+import { DraftsService, purgeDraftsStore } from './live-drafts'
 import { FilesService } from './live-files'
 import { GitService } from './live-git'
 import { HandoffService } from './live-handoff'
@@ -81,13 +82,42 @@ interface Service {
 export class LiveServices {
   private readonly instances = new Map<ServiceName, Service>()
   private readonly pending = new Map<string, Promise<void>>()
+  private readonly unsubRestore?: () => void
+  private draftsNeedsPurge = false
   private closing = false
 
   constructor(
     private readonly bindings: Bindings,
     private readonly emit: (frame: LiveResponse) => void,
     private readonly runtime?: DesktopRuntime,
-  ) {}
+  ) {
+    this.unsubRestore = runtime?.settings?.onRestoreLastSessionDisable?.(() =>
+      this.purgeDraftsOnDisable(runtime.profile),
+    )
+  }
+
+  private purgeDraftsOnDisable(profile: string): Promise<void> {
+    this.draftsNeedsPurge = true
+    const key = 'drafts'
+    const run = (this.pending.get(key) ?? Promise.resolve()).then(async () => {
+      const existing = this.instances.get('drafts')
+      if (existing instanceof DraftsService) {
+        await existing.purgeForDisable()
+      } else {
+        await purgeDraftsStore(profile)
+      }
+      this.draftsNeedsPurge = false
+    })
+    const tracked = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    const entry = tracked.finally(() => {
+      if (this.pending.get(key) === entry) this.pending.delete(key)
+    })
+    this.pending.set(key, entry)
+    return run
+  }
 
   private create(service: ServiceName): Service {
     const runtime = this.runtime
@@ -167,6 +197,9 @@ export class LiveServices {
       case 'linkpreview':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new LinkpreviewService(context, runtime.settings)
+      case 'drafts':
+        if (!runtime) throw new PreviewError('operation_restricted')
+        return new DraftsService(context, runtime.settings, { registerDisableHandler: false })
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings, runtime.agentsReady)
@@ -201,6 +234,16 @@ export class LiveServices {
     const task = (this.pending.get(key) ?? Promise.resolve())
       .then(async () => {
         if (this.closing) return
+        if (service === 'drafts' && this.draftsNeedsPurge) {
+          if (!this.runtime) throw new PreviewError('operation_restricted')
+          const existing = this.instances.get('drafts')
+          if (existing instanceof DraftsService) {
+            await existing.purgeForDisable()
+          } else {
+            await purgeDraftsStore(this.runtime.profile)
+          }
+          this.draftsNeedsPurge = false
+        }
         let instance = this.instances.get(service)
         if (!instance) {
           instance = this.create(service)
@@ -230,6 +273,7 @@ export class LiveServices {
 
   async close(): Promise<void> {
     this.closing = true
+    this.unsubRestore?.()
     // Cancel a pending browser sign-in before waiting for its callback.
     const account = this.instances.get('account')
     this.instances.delete('account')

@@ -165,11 +165,14 @@ impl Workbench {
         if place.session != self.active {
             let previous = self.active;
             self.sessions[previous].draft = self.composer.value(cx);
+            self.flush_live_draft(previous, cx);
             self.composer.switch_session(previous, place.session);
             self.active = place.session;
             self.flush_returned_draft(previous, window, cx);
             let draft = self.sessions[self.active].draft.clone();
-            self.composer.set_value(draft, window, cx);
+            self.with_suppressed_draft_change(|this| {
+                this.composer.set_value(draft, window, cx);
+            });
         }
         self.pane = self.sessions[self.active].panel.current;
         self.tab_strip.dismiss();
@@ -189,6 +192,7 @@ impl Workbench {
             }
         }
         self.sync_live_sessions(cx);
+        self.schedule_live_draft_load(self.active, cx);
         if let Some(section) = place.settings {
             self.settings.open_section(section);
             self.overlay = Some(Overlay::Settings);
@@ -611,6 +615,7 @@ impl Workbench {
         self.history.remove_session(index);
         self.history.reset_cursor();
         self.sync_live_sessions(cx);
+        self.schedule_live_draft_load(self.active, cx);
         cx.notify();
     }
 
@@ -668,6 +673,7 @@ impl Workbench {
             );
             return false;
         }
+        let mut queued_live = false;
         if self.sessions[id].running
             || self.sessions[id].queue.has_messages()
             || (self.live.is_some() && self.host.as_ref().is_some_and(|host| host.sending(id)))
@@ -675,6 +681,7 @@ impl Workbench {
             if !self.enqueue(message, now, cx) {
                 return false;
             }
+            queued_live = true;
         } else if self.host.is_some() {
             if !self.send_host(Request::Prompt { text: message }, cx) {
                 return false;
@@ -684,7 +691,10 @@ impl Workbench {
             self.start_preview(id, message.text, cx);
         }
         self.sessions[id].draft.clear();
-        self.composer.set_value(String::new(), window, cx);
+        self.with_suppressed_draft_change(|this| {
+            this.composer.set_value(String::new(), window, cx);
+        });
+        self.live_draft_on_submit(id, queued_live, cx);
         self.composer.focus(window, cx);
         cx.notify();
         true

@@ -147,8 +147,8 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
                     false,
                     t.tr("Restore the last session on launch", "启动时恢复上次的会话"),
                     Some(if this.live.is_some() { t.tr(
-                        "Reopen the last active local session without sending a message.",
-                        "重新打开上次使用的本机会话，不会自动发送消息。",
+                        "Reopen the last active local session and restore saved plain-text drafts and manual stashes without sending messages. Turning this off clears saved draft copies.",
+                        "重新打开上次使用的本机会话，并恢复已保存的纯文本草稿与手动暂存，不会自动发送消息。关闭后会清理已保存的草稿副本。",
                     ) } else { t.tr(
                         "A split view comes back with its panes.",
                         "分屏会连同其中的窗格一起恢复。",

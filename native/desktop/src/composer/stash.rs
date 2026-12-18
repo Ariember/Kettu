@@ -18,6 +18,7 @@ const MAX_TRACKED: usize = 10;
 struct Prompt {
     text: String,
     attachments: Vec<Attachment>,
+    manual: bool,
 }
 
 impl Prompt {
@@ -121,11 +122,50 @@ impl Stash {
         if !include_files {
             p.attachments.clear();
         }
+        p.manual = false;
         p
     }
 
     pub(crate) fn discard_interrupted(&mut self) {
         self.interrupted = None;
+    }
+
+    pub(crate) fn manual_plain_texts(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|prompt| {
+                prompt.manual && prompt.attachments.is_empty() && !prompt.text.trim().is_empty()
+            })
+            .take(crate::drafts_live::MAX_STASH_ITEMS)
+            .map(|prompt| prompt.text.clone())
+            .collect()
+    }
+
+    pub(crate) fn restore_persisted_manual(&mut self, texts: Vec<String>) -> usize {
+        let mut added = 0;
+        for text in texts {
+            if text.trim().is_empty() {
+                continue;
+            }
+            let already_present = self
+                .items
+                .iter()
+                .any(|item| item.manual && item.attachments.is_empty() && item.text == text);
+            if already_present {
+                continue;
+            }
+            let prompt = Prompt {
+                text,
+                attachments: Vec::new(),
+                manual: true,
+            };
+            if !self.accepts(&prompt, None) {
+                break;
+            }
+            self.items.push(prompt);
+            added += 1;
+        }
+        added
     }
 
     pub(crate) fn has_unsent_draft(&self) -> bool {
@@ -151,6 +191,7 @@ impl Composer {
         Prompt {
             text: self.value(cx),
             attachments: self.drafts.current.attachments.clone(),
+            manual: false,
         }
     }
 
@@ -179,6 +220,7 @@ impl Workbench {
             Prompt {
                 text,
                 attachments: self.composer.drafts.current.attachments.clone(),
+                manual: false,
             },
         );
     }
@@ -220,7 +262,9 @@ impl Workbench {
             && self.composer.snapshot(cx).empty()
             && !self.composer.is_composing(cx)
         {
-            self.composer.put(payload, window, cx);
+            self.with_suppressed_draft_change(|this| {
+                this.composer.put(payload, window, cx);
+            });
         } else if id != self.active
             && self.sessions[id].draft.trim().is_empty()
             && self
@@ -261,7 +305,8 @@ impl Workbench {
         if self.composer.is_composing(cx) || self.page != Page::Chat {
             return;
         }
-        let draft = self.composer.snapshot(cx);
+        let mut draft = self.composer.snapshot(cx);
+        let mut stashed = false;
         let stash = &mut self.sessions[self.active].stash;
         if draft.empty() {
             if stash.items.is_empty() {
@@ -269,12 +314,19 @@ impl Workbench {
             }
             stash.expanded = !stash.expanded;
         } else {
+            draft.manual = true;
             if !stash.accepts(&draft, None) {
                 return self.full_stash_notice(cx);
             }
             stash.items.insert(0, draft);
             stash.expanded = false;
-            self.composer.put(Prompt::default(), window, cx);
+            self.with_suppressed_draft_change(|this| {
+                this.composer.put(Prompt::default(), window, cx);
+            });
+            stashed = true;
+        }
+        if stashed {
+            self.flush_live_draft_after_stash(self.active, cx);
         }
         self.composer.focus(window, cx);
         cx.notify();
@@ -289,12 +341,16 @@ impl Workbench {
         if self.composer.is_composing(cx) {
             return;
         }
-        let current = self.composer.snapshot(cx);
+        let mut current = self.composer.snapshot(cx);
+        current.manual = true;
         if let Some(new) = self.sessions[self.active]
             .stash
             .take_or_swap(index, current)
         {
-            self.composer.put(new, window, cx);
+            self.with_suppressed_draft_change(|this| {
+                this.composer.put(new, window, cx);
+            });
+            self.flush_live_draft_after_stash(self.active, cx);
             self.composer.focus(window, cx);
             cx.notify();
         } else {
@@ -320,6 +376,7 @@ impl Workbench {
                 cx.notify();
             });
         }));
+        self.flush_live_draft_after_stash(id, cx);
         cx.notify();
     }
 
@@ -340,6 +397,7 @@ impl Workbench {
         for (index, item) in std::mem::take(&mut stash.removed) {
             stash.items.insert(index.min(stash.items.len()), item);
         }
+        self.flush_live_draft_after_stash(self.active, cx);
         cx.notify();
     }
 }
@@ -677,5 +735,51 @@ mod tests {
 
         s.deferred_return = Some("returned".into());
         assert!(s.has_unsent_draft());
+    }
+
+    #[test]
+    fn persisted_manual_stash_excludes_returned_interrupted_and_attachments() {
+        let mut s = Stash::default();
+        assert!(s.stash_returned_text("returned msg".into()));
+        s.remember(
+            "wire".into(),
+            Prompt {
+                text: "interrupted msg".into(),
+                attachments: Vec::new(),
+                manual: false,
+            },
+        );
+        let interrupted = s.snapshot("wire", false);
+        assert!(!interrupted.manual);
+        s.items.push(interrupted);
+
+        let mut manual_with_file = Prompt {
+            text: "with file".into(),
+            attachments: vec![Attachment {
+                id: 3,
+                name: "a.png".into(),
+                detail: "2 KB".into(),
+                kind: AttachmentKind::Image,
+                preview: None,
+            }],
+            manual: true,
+        };
+        s.items.push(manual_with_file.clone());
+        manual_with_file.attachments.clear();
+        manual_with_file.text = "manual plain".into();
+        s.items.push(manual_with_file);
+
+        assert_eq!(s.manual_plain_texts(), vec!["manual plain".to_owned()]);
+
+        let added = s.restore_persisted_manual(vec![
+            "manual plain".into(),
+            "   ".into(),
+            "restored item".into(),
+        ]);
+        assert_eq!(added, 1);
+        assert_eq!(
+            s.manual_plain_texts(),
+            vec!["manual plain".to_owned(), "restored item".to_owned()]
+        );
     }
 }

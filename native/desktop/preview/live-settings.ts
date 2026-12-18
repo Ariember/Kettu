@@ -529,6 +529,7 @@ export class LiveSettings {
   private writeQueue: Promise<void> = Promise.resolve()
   private revision = 0
   private readonly externalListeners = new Set<(update: ExternalSettingsUpdate) => void>()
+  private readonly restoreDisableHandlers = new Set<() => Promise<void>>()
 
   constructor(
     profile: string,
@@ -726,6 +727,28 @@ export class LiveSettings {
     }
   }
 
+  onRestoreLastSessionDisable(handler: () => Promise<void>): () => void {
+    this.restoreDisableHandlers.add(handler)
+    return () => {
+      this.restoreDisableHandlers.delete(handler)
+    }
+  }
+
+  private async runRestoreLastSessionDisableHandlers(): Promise<void> {
+    if (this.restoreDisableHandlers.size === 0) return
+    let failed: unknown
+    for (const handler of [...this.restoreDisableHandlers]) {
+      try {
+        await handler()
+      } catch (error) {
+        failed ??= error
+      }
+    }
+    if (failed !== undefined) {
+      throw failed instanceof PreviewError ? failed : new PreviewError('request_failed')
+    }
+  }
+
   private emitExternalChange(settings: SettingsFile): void {
     if (this.externalListeners.size === 0) return
     const update: ExternalSettingsUpdate = {
@@ -861,6 +884,12 @@ export class LiveSettings {
     } catch (error) {
       throw error instanceof PreviewError ? error : new PreviewError('invalid_request')
     }
+    const prevRestore = this.current.general.restoreLastSession
+    if (!prevRestore && next.general.restoreLastSession) {
+      // Clear any leftover pre-disable drafts store (e.g. after an earlier failed
+      // purge and process restart) before restoreLastSession becomes enabled again.
+      await this.runRestoreLastSessionDisableHandlers()
+    }
     const previous = this.host()
     const candidate = this.host(next)
     const hostChanged = JSON.stringify(previous) !== JSON.stringify(candidate)
@@ -887,6 +916,9 @@ export class LiveSettings {
     }
     this.current = next
     this.revision += 1
+    if (prevRestore && !next.general.restoreLastSession) {
+      await this.runRestoreLastSessionDisableHandlers()
+    }
   }
 
   async mutate(
@@ -979,6 +1011,12 @@ export class LiveSettings {
     if (!this.apply) throw new PreviewError('operation_restricted')
     const validated = checked(rawPatch)
     const next = mergeSettings(this.current, validated)
+    const prevRestore = this.current.general.restoreLastSession
+    if (!prevRestore && next.general.restoreLastSession) {
+      // Clear any leftover pre-disable drafts store (e.g. after an earlier failed
+      // purge and process restart) before restoreLastSession becomes enabled again.
+      await this.runRestoreLastSessionDisableHandlers()
+    }
     const prevCustomized = this.defaultAgentCustomized
     if (validated.general && Object.hasOwn(validated.general, 'defaultAgent')) {
       this.defaultAgentCustomized = true
@@ -1009,6 +1047,9 @@ export class LiveSettings {
     this.current = next
     this.revision += 1
     if (notifyExternal) this.emitExternalChange(next)
+    if (prevRestore && !next.general.restoreLastSession) {
+      await this.runRestoreLastSessionDisableHandlers()
+    }
     return {
       ...project(next),
       lastSession: this.lastSession,

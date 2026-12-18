@@ -647,6 +647,7 @@ impl Workbench {
                 self.sessions[id].live.synced = false;
                 self.sessions[id].finish_context_read(false);
                 self.sessions[id].side_chat.detached();
+                self.live_drafts.drop_row(id);
                 if let Some(state) = self
                     .host
                     .as_mut()
@@ -784,6 +785,7 @@ impl Workbench {
                     .get_mut(&id)
                     .ok_or("invalid_session_id")?
                     .prompt = None;
+                self.clear_live_draft_after_submit(id, cx);
             }
             Update::Summary { session } => {
                 let Some(&id) = live.rows.get(&session.id) else {

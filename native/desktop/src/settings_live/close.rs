@@ -140,6 +140,7 @@ impl Workbench {
         if had_unsent_delta {
             self.sync_live_settings(cx);
         }
+        self.flush_all_live_drafts(cx);
         let (settings_writing, unsaved_settings) = evaluate_settings_close(
             &self.live_settings,
             &self.settings,
@@ -157,7 +158,8 @@ impl Workbench {
                 .projects
                 .values()
                 .any(|workspace| workspace.busy())
-            || settings_writing;
+            || settings_writing
+            || self.live_drafts.writing();
         let running = self.sessions.iter().any(|s| s.running || s.waiting)
             || self.live_terminal.background_busy > 0
             || self.live_terminal.panels.iter().any(|(&id, p)| {

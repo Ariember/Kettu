@@ -199,6 +199,61 @@ pub(super) async fn exercise(
                             cx,
                         );
                     }
+                    // Fixed isolated mocks for `drafts` contract actions with strict payload shape checks.
+                    ("drafts","load") => {
+                        let obj = data.as_object().expect("drafts/load payload object");
+                        assert_eq!(obj.len(), 1, "unexpected drafts/load fields: {data}");
+                        assert_eq!(obj.get("action").and_then(Value::as_str), Some("load"));
+                        app.receive_drafts(
+                            id,
+                            token,
+                            Ok(json!({
+                                "action": "load",
+                                "enabled": true,
+                                "draft": null,
+                                "stash": []
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
+                    ("drafts","save") => {
+                        let obj = data.as_object().expect("drafts/save payload object");
+                        assert_eq!(obj.len(), 3, "unexpected drafts/save fields: {data}");
+                        assert_eq!(obj.get("action").and_then(Value::as_str), Some("save"));
+                        assert!(obj.get("draft").is_some_and(Value::is_string));
+                        let stash = obj
+                            .get("stash")
+                            .and_then(Value::as_array)
+                            .expect("drafts/save stash array");
+                        assert!(stash.len() <= crate::drafts_live::MAX_STASH_ITEMS);
+                        assert!(stash.iter().all(Value::is_string));
+                        app.receive_drafts(
+                            id,
+                            token,
+                            Ok(json!({
+                                "action": "save",
+                                "saved": true
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
+                    ("drafts","clearDraft") => {
+                        let obj = data.as_object().expect("drafts/clearDraft payload object");
+                        assert_eq!(obj.len(), 1, "unexpected drafts/clearDraft fields: {data}");
+                        assert_eq!(obj.get("action").and_then(Value::as_str), Some("clearDraft"));
+                        app.receive_drafts(
+                            id,
+                            token,
+                            Ok(json!({
+                                "action": "clearDraft",
+                                "cleared": true
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
                     // Fixed preview/discard mocks for single-turn file undo reachability check.
                     // `apply` is intentionally omitted so the test can never write or apply edits.
                     ("turnundo","preview") => {
