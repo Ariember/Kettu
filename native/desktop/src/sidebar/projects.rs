@@ -12,8 +12,8 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FolderStats, HoveredItem, Metrics, ProjectSortMode, SessionSortMode, SidebarPopup, icon_btn,
-    menu_divider, rows,
+    FolderStats, HoveredItem, Metrics, ProjectSortMode, SessionSortMode, SidebarData, SidebarPopup,
+    icon_btn, menu_divider, rows,
 };
 use crate::{
     Workbench,
@@ -1040,18 +1040,16 @@ impl Workbench {
         scroller
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn append_project_group_section(
         &self,
         mut scroller: Stateful<Div>,
         group: &ProjectGroup,
         member_projects: &[&str],
-        real_indices: &[usize],
-        active_real_chat_idx: Option<usize>,
-        m: Metrics,
+        data: &SidebarData<'_>,
         child_ix: &mut usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let m = data.m;
         let t = self.theme;
         let chip = t.c("shell-chip");
         let group_id = group.id.clone();
@@ -1069,7 +1067,7 @@ impl Workbench {
 
         let mut group_stats = FolderStats::default();
         for &proj in member_projects {
-            group_stats.merge(self.project_folder_stats(proj, real_indices, false));
+            group_stats.merge(self.project_folder_stats(proj, data, false));
         }
 
         if let Some(ProjectEditor::RenameGroup {
@@ -1237,16 +1235,8 @@ impl Workbench {
                 *child_ix += 1;
             } else {
                 for &proj_key in member_projects {
-                    scroller = self.append_project_folder(
-                        scroller,
-                        proj_key,
-                        real_indices,
-                        false,
-                        active_real_chat_idx,
-                        m,
-                        child_ix,
-                        cx,
-                    );
+                    scroller =
+                        self.append_project_folder(scroller, proj_key, false, data, child_ix, cx);
                 }
             }
         }

@@ -171,10 +171,34 @@ impl FolderStats {
     }
 }
 
-struct SidebarData<'a> {
-    real_indices: &'a [usize],
-    active_real_chat_idx: Option<usize>,
-    live_tasks: &'a [crate::tasks_live::SidebarTask<'a>],
+pub(super) struct SidebarData<'a> {
+    pub(super) real_indices: &'a [usize],
+    pub(super) active_real_chat_idx: Option<usize>,
+    pub(super) live_tasks: &'a [crate::tasks_live::SidebarTask<'a>],
+    project_task_stats: HashMap<&'a str, FolderStats>,
+    m: Metrics,
+}
+
+fn build_project_task_stats<'a>(
+    live_tasks: &[crate::tasks_live::SidebarTask<'a>],
+) -> HashMap<&'a str, FolderStats> {
+    let mut by_project: HashMap<&'a str, FolderStats> = HashMap::new();
+    for task in live_tasks {
+        if task.pinned {
+            continue;
+        }
+        let Some(project_path) = task.project_path else {
+            continue;
+        };
+        if project_path.trim().is_empty() {
+            continue;
+        }
+        by_project
+            .entry(project_path)
+            .or_default()
+            .record_task(task);
+    }
+    by_project
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,28 +685,91 @@ fn render_task_progress_ring(
 }
 
 impl Workbench {
+    fn collapsed_sidebar_notice(&self) -> Option<crate::shell::narrow::CollapsedNotice> {
+        let (_, session_stats, approvals) = rows::visible_rows(&self.sessions);
+        let mut waiting = approvals.max(session_stats.waiting);
+        let mut unread = session_stats.unread;
+        if self.live.is_some() {
+            let covered_task_ids: HashSet<&str> = self
+                .live_inbox
+                .open_items(crate::inbox_live::now_millis())
+                .into_iter()
+                .filter_map(|item| item.task_id.as_deref())
+                .collect();
+            waiting = waiting.saturating_add(
+                self.live_tasks
+                    .attention_task_count_excluding(&covered_task_ids),
+            );
+            unread = unread.saturating_add(self.live_inbox.unread_open_count());
+            for task in self.live_tasks.sidebar_tasks() {
+                if task.unread && !covered_task_ids.contains(task.id) {
+                    unread = unread.saturating_add(1);
+                }
+            }
+        }
+        crate::shell::narrow::CollapsedNotice::new(waiting, unread)
+    }
+
     pub(crate) fn render_corner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let muted = t.c("shell-muted");
         let hover_bg = t.c("shell-hover");
+        let focus_bg = t.c("control-on-tint");
+        let sidebar_shown = (!self.layout.narrow && !self.layout.collapsed)
+            || self.layout.drawer
+            || self.sidebar.peek.visible();
+        let collapsed_notice = if sidebar_shown {
+            None
+        } else {
+            self.collapsed_sidebar_notice()
+        };
+        let badge_color = collapsed_notice.map(|notice| match notice.badge_kind() {
+            crate::shell::narrow::CollapsedNoticeKind::Waiting => t.c("attention-dot"),
+            crate::shell::narrow::CollapsedNoticeKind::Unread => t.c("shell-accent"),
+        });
+        let toggle_tip: SharedString =
+            crate::shell::narrow::collapsed_sidebar_tooltip(sidebar_shown, collapsed_notice, t)
+                .into();
+        let toggle_aria = toggle_tip.clone();
 
-        let toggle_btn = icon_btn(
-            "corner-sidebar-toggle",
-            (28., 28.),
-            8.,
-            "SidebarLeftIcon",
-            16.,
-            t.tr("Toggle sidebar", "切换侧栏"),
-            muted,
-            hover_bg,
-            t,
-        )
-        .mr(px(2.))
-        .on_hover(cx.listener(|this, &over, _, cx| this.hover_sidebar_toggle(over, cx)))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.sidebar.close_popups();
-            this.toggle_sidebar(cx);
-        }));
+        let toggle_btn = row()
+            .id("corner-sidebar-toggle")
+            .relative()
+            .role(Role::Button)
+            .aria_label(toggle_aria)
+            .aria_expanded(sidebar_shown)
+            .w(px(28.))
+            .h(px(28.))
+            .rounded(px(8.))
+            .justify_center()
+            .flex_shrink_0()
+            .mr(px(2.))
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.bg(focus_bg))
+            .hover(move |s| s.bg(hover_bg))
+            .tooltip(move |window, cx| Tooltip::new(toggle_tip.clone()).build(window, cx))
+            .on_hover(cx.listener(|this, &over, _, cx| this.hover_sidebar_toggle(over, cx)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar.close_popups();
+                this.toggle_sidebar(cx);
+            }))
+            .child(icon("SidebarLeftIcon", 16., muted))
+            .when_some(badge_color, |el, color| {
+                el.child(
+                    row()
+                        .id("corner-sidebar-badge")
+                        .absolute()
+                        .top(px(3.))
+                        .right(px(3.))
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(t.c("bg-sidebar"))
+                        .justify_center()
+                        .child(div().size(px(5.5)).rounded_full().bg(color)),
+                )
+            });
 
         let history_btn = |id: &'static str,
                            glyph: &'static str,
@@ -821,6 +908,7 @@ impl Workbench {
         for task in &live_tasks {
             total_stats.record_task(task);
         }
+        let project_task_stats = build_project_task_stats(&live_tasks);
         *self.sidebar.hierarchy.borrow_mut() =
             children::SessionHierarchy::build(&self.sessions, &real_indices);
         let covered_task_ids: HashSet<&str> = if self.live.is_some() {
@@ -939,6 +1027,8 @@ impl Workbench {
             real_indices: &real_indices,
             active_real_chat_idx,
             live_tasks: &live_tasks,
+            project_task_stats,
+            m,
         };
 
         scroller = if archives {
@@ -1069,6 +1159,7 @@ impl Workbench {
             )
         });
 
+        let show_corner = !self.layout.drawer || crate::shell::narrow::drawer_shows_corner(IS_MAC);
         row()
             .w_full()
             .h(m.snap(TOP_BAR_H))
@@ -1084,7 +1175,7 @@ impl Workbench {
             })
             .pr(m.side_pr)
             .flex_shrink_0()
-            .child(self.render_corner(cx))
+            .when(show_corner, |el| el.child(self.render_corner(cx)))
             .child(
                 div()
                     .flex_1()
@@ -1401,13 +1492,10 @@ impl Workbench {
 
         if self.sidebar.project_sort == ProjectSortMode::Activity {
             let meta_by_path = &self.sidebar.projects.meta.by_path;
-            unpinned_projects.sort_by(|a, b| {
-                let sa = self.project_folder_stats(a, real_indices, false);
-                let sb = self.project_folder_stats(b, real_indices, false);
-                let la = meta_by_path.get(*a).and_then(|m| m.last_activity_at);
-                let lb = meta_by_path.get(*b).and_then(|m| m.last_activity_at);
-                (sb.waiting, sb.running, sb.unread, lb)
-                    .cmp(&(sa.waiting, sa.running, sa.unread, la))
+            unpinned_projects.sort_by_cached_key(|&path| {
+                let stats = self.project_folder_stats(path, data, false);
+                let last_activity = meta_by_path.get(path).and_then(|m| m.last_activity_at);
+                std::cmp::Reverse((stats.waiting, stats.running, stats.unread, last_activity))
             });
         } else if self.live.is_some() {
             rows::order_manual_projects(
@@ -1426,11 +1514,7 @@ impl Workbench {
             let pinned_hovered = self.sidebar.hovered == Some(HoveredItem::PinnedHead);
             let mut pinned_stats = FolderStats::default();
             for &proj in &pinned_projects {
-                pinned_stats.merge(self.project_folder_stats(
-                    proj,
-                    real_indices,
-                    self.live.is_none(),
-                ));
+                pinned_stats.merge(self.project_folder_stats(proj, data, self.live.is_none()));
             }
             {
                 let hierarchy = self.sidebar.hierarchy.borrow();
@@ -1570,10 +1654,8 @@ impl Workbench {
                     scroller = self.append_project_folder(
                         scroller,
                         proj_key,
-                        real_indices,
                         self.live.is_none(),
-                        active_real_chat_idx,
-                        m,
+                        data,
                         child_ix,
                         cx,
                     );
@@ -1785,9 +1867,7 @@ impl Workbench {
                     scroller,
                     section.group,
                     &section.projects,
-                    real_indices,
-                    active_real_chat_idx,
-                    m,
+                    data,
                     child_ix,
                     cx,
                 );
@@ -1804,16 +1884,8 @@ impl Workbench {
                 );
                 *child_ix += 1;
                 for proj_key in partitioned.ungrouped {
-                    scroller = self.append_project_folder(
-                        scroller,
-                        proj_key,
-                        real_indices,
-                        false,
-                        active_real_chat_idx,
-                        m,
-                        child_ix,
-                        cx,
-                    );
+                    scroller =
+                        self.append_project_folder(scroller, proj_key, false, data, child_ix, cx);
                 }
             }
         } else if unpinned_projects.is_empty() {
@@ -1830,16 +1902,8 @@ impl Workbench {
             *child_ix += 1;
         } else {
             for proj_key in unpinned_projects {
-                scroller = self.append_project_folder(
-                    scroller,
-                    proj_key,
-                    real_indices,
-                    false,
-                    active_real_chat_idx,
-                    m,
-                    child_ix,
-                    cx,
-                );
+                scroller =
+                    self.append_project_folder(scroller, proj_key, false, data, child_ix, cx);
             }
         }
         scroller = self.append_archived_projects_link(scroller, m, child_ix, cx);
@@ -1935,18 +1999,18 @@ impl Workbench {
         scroller
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn append_project_folder(
         &self,
         mut scroller: Stateful<Div>,
         project_key: &str,
-        real_indices: &[usize],
         include_pinned: bool,
-        active_real_chat_idx: Option<usize>,
-        m: Metrics,
+        data: &SidebarData<'_>,
         child_ix: &mut usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let real_indices = data.real_indices;
+        let active_real_chat_idx = data.active_real_chat_idx;
+        let m = data.m;
         let t = self.theme;
         let chip = t.c("shell-chip");
         let hierarchy = self.sidebar.hierarchy.borrow();
@@ -1973,7 +2037,7 @@ impl Workbench {
         let mode = self.session_sort_for_project(project_key);
         rows::sort_rows(&mut folder_sessions, &self.sessions, mode, self.demo);
 
-        let stats = self.project_folder_stats(project_key, real_indices, include_pinned);
+        let stats = self.project_folder_stats(project_key, data, include_pinned);
         let is_scratch = project_key.trim().is_empty();
         let display_name = if is_scratch {
             t.tr("No project", "无项目")
@@ -2126,8 +2190,7 @@ impl Workbench {
 
         if open && self.is_authorized_live_project(project_key) {
             let active_task_id = self.active_sidebar_task_id();
-            let folder_tasks =
-                rows::project_tasks(&self.live_tasks.sidebar_tasks(), project_key, true, mode);
+            let folder_tasks = rows::project_tasks(data.live_tasks, project_key, true, mode);
             for task in folder_tasks {
                 let is_active = active_task_id == Some(task.id);
                 self.record_row_scroll(is_active, *child_ix);
@@ -2973,12 +3036,12 @@ impl Workbench {
     fn project_folder_stats(
         &self,
         project_key: &str,
-        real_indices: &[usize],
+        data: &SidebarData<'_>,
         include_pinned: bool,
     ) -> FolderStats {
         let hierarchy = self.sidebar.hierarchy.borrow();
         let mut stats = FolderStats::default();
-        for &idx in real_indices {
+        for &idx in data.real_indices {
             let s = &self.sessions[idx];
             if !rows::in_folder(s, project_key, include_pinned) {
                 continue;
@@ -2988,12 +3051,10 @@ impl Workbench {
             }
             stats.record(s);
         }
-        if self.is_authorized_live_project(project_key) {
-            for task in self.live_tasks.sidebar_tasks() {
-                if !task.pinned && task.project_path == Some(project_key) {
-                    stats.record_task(&task);
-                }
-            }
+        if self.is_authorized_live_project(project_key)
+            && let Some(&task_stats) = data.project_task_stats.get(project_key)
+        {
+            stats.merge(task_stats);
         }
         stats
     }
@@ -3705,7 +3766,10 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{SIDEBAR_PAGES, dot_opacity, overview_badge_count, page_icon, show_top_nav_page};
+    use super::{
+        SIDEBAR_PAGES, build_project_task_stats, dot_opacity, overview_badge_count, page_icon,
+        show_top_nav_page,
+    };
     use crate::Page;
 
     #[test]
@@ -3791,5 +3855,43 @@ mod tests {
         assert_eq!(overview_badge_count(true, 1, 3, 0), 4);
         assert_eq!(overview_badge_count(true, 1, 3, 2), 6);
         assert_eq!(overview_badge_count(false, 2, 5, 3), 2);
+    }
+
+    #[test]
+    fn project_task_stats_groups_non_pinned_tasks_once_without_duplicating_pinned() {
+        let make = |id: &'static str,
+                    project_path: Option<&'static str>,
+                    active: bool,
+                    needs_you: bool,
+                    pinned: bool,
+                    unread: bool| crate::tasks_live::SidebarTask {
+            id,
+            project_path,
+            title: id,
+            workflow_name: "Flow",
+            active,
+            running: active && !needs_you,
+            needs_you,
+            error: false,
+            pinned,
+            unread,
+            step_done: 0,
+            step_total: 1,
+            created_at: 1,
+            updated_at: 2,
+        };
+        let tasks = [
+            make("t-wait", Some("/repo/a"), true, true, false, false),
+            make("t-run", Some("/repo/a"), true, false, false, true),
+            make("t-pinned", Some("/repo/a"), true, true, true, true),
+            make("t-other", Some("/repo/b"), false, false, false, true),
+            make("t-none", None, true, true, false, true),
+        ];
+        let grouped = build_project_task_stats(&tasks);
+        assert_eq!(grouped.len(), 2);
+        let a = grouped["/repo/a"];
+        assert_eq!((a.waiting, a.running, a.unread), (1, 1, 1));
+        let b = grouped["/repo/b"];
+        assert_eq!((b.waiting, b.running, b.unread), (0, 0, 1));
     }
 }

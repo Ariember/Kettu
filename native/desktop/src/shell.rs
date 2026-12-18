@@ -14,6 +14,7 @@ use std::time::Duration;
 mod dialogs;
 pub(crate) mod glide;
 pub(crate) mod greeting;
+pub(crate) mod narrow;
 mod start_list;
 pub(crate) mod tabs;
 
@@ -108,6 +109,7 @@ impl Render for Workbench {
                 None
             };
             let f = self.layout.frame(w, h, pane);
+            self.sync_drawer_focus(window, cx);
             let held = if pane.is_none() && self.glide.held().is_some() {
                 self.layout.frame(w, h, self.glide.held())
             } else {
@@ -139,7 +141,7 @@ impl Render for Workbench {
                         .child(self.render_sidebar(window, cx)),
                 );
             }
-            if BAND > 0. || (!sidebar_shown && !self.sidebar.peek.visible()) {
+            if BAND > 0. {
                 root = root.child(self.title_bar(
                     if sidebar_shown { f.left } else { 0. },
                     false,
@@ -197,15 +199,36 @@ impl Render for Workbench {
             if sidebar_shown {
                 root = root.child(self.divider(Divider::Sidebar, f.left, cx));
             }
+            if BAND == 0. && !sidebar_shown && !self.sidebar.peek.visible() && !self.layout.drawer {
+                root = root.child(
+                    row()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h(px(HEADER))
+                        .pl(px(92.))
+                        .child(self.render_corner(cx)),
+                );
+            }
             if self.sidebar.peek.visible() {
                 root = root.child(self.floating_sidebar(window, cx));
             }
             if self.layout.drawer {
+                let drawer_w = narrow::drawer_width(w, self.layout.sidebar);
+                let top = narrow::drawer_top(BAND);
+                let drawer_focus = self
+                    .layout
+                    .drawer_focus
+                    .get_or_insert_with(|| cx.focus_handle())
+                    .clone();
                 root = root
                     .child(
                         div()
                             .absolute()
-                            .inset_0()
+                            .top(px(top))
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
                             .id("drawer-shade")
                             .occlude()
                             .bg(t.c("shell-scrim"))
@@ -219,12 +242,22 @@ impl Render for Workbench {
                     )
                     .child(
                         div()
+                            .id("sidebar-drawer")
                             .absolute()
                             .left_0()
-                            .top_0()
+                            .top(px(top))
                             .bottom_0()
-                            .w(px(self.layout.sidebar))
+                            .w(px(drawer_w))
+                            .occlude()
+                            .track_focus(&drawer_focus)
                             .bg(t.c("bg-sidebar"))
+                            .when(top > 0., |el| {
+                                el.border_t_1()
+                                    .border_r_1()
+                                    .border_color(t.c("border-subtle"))
+                                    .rounded_tr(px(12.))
+                            })
+                            .overflow_hidden()
                             .shadow_lg()
                             .child(self.render_sidebar(window, cx))
                             .with_animation(
@@ -277,6 +310,42 @@ impl Render for Workbench {
 }
 
 impl Workbench {
+    fn sync_drawer_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.layout.drawer_was_open;
+        let is_open = self.layout.drawer;
+        self.layout.drawer_was_open = is_open;
+        let drawer_focus = self
+            .layout
+            .drawer_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        let focus_in_drawer = drawer_focus.contains_focused(window, cx);
+        let window_unfocused = window.focused(cx).is_none();
+        let blocked = self.overlay.is_some()
+            || self.onboarding.is_some()
+            || self.links.showing()
+            || self.turn_undo_blocking_chat();
+        match narrow::drawer_focus_transition(
+            was_open,
+            is_open,
+            focus_in_drawer,
+            window_unfocused,
+            blocked,
+        ) {
+            narrow::DrawerFocusAction::FocusDrawer => drawer_focus.focus(window, cx),
+            narrow::DrawerFocusAction::RestorePage => {
+                if self.page == Page::Chat && self.panel_covers_chat(window) {
+                    self.focus_panel(window, cx);
+                } else if self.page == Page::Chat {
+                    self.composer.focus(window, cx);
+                } else {
+                    self.focus.focus(window, cx);
+                }
+            }
+            narrow::DrawerFocusAction::None => {}
+        }
+    }
+
     fn title_bar(
         &self,
         left: f32,

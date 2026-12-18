@@ -1,5 +1,8 @@
 use crate::{Pane, Workbench};
-use gpui::{Context, CursorStyle, DragMoveEvent, Empty, KeyDownEvent, Window, div, prelude::*, px};
+use gpui::{
+    Context, CursorStyle, DragMoveEvent, Empty, FocusHandle, KeyDownEvent, Window, div, prelude::*,
+    px,
+};
 
 pub const GAP: f32 = 8.;
 pub const HEADER: f32 = 52.;
@@ -42,6 +45,8 @@ pub struct Layout {
     pub sidebar: f32,
     pub collapsed: bool,
     pub drawer: bool,
+    pub(crate) drawer_was_open: bool,
+    pub(crate) drawer_focus: Option<FocusHandle>,
     pub narrow: bool,
     pub panel_width: Option<f32>,
     pub thread_width: Option<f32>,
@@ -56,6 +61,8 @@ impl Default for Layout {
             sidebar: SIDEBAR,
             collapsed: false,
             drawer: false,
+            drawer_was_open: false,
+            drawer_focus: None,
             narrow: false,
             panel_width: None,
             thread_width: None,
@@ -153,6 +160,16 @@ impl Layout {
             self.drawer = false;
         }
         self.geometry(w, h, pane)
+    }
+
+    pub(crate) fn can_split(&self, w: f32) -> bool {
+        let left = self.left(w);
+        let available = (w - left - GAP).max(0.);
+        available - GAP >= 2. * MIN_SHEET
+    }
+
+    pub(crate) fn show_expand_pane(&self, w: f32) -> bool {
+        self.maximized || self.can_split(w)
     }
 
     pub(crate) fn geometry(&self, w: f32, h: f32, pane: Option<Pane>) -> Frame {
@@ -560,5 +577,37 @@ mod tests {
         assert_eq!(f.panel, 460.);
         assert!(!layout.drawer);
         assert!(!layout.narrow);
+    }
+
+    #[test]
+    fn expand_pane_hides_when_split_impossible_but_preserves_manual_restore() {
+        let mut layout = Layout::default();
+        // Narrow below 2 * MIN_SHEET + 3 * GAP (744px -> left=8, available=728, split_width=720px).
+        assert!(!layout.can_split(640.));
+        assert!(!layout.show_expand_pane(640.));
+        assert!(!layout.can_split(743.));
+        assert!(!layout.show_expand_pane(743.));
+        assert!(layout.can_split(744.));
+        assert!(layout.show_expand_pane(744.));
+
+        // Wide window with docked 272px sidebar needs 272 + 720 + 16 = 1008px to split.
+        assert!(!layout.can_split(1007.));
+        assert!(!layout.show_expand_pane(1007.));
+        assert!(layout.can_split(1008.));
+        assert!(layout.show_expand_pane(1008.));
+        layout.collapsed = true;
+        assert!(layout.can_split(900.));
+        assert!(layout.show_expand_pane(900.));
+        layout.collapsed = false;
+
+        // If the user explicitly maximized while wide, narrowing keeps the restore control
+        // available so clearing it returns to split view once widened again.
+        layout.maximized = true;
+        assert!(!layout.can_split(640.));
+        assert!(layout.show_expand_pane(640.));
+        layout.maximized = false;
+        assert!(!layout.show_expand_pane(640.));
+        let wide = layout.frame(1280., 820., Some(Pane::Files));
+        assert!(wide.content >= MIN_SHEET && wide.panel >= MIN_SHEET);
     }
 }

@@ -337,7 +337,11 @@ impl Workbench {
             .gap(px(2.))
             .border_b_1()
             .border_color(t.c("border-subtle"));
-        let available = (width - 114.).max(0.);
+        let show_expand = self
+            .layout
+            .show_expand_pane(window.viewport_size().width.as_f32());
+        let tools_w = if show_expand { 114. } else { 84. };
+        let available = (width - tools_w).max(0.);
         let selected = open.iter().position(|&p| p == active).unwrap_or(0);
         let labels: Vec<_> = open.iter().map(|&p| self.label_for_tab(p)).collect();
         let widths: Vec<_> = labels
@@ -612,22 +616,34 @@ impl Workbench {
                     .min_w_0()
                     .window_control_area(WindowControlArea::Drag),
             )
-            .child(
-                button(
-                    "expand-pane",
-                    if maximized {
-                        "ArrowShrink01Icon"
-                    } else {
-                        "ArrowExpand01Icon"
-                    },
-                    t.tr("Maximize or restore", "最大化或还原"),
-                    t,
+            .when(show_expand, |el| {
+                el.child(
+                    button(
+                        "expand-pane",
+                        if maximized {
+                            "ArrowShrink01Icon"
+                        } else {
+                            "ArrowExpand01Icon"
+                        },
+                        if maximized {
+                            t.tr("Restore side panel", "还原侧边面板")
+                        } else {
+                            t.tr("Maximize side panel", "最大化侧边面板")
+                        },
+                        t,
+                    )
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        let w = window.viewport_size().width.as_f32();
+                        if app.layout.maximized {
+                            app.layout.maximized = false;
+                            cx.notify();
+                        } else if app.layout.can_split(w) {
+                            app.layout.maximized = true;
+                            cx.notify();
+                        }
+                    })),
                 )
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.layout.maximized = !app.layout.maximized;
-                    cx.notify();
-                })),
-            )
+            })
             .child(
                 button(
                     "close-side-panel",
