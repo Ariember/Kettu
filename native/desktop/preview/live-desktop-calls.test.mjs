@@ -1133,6 +1133,151 @@ export async function verifyLiveDesktopCalls({
     })
     await brokenCalls.close()
   }
+
+  // 8. Concurrent GPUI writes + AgentHost settings-call writes/reads serialize on
+  // the single LiveSettings queue, emit filtered external updates only on host-initiated
+  // ordinary changes, and never lose edits or swallow errors.
+  {
+    const syncProfile = await mkdtemp(path.join(tmpdir(), 'gpui-sync-interleave-'))
+    try {
+      const settings = new LiveSettings(syncProfile, 'en')
+      await settings.load()
+      let applyGate
+      let failApplyOnce = false
+      await settings.bind(async () => {
+        if (applyGate) await applyGate
+        if (failApplyOnce) {
+          failApplyOnce = false
+          throw new Error(`interleaved apply error ${CANARY}`)
+        }
+      })
+
+      const externalUpdates = []
+      const unsubscribe = settings.onExternalChange((update) => {
+        assert.equal(JSON.stringify(update).includes(CANARY), false)
+        externalUpdates.push(update)
+      })
+      const calls = new LiveDesktopCalls(settings)
+      const mock = createMockHost()
+
+      let releaseGate
+      applyGate = new Promise((resolve) => {
+        releaseGate = resolve
+      })
+
+      // Kick off GPUI patch, host settings-call change, host read, remember, and plugin edit concurrently.
+      const gpuiPatch = settings.handle(0, 1, {
+        action: 'patch',
+        patch: { git: { backgroundFetch: true }, general: { restoreLastSession: true } },
+      })
+      calls.handle(mock.host, {
+        type: 'host:settings-call',
+        callId: 701,
+        call: {
+          kind: 'change',
+          patch: { appearance: { theme: 'dark' }, terminal: { fontSize: 14 } },
+        },
+      })
+      const rememberPromise = settings.remember('session-sync-1')
+      const pluginId = 'p1234567890ab'
+      calls.handle(mock.host, {
+        type: 'host:settings-call',
+        callId: 702,
+        call: {
+          kind: 'change',
+          plugins: true,
+          patch: {
+            marketplace: {
+              skillsEdit: {
+                put: [
+                  {
+                    id: `plugin:${pluginId}:sync-skill`,
+                    name: 'sync-skill',
+                    description: 'Sync check',
+                    source: 'plugin',
+                    origin: 'sync-pack',
+                    version: '1.0.0',
+                    agents: 'all',
+                    on: true,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      })
+      calls.handle(mock.host, {
+        type: 'host:settings-call',
+        callId: 703,
+        call: { kind: 'read' },
+      })
+
+      releaseGate()
+      applyGate = undefined
+
+      const [gpuiRes, hostChangeRes, hostPluginRes, hostReadRes] = await Promise.all([
+        gpuiPatch,
+        mock.wait(701),
+        mock.wait(702),
+        mock.wait(703),
+        rememberPromise,
+      ])
+
+      assert.equal(gpuiRes.git.backgroundFetch, true)
+      assert.equal(hostChangeRes.result.file.git.backgroundFetch, true)
+      assert.equal(hostChangeRes.result.file.appearance.theme, 'dark')
+      assert.equal(hostChangeRes.result.file.terminal.fontSize, 14)
+      assert.equal(hostPluginRes.result.file.marketplace.skills.length, 1)
+      assert.equal(hostReadRes.result.file.git.backgroundFetch, true)
+      assert.equal(hostReadRes.result.file.appearance.theme, 'dark')
+      assert.equal(hostReadRes.result.file.terminal.fontSize, 14)
+      assert.equal(hostReadRes.result.file.marketplace.skills.length, 1)
+
+      // Exactly one external update emitted (for callId 701 only; NOT for GPUI patch or plugin edit).
+      assert.equal(externalUpdates.length, 1)
+      assert.equal(externalUpdates[0].settings.appearance.theme, 'dark')
+      assert.equal(externalUpdates[0].settings.terminal.fontSize, 14)
+      assert.equal(externalUpdates[0].settings.git.backgroundFetch, true)
+      assert.equal('marketplace' in externalUpdates[0].settings, false)
+      assert.equal('pluginMarketplace' in externalUpdates[0].settings, false)
+
+      // Failed host change does not emit external update and does not block next write.
+      failApplyOnce = true
+      calls.handle(mock.host, {
+        type: 'host:settings-call',
+        callId: 704,
+        call: { kind: 'change', patch: { usage: { fromComputer: true } } },
+      })
+      const failedHostChange = await mock.wait(704)
+      assert.deepEqual(failedHostChange, { error: 'settings_update_failed' })
+      assert.equal(externalUpdates.length, 1)
+
+      calls.handle(mock.host, {
+        type: 'host:settings-call',
+        callId: 705,
+        call: { kind: 'change', patch: { usage: { fromComputer: true } } },
+      })
+      const recoveredHostChange = await mock.wait(705)
+      assert.equal(recoveredHostChange.result.file.usage.fromComputer, true)
+      assert.equal(externalUpdates.length, 2)
+      assert(externalUpdates[1].revision > externalUpdates[0].revision)
+
+      // Disk reload keeps every committed field intact.
+      const reloaded = new LiveSettings(syncProfile, 'en')
+      await reloaded.load()
+      assert.equal(reloaded.snapshot().git.backgroundFetch, true)
+      assert.equal(reloaded.snapshot().appearance.theme, 'dark')
+      assert.equal(reloaded.snapshot().terminal.fontSize, 14)
+      assert.equal(reloaded.snapshot().usage.fromComputer, true)
+      assert.equal(reloaded.snapshot().marketplace.skills.length, 1)
+      assert.equal((await reloaded.handle(0, 1, { action: 'get' })).lastSession, 'session-sync-1')
+
+      unsubscribe()
+      await calls.close()
+    } finally {
+      await rm(syncProfile, { recursive: true, force: true, maxRetries: 3 })
+    }
+  }
 }
 
 if (import.meta.main) {

@@ -307,6 +307,15 @@ async function checkFile(path: string): Promise<void> {
   if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new PreviewError('request_failed')
 }
 
+export interface ExternalSettingsUpdate {
+  revision: number
+  settings: Record<string, unknown>
+}
+
+export interface ExternalChangeSource {
+  onExternalChange?(listener: (update: ExternalSettingsUpdate) => void): () => void
+}
+
 export class LiveSettings {
   private readonly profile: string
   private readonly file: string
@@ -318,6 +327,9 @@ export class LiveSettings {
   private detected?: HarnessId[]
   private defaultAgentCustomized = false
   private hasAgentEdits = false
+  private writeQueue: Promise<void> = Promise.resolve()
+  private revision = 0
+  private readonly externalListeners = new Set<(update: ExternalSettingsUpdate) => void>()
 
   constructor(
     profile: string,
@@ -482,11 +494,51 @@ export class LiveSettings {
     return this.current
   }
 
+  private serializeWrite<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.then(work, work)
+    this.writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  onExternalChange(listener: (update: ExternalSettingsUpdate) => void): () => void {
+    this.externalListeners.add(listener)
+    return () => {
+      this.externalListeners.delete(listener)
+    }
+  }
+
+  private emitExternalChange(settings: SettingsFile): void {
+    if (this.externalListeners.size === 0) return
+    const update: ExternalSettingsUpdate = {
+      revision: this.revision,
+      settings: {
+        ...project(settings),
+        lastSession: this.lastSession,
+        lastProject: this.lastProject,
+      },
+    }
+    for (const listener of [...this.externalListeners]) {
+      try {
+        listener(update)
+      } catch {
+        // Never let a listener failure affect a committed settings write.
+      }
+    }
+  }
+
   // Trusted Node-internal snapshot for AgentHost settings calls. Refuses reads
   // before the host update hook is bound or after a failed rollback.
   trustedSnapshot(): SettingsFile {
     if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
     return this.current
+  }
+
+  async readTrustedSnapshot(): Promise<SettingsFile> {
+    await this.writeQueue
+    return this.trustedSnapshot()
   }
 
   // Persist only catalog ids, never paths, credentials, availability or permissions.
@@ -516,15 +568,22 @@ export class LiveSettings {
   }
 
   async bind(apply: (settings: HostSettings) => Promise<void>, found?: HarnessId[]): Promise<void> {
-    if (found !== undefined) {
-      const before = this.detected
-      this.register(found)
-      if (JSON.stringify(before) !== JSON.stringify(this.detected)) {
-        await apply(this.host())
-        await this.save(this.current, this.lastSession)
+    await this.serializeWrite(async () => {
+      let notify = false
+      if (found !== undefined) {
+        const before = this.detected
+        const beforeProjected = JSON.stringify(project(this.current))
+        this.register(found)
+        if (JSON.stringify(before) !== JSON.stringify(this.detected)) {
+          await apply(this.host())
+          await this.save(this.current, this.lastSession)
+          this.revision += 1
+          notify = beforeProjected !== JSON.stringify(project(this.current))
+        }
       }
-    }
-    this.apply = apply
+      this.apply = apply
+      if (notify) this.emitExternalChange(this.current)
+    })
   }
 
   private async save(
@@ -567,7 +626,7 @@ export class LiveSettings {
     this.lastProject = lastProject
   }
 
-  async mutate(
+  private async mutateLocked(
     transform: (current: SettingsFile) => SettingsFile,
     markAgentEdits = false,
   ): Promise<void> {
@@ -598,57 +657,70 @@ export class LiveSettings {
       throw new PreviewError('request_failed')
     }
     this.current = next
+    this.revision += 1
+  }
+
+  async mutate(
+    transform: (current: SettingsFile) => SettingsFile,
+    markAgentEdits = false,
+  ): Promise<void> {
+    return this.serializeWrite(() => this.mutateLocked(transform, markAgentEdits))
   }
 
   // Narrow internal entry point for AgentHost PluginsService marketplace edits.
   // Never reachable over the GPUI wire; enforces plugin-only ownership, profile
   // path containment, no plaintext secrets, schema validation and atomic writes.
   async applyPluginMarketplaceEdit(edit: unknown): Promise<void> {
-    if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
-    if (!isPlainObject(edit)) throw new PreviewError('invalid_request')
-    const keys = Object.keys(edit)
-    if (keys.length === 0) throw new PreviewError('invalid_request')
-    for (const key of keys) {
-      if (key !== 'skillsEdit' && key !== 'mcpEdit') throw new PreviewError('unexpected_field')
-    }
-    const marketplace: Record<string, unknown> = {}
-    if (Object.hasOwn(edit, 'skillsEdit')) {
-      marketplace.skillsEdit = checkPluginListEdit(edit.skillsEdit, 'skill', this.profile)
-    }
-    if (Object.hasOwn(edit, 'mcpEdit')) {
-      marketplace.mcpEdit = checkPluginListEdit(edit.mcpEdit, 'server', this.profile)
-    }
-    await this.mutate((current) => {
-      const validated = validateSettingsPatch({ marketplace })
-      return mergeSettings(current, validated, { plugins: true })
+    return this.serializeWrite(async () => {
+      if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+      if (!isPlainObject(edit)) throw new PreviewError('invalid_request')
+      const keys = Object.keys(edit)
+      if (keys.length === 0) throw new PreviewError('invalid_request')
+      for (const key of keys) {
+        if (key !== 'skillsEdit' && key !== 'mcpEdit') throw new PreviewError('unexpected_field')
+      }
+      const marketplace: Record<string, unknown> = {}
+      if (Object.hasOwn(edit, 'skillsEdit')) {
+        marketplace.skillsEdit = checkPluginListEdit(edit.skillsEdit, 'skill', this.profile)
+      }
+      if (Object.hasOwn(edit, 'mcpEdit')) {
+        marketplace.mcpEdit = checkPluginListEdit(edit.mcpEdit, 'server', this.profile)
+      }
+      await this.mutateLocked((current) => {
+        const validated = validateSettingsPatch({ marketplace })
+        return mergeSettings(current, validated, { plugins: true })
+      })
     })
   }
 
   async remember(session: string | null): Promise<void> {
-    if (!this.apply || this.unavailable || !this.current.general.restoreLastSession)
-      throw new PreviewError('operation_restricted')
-    if (session !== this.lastSession) await this.save(this.current, session)
+    return this.serializeWrite(async () => {
+      if (!this.apply || this.unavailable || !this.current.general.restoreLastSession)
+        throw new PreviewError('operation_restricted')
+      if (session !== this.lastSession) {
+        await this.save(this.current, session)
+        this.revision += 1
+      }
+    })
   }
 
   async rememberProject(projectPath: string | null): Promise<void> {
-    if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
-    if (projectPath !== this.lastProject)
-      await this.save(this.current, this.lastSession, projectPath)
+    return this.serializeWrite(async () => {
+      if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+      if (projectPath !== this.lastProject) {
+        await this.save(this.current, this.lastSession, projectPath)
+        this.revision += 1
+      }
+    })
   }
 
-  async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
-    if (!object(data)) throw new PreviewError('invalid_request')
+  private async patchLocked(
+    rawPatch: unknown,
+    notifyExternal: boolean,
+  ): Promise<Record<string, unknown>> {
     if (this.unavailable) throw new PreviewError('request_failed')
-    if (data.action === 'get' && Object.keys(data).length === 1)
-      return {
-        ...project(this.current),
-        lastSession: this.lastSession,
-        lastProject: this.lastProject,
-      }
-    if (data.action !== 'patch' || Object.keys(data).length !== 2 || !Object.hasOwn(data, 'patch'))
-      throw new PreviewError('invalid_request')
     if (!this.apply) throw new PreviewError('operation_restricted')
-    const validated = checked(data.patch)
+    const validated = checked(rawPatch)
     const next = mergeSettings(this.current, validated)
     const prevCustomized = this.defaultAgentCustomized
     if (validated.general && Object.hasOwn(validated.general, 'defaultAgent')) {
@@ -673,18 +745,63 @@ export class LiveSettings {
       throw new PreviewError('request_failed')
     }
     this.current = next
-    return project(next)
+    this.revision += 1
+    if (notifyExternal) this.emitExternalChange(next)
+    return {
+      ...project(next),
+      lastSession: this.lastSession,
+      lastProject: this.lastProject,
+      revision: this.revision,
+    }
+  }
+
+  // Host-initiated ordinary preference patch (e.g. from AgentHost SettingsTools).
+  // Runs on the same write queue as GPUI patches and notifies GPUI once saved.
+  async applyExternalPatch(rawPatch: unknown): Promise<Record<string, unknown>> {
+    return this.serializeWrite(() => this.patchLocked(rawPatch, true))
+  }
+
+  async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
+    if (!object(data)) throw new PreviewError('invalid_request')
+    if (data.action === 'get' && Object.keys(data).length === 1) {
+      await this.writeQueue
+      if (this.unavailable) throw new PreviewError('request_failed')
+      return {
+        ...project(this.current),
+        lastSession: this.lastSession,
+        lastProject: this.lastProject,
+        revision: this.revision,
+      }
+    }
+    if (data.action !== 'patch' || Object.keys(data).length !== 2 || !Object.hasOwn(data, 'patch'))
+      throw new PreviewError('invalid_request')
+    return this.serializeWrite(() => this.patchLocked(data.patch, false))
   }
 }
 
 // The settings page and the sidebar share today's totals. Never pass paths from
 // UsageStatus.logs or import errors verbatim to the client.
 export class SettingsService {
+  private readonly unsubscribeExternal?: () => void
+
   constructor(
     private readonly ctx: ServiceContext,
     private readonly settings: LiveSettings,
     private readonly agentsReady: () => Promise<void>,
-  ) {}
+  ) {
+    const source: ExternalChangeSource = this.settings
+    this.unsubscribeExternal = source.onExternalChange?.((update) => {
+      this.ctx.emit(0, {
+        event: 'updated',
+        revision: update.revision,
+        settings: update.settings,
+      })
+    })
+  }
+
+  async close(): Promise<void> {
+    this.unsubscribeExternal?.()
+  }
 
   receive(event: HostEvent): void {
     if (event.type === 'usage.changed' || event.type === 'usage.status') {

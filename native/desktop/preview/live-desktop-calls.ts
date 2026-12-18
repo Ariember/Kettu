@@ -25,7 +25,9 @@ export type DesktopCallHost = Pick<
 export interface LiveSettingsBridge {
   snapshot(): SettingsFile
   trustedSnapshot?(): SettingsFile
+  readTrustedSnapshot?(): Promise<SettingsFile>
   handle(id: number, token: number, data: unknown): Promise<unknown>
+  applyExternalPatch?(patch: unknown): Promise<unknown>
   applyPluginMarketplaceEdit?(edit: unknown): Promise<void>
 }
 
@@ -479,10 +481,12 @@ export class LiveDesktopCalls {
     this.queue = task
   }
 
-  private readTrustedSnapshot(): SettingsSnapshot {
-    const raw = this.settings.trustedSnapshot
-      ? this.settings.trustedSnapshot()
-      : this.settings.snapshot()
+  private async readTrustedSnapshot(): Promise<SettingsSnapshot> {
+    const raw = this.settings.readTrustedSnapshot
+      ? await this.settings.readTrustedSnapshot()
+      : this.settings.trustedSnapshot
+        ? this.settings.trustedSnapshot()
+        : this.settings.snapshot()
     return safeSettingsSnapshot(raw)
   }
 
@@ -507,7 +511,12 @@ export class LiveDesktopCalls {
           return
         }
         try {
-          settle({ result: this.readTrustedSnapshot() })
+          const snapshot = await this.readTrustedSnapshot()
+          if (this.closed) {
+            settle({ error: 'settings_unavailable' })
+            return
+          }
+          settle({ result: snapshot })
         } catch {
           settle({ error: 'settings_unavailable' })
         }
@@ -546,7 +555,12 @@ export class LiveDesktopCalls {
               settle({ error: 'settings_unavailable' })
               return
             }
-            settle({ result: this.readTrustedSnapshot() })
+            const snapshot = await this.readTrustedSnapshot()
+            if (this.closed) {
+              settle({ error: 'settings_unavailable' })
+              return
+            }
+            settle({ result: snapshot })
           } catch (error) {
             settle({ error: mapSettingsError(error) })
           }
@@ -569,12 +583,21 @@ export class LiveDesktopCalls {
           return
         }
         try {
-          await this.settings.handle(0, 1, { action: 'patch', patch })
+          if (this.settings.applyExternalPatch) {
+            await this.settings.applyExternalPatch(patch)
+          } else {
+            await this.settings.handle(0, 1, { action: 'patch', patch })
+          }
           if (this.closed) {
             settle({ error: 'settings_unavailable' })
             return
           }
-          settle({ result: this.readTrustedSnapshot() })
+          const snapshot = await this.readTrustedSnapshot()
+          if (this.closed) {
+            settle({ error: 'settings_unavailable' })
+            return
+          }
+          settle({ result: snapshot })
         } catch (error) {
           settle({ error: mapSettingsError(error) })
         }

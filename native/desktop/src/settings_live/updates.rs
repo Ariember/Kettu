@@ -1,0 +1,417 @@
+//! Three-way merge and revision guards for synchronizing host-confirmed
+//! external settings changes into GPUI without clobbering unconfirmed UI edits
+//! or writing stale snapshots back to the host.
+use crate::settings::Settings;
+use serde_json::{Map, Value};
+
+use super::{Snapshot, State, capture, delta};
+
+fn is_stale_external(confirmed: Option<u64>, incoming: Option<u64>) -> bool {
+    matches!((confirmed, incoming), (Some(current), Some(rev)) if rev <= current)
+}
+
+fn is_stale_ack(confirmed: Option<u64>, incoming: Option<u64>) -> bool {
+    matches!((confirmed, incoming), (Some(current), Some(rev)) if rev < current)
+}
+
+pub(super) fn canonical_snapshot(saved: &Snapshot) -> Value {
+    let mut tmp = Settings::default();
+    saved.install(&mut tmp);
+    capture(&tmp)
+}
+
+fn overlay_patch(base: &Value, patch: &Value) -> Value {
+    let mut merged = base.clone();
+    let (Some(target), Some(sections)) = (merged.as_object_mut(), patch.as_object()) else {
+        return merged;
+    };
+    for (section, fields) in sections {
+        let Some(field_map) = fields.as_object() else {
+            continue;
+        };
+        let entry = target
+            .entry(section.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(section_map) = entry.as_object_mut() else {
+            continue;
+        };
+        for (key, value) in field_map {
+            section_map.insert(key.clone(), value.clone());
+        }
+    }
+    merged
+}
+
+fn patch_contains(patch: Option<&Value>, section: &str, key: &str) -> bool {
+    patch
+        .and_then(Value::as_object)
+        .and_then(|sections| sections.get(section))
+        .and_then(Value::as_object)
+        .is_some_and(|fields| fields.contains_key(key))
+}
+
+fn filter_patch_excluding(patch: &Value, excluded: Option<&Value>) -> Option<Value> {
+    let mut kept = Map::new();
+    for (section, fields) in patch.as_object()? {
+        let mut section_kept = Map::new();
+        for (key, value) in fields.as_object()? {
+            if !patch_contains(excluded, section, key) {
+                section_kept.insert(key.clone(), value.clone());
+            }
+        }
+        if !section_kept.is_empty() {
+            kept.insert(section.clone(), Value::Object(section_kept));
+        }
+    }
+    (!kept.is_empty()).then_some(Value::Object(kept))
+}
+
+fn install_captured(settings: &mut Settings, captured: &Value) -> bool {
+    let Ok(snapshot) = serde_json::from_value::<Snapshot>(captured.clone()) else {
+        return false;
+    };
+    snapshot.install(settings);
+    true
+}
+
+/// Applies a host-confirmed external `updated` event onto GPUI state without
+/// clobbering unconfirmed local edits or regressing past a newer revision.
+/// Returns `true` when `settings` changed and UI bindings should refresh.
+pub(super) fn apply_external_update(
+    state: &mut State,
+    settings: &mut Settings,
+    event_data: &Value,
+) -> bool {
+    let Some(old_baseline) = state.baseline.clone() else {
+        return false;
+    };
+    let Some(raw_settings) = event_data.get("settings") else {
+        return false;
+    };
+    let Ok(saved) = serde_json::from_value::<Snapshot>(raw_settings.clone()) else {
+        return false;
+    };
+    let incoming_rev = event_data
+        .get("revision")
+        .and_then(Value::as_u64)
+        .or(saved.revision);
+    if is_stale_external(state.confirmed_revision, incoming_rev) {
+        return false;
+    }
+
+    let incoming_server = canonical_snapshot(&saved);
+    let current = capture(settings);
+    let local_edits = delta(&old_baseline, &current);
+    let remote_diff = state.server_baseline.as_ref().map_or_else(
+        || delta(&old_baseline, &incoming_server),
+        |prev| delta(prev, &incoming_server),
+    );
+
+    let mut ui_changed = false;
+    if let Some(diff) = &remote_diff {
+        state.baseline = Some(overlay_patch(&old_baseline, diff));
+        if let Some(non_conflicting) = filter_patch_excluding(diff, local_edits.as_ref()) {
+            let merged = overlay_patch(&current, &non_conflicting);
+            if merged != current && install_captured(settings, &merged) {
+                ui_changed = true;
+            }
+        }
+        if let Some(pending) = state.pending.as_mut()
+            && let Some(sent) = pending.sent.as_ref()
+            && let Some(sent_update) = filter_patch_excluding(diff, pending.patch.as_ref())
+        {
+            pending.sent = Some(overlay_patch(sent, &sent_update));
+        }
+    }
+    state.server_baseline = Some(incoming_server);
+    if let Some(rev) = incoming_rev {
+        state.confirmed_revision = Some(rev);
+    }
+    if !saved.general.restore_last_session {
+        state.last_session = None;
+    }
+    ui_changed
+}
+
+/// Applies the host-confirmed snapshot returned by a GPUI `patch` request.
+/// Preserves post-send local edits and temporary CLI overrides, adopts any
+/// concurrent host changes on untouched fields, and ignores stale revisions.
+/// Returns `true` when `settings` changed and UI bindings should refresh.
+pub(super) fn apply_patch_ack(
+    state: &mut State,
+    settings: &mut Settings,
+    sent: &Value,
+    sent_patch: Option<&Value>,
+    saved: &Snapshot,
+) -> bool {
+    let incoming_rev = saved.revision;
+    if is_stale_ack(state.confirmed_revision, incoming_rev) {
+        return false;
+    }
+
+    let incoming_server = canonical_snapshot(saved);
+    let current = capture(settings);
+    let post_send_edits = delta(sent, &current);
+    let old_baseline = state.baseline.clone().unwrap_or_else(|| sent.clone());
+    let remote_diff = state.server_baseline.as_ref().map_or_else(
+        || delta(&old_baseline, &incoming_server),
+        |prev| delta(prev, &incoming_server),
+    );
+
+    let baseline_after_send = match sent_patch {
+        Some(patch) => overlay_patch(&old_baseline, patch),
+        None => sent.clone(),
+    };
+    let next_baseline = match &remote_diff {
+        Some(diff) => overlay_patch(&baseline_after_send, diff),
+        None => baseline_after_send,
+    };
+
+    let mut ui_changed = false;
+    if let Some(diff) = &remote_diff
+        && let Some(non_conflicting) = filter_patch_excluding(diff, post_send_edits.as_ref())
+    {
+        let merged = overlay_patch(&current, &non_conflicting);
+        if merged != current && install_captured(settings, &merged) {
+            ui_changed = true;
+        }
+    }
+
+    state.baseline = Some(next_baseline);
+    state.server_baseline = Some(incoming_server);
+    if let Some(rev) = incoming_rev {
+        state.confirmed_revision = Some(rev);
+    }
+    if !saved.general.restore_last_session {
+        state.last_session = None;
+    }
+    ui_changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Pending;
+    use super::*;
+    use crate::settings::{ColorMode, LanguagePref};
+    use serde_json::json;
+
+    fn settings_with(configure: impl FnOnce(&mut Settings)) -> Settings {
+        let mut settings = Settings::default();
+        configure(&mut settings);
+        settings
+    }
+
+    fn snapshot_from(settings: &Settings, revision: Option<u64>) -> Snapshot {
+        let mut payload = capture(settings);
+        if let Some(rev) = revision {
+            payload["revision"] = json!(rev);
+        }
+        serde_json::from_value(payload).unwrap()
+    }
+
+    fn loaded_state(settings: &Settings, revision: u64) -> State {
+        let snap = capture(settings);
+        State {
+            baseline: Some(snap.clone()),
+            server_baseline: Some(snap),
+            confirmed_revision: Some(revision),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn external_update_applies_to_idle_ui_without_writeback() {
+        let mut settings = Settings::default();
+        let mut state = loaded_state(&settings, 1);
+
+        let host_settings = settings_with(|s| {
+            s.color_mode = ColorMode::Dark;
+            s.terminal_font_size = 14;
+        });
+        let event = json!({
+            "event": "updated",
+            "revision": 2,
+            "settings": capture(&host_settings),
+        });
+
+        assert!(apply_external_update(&mut state, &mut settings, &event));
+        assert_eq!(settings.color_mode, ColorMode::Dark);
+        assert_eq!(settings.terminal_font_size, 14);
+        assert_eq!(state.confirmed_revision, Some(2));
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            None
+        );
+    }
+
+    #[test]
+    fn external_update_preserves_unconfirmed_local_edits_and_avoids_overwriting_host() {
+        let mut settings = Settings::default();
+        let mut state = loaded_state(&settings, 1);
+
+        // User edits terminal font size and color mode locally (not yet confirmed).
+        settings.terminal_font_size = 14;
+        settings.color_mode = ColorMode::Light;
+
+        // Host confirms an external change on language and on the same color_mode field.
+        let host_settings = settings_with(|s| {
+            s.language = LanguagePref::Chinese;
+            s.color_mode = ColorMode::Dark;
+        });
+        let event = json!({
+            "event": "updated",
+            "revision": 2,
+            "settings": capture(&host_settings),
+        });
+
+        assert!(apply_external_update(&mut state, &mut settings, &event));
+        // Untouched field adopts host value; unconfirmed local edits stay intact.
+        assert_eq!(settings.language, LanguagePref::Chinese);
+        assert_eq!(settings.terminal_font_size, 14);
+        assert_eq!(settings.color_mode, ColorMode::Light);
+        // Next patch sends only the user's unconfirmed edits, never reverting language.
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            Some(json!({
+                "appearance": {"theme": "light"},
+                "terminal": {"fontSize": 14}
+            }))
+        );
+    }
+
+    #[test]
+    fn stale_external_snapshot_and_stale_patch_ack_never_regress_or_write_back() {
+        let mut settings = settings_with(|s| {
+            s.color_mode = ColorMode::Dark;
+            s.terminal_font_size = 14;
+        });
+        let mut state = loaded_state(&settings, 5);
+
+        // Stale external event (rev 4 <= 5) carries older values.
+        let stale_host = Settings::default();
+        let stale_event = json!({
+            "event": "updated",
+            "revision": 4,
+            "settings": capture(&stale_host),
+        });
+        assert!(!apply_external_update(
+            &mut state,
+            &mut settings,
+            &stale_event
+        ));
+        assert_eq!(settings.color_mode, ColorMode::Dark);
+        assert_eq!(settings.terminal_font_size, 14);
+        assert_eq!(state.confirmed_revision, Some(5));
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            None
+        );
+
+        // Stale patch ack (rev 4 < 5) must not roll baseline back either.
+        let stale_saved = snapshot_from(&stale_host, Some(4));
+        let sent = capture(&settings);
+        assert!(!apply_patch_ack(
+            &mut state,
+            &mut settings,
+            &sent,
+            None,
+            &stale_saved
+        ));
+        assert_eq!(state.confirmed_revision, Some(5));
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            None
+        );
+    }
+
+    #[test]
+    fn interleaved_external_update_and_inflight_patch_converge_cleanly() {
+        let mut settings = Settings::default();
+        let mut state = loaded_state(&settings, 1);
+
+        // 1. User changes terminal_font_size -> 14 and sends patch.
+        settings.terminal_font_size = 14;
+        let sent = capture(&settings);
+        let patch = delta(state.baseline.as_ref().unwrap(), &sent).unwrap();
+        state.pending = Some(Pending {
+            token: 7,
+            sent: Some(sent),
+            patch: Some(patch),
+        });
+
+        // 2. While patch is in flight, user also edits git_background_fetch locally.
+        settings.git_background_fetch = true;
+
+        // 3. External host update (rev 2) changes color_mode -> Dark before token 7 ran.
+        let host_rev2 = settings_with(|s| {
+            s.color_mode = ColorMode::Dark;
+        });
+        let event = json!({
+            "event": "updated",
+            "revision": 2,
+            "settings": capture(&host_rev2),
+        });
+        assert!(apply_external_update(&mut state, &mut settings, &event));
+        assert_eq!(settings.color_mode, ColorMode::Dark);
+        assert_eq!(settings.terminal_font_size, 14);
+        assert!(settings.git_background_fetch);
+
+        // 4. Token 7 acks at rev 3 with both host's Dark and user's fontSize 14.
+        let mut host_rev3 = host_rev2;
+        host_rev3.terminal_font_size = 14;
+        let pending = state.pending.take().unwrap();
+        let saved_rev3 = snapshot_from(&host_rev3, Some(3));
+        assert!(!apply_patch_ack(
+            &mut state,
+            &mut settings,
+            pending.sent.as_ref().unwrap(),
+            pending.patch.as_ref(),
+            &saved_rev3
+        ));
+        assert_eq!(state.confirmed_revision, Some(3));
+        assert_eq!(settings.color_mode, ColorMode::Dark);
+        assert_eq!(settings.terminal_font_size, 14);
+        assert!(settings.git_background_fetch);
+        // Only the post-send edit remains as the next patch; confirmed Dark is never overwritten.
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            Some(json!({"git": {"backgroundFetch": true}}))
+        );
+    }
+
+    #[test]
+    fn temporary_cli_override_survives_patch_ack_until_host_changes_that_field() {
+        let mut settings = Settings::default();
+        let initial_host = Settings::default();
+        let mut state = State {
+            startup_dark: Some(true),
+            server_baseline: Some(capture(&initial_host)),
+            confirmed_revision: Some(1),
+            ..State::default()
+        };
+        state.apply_startup(&mut settings);
+        assert_eq!(settings.color_mode, ColorMode::Dark);
+
+        // User edits terminal_font_size; host still has color_mode = System.
+        settings.terminal_font_size = 14;
+        let sent = capture(&settings);
+        let patch = delta(state.baseline.as_ref().unwrap(), &sent).unwrap();
+        let mut host_after = initial_host;
+        host_after.terminal_font_size = 14;
+        let saved = snapshot_from(&host_after, Some(2));
+
+        assert!(!apply_patch_ack(
+            &mut state,
+            &mut settings,
+            &sent,
+            Some(&patch),
+            &saved
+        ));
+        // Temporary CLI Dark flag stays active and is not written back to host.
+        assert_eq!(settings.color_mode, ColorMode::Dark);
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            None
+        );
+    }
+}

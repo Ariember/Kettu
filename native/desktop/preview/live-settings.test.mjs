@@ -336,7 +336,11 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert(!written.includes(canary))
     const restored = new LiveSettings(profile, 'en')
     await restored.load()
-    assert.deepEqual(await restored.handle(0, 1, get), (await invoke(get)).data)
+    const { revision: restoredRev, ...restoredSnap } = await restored.handle(0, 1, get)
+    const { revision: liveRev, ...liveSnap } = (await invoke(get)).data
+    assert.equal(restoredRev, 0)
+    assert(liveRev > 0)
+    assert.deepEqual(restoredSnap, liveSnap)
     rejectHost = true
     const failed = await invoke({ action: 'patch', patch: { git: { backgroundFetch: true } } })
     assert.equal(failed.error, 'request_failed')
@@ -871,6 +875,114 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         await rm(badProfile, { recursive: true, force: true })
       }
     }
+
+    // External host-confirmed settings updates emit a filtered `updated` event to GPUI
+    // with monotonic revision, never leaking plugin/marketplace/agent secrets; failed
+    // external writes and plugin marketplace edits do not emit `updated`.
+    frames.length = 0
+    const beforeExtRev = (await invoke(get)).data.revision
+    const extResult = await settings.applyExternalPatch({
+      appearance: { theme: 'light' },
+      terminal: { fontSize: 12 },
+    })
+    assert(extResult.revision > beforeExtRev)
+    const updatedFrames = frames.filter(
+      (f) => f.service === 'settings' && f.token === 0 && f.data?.event === 'updated',
+    )
+    assert.equal(updatedFrames.length, 1)
+    assert.equal(updatedFrames[0].data.revision, extResult.revision)
+    assert.equal(updatedFrames[0].data.settings.appearance.theme, 'light')
+    assert.equal(updatedFrames[0].data.settings.terminal.fontSize, 12)
+    assert.equal('marketplace' in updatedFrames[0].data.settings, false)
+    assert.equal('pluginMarketplace' in updatedFrames[0].data.settings, false)
+    assert.equal('agents' in updatedFrames[0].data.settings, false)
+    frames.length = 0
+
+    // Failed external write does not emit `updated` or corrupt subsequent writes.
+    rejectHost = true
+    await assert.rejects(() => settings.applyExternalPatch({ git: { backgroundFetch: true } }), {
+      name: 'PreviewError',
+      code: 'request_failed',
+    })
+    rejectHost = false
+    assert.equal(frames.length, 0)
+
+    // Interleaved GPUI patch + external patch + remember + rememberProject + mutate + plugin edit
+    // serialize on the single LiveSettings write queue without losing updates or deadlocking.
+    await invoke({ action: 'patch', patch: { general: { restoreLastSession: true } } })
+    frames.length = 0
+    let releaseInterleave
+    gate = new Promise((resolve) => {
+      releaseInterleave = resolve
+    })
+    const gpuiPatchToken = send({
+      action: 'patch',
+      patch: { git: { backgroundFetch: true } },
+    })
+    const extPromise = settings.applyExternalPatch({
+      appearance: { theme: 'dark' },
+      terminal: { fontSize: 14 },
+    })
+    const rememberSessionPromise = settings.remember('local-session')
+    const rememberProjectPromise = settings.rememberProject(knownProject)
+    const mutatePromise = settings.mutate((current) => ({
+      ...current,
+      disabledAgents: ['antigravity'],
+    }))
+    const pluginPromise = settings.applyPluginMarketplaceEdit({
+      skillsEdit: {
+        put: [
+          {
+            id: `plugin:${pluginId}:review-helper`,
+            name: 'review-helper',
+            description: 'Plugin review skill updated',
+            source: 'plugin',
+            origin: 'review-pack',
+            version: '1.0.1',
+            agents: 'all',
+            on: false,
+          },
+        ],
+      },
+    })
+    await setImmediate()
+    releaseInterleave()
+    gate = undefined
+    await Promise.all([
+      client.drain(),
+      extPromise,
+      rememberSessionPromise,
+      rememberProjectPromise,
+      mutatePromise,
+      pluginPromise,
+    ])
+    const gpuiReply = frames.find((f) => f.token === gpuiPatchToken)
+    assert.equal(gpuiReply?.data?.git?.backgroundFetch, true)
+    assert(
+      frames.some(
+        (f) =>
+          f.service === 'settings' &&
+          f.token === 0 &&
+          f.data?.event === 'updated' &&
+          f.data?.settings?.appearance?.theme === 'dark' &&
+          f.data?.settings?.terminal?.fontSize === 14,
+      ),
+    )
+    frames.length = 0
+
+    // Reload from disk verifies every interleaved write persisted without overwriting any other.
+    const reloadedInterleaved = new LiveSettings(profile, 'en')
+    await reloadedInterleaved.load()
+    const snap = reloadedInterleaved.snapshot()
+    assert.equal(snap.git.backgroundFetch, true)
+    assert.equal(snap.appearance.theme, 'dark')
+    assert.equal(snap.terminal.fontSize, 14)
+    assert.deepEqual(snap.disabledAgents, ['antigravity'])
+    assert.equal(snap.marketplace.skills[0].on, false)
+    assert.equal(snap.marketplace.skills[0].version, '1.0.1')
+    const wireAfterReload = await reloadedInterleaved.handle(0, 1, get)
+    assert.equal(wireAfterReload.lastSession, 'local-session')
+    assert.equal(wireAfterReload.lastProject, knownProject)
   } finally {
     await client.close()
     await rm(profile, { recursive: true, force: true, maxRetries: 3 })

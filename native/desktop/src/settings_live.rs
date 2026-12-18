@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 
 mod agents;
 mod close;
+mod updates;
 
 pub(crate) use agents::*;
 
@@ -62,13 +63,13 @@ enum WireThinkingModel {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct General {
+pub(super) struct General {
     language: LanguagePref,
     #[serde(default)]
     default_agent: Option<String>,
     send_key: String,
     running_send: String,
-    restore_last_session: bool,
+    pub(super) restore_last_session: bool,
     confirm_quit_while_running: bool,
     session_titles: bool,
     prompt_suggestions: bool,
@@ -203,12 +204,14 @@ struct Cloud {
 }
 
 #[derive(Deserialize)]
-struct Snapshot {
-    #[serde(rename = "lastSession")]
+pub(super) struct Snapshot {
+    #[serde(default)]
+    pub(super) revision: Option<u64>,
+    #[serde(default, rename = "lastSession")]
     last_session: Option<String>,
     #[serde(default, rename = "lastProject")]
     last_project: Option<String>,
-    general: General,
+    pub(super) general: General,
     #[serde(rename = "idleSessions", default)]
     idle_sessions: IdleSessions,
     #[serde(rename = "startedSessions", default)]
@@ -224,7 +227,7 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn install(&self, s: &mut Settings) {
+    pub(super) fn install(&self, s: &mut Settings) {
         let g = &self.general;
         s.language = g.language;
         s.default_agent_id = g.default_agent.clone();
@@ -475,7 +478,7 @@ pub(crate) fn capture(s: &Settings) -> Value {
 
 // Send only fields the user changed. In particular, command-line appearance
 // overrides and platform font fallbacks must not overwrite saved preferences.
-fn delta(previous: &Value, current: &Value) -> Option<Value> {
+pub(super) fn delta(previous: &Value, current: &Value) -> Option<Value> {
     let mut diff = serde_json::Map::new();
     for (section, fields) in current.as_object()? {
         let mut changes = serde_json::Map::new();
@@ -491,9 +494,10 @@ fn delta(previous: &Value, current: &Value) -> Option<Value> {
     (!diff.is_empty()).then_some(Value::Object(diff))
 }
 
-struct Pending {
-    token: u32,
-    sent: Option<Value>,
+pub(super) struct Pending {
+    pub(super) token: u32,
+    pub(super) sent: Option<Value>,
+    pub(super) patch: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -651,7 +655,7 @@ pub(crate) struct LiveAgentDetails {
 #[derive(Default)]
 pub(crate) struct State {
     startup: bool,
-    last_session: Option<String>,
+    pub(super) last_session: Option<String>,
     remembering: Option<(u32, Option<String>)>,
     last_project: Option<String>,
     desired_project: Option<Option<String>>,
@@ -660,8 +664,10 @@ pub(crate) struct State {
     startup_language: Option<bool>,
     welcome_language: Option<LanguagePref>,
     startup_dark: Option<bool>,
-    baseline: Option<Value>,
-    pending: Option<Pending>,
+    pub(super) baseline: Option<Value>,
+    pub(super) server_baseline: Option<Value>,
+    pub(super) confirmed_revision: Option<u64>,
+    pub(super) pending: Option<Pending>,
     pub(crate) failed: bool,
     pub(crate) today: Option<Today>,
     pub(crate) today_failed: bool,
@@ -728,6 +734,8 @@ impl State {
         self.remembering = None;
         self.remembering_project = None;
         self.baseline = None;
+        self.server_baseline = None;
+        self.confirmed_revision = None;
         self.pending = None;
         self.failed = true;
         self.today = None;
@@ -990,7 +998,11 @@ impl Workbench {
         if let Some(token) = self.send_service("settings", self.active, json!({"action":"get"}), cx)
         {
             self.live_settings.failed = false;
-            self.live_settings.pending = Some(Pending { token, sent: None });
+            self.live_settings.pending = Some(Pending {
+                token,
+                sent: None,
+                patch: None,
+            });
         } else {
             self.live_settings.failed = true;
         }
@@ -1016,26 +1028,20 @@ impl Workbench {
         let Some(patch) = delta(previous, &sent) else {
             return;
         };
-        let data = json!({"action":"patch","patch":patch});
+        let data = json!({"action":"patch","patch":&patch});
         if let Some(token) = self.send_service("settings", self.active, data, cx) {
             self.live_settings.pending = Some(Pending {
                 token,
                 sent: Some(sent),
+                patch: Some(patch),
             });
         } else {
             self.live_settings.disconnected();
         }
     }
 
-    fn install_preferences(
-        &mut self,
-        saved: &Snapshot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn sync_ui_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = &mut self.settings;
-        saved.install(s);
-        self.live_settings.apply_startup(s);
         let system = Theme::system(cx);
         self.theme.dark = match s.color_mode {
             ColorMode::Light => false,
@@ -1043,7 +1049,7 @@ impl Workbench {
             ColorMode::System => system.dark,
         };
         self.theme.zh = s.language.is_zh(system.zh);
-        self.theme.reduce_motion |= saved.appearance.reduce_motion == "always";
+        self.theme.reduce_motion = system.reduce_motion || s.always_reduce_motion;
         s.last_theme_dark = Some(self.theme.dark);
         s.last_theme_zh = Some(self.theme.zh);
         s.sync_typography_to_theme(&mut self.theme);
@@ -1085,6 +1091,18 @@ impl Workbench {
         self.apply_theme(window, cx);
     }
 
+    fn install_preferences(
+        &mut self,
+        saved: &Snapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = &mut self.settings;
+        saved.install(s);
+        self.live_settings.apply_startup(s);
+        self.sync_ui_from_settings(window, cx);
+    }
+
     pub(crate) fn receive_settings(
         &mut self,
         _id: usize,
@@ -1101,6 +1119,17 @@ impl Workbench {
                     self.refresh_today(cx);
                 } else if data["event"] == "agents" {
                     self.refresh_live_agents_overview(cx);
+                } else if data["event"] == "updated"
+                    && updates::apply_external_update(
+                        &mut self.live_settings,
+                        &mut self.settings,
+                        &data,
+                    )
+                {
+                    self.sync_ui_from_settings(window, cx);
+                    if self.page == Page::Usage && self.live_usage.dirty {
+                        self.ensure_live_usage_loaded(cx);
+                    }
                 }
             }
             return;
@@ -1304,6 +1333,10 @@ impl Workbench {
             .and_then(|v| serde_json::from_value::<Snapshot>(v).ok());
         match (pending.sent, saved) {
             (None, Some(saved)) => {
+                self.live_settings.server_baseline = Some(updates::canonical_snapshot(&saved));
+                if let Some(rev) = saved.revision {
+                    self.live_settings.confirmed_revision = Some(rev);
+                }
                 self.install_preferences(&saved, window, cx);
                 self.sync_live_settings(cx);
                 self.restore_live_selection(&saved, window, cx);
@@ -1314,10 +1347,15 @@ impl Workbench {
             }
             (Some(sent), Some(saved)) => {
                 self.live_settings.failed = false;
-                if !saved.general.restore_last_session {
-                    self.live_settings.last_session = None;
+                if updates::apply_patch_ack(
+                    &mut self.live_settings,
+                    &mut self.settings,
+                    &sent,
+                    pending.patch.as_ref(),
+                    &saved,
+                ) {
+                    self.sync_ui_from_settings(window, cx);
                 }
-                self.live_settings.baseline = Some(sent);
                 // Edits made during the write form the next patch.
                 self.sync_live_settings(cx);
                 self.remember_live_selection(cx);

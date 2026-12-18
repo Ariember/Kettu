@@ -210,7 +210,11 @@ export async function verifyLiveSessions(LiveClient, PortError) {
       },
       {
         profile: '',
-        settings: { remember: async (id) => remembered.push(id), locale: () => 'en' },
+        settings: {
+          remember: async (id) => remembered.push(id),
+          locale: () => 'en',
+          onExternalChange: () => () => {},
+        },
         agentsReady: () => Promise.resolve(),
       },
     )
