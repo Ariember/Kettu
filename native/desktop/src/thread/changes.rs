@@ -162,7 +162,7 @@ impl Changes {
             let hidden = files.len().saturating_sub(SHOWN);
             for (index, file) in visible_files(files, state.show_all).into_iter().enumerate() {
                 let expanded = state.file_open(&file.path);
-                panel = panel.child(turn.file(index, file, expanded, t, cx));
+                panel = panel.child(turn.file(index, file, expanded, width, live, t, cx));
             }
             if hidden > 0 {
                 let all = state.show_all;
@@ -237,8 +237,27 @@ fn more_label(hidden: usize, all: bool, zh: bool) -> String {
     }
 }
 
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+}
+
 fn button(id: &'static str, label: SharedString, t: Theme) -> Stateful<Div> {
     test_target(row(), id)
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.shadow(crate::ui::elevated_card_shadow(t, t.c("focus-ring-color"))))
+        .rounded(px(7.))
+        .cursor_pointer()
+}
+
+fn icon_button(id: (&'static str, usize), label: SharedString, t: Theme) -> Stateful<Div> {
+    row()
         .id(id)
         .role(Role::Button)
         .aria_label(label)
@@ -330,6 +349,9 @@ impl Turn {
                     .child(summary),
             )
             .child(counts(added, removed, t));
+        let leading_file = visible_files(files, false)
+            .first()
+            .map(|file| file_name(&file.path));
         row()
             .w_full()
             .min_w_0()
@@ -338,7 +360,14 @@ impl Turn {
             .gap_y(px(6.))
             .when(open, |d| d.pb(px(4.)))
             .child(toggle)
-            .child(actions(self, width - PADDING * 2. < 480., live, t, cx))
+            .child(actions(
+                self,
+                width - PADDING * 2. < 480.,
+                live,
+                leading_file,
+                t,
+                cx,
+            ))
     }
 
     fn file(
@@ -346,11 +375,15 @@ impl Turn {
         index: usize,
         file: &FileChange,
         open: bool,
+        width: f32,
+        live: bool,
         t: Theme,
         cx: &mut Context<Workbench>,
     ) -> Stateful<Div> {
         let key: SharedString = file.path.clone().into();
         let path = display_path(&file.path);
+        let short_name = file_name(&file.path);
+        let first_line = diff::first_changed_line(&file.preview);
         let mut name = StyledText::new(path.clone());
         // Match relativePath's native separators. Only slash-separated
         // directories have a muted prefix in the renderer.
@@ -365,6 +398,20 @@ impl Turn {
         }
         let tip = path.clone();
         let key_path = key.clone();
+        let open_path = key.clone();
+        let git_path = key.clone();
+        let open_label: SharedString = if t.zh {
+            format!("打开 {short_name}")
+        } else {
+            format!("Open {short_name}")
+        }
+        .into();
+        let git_label: SharedString = if t.zh {
+            format!("在 Git 中对比 {short_name}")
+        } else {
+            format!("Compare {short_name} in Git")
+        }
+        .into();
         let id = if index == 0 {
             "changes-file"
         } else {
@@ -372,7 +419,7 @@ impl Turn {
         };
         let control = button(id, path.clone(), t)
             .aria_expanded(open)
-            .w_full()
+            .flex_1()
             .min_w_0()
             .h(px(30.))
             .px(px(6.))
@@ -407,18 +454,79 @@ impl Turn {
             .child(file_icon(&file.path, t))
             .child(div().flex_1().min_w_0().truncate().child(name))
             .child(counts(file.additions, file.deletions, t));
+        let show_row_actions = live && (width >= 340. || open);
+        let row_bar = if show_row_actions {
+            let open_tip = open_label.clone();
+            let git_tip = git_label.clone();
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(2.))
+                .group("changes-file-row")
+                .child(control)
+                .child(
+                    icon_button(("changes-row-open", index), open_label, t)
+                        .flex_none()
+                        .size(px(24.))
+                        .justify_center()
+                        .opacity(if open { 1.0 } else { 0.0 })
+                        .group_hover("changes-file-row", |s| s.opacity(1.0))
+                        .focus_visible(|s| s.opacity(1.0).bg(t.c("thread-hover")))
+                        .hover(|s| s.bg(t.c("thread-hover")))
+                        .tooltip(move |window, cx| Tooltip::new(open_tip.clone()).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            self.open_working_file(&open_path, first_line, this, window, cx);
+                        }))
+                        .child(icon("FolderOpenIcon", 13.5, t.c("thread-muted"))),
+                )
+                .child(
+                    icon_button(("changes-row-git", index), git_label, t)
+                        .flex_none()
+                        .size(px(24.))
+                        .justify_center()
+                        .opacity(if open { 1.0 } else { 0.0 })
+                        .group_hover("changes-file-row", |s| s.opacity(1.0))
+                        .focus_visible(|s| s.opacity(1.0).bg(t.c("thread-hover")))
+                        .hover(|s| s.bg(t.c("thread-hover")))
+                        .tooltip(move |window, cx| Tooltip::new(git_tip.clone()).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            self.open_live_git_file(&git_path, this, window, cx);
+                        }))
+                        .child(icon("GitBranchIcon", 13.5, t.c("thread-muted"))),
+                )
+                .into_any_element()
+        } else {
+            control.w_full().into_any_element()
+        };
         col()
             .id(("changes-row", index))
             .w_full()
             .min_w_0()
-            .child(control)
+            .child(row_bar)
             .when(open, |d| {
                 d.child(preview(file, diff::Surface::Inline, t, cx))
             })
     }
 }
 
-fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
+fn actions(
+    turn: Turn,
+    compact: bool,
+    live: bool,
+    leading_file: Option<&str>,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Div {
     let mut buttons = row().gap(px(4.)).ml_auto().flex_none();
     let choices: &[_] = if live {
         &[
@@ -438,7 +546,7 @@ fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Wor
             ),
             (
                 "changes-review",
-                t.tr("Review", "查看"),
+                t.tr("Turn diff", "本轮快照"),
                 "ViewIcon",
                 false,
                 None,
@@ -488,10 +596,21 @@ fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Wor
         } else {
             t.c("thread-muted")
         };
-        let hint = reason.map_or_else(
-            || SharedString::from(label),
-            |reason| SharedString::from(format!("{label} · {reason}")),
-        );
+        let hint = if let Some(reason) = reason {
+            SharedString::from(format!("{label} · {reason}"))
+        } else if live && id == "changes-open" {
+            match leading_file {
+                Some(name) if t.zh => SharedString::from(format!("打开 {name}")),
+                Some(name) => SharedString::from(format!("Open {name}")),
+                None => SharedString::from(label),
+            }
+        } else if live && id == "changes-review" {
+            SharedString::from(t.tr("Review this turn's snapshot", "查看本轮改动快照"))
+        } else if live && id == "changes-git" {
+            SharedString::from(t.tr("Open workspace Git changes", "打开工作区 Git 改动"))
+        } else {
+            SharedString::from(label)
+        };
         let action = button(id, hint.clone(), t)
             .h(px(26.))
             .justify_center()
@@ -506,21 +625,23 @@ fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Wor
                 }
             })
             .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 if let Some(reason) = reason {
                     this.notice(reason, cx);
                 } else if live && id == "changes-undo" {
                     turn.open_undo(this, cx);
                 } else if live && id == "changes-review" {
+                    turn.focus_if_eligible(this, window, cx);
                     turn.open_review(this, cx);
                 } else if live && id == "changes-git" {
+                    turn.focus_if_eligible(this, window, cx);
                     if turn.files(this).is_some() {
                         this.close_turn_review(cx);
                         this.show_pane(Some(crate::Pane::Git), cx);
                     }
                 } else {
-                    turn.open_working(this, cx);
+                    turn.open_working(this, window, cx);
                 }
             }));
         buttons = buttons.child(if compact {
@@ -686,5 +807,28 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn first_changed_line_tracks_hunk_additions_deletions_and_context() {
+        assert_eq!(diff::first_changed_line(""), None);
+        assert_eq!(
+            diff::first_changed_line(
+                "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -10,4 +12,5 @@\n ctx1\n ctx2\n+added\n"
+            ),
+            Some(14)
+        );
+        assert_eq!(
+            diff::first_changed_line("@@ -5,2 +5,0 @@\n-removed\n"),
+            Some(5)
+        );
+        assert_eq!(
+            diff::first_changed_line("@@ -0,0 +1,2 @@\n+line 1\n+line 2\n"),
+            Some(1)
+        );
+        assert_eq!(
+            diff::first_changed_line("@@ -0,0 +0,0 @@\n-empty\n"),
+            Some(1)
+        );
     }
 }

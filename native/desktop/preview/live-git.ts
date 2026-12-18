@@ -51,6 +51,26 @@ function validPath(value: unknown): value is string {
   return workingPath(value) && !value.includes('\\') && !value.startsWith(':')
 }
 
+function normalizeFsPath(value: string): string {
+  const slashes = value.replaceAll('\\', '/')
+  if (/^[A-Za-z]:\/+$/.test(slashes)) return `${slashes[0]}:/`
+  if (/^\/+$/.test(slashes)) return '/'
+  return slashes.replace(/\/+$/, '')
+}
+
+function workspacePrefixForPane(repoRoot: string, project: string): string | null {
+  const root = normalizeFsPath(repoRoot)
+  const dir = normalizeFsPath(project)
+  if (!root || !dir) return null
+  const isWindows = /^[A-Za-z]:\//.test(root) || /^[A-Za-z]:\//.test(dir)
+  const eq = (a: string, b: string) => (isWindows ? a.toLowerCase() === b.toLowerCase() : a === b)
+  if (eq(root, dir)) return null
+  const base = root.endsWith('/') ? root : `${root}/`
+  if (dir.length <= base.length || !eq(dir.slice(0, base.length), base)) return null
+  const rel = dir.slice(base.length)
+  return validPath(rel) ? rel : null
+}
+
 function filesForPane(changes: ChangedFile[]) {
   const files: ChangedFile[] = []
   let budget = LIST_BUDGET
@@ -702,6 +722,7 @@ export class GitService {
     const { head, operation, upstream, changes, commits } = status
     return {
       kind: 'repo',
+      workspacePrefix: workspacePrefixForPane(status.repo.root, project),
       branch: head.branch === null ? null : redact(head.branch),
       oid: head.oid,
       detached: head.detached,

@@ -84,6 +84,8 @@ pub(crate) enum PushTarget {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Repo {
+    #[serde(default)]
+    pub workspace_prefix: Option<String>,
     pub branch: Option<String>,
     pub oid: Option<String>,
     pub detached: bool,
@@ -468,6 +470,7 @@ pub(crate) struct State {
     pub details: Option<Details>,
     pub expanded: Option<usize>,
     reopen: Option<String>,
+    diff_target: Option<String>,
     pub diff: Option<Diff>,
     pub list: Option<ListState>,
     pub draft: Draft,
@@ -603,7 +606,8 @@ impl State {
         if self.writing() {
             return;
         }
-        if self.page == Page::Changes
+        if self.diff_target.is_none()
+            && self.page == Page::Changes
             && let Some(file) = self.expanded.and_then(|ix| self.files().get(ix))
         {
             self.reopen = Some(file.path.clone());
@@ -642,6 +646,7 @@ impl State {
         self.failure = None;
         self.details = None;
         self.expanded = None;
+        self.diff_target = None;
         self.diff = None;
         if let Some(graph) = &mut self.graph {
             graph.loading_more = false;
@@ -718,6 +723,7 @@ impl State {
         if self.writing() || self.files().get(index).is_none() {
             return;
         }
+        self.diff_target = None;
         let previous = self.expanded;
         self.expanded = (previous != Some(index)).then_some(index);
         self.diff = None;
@@ -731,6 +737,49 @@ impl State {
                 list.remeasure_items(index..index + 1);
             }
         }
+    }
+
+    fn focus_working_diff(&mut self, target: &str) -> Option<usize> {
+        if self.page != Page::Changes {
+            self.list = None;
+        }
+        self.page = Page::Changes;
+        self.details = None;
+        self.confirmation = None;
+        self.reopen = None;
+
+        if let Some(Snapshot::Repo(repo)) = &self.status
+            && let Some(index) = find_working_file(repo, target)
+        {
+            let previous = self.expanded;
+            self.diff_target = None;
+            self.expanded = Some(index);
+            self.diff = None;
+            self.pending = None;
+            self.failure = None;
+            if self.list.is_none() {
+                self.reset_list();
+            }
+            if let Some(list) = &self.list {
+                if let Some(old) = previous
+                    && old != index
+                    && old < list.item_count()
+                {
+                    list.remeasure_items(old..old + 1);
+                }
+                if index < list.item_count() {
+                    list.remeasure_items(index..index + 1);
+                    list.scroll_to_reveal_item(index);
+                }
+            }
+            return Some(index);
+        }
+
+        // Refresh once so recent agent edits or renames are checked against
+        // live Git status instead of trusting a stale cached snapshot.
+        self.diff_target = Some(target.to_owned());
+        self.refresh();
+        None
     }
 
     pub fn select(&mut self, index: Option<usize>) {
@@ -1016,29 +1065,61 @@ impl State {
         true
     }
 
-    fn apply(&mut self, token: u32, request: Request, data: ReadResult) {
+    fn apply(&mut self, token: u32, request: Request, data: ReadResult) -> Option<TargetNotice> {
         if self.pending != Some((token, request)) {
-            return;
+            return None;
         }
         self.pending = None;
         self.failure = None;
+        let mut notice = None;
         match data {
             ReadResult::Status(status) => {
                 self.version = token;
+                let target = self.diff_target.take();
                 let reopen = self.reopen.take();
-                if let Snapshot::Repo(repo) = &status {
-                    self.expanded = reopen
-                        .and_then(|path| repo.files.iter().position(|file| file.path == path));
-                    let draft = &mut self.draft;
-                    draft.selected = repo
-                        .selectable()
-                        .filter(|p| !draft.initialized || draft.selected.contains(*p))
-                        .map(str::to_owned)
-                        .collect();
-                    draft.initialized = true;
+                let mut reveal = None;
+                match &status {
+                    Snapshot::Repo(repo) => {
+                        if let Some(target_path) = target {
+                            self.page = Page::Changes;
+                            if let Some(index) = find_working_file(repo, &target_path) {
+                                self.expanded = Some(index);
+                                reveal = Some(index);
+                            } else {
+                                self.expanded = None;
+                                notice = Some(TargetNotice::NoWorkingChanges);
+                            }
+                        } else {
+                            self.expanded = reopen.and_then(|path| {
+                                repo.files.iter().position(|file| file.path == path)
+                            });
+                        }
+                        let draft = &mut self.draft;
+                        draft.selected = repo
+                            .selectable()
+                            .filter(|p| !draft.initialized || draft.selected.contains(*p))
+                            .map(str::to_owned)
+                            .collect();
+                        draft.initialized = true;
+                    }
+                    Snapshot::Empty => {
+                        self.expanded = None;
+                        if target.is_some() {
+                            notice = Some(TargetNotice::NotGitRepo);
+                        }
+                    }
+                    Snapshot::Stale => {
+                        self.expanded = None;
+                    }
                 }
                 self.status = Some(status);
                 self.reset_list();
+                if let (Some(index), Some(list)) = (reveal, &self.list)
+                    && index < list.item_count()
+                {
+                    list.remeasure_items(index..index + 1);
+                    list.scroll_to_reveal_item(index);
+                }
             }
             ReadResult::Branches(branches) => self.branches = Some(branches),
             ReadResult::Graph(page) => {
@@ -1053,6 +1134,9 @@ impl State {
             }
             ReadResult::Diff(diff) => self.diff = Some(diff),
             ReadResult::Failed => {
+                if request == Request::Status {
+                    self.diff_target = None;
+                }
                 if request == Request::Graph
                     && let Some(graph) = &mut self.graph
                 {
@@ -1066,7 +1150,43 @@ impl State {
         {
             list.remeasure_items(index..index + 1);
         }
+        notice
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetNotice {
+    NoWorkingChanges,
+    NotGitRepo,
+}
+
+fn working_path_eq(a: &str, b: &str) -> bool {
+    a == b || (cfg!(windows) && a.eq_ignore_ascii_case(b))
+}
+
+fn find_working_file(repo: &Repo, target: &str) -> Option<usize> {
+    if target.is_empty() {
+        return None;
+    }
+    let prefixed = repo
+        .workspace_prefix
+        .as_deref()
+        .map(|prefix| prefix.trim_matches('/'))
+        .filter(|prefix| !prefix.is_empty())
+        .map(|prefix| format!("{prefix}/{target}"));
+    let expected = prefixed.as_deref().unwrap_or(target);
+    if let Some(idx) = repo
+        .files
+        .iter()
+        .position(|f| working_path_eq(&f.path, expected))
+    {
+        return Some(idx);
+    }
+    repo.files.iter().position(|f| {
+        f.old_path
+            .as_deref()
+            .is_some_and(|old| working_path_eq(old, expected))
+    })
 }
 
 enum ReadResult {
@@ -1100,6 +1220,87 @@ impl ReadResult {
 }
 
 impl Workbench {
+    pub(crate) fn open_live_git_diff(
+        &mut self,
+        session_ix: usize,
+        raw_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none()
+            || self.page != crate::Page::Chat
+            || self.overlay.is_some()
+            || (session_ix != self.active && !self.split.contains(session_ix))
+        {
+            return false;
+        }
+        let t = self.theme;
+        if !self.sessions.get(session_ix).is_some_and(|s| !s.archived) {
+            return false;
+        }
+        self.focus_split(session_ix, window, cx);
+        if self.active != session_ix {
+            return false;
+        }
+        let Some(session) = self.sessions.get(session_ix) else {
+            return false;
+        };
+        let Some(workspace) = session.workspace_folder().map(str::to_owned) else {
+            self.notice(
+                t.tr(
+                    "Workspace is unavailable for this session.",
+                    "当前会话的工作区不可用。",
+                ),
+                cx,
+            );
+            return false;
+        };
+        if !self.live.as_ref().is_some_and(|live| {
+            live.projects
+                .iter()
+                .any(|p| p.path == session.project && !p.missing)
+        }) {
+            return false;
+        }
+        let Some(rel_path) = crate::files_live::relative_path(&workspace, raw_path) else {
+            self.notice(
+                t.tr(
+                    "That path is outside this workspace.",
+                    "该路径不在当前工作区内。",
+                ),
+                cx,
+            );
+            return false;
+        };
+        if !self.services_ready() {
+            self.notice(
+                t.tr(
+                    "Git is disconnected. Refresh and try again.",
+                    "Git 服务已断开，请刷新后重试。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        self.close_turn_review(cx);
+        self.live_git.bind(self.active, &workspace);
+        if self.live_git.writing() {
+            self.notice(
+                t.tr(
+                    "Waiting for Git operation to finish…",
+                    "等待当前 Git 操作完成…",
+                ),
+                cx,
+            );
+            return false;
+        }
+        let _ = self.live_git.focus_working_diff(&rel_path);
+        self.show_pane(Some(crate::Pane::Git), cx);
+        self.ensure_git(window, cx);
+        cx.notify();
+        true
+    }
+
     pub(crate) fn ensure_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self
             .sessions
@@ -1157,6 +1358,7 @@ impl Workbench {
         } else {
             self.live_git.pending = None;
             self.live_git.confirmation = None;
+            self.live_git.diff_target = None;
             if request.is_write() {
                 self.live_git.active_write = None;
                 self.notice(
@@ -1304,7 +1506,25 @@ impl Workbench {
                     .and_then(|w| this.live_git.accepts(id, w, token))
                     == Some(request)
                 {
-                    this.live_git.apply(token, request, data);
+                    let target_notice = this.live_git.apply(token, request, data);
+                    if let Some(notice) = target_notice
+                        && this.active == id
+                        && this.pane == Some(crate::Pane::Git)
+                    {
+                        let t = this.theme;
+                        this.notice(
+                            match notice {
+                                TargetNotice::NoWorkingChanges => t.tr(
+                                    "No working tree changes for this file.",
+                                    "该文件当前在工作区没有未提交改动。",
+                                ),
+                                TargetNotice::NotGitRepo => {
+                                    t.tr("Not a Git repository.", "当前工作区不是 Git 仓库。")
+                                }
+                            },
+                            cx,
+                        );
+                    }
                     cx.notify();
                 }
             });
@@ -1714,5 +1934,112 @@ mod tests {
         assert!(state.read().is_none());
         state.bind(3, "/repo/.kettu/worktrees/feat-b");
         assert!(state.draft.stash_composing);
+    }
+
+    #[test]
+    fn focus_working_diff_matches_exact_and_prefixed_without_suffix_guessing() {
+        let mut state = State::default();
+        state.bind(1, "/repo");
+
+        // Initial load at repo root: only a nested same-suffix file and a renamed file have changes.
+        let data = json!({
+            "kind":"repo","workspacePrefix":null,"branch":"main","oid":"abc","detached":false,
+            "operation":null,"conflicts":0,"insertions":2,"deletions":1,"commits":[],
+            "files":[
+                {"path":"src/new.rs","oldPath":"src/old.rs","status":"renamed","insertions":1,"deletions":1},
+                {"path":"samples/src/config.json","status":"modified","insertions":1,"deletions":0}
+            ],
+            "omitted":0
+        });
+        state.pending = Some((10, Request::Status));
+        assert_eq!(
+            state.apply(
+                10,
+                Request::Status,
+                ReadResult::decode(Request::Status, Ok(data)),
+            ),
+            None
+        );
+
+        // Matches renamed file by oldPath and requests live git.fileDiff with the repo's current path.
+        assert_eq!(state.focus_working_diff("src/old.rs"), Some(0));
+        assert_eq!(state.expanded, Some(0));
+        assert_eq!(
+            state.read().unwrap().1,
+            json!({
+                "action":"diff","project":"/repo","path":"src/new.rs","oid":null,"version":10
+            })
+        );
+
+        // A single nested same-suffix file (samples/src/config.json) MUST NOT match src/config.json.
+        assert_eq!(state.focus_working_diff("src/config.json"), None);
+        assert_eq!(
+            state.read().unwrap().1,
+            json!({"action":"status","project":"/repo"})
+        );
+        state.pending = Some((11, Request::Status));
+        // Stale token 10 is ignored.
+        assert_eq!(
+            state.apply(10, Request::Status, ReadResult::Status(Snapshot::Empty)),
+            None
+        );
+        assert_eq!(
+            state.apply(
+                11,
+                Request::Status,
+                ReadResult::decode(
+                    Request::Status,
+                    Ok(json!({
+                        "kind":"repo","workspacePrefix":null,"branch":"main","oid":"abc","detached":false,
+                        "operation":null,"conflicts":0,"insertions":1,"deletions":0,"commits":[],
+                        "files":[{"path":"samples/src/config.json","status":"modified","insertions":1,"deletions":0}],
+                        "omitted":0
+                    })),
+                ),
+            ),
+            Some(TargetNotice::NoWorkingChanges)
+        );
+        assert!(state.expanded.is_none());
+        assert!(state.read().is_none());
+
+        // Subdirectory workspace matches strictly via known workspace_prefix, never sibling folders.
+        state.bind(1, "/repo/packages/app");
+        let sub_data = json!({
+            "kind":"repo","workspacePrefix":"packages/app","branch":"main","oid":"abc","detached":false,
+            "operation":null,"conflicts":0,"insertions":2,"deletions":0,"commits":[],
+            "files":[
+                {"path":"packages/other/src/config.json","status":"modified","insertions":1,"deletions":0},
+                {"path":"packages/app/src/sub.rs","oldPath":"packages/app/src/prev.rs","status":"renamed","insertions":1,"deletions":0}
+            ],
+            "omitted":0
+        });
+        state.pending = Some((12, Request::Status));
+        assert_eq!(
+            state.apply(
+                12,
+                Request::Status,
+                ReadResult::decode(Request::Status, Ok(sub_data)),
+            ),
+            None
+        );
+        assert_eq!(state.focus_working_diff("src/sub.rs"), Some(1));
+        assert_eq!(state.focus_working_diff("src/prev.rs"), Some(1));
+        assert_eq!(state.focus_working_diff("src/config.json"), None);
+
+        // Non-Git repo surfaces NotGitRepo cleanly and clears the pending target.
+        assert_eq!(state.focus_working_diff("README.md"), None);
+        state.pending = Some((13, Request::Status));
+        assert_eq!(
+            state.apply(13, Request::Status, ReadResult::Status(Snapshot::Empty)),
+            Some(TargetNotice::NotGitRepo)
+        );
+        assert!(state.diff_target.is_none());
+
+        // Switching session or worktree drops any pending target so it never jumps across sessions.
+        assert_eq!(state.focus_working_diff("src/a.rs"), None);
+        assert!(state.diff_target.is_some());
+        state.bind(2, "/repo/other-worktree");
+        assert!(state.diff_target.is_none());
+        assert!(state.expanded.is_none());
     }
 }

@@ -203,6 +203,29 @@ fn hunk_start(line: &str) -> Option<(usize, usize)> {
     (fields.next()? == "@@").then_some((old, new))
 }
 
+/// First 1-based new-file line number touched by a unified diff preview.
+pub(super) fn first_changed_line(preview: &str) -> Option<u32> {
+    let mut new_line: Option<usize> = None;
+    let mut first_hunk_new: Option<usize> = None;
+    for raw in preview.lines() {
+        if let Some((_, new)) = hunk_start(raw) {
+            new_line = Some(new);
+            first_hunk_new.get_or_insert(new.max(1));
+            continue;
+        }
+        let Some(cur) = new_line.as_mut() else {
+            continue;
+        };
+        if raw.starts_with('+') || raw.starts_with('-') {
+            return u32::try_from((*cur).max(1)).ok();
+        }
+        if raw.starts_with(' ') {
+            *cur = cur.saturating_add(1);
+        }
+    }
+    first_hunk_new.and_then(|line| u32::try_from(line).ok())
+}
+
 fn lines(text: &str, t: Theme) -> Vec<Line> {
     let mut numbers = None;
     let mut rows: Vec<Line> = Vec::new();

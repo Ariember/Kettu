@@ -3,13 +3,14 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, SharedString, div,
-    prelude::*, px,
+    AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton, SharedString,
+    div, prelude::*, px,
 };
 use gpui_component::{scroll::ScrollableElement as _, tooltip::Tooltip};
 
 use super::{
-    Changes, Turn, button, counts, display_path, file_icon, preview, summary, visible_files,
+    Changes, Turn, button, counts, diff, display_path, file_icon, icon_button, preview, summary,
+    visible_files,
 };
 use crate::{
     Message, Page, Pane, Workbench,
@@ -65,24 +66,39 @@ impl Changes {
     }
 }
 
-fn reply_is_final(messages: &[Message], reply: usize, running: bool) -> bool {
-    matches!(messages.get(reply), Some(Message::Assistant(text)) if !text.trim().is_empty())
-        && match messages.get(reply + 1) {
-            Some(Message::User(_)) => true,
-            None => !running,
-            _ => false,
-        }
+fn reply_is_final(messages: &[Message], reply: usize, running: bool, waiting: bool) -> bool {
+    super::super::assistant_closes_turn(messages, reply, running, waiting)
 }
 
 impl Turn {
+    pub(super) fn focus_if_eligible(
+        self,
+        app: &mut Workbench,
+        window: &mut gpui::Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        if app.page != Page::Chat
+            || app.overlay.is_some()
+            || app.host.is_none()
+            || (app.active != self.0 && !app.split.contains(self.0))
+        {
+            return;
+        }
+        if !app.sessions.get(self.0).is_some_and(|s| {
+            !s.archived && reply_is_final(&s.messages, self.1, s.running, s.waiting)
+        }) {
+            return;
+        }
+        app.focus_split(self.0, window, cx);
+    }
+
     fn valid(self, app: &Workbench) -> bool {
         app.active == self.0
             && app.page == Page::Chat
             && app.host.is_some()
-            && app
-                .sessions
-                .get(self.0)
-                .is_some_and(|s| !s.archived && reply_is_final(&s.messages, self.1, s.running))
+            && app.sessions.get(self.0).is_some_and(|s| {
+                !s.archived && reply_is_final(&s.messages, self.1, s.running, s.waiting)
+            })
     }
 
     pub(super) fn files(self, app: &Workbench) -> Option<&[FileChange]> {
@@ -184,13 +200,15 @@ impl Workbench {
         }
         // Paging may complete a previously partial turn while its reply is
         // outside the virtualized thread. Populate the same cache as the card.
-        let before = &self.sessions[self.active].messages[..reply];
+        let end = super::super::turn_changes_end(&self.sessions[self.active].messages, reply);
+        let before = &self.sessions[self.active].messages[..end];
         self.thread
             .sessions
             .get_mut(self.active)?
             .changes_by_reply
             .entry(reply)
             .or_insert_with(|| crate::thread::turn_changes(before));
+        let live = self.live.is_some();
         let (review, files) = self.reviewed_files()?;
         let t = self.theme;
         let mut rows = col().w_full().min_w_0().p(px(8.)).gap(px(2.));
@@ -200,6 +218,7 @@ impl Workbench {
                 index,
                 review.expanded.contains(&file.path),
                 width,
+                live,
                 t,
                 cx,
             ));
@@ -330,12 +349,14 @@ impl Turn {
         index: usize,
         expanded: bool,
         width: f32,
+        live: bool,
         t: Theme,
         cx: &mut Context<Workbench>,
     ) -> impl IntoElement + use<> {
         let path: SharedString = file.path.clone().into();
         let shown = display_path(&file.path);
         let (folder, name) = shown.rsplit_once(['/', '\\']).unwrap_or(("", &shown));
+        let first_line = diff::first_changed_line(&file.preview);
         let row_id = if index == 0 {
             "turn-review-file"
         } else {
@@ -349,6 +370,20 @@ impl Turn {
         let tip = shown.clone();
         let toggle_path = path.clone();
         let key_path = path.clone();
+        let open_path = path.clone();
+        let git_path = path.clone();
+        let open_label: SharedString = if t.zh {
+            format!("打开 {name}")
+        } else {
+            format!("Open {name}")
+        }
+        .into();
+        let git_label: SharedString = if t.zh {
+            format!("在 Git 中对比 {name}")
+        } else {
+            format!("Compare {name} in Git")
+        }
+        .into();
         let arrow = if expanded {
             "ArrowDown01Icon"
         } else {
@@ -433,7 +468,59 @@ impl Turn {
                     .shadow(crate::ui::elevated_card_shadow(t, t.c("border-subtle")))
             })
             .when(!expanded, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
-            .child(row().w_full().min_w_0().px(px(3.)).child(entry).child(copy))
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(3.))
+                    .gap(px(2.))
+                    .child(entry)
+                    .when(live, |d| {
+                        let open_tip = open_label.clone();
+                        let git_tip = git_label.clone();
+                        d.child(
+                            icon_button(("turn-review-open", index), open_label, t)
+                                .size(px(26.))
+                                .flex_none()
+                                .justify_center()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(open_tip.clone()).build(window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    self.open_working_file(
+                                        &open_path, first_line, this, window, cx,
+                                    );
+                                }))
+                                .child(icon("FolderOpenIcon", 14., t.c("text-secondary"))),
+                        )
+                        .child(
+                            icon_button(("turn-review-git", index), git_label, t)
+                                .size(px(26.))
+                                .flex_none()
+                                .justify_center()
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(git_tip.clone()).build(window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    self.open_live_git_file(&git_path, this, window, cx);
+                                }))
+                                .child(icon("GitBranchIcon", 14., t.c("text-secondary"))),
+                        )
+                    })
+                    .child(copy),
+            )
             .when(expanded, |d| {
                 d.child(preview(file, super::diff::Surface::Panel, t, cx))
             })
@@ -502,14 +589,31 @@ mod tests {
             Message::User("task".into()),
             Message::Assistant("first".into()),
         ];
-        assert!(!reply_is_final(&messages, 1, true));
-        assert!(reply_is_final(&messages, 1, false));
+        assert!(!reply_is_final(&messages, 1, true, false));
+        assert!(!reply_is_final(&messages, 1, false, true));
+        assert!(reply_is_final(&messages, 1, false, false));
         messages.push(Message::Assistant("done".into()));
-        assert!(!reply_is_final(&messages, 1, false));
+        assert!(!reply_is_final(&messages, 1, false, false));
         messages.push(Message::User("next task".into()));
-        assert!(reply_is_final(&messages, 2, true));
-        assert!(!reply_is_final(&messages, 3, false));
-        assert!(!reply_is_final(&messages, 4, false));
+        assert!(reply_is_final(&messages, 2, true, false));
+        assert!(!reply_is_final(&messages, 3, false, false));
+        assert!(!reply_is_final(&messages, 4, false, false));
+
+        // Matches assistant_closes_turn when a completed reply is followed by trailing tools/deck.
+        let trailing = vec![
+            Message::User("task".into()),
+            Message::Assistant("summary".into()),
+            Message::Tool {
+                title: "Cleanup".into(),
+                body: "done".into(),
+                info: None,
+                expanded: false,
+            },
+            Message::Deck,
+        ];
+        assert!(!reply_is_final(&trailing, 1, true, false));
+        assert!(!reply_is_final(&trailing, 1, false, true));
+        assert!(reply_is_final(&trailing, 1, false, false));
     }
 
     #[test]

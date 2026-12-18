@@ -71,7 +71,7 @@ impl Workbench {
         true
     }
 
-    pub(super) fn open_live_file_at_line(
+    pub(crate) fn open_live_file_at_line(
         &mut self,
         path: &str,
         line: u32,

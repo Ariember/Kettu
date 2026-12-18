@@ -769,6 +769,16 @@ export async function verifyLiveGit(GitService) {
   current = { ...remoteStatus, repo: { root: worktreeSubdir, gitDir: privateField } }
   const wtSnap = await send({ action: 'status', project: worktreeSubdir }, 9)
   assert.equal(wtSnap.kind, 'repo')
+  assert.equal(wtSnap.workspacePrefix, null)
+  // Subdirectory workspace inside a Git repo projects only the safe relative prefix.
+  const wtRepoRoot = '/registered/.kettu/worktrees/feat-a'
+  current = { ...remoteStatus, repo: { root: wtRepoRoot, gitDir: privateField } }
+  const subSnap = await send({ action: 'status', project: worktreeSubdir }, 9)
+  assert.equal(subSnap.kind, 'repo')
+  assert.equal(subSnap.workspacePrefix, 'packages/app')
+  assert.equal(JSON.stringify(subSnap).includes(wtRepoRoot), false)
+  current = { ...remoteStatus, repo: { root: worktreeSubdir, gitDir: privateField } }
+  await send({ action: 'status', project: worktreeSubdir }, 9)
   const wtVer = token
   assert.equal(calls.at(-2)[1].projectPath, worktreeSubdir)
   assert.equal(calls.at(-1)[1].projectPath, worktreeSubdir)

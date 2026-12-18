@@ -84,11 +84,17 @@ impl Comparisons {
 }
 
 impl Turn {
-    pub(super) fn open_working(self, app: &mut Workbench, cx: &mut Context<Workbench>) {
-        let Some(path) = self.files(app).and_then(|files| {
+    pub(super) fn open_working(
+        self,
+        app: &mut Workbench,
+        window: &mut gpui::Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        self.focus_if_eligible(app, window, cx);
+        let Some((path, first_line)) = self.files(app).and_then(|files| {
             visible_files(files, false)
                 .first()
-                .map(|file| file.path.clone())
+                .map(|file| (file.path.clone(), diff::first_changed_line(&file.preview)))
         }) else {
             app.notice(
                 app.theme.tr(
@@ -99,15 +105,82 @@ impl Turn {
             );
             return;
         };
+        self.open_working_path(&path, first_line, app, window, cx);
+    }
+
+    pub(super) fn open_working_file(
+        self,
+        path: &str,
+        first_line: Option<u32>,
+        app: &mut Workbench,
+        window: &mut gpui::Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        self.focus_if_eligible(app, window, cx);
+        if !self
+            .files(app)
+            .is_some_and(|files| files.iter().any(|file| file.path == path))
+        {
+            app.notice(
+                app.theme.tr(
+                    "This turn no longer has changes to review.",
+                    "该轮已没有可查看的改动。",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.open_working_path(path, first_line, app, window, cx);
+    }
+
+    pub(super) fn open_live_git_file(
+        self,
+        path: &str,
+        app: &mut Workbench,
+        window: &mut gpui::Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        if app.live.is_none() {
+            return;
+        }
+        self.focus_if_eligible(app, window, cx);
+        if !self
+            .files(app)
+            .is_some_and(|files| files.iter().any(|file| file.path == path))
+        {
+            app.notice(
+                app.theme.tr(
+                    "This turn no longer has changes to review.",
+                    "该轮已没有可查看的改动。",
+                ),
+                cx,
+            );
+            return;
+        }
+        app.open_live_git_diff(self.0, path, window, cx);
+    }
+
+    fn open_working_path(
+        self,
+        path: &str,
+        first_line: Option<u32>,
+        app: &mut Workbench,
+        window: &mut gpui::Window,
+        cx: &mut Context<Workbench>,
+    ) {
         if app.live.is_some() {
-            app.open_live_file(&path, true, cx);
+            if let Some(line) = first_line {
+                app.open_live_file_at_line(path, line, true, window, cx);
+            } else {
+                app.open_live_file(path, true, cx);
+            }
             return;
         }
         app.thread.changes.comparisons.shown.insert(
             self.0,
             Document {
                 reply: Some(self.1),
-                path,
+                path: path.to_owned(),
                 token: 0,
                 result: None,
             },
