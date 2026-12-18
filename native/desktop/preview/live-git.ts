@@ -15,10 +15,23 @@ import {
   type ChangedFile,
   type FileDiff,
   type GitStatus,
-  type PullRequest,
   type StashEntry,
 } from '@shared/git'
 import { redactLogText as redact } from '@shared/log/process-log'
+import {
+  buildPrNoneView,
+  clearPrViewState,
+  collectBaseChoices,
+  createPrViewState,
+  isValidCreatedPullRequest,
+  loginCommandFor,
+  pullRequestForPane,
+  recordUsedPrToken,
+  resolveToolState,
+  validateCreatePrRequest,
+  verifyFreshCreatePrStatus,
+  type PrViewState,
+} from './live-git-pr'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import { workingPath } from './working'
@@ -31,7 +44,6 @@ const LIST_BUDGET = 512 * 1024
 const MAX_PREVIEW_LINES = 200
 const MAX_PREVIEW_CHARS = 200_000
 const MAX_GRAPH_OIDS = 5_000
-const MAX_PR_RUNS = 20
 const OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
 
 function requireValid(ok: unknown): asserts ok {
@@ -92,6 +104,7 @@ interface View {
   branches: Set<string>
   graphOids: Set<string>
   stashes: Map<string, string>
+  pr: PrViewState
   revision?: { oid: string; files: ChangedFile[] }
 }
 
@@ -220,34 +233,6 @@ function stashesForPane(entries: StashEntry[], allowed: Map<string, string>) {
   return { entries: list, omitted: entries.length - list.length }
 }
 
-function pullRequestForPane(pr: PullRequest) {
-  return {
-    kind: 'pr' as const,
-    provider: pr.provider === 'gitlab' ? ('gitlab' as const) : ('github' as const),
-    number: pr.number,
-    title: redact(pr.title),
-    state: pr.state,
-    head: redact(pr.head),
-    base: redact(pr.base),
-    author: pr.author ? redact(pr.author.login) : null,
-    review: pr.review ?? null,
-    mergeable: pr.mergeable,
-    additions: pr.additions,
-    deletions: pr.deletions,
-    changedFiles: pr.changedFiles,
-    checks: {
-      state: pr.checks.state,
-      passed: pr.checks.passed,
-      failed: pr.checks.failed,
-      pending: pr.checks.pending,
-      runs: pr.checks.runs.slice(0, MAX_PR_RUNS).map((run) => ({
-        name: redact(run.name),
-        outcome: run.outcome,
-      })),
-    },
-  }
-}
-
 function uncommittedCount(status: GitStatus): number {
   const c = status.changes
   return (c.staged ?? 0) + (c.unstaged ?? 0) + (c.untracked ?? 0) + (c.conflicted ?? 0)
@@ -329,6 +314,7 @@ export class GitService {
   private view?: View
   private watching?: string
   private workspaceWatching?: { id: number; project: string }
+  private usedPrTokens = new Set<string>()
   private writing = false
   private closed = false
 
@@ -438,14 +424,47 @@ export class GitService {
         }
         case 'pr': {
           fields(req, 'version')
+          clearPrViewState(view.pr)
           const remote = view.status.remote
           const provider = remote?.github ? 'github' : remote?.gitlab ? 'gitlab' : null
           if (!provider) return { kind: 'unsupported' }
+          const tools = await this.ctx.port.request('git.tools', undefined)
+          const toolState = resolveToolState(tools, view.status)
+          if (toolState !== 'ready') {
+            return {
+              kind: 'toolUnavailable',
+              provider,
+              state: toolState,
+              loginCommand: loginCommandFor(view.status),
+            }
+          }
           const pr = await this.ctx.port.request('git.currentPullRequest', {
             projectPath: project,
           })
-          if (!pr) return { kind: 'none', provider }
-          return pullRequestForPane(pr)
+          if (pr) return pullRequestForPane(pr, view.status)
+          if (provider === 'gitlab') {
+            return buildPrNoneView(view.status, null, view.pr)
+          }
+          const branchList = await this.ctx.port.request('git.branches', { projectPath: project })
+          return buildPrNoneView(view.status, branchList, view.pr)
+        }
+        case 'createPr': {
+          fields(
+            req,
+            'version',
+            'confirmed',
+            'confirmToken',
+            'title',
+            'body',
+            'base',
+            'draft',
+            'expected',
+          )
+          const validated = validateCreatePrRequest(req, view.status, view.pr, this.usedPrTokens)
+          // Single-use confirmation token: consume before any async preflight or write.
+          clearPrViewState(view.pr)
+          recordUsedPrToken(this.usedPrTokens, validated.confirmToken)
+          return await this.createPr(view, validated)
         }
         case 'diff': {
           fields(req, 'version', 'path', 'oid')
@@ -698,6 +717,7 @@ export class GitService {
       branches: new Set(),
       graphOids: new Set(),
       stashes: new Map(),
+      pr: createPrViewState(),
     }
     this.view = view
     let list: ReturnType<typeof filesForPane>
@@ -811,6 +831,86 @@ export class GitService {
       return { kind: 'done' }
     } finally {
       // A failed preflight also needs a fresh review before another attempt.
+      if (this.view === view) this.view = undefined
+      this.writing = false
+    }
+  }
+
+  private async createPr(
+    view: View,
+    validated: ReturnType<typeof validateCreatePrRequest>,
+  ): Promise<unknown> {
+    if (this.writing || !canWrite(view.status)) throw new PreviewError('operation_restricted')
+    this.writing = true
+    try {
+      const fresh = await this.ctx.port.request('git.status', {
+        projectPath: view.project,
+        watcher,
+      })
+      let currentWorkspace: string
+      try {
+        currentWorkspace = this.ctx.workspace(view.id, view.project)
+      } catch {
+        throw new PreviewError('operation_restricted')
+      }
+      if (
+        this.closed ||
+        this.view !== view ||
+        !canWrite(fresh) ||
+        currentWorkspace !== view.project ||
+        fresh.repo?.root !== view.status.repo?.root ||
+        fresh.head.oid !== view.status.head.oid ||
+        fresh.head.branch !== view.status.head.branch ||
+        !verifyFreshCreatePrStatus(fresh, validated.expected, validated.base)
+      ) {
+        throw new PreviewError('operation_restricted')
+      }
+      const tools = await this.ctx.port.request('git.tools', undefined)
+      if (resolveToolState(tools, fresh) !== 'ready') {
+        throw new PreviewError('auth_required')
+      }
+      const existing = await this.ctx.port.request('git.currentPullRequest', {
+        projectPath: view.project,
+      })
+      if (existing !== null) {
+        throw new PreviewError('conflict')
+      }
+      const branchList = await this.ctx.port.request('git.branches', {
+        projectPath: view.project,
+      })
+      if (!collectBaseChoices(fresh, branchList).includes(validated.base)) {
+        throw new PreviewError('operation_restricted')
+      }
+      let finalWorkspace: string
+      try {
+        finalWorkspace = this.ctx.workspace(view.id, view.project)
+      } catch {
+        throw new PreviewError('operation_restricted')
+      }
+      if (this.closed || this.view !== view || finalWorkspace !== view.project) {
+        throw new PreviewError('operation_restricted')
+      }
+      // Consume this view before dispatching the external publish call.
+      this.view = undefined
+      const params = {
+        projectPath: view.project,
+        title: validated.title,
+        body: validated.body,
+        base: validated.base,
+        draft: validated.draft,
+        expected: validated.expected,
+      }
+      try {
+        const created = await this.ctx.port.request('git.createPullRequest', params)
+        if (!isValidCreatedPullRequest(created)) {
+          return { kind: 'uncertain' }
+        }
+        return { kind: 'created', pr: pullRequestForPane(created, fresh) }
+      } catch {
+        // The external publish request was already dispatched; ask user to refresh and verify.
+        return { kind: 'uncertain' }
+      }
+    } finally {
       if (this.view === view) this.view = undefined
       this.writing = false
     }

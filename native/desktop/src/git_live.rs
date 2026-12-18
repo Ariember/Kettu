@@ -1,8 +1,14 @@
 //! The live Git pane owns a project snapshot. Every follow-up refers to that
 //! snapshot's token; changing project or session retires the entire view.
 pub(crate) mod graph;
+pub(crate) mod pr;
 
 pub(crate) use graph::{GraphPage, GraphRefKind, GraphState};
+pub(crate) use pr::{
+    CheckOutcome, ChecksState, CreatePrConfirmation, HostingProvider, MAX_PR_BODY_CHARS,
+    MAX_PR_TITLE_CHARS, PrBlockReason, PrDraft, PrMergeable, PrReview, PrState, PullRequestView,
+    ToolState,
+};
 
 use crate::Workbench;
 use gpui::{AppContext as _, Context, Entity, ListAlignment, ListState, Subscription, Window, px};
@@ -49,13 +55,6 @@ pub(crate) struct Upstream {
     pub name: String,
     pub ahead: usize,
     pub behind: usize,
-}
-
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum HostingProvider {
-    Github,
-    Gitlab,
 }
 
 #[derive(Deserialize)]
@@ -251,91 +250,6 @@ pub(crate) struct Stashes {
     pub omitted: usize,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum CheckOutcome {
-    Passed,
-    Failed,
-    Pending,
-}
-
-#[derive(Deserialize, Clone)]
-pub(crate) struct PrCheckRun {
-    pub name: String,
-    pub outcome: CheckOutcome,
-}
-
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum ChecksState {
-    None,
-    Pending,
-    Passing,
-    Failing,
-}
-
-#[derive(Deserialize, Clone)]
-pub(crate) struct PrChecks {
-    pub state: ChecksState,
-    pub passed: usize,
-    pub failed: usize,
-    pub pending: usize,
-    #[serde(default)]
-    pub runs: Vec<PrCheckRun>,
-}
-
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum PrState {
-    Open,
-    Draft,
-    Merged,
-    Closed,
-}
-
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PrReview {
-    Approved,
-    ChangesRequested,
-    ReviewRequired,
-}
-
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum PrMergeable {
-    Clean,
-    Conflicting,
-    Blocked,
-    Unknown,
-}
-
-#[derive(Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PullRequestInfo {
-    pub provider: HostingProvider,
-    pub number: u64,
-    pub title: String,
-    pub state: PrState,
-    pub head: String,
-    pub base: String,
-    pub author: Option<String>,
-    pub review: Option<PrReview>,
-    pub mergeable: PrMergeable,
-    pub additions: usize,
-    pub deletions: usize,
-    pub changed_files: usize,
-    pub checks: PrChecks,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub(crate) enum PullRequestView {
-    Unsupported,
-    None { provider: HostingProvider },
-    Pr(Box<PullRequestInfo>),
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Diff {
@@ -383,6 +297,7 @@ pub(crate) enum Operation {
     Fetch,
     Pull,
     Push,
+    CreatePr,
 }
 
 pub(crate) type Request = Operation;
@@ -398,6 +313,7 @@ impl Operation {
                 | Self::Fetch
                 | Self::Pull
                 | Self::Push
+                | Self::CreatePr
         )
     }
 }
@@ -430,6 +346,7 @@ pub(crate) enum Confirmation {
         ahead: usize,
         set_upstream: bool,
     },
+    CreatePullRequest(Box<CreatePrConfirmation>),
 }
 
 #[derive(Default)]
@@ -441,6 +358,7 @@ pub(crate) struct Draft {
     pub stash_open: bool,
     pub stash_composing: bool,
     pub stash_include_untracked: bool,
+    pub pr: PrDraft,
     pub selected: BTreeSet<String>,
     initialized: bool,
 }
@@ -559,24 +477,27 @@ impl State {
         }
     }
 
-    fn finish_write(
-        &mut self,
-        write: &InFlightWrite,
-        done: bool,
-    ) -> (Option<Entity<TextareaState>>, Option<Entity<InputState>>) {
-        let mut clear_commit = None;
-        let mut clear_stash = None;
-        if done && let Some(draft) = self.draft_for_mut(write.id, &write.workspace) {
-            match write.request {
-                Request::Commit => {
-                    clear_commit = draft.input.clone();
+    fn finish_write(&mut self, write: &InFlightWrite, outcome: WriteOutcome) -> WriteCleanup {
+        let mut cleanup = WriteCleanup::default();
+        if let Some(draft) = self.draft_for_mut(write.id, &write.workspace) {
+            match (write.request, outcome) {
+                (Request::Commit, WriteOutcome::Done) => {
+                    cleanup.clear_commit = draft.input.clone();
                     draft.selected.clear();
                     draft.initialized = false;
                 }
-                Request::StashPush => {
-                    clear_stash = draft.stash_input.clone();
+                (Request::StashPush, WriteOutcome::Done) => {
+                    cleanup.clear_stash = draft.stash_input.clone();
                     draft.stash_composing = false;
                     draft.stash_open = true;
+                }
+                (Request::CreatePr, WriteOutcome::Done) => {
+                    cleanup.clear_pr_title = draft.pr.title_input.clone();
+                    cleanup.clear_pr_body = draft.pr.body_input.clone();
+                    draft.pr.reset_after_create();
+                }
+                (Request::CreatePr, WriteOutcome::PrUncertain) => {
+                    draft.pr.verify_pending = true;
                 }
                 _ => {}
             }
@@ -588,11 +509,13 @@ impl State {
             if matches!(write.request, Request::Commit | Request::Switch) {
                 self.page = Page::Changes;
             }
-            self.refresh();
-        } else if same_workspace {
+            if outcome != WriteOutcome::PrUncertain {
+                self.refresh();
+            }
+        } else if same_workspace && outcome != WriteOutcome::PrUncertain {
             self.refresh();
         }
-        (clear_commit, clear_stash)
+        cleanup
     }
 
     pub fn retry_read(&mut self) {
@@ -694,6 +617,107 @@ impl State {
         if self.pending.is_some_and(|(_, r)| r == Request::Stashes) {
             self.pending = None;
         }
+    }
+
+    pub fn refresh_pr(&mut self) {
+        if self.writing() {
+            return;
+        }
+        if self.draft.pr.verify_pending {
+            self.draft.pr.verify_pending = false;
+            self.refresh();
+            return;
+        }
+        self.pr = None;
+        self.confirmation = None;
+        if self.failure == Some(Request::PullRequest) {
+            self.failure = None;
+        }
+        if self.pending.is_some_and(|(_, r)| r == Request::PullRequest) {
+            self.pending = None;
+        }
+    }
+
+    pub fn toggle_pr_base_menu(&mut self) {
+        if self.writing() {
+            return;
+        }
+        self.draft.pr.base_menu_open = !self.draft.pr.base_menu_open;
+    }
+
+    pub fn select_pr_base(&mut self, base: String) {
+        if self.writing() {
+            return;
+        }
+        self.draft.pr.base = Some(base);
+        self.draft.pr.base_menu_open = false;
+    }
+
+    pub fn toggle_pr_draft(&mut self) {
+        if self.writing() {
+            return;
+        }
+        self.draft.pr.draft_pr = !self.draft.pr.draft_pr;
+    }
+
+    pub fn review_create_pr(&mut self, title: &str, body: &str) {
+        if self.page != Page::PullRequest || self.writing() || self.draft.pr.verify_pending {
+            return;
+        }
+        let Some(repo) = self.repo() else { return };
+        if repo.blocked() {
+            return;
+        }
+        let Some(PullRequestView::None(info)) = &self.pr else {
+            return;
+        };
+        if !info.can_create || info.block_reason.is_some() {
+            return;
+        }
+        let Some(expected) = info.target.clone() else {
+            return;
+        };
+        let Some(confirm_token) = info.confirm_token.clone() else {
+            return;
+        };
+        if repo.branch.as_deref() != Some(expected.head_branch.as_str())
+            || repo.oid.as_deref() != Some(expected.head_oid.as_str())
+            || !repo
+                .upstream
+                .as_ref()
+                .is_some_and(|up| up.ahead == 0 && up.behind == 0)
+        {
+            return;
+        }
+        let Some(base) = info
+            .resolved_base(self.draft.pr.base.as_deref())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if info.is_same_branch(&base) {
+            return;
+        }
+        let trimmed_title = title.trim();
+        if trimmed_title.is_empty()
+            || trimmed_title.encode_utf16().count() > MAX_PR_TITLE_CHARS
+            || title.contains(['\0', '\r', '\n'])
+            || body.encode_utf16().count() > MAX_PR_BODY_CHARS
+            || body.contains('\0')
+        {
+            return;
+        }
+        self.draft.pr.base_menu_open = false;
+        self.confirmation = Some(Confirmation::CreatePullRequest(Box::new(
+            CreatePrConfirmation {
+                confirm_token,
+                title: trimmed_title.to_owned(),
+                body: body.to_owned(),
+                base,
+                draft: self.draft.pr.draft_pr,
+                expected,
+            },
+        )));
     }
 
     pub fn request_more_graph(&mut self) {
@@ -1040,6 +1064,33 @@ impl State {
                 json!({"action":"push","project":project,"version":version,
                     "confirmed":true,"remote":remote,"branch":branch}),
             )),
+            Confirmation::CreatePullRequest(plan) => {
+                if self.draft.pr.verify_pending
+                    || repo.branch.as_deref() != Some(plan.expected.head_branch.as_str())
+                    || repo.oid.as_deref() != Some(plan.expected.head_oid.as_str())
+                    || !repo
+                        .upstream
+                        .as_ref()
+                        .is_some_and(|up| up.ahead == 0 && up.behind == 0)
+                {
+                    return None;
+                }
+                Some((
+                    Request::CreatePr,
+                    json!({
+                        "action": "createPr",
+                        "project": project,
+                        "version": version,
+                        "confirmed": true,
+                        "confirmToken": plan.confirm_token,
+                        "title": plan.title,
+                        "body": plan.body,
+                        "base": plan.base,
+                        "draft": plan.draft,
+                        "expected": plan.expected.to_json(),
+                    }),
+                ))
+            }
         }
     }
 
@@ -1095,6 +1146,7 @@ impl State {
                             });
                         }
                         let draft = &mut self.draft;
+                        draft.pr.sync_branch(repo.branch.as_deref());
                         draft.selected = repo
                             .selectable()
                             .filter(|p| !draft.initialized || draft.selected.contains(*p))
@@ -1127,7 +1179,16 @@ impl State {
                 state.append_page(page);
             }
             ReadResult::Stashes(stashes) => self.stashes = Some(stashes),
-            ReadResult::PullRequest(pr) => self.pr = Some(pr),
+            ReadResult::PullRequest(pr) => {
+                self.draft.pr.verify_pending = false;
+                if let PullRequestView::None(info) = &pr
+                    && let Some(selected) = self.draft.pr.base.as_deref()
+                    && !info.base_choices.iter().any(|choice| choice == selected)
+                {
+                    self.draft.pr.base = None;
+                }
+                self.pr = Some(pr);
+            }
             ReadResult::Details(details) => {
                 self.details = Some(details);
                 self.reset_list();
@@ -1152,6 +1213,21 @@ impl State {
         }
         notice
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    Done,
+    Failed,
+    PrUncertain,
+}
+
+#[derive(Default)]
+struct WriteCleanup {
+    clear_commit: Option<Entity<TextareaState>>,
+    clear_stash: Option<Entity<InputState>>,
+    clear_pr_title: Option<Entity<InputState>>,
+    clear_pr_body: Option<Entity<TextareaState>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1342,9 +1418,88 @@ impl Workbench {
             self.live_git.draft.stash_input = Some(input);
             self.live_git.draft.stash_subscription = Some(sub);
         }
+        if self.live_git.page == Page::PullRequest {
+            if self.live_git.draft.pr.title_input.is_none() {
+                let placeholder = self.theme.tr("Pull request title", "拉取请求标题");
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                let sub = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                self.live_git.draft.pr.title_input = Some(input);
+                self.live_git.draft.pr.title_subscription = Some(sub);
+            }
+            if self.live_git.draft.pr.body_input.is_none() {
+                let placeholder = self.theme.tr(
+                    "Describe what changed and how it was verified (optional)",
+                    "说明改动内容与验证方式（可选）",
+                );
+                let input = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(3, 8)
+                        .submit_on_enter(false)
+                        .indent_with_tab(false)
+                        .placeholder(placeholder)
+                });
+                let sub = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                self.live_git.draft.pr.body_input = Some(input);
+                self.live_git.draft.pr.body_subscription = Some(sub);
+            }
+        }
+        if self.live_git.draft.pr.clear_inputs {
+            self.live_git.draft.pr.clear_inputs = false;
+            if let Some(input) = &self.live_git.draft.pr.title_input {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            if let Some(input) = &self.live_git.draft.pr.body_input {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+        }
         if let Some((request, data)) = self.live_git.read() {
             self.send_git(request, data, cx);
         }
+    }
+
+    pub(crate) fn prefill_failed_pr_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let t = self.theme;
+        if self.composer.is_composing(cx) {
+            self.notice(
+                t.tr("Finish composition first.", "请先完成输入法组词。"),
+                cx,
+            );
+            return;
+        }
+        if !self.composer.value(cx).trim().is_empty() {
+            self.notice(
+                t.tr(
+                    "Composer already has a draft. Clear or send it first.",
+                    "输入框已有草稿，未覆盖；请先清空或发送。",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(PullRequestView::Pr(pr)) = &self.live_git.pr else {
+            return;
+        };
+        let Some(handoff) = pr.failed_check_handoff(t.zh) else {
+            return;
+        };
+        self.composer.focus(window, cx);
+        self.composer.set_value(handoff, window, cx);
+        self.notice(
+            t.tr(
+                "Prefilled failed check into composer",
+                "已将失败检查预填至输入框",
+            ),
+            cx,
+        );
+        cx.notify();
     }
 
     fn send_git(&mut self, request: Request, data: Value, cx: &mut Context<Self>) {
@@ -1411,54 +1566,110 @@ impl Workbench {
             return;
         }
         if let Some(write) = self.live_git.take_write(id, token) {
-            let done = result.is_ok_and(|data| data["kind"] == "done");
-            let (clear_commit, clear_stash) = self.live_git.finish_write(&write, done);
-            if let Some(input) = clear_commit {
-                input.update(cx, |state, cx| state.set_value("", window, cx));
-            }
-            if let Some(input) = clear_stash {
-                input.update(cx, |state, cx| state.set_value("", window, cx));
-            }
             let t = self.theme;
-            let message = match (write.request, done) {
-                (Request::Commit, true) => t.tr("Changes committed", "已提交更改"),
-                (Request::Commit, false) => t.tr(
-                    "Commit failed. Review the changes and try again.",
-                    "提交失败，请核对更改后重试。",
-                ),
-                (Request::Switch, true) => t.tr("Branch switched", "已切换分支"),
-                (Request::Switch, false) => t.tr(
-                    "Could not switch branches. Check your local changes.",
-                    "无法切换分支，请检查本地更改。",
-                ),
-                (Request::StashPush, true) => t.tr("Changes stashed", "已保存暂存"),
-                (Request::StashPush, false) => t.tr(
-                    "Could not create stash. Review the changes and try again.",
-                    "创建暂存失败，请核对更改后重试。",
-                ),
-                (Request::StashApply, true) => t.tr("Stash applied", "已应用暂存"),
-                (Request::StashApply, false) => t.tr(
-                    "Could not apply stash. Check for local conflicts.",
-                    "应用暂存失败，请检查本地更改或冲突。",
-                ),
-                (Request::Fetch, true) => t.tr("Fetched from remote", "已从远端获取更新"),
-                (Request::Fetch, false) => t.tr(
-                    "Fetch failed. Check your remote connection and try again.",
-                    "远端获取失败，请检查远端连接后重试。",
-                ),
-                (Request::Pull, true) => t.tr("Pulled from upstream", "已从上游拉取更新"),
-                (Request::Pull, false) => t.tr(
-                    "Pull failed. Check local changes or diverged history.",
-                    "拉取失败，请检查本地更改或分支分叉状态。",
-                ),
-                (Request::Push, true) => t.tr("Pushed to remote", "已推送到远端"),
-                (Request::Push, false) => t.tr(
-                    "Push failed. Fetch remote changes and try again.",
-                    "推送失败，请先获取远端更新后重试。",
-                ),
-                (_, true) => t.tr("Git operation completed", "Git 操作已完成"),
-                (_, false) => t.tr("Git operation failed", "Git 操作失败"),
+            let (outcome, message) = if write.request == Request::CreatePr {
+                match result {
+                    Ok(data) if data["kind"] == "created" => (
+                        WriteOutcome::Done,
+                        t.tr("Pull request created", "已创建拉取请求"),
+                    ),
+                    Ok(data) if data["kind"] == "uncertain" => (
+                        WriteOutcome::PrUncertain,
+                        t.tr(
+                            "Pull request result is unknown. Refresh PR status to verify before retrying.",
+                            "拉取请求创建结果未知，请先刷新 PR 状态核实后再决定是否重试，避免重复创建。",
+                        ),
+                    ),
+                    Err(code) if code == "auth_required" => (
+                        WriteOutcome::Failed,
+                        t.tr(
+                            "GitHub CLI is not signed in. Sign in with gh auth login and refresh.",
+                            "GitHub CLI 未登录，请先运行 gh auth login 后刷新。",
+                        ),
+                    ),
+                    Err(code) if code == "conflict" => (
+                        WriteOutcome::Failed,
+                        t.tr(
+                            "A pull request already exists for this branch. Refreshed status.",
+                            "当前分支已存在拉取请求，已刷新状态。",
+                        ),
+                    ),
+                    Err(code) if code == "operation_restricted" => (
+                        WriteOutcome::Failed,
+                        t.tr(
+                            "Pull request was not created because branch, base, or sync state changed. Refresh and review again.",
+                            "分支、目标分支或同步状态已变化，未创建拉取请求，请刷新后重新核对。",
+                        ),
+                    ),
+                    _ => (
+                        WriteOutcome::PrUncertain,
+                        t.tr(
+                            "Pull request result is unknown. Refresh PR status to verify before retrying.",
+                            "拉取请求创建结果未知，请先刷新 PR 状态核实后再决定是否重试，避免重复创建。",
+                        ),
+                    ),
+                }
+            } else {
+                let done = result.is_ok_and(|data| data["kind"] == "done");
+                let outcome = if done {
+                    WriteOutcome::Done
+                } else {
+                    WriteOutcome::Failed
+                };
+                let msg = match (write.request, done) {
+                    (Request::Commit, true) => t.tr("Changes committed", "已提交更改"),
+                    (Request::Commit, false) => t.tr(
+                        "Commit failed. Review the changes and try again.",
+                        "提交失败，请核对更改后重试。",
+                    ),
+                    (Request::Switch, true) => t.tr("Branch switched", "已切换分支"),
+                    (Request::Switch, false) => t.tr(
+                        "Could not switch branches. Check your local changes.",
+                        "无法切换分支，请检查本地更改。",
+                    ),
+                    (Request::StashPush, true) => t.tr("Changes stashed", "已保存暂存"),
+                    (Request::StashPush, false) => t.tr(
+                        "Could not create stash. Review the changes and try again.",
+                        "创建暂存失败，请核对更改后重试。",
+                    ),
+                    (Request::StashApply, true) => t.tr("Stash applied", "已应用暂存"),
+                    (Request::StashApply, false) => t.tr(
+                        "Could not apply stash. Check for local conflicts.",
+                        "应用暂存失败，请检查本地更改或冲突。",
+                    ),
+                    (Request::Fetch, true) => t.tr("Fetched from remote", "已从远端获取更新"),
+                    (Request::Fetch, false) => t.tr(
+                        "Fetch failed. Check your remote connection and try again.",
+                        "远端获取失败，请检查远端连接后重试。",
+                    ),
+                    (Request::Pull, true) => t.tr("Pulled from upstream", "已从上游拉取更新"),
+                    (Request::Pull, false) => t.tr(
+                        "Pull failed. Check local changes or diverged history.",
+                        "拉取失败，请检查本地更改或分支分叉状态。",
+                    ),
+                    (Request::Push, true) => t.tr("Pushed to remote", "已推送到远端"),
+                    (Request::Push, false) => t.tr(
+                        "Push failed. Fetch remote changes and try again.",
+                        "推送失败，请先获取远端更新后重试。",
+                    ),
+                    (_, true) => t.tr("Git operation completed", "Git 操作已完成"),
+                    (_, false) => t.tr("Git operation failed", "Git 操作失败"),
+                };
+                (outcome, msg)
             };
+            let cleanup = self.live_git.finish_write(&write, outcome);
+            if let Some(input) = cleanup.clear_commit {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            if let Some(input) = cleanup.clear_stash {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            if let Some(input) = cleanup.clear_pr_title {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            if let Some(input) = cleanup.clear_pr_body {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+            }
             self.notice(message, cx);
             cx.notify();
             return;
@@ -1887,7 +2098,7 @@ mod tests {
         // Completing the original write with success cleans only session 1's saved draft.
         let completed = state.take_write(1, 42).expect("write should resolve");
         assert!(!state.writing());
-        let _ = state.finish_write(&completed, true);
+        let _ = state.finish_write(&completed, WriteOutcome::Done);
         assert_eq!(
             state.draft.selected,
             BTreeSet::from(["other.rs".to_owned()])
@@ -1929,7 +2140,7 @@ mod tests {
         // Failure still resolves via take_write and preserves the original workspace's draft.
         let failed = state.take_write(3, 77).expect("failed write must not drop");
         assert!(!state.writing());
-        let _ = state.finish_write(&failed, false);
+        let _ = state.finish_write(&failed, WriteOutcome::Failed);
         // Empty workspace still never issues status or reuses old directory.
         assert!(state.read().is_none());
         state.bind(3, "/repo/.kettu/worktrees/feat-b");
@@ -2041,5 +2252,111 @@ mod tests {
         state.bind(2, "/repo/other-worktree");
         assert!(state.diff_target.is_none());
         assert!(state.expanded.is_none());
+    }
+
+    #[test]
+    fn pr_creation_requires_synced_confirmed_target_and_blocks_retry_after_uncertain_outcome() {
+        let mut state = State::default();
+        state.bind(1, "/repo/.kettu/worktrees/feat-pr");
+        let oid = "a".repeat(40);
+        let status_data = json!({
+            "kind":"repo","workspacePrefix":null,"branch":"feature","oid":oid,"detached":false,
+            "upstream":{"name":"origin/feature","ahead":0,"behind":0},
+            "remote":{"name":"origin"},
+            "push":{"kind":"remote","remote":"origin","branch":"feature","setUpstream":false,"allowed":true},
+            "operation":null,"conflicts":0,"tracked":0,"untracked":0,
+            "insertions":0,"deletions":0,"commits":[],"files":[],"omitted":0
+        });
+        state.pending = Some((1, Request::Status));
+        state.apply(
+            1,
+            Request::Status,
+            ReadResult::decode(Request::Status, Ok(status_data)),
+        );
+        state.navigate(Page::PullRequest);
+        assert_eq!(state.read().unwrap().0, Request::PullRequest);
+
+        let pr_none = json!({
+            "kind":"none",
+            "provider":"github",
+            "canCreate":true,
+            "blockReason":null,
+            "defaultBase":"main",
+            "baseChoices":["main","release","feature"],
+            "target":{
+                "headBranch":"feature",
+                "headOid":oid,
+                "baseRepo":"octo/kettu",
+                "headRepo":"octo/kettu",
+                "headRef":"feature"
+            },
+            "confirmToken":"0123456789abcdef0123456789abcdef",
+            "uncommittedCount":0
+        });
+        state.pending = Some((2, Request::PullRequest));
+        state.apply(
+            2,
+            Request::PullRequest,
+            ReadResult::decode(Request::PullRequest, Ok(pr_none)),
+        );
+
+        // Same-branch selection and blank title are rejected before confirmation.
+        state.select_pr_base("feature".into());
+        state.review_create_pr("Valid title", "body");
+        assert!(state.confirmation.is_none());
+
+        state.select_pr_base("release".into());
+        state.toggle_pr_draft();
+        state.review_create_pr("   ", "body");
+        assert!(state.confirmation.is_none());
+
+        // Valid selection survives tab switches and builds exact expected payload on confirmation.
+        state.navigate(Page::Changes);
+        state.navigate(Page::PullRequest);
+        assert_eq!(state.draft.pr.base.as_deref(), Some("release"));
+        assert!(state.draft.pr.draft_pr);
+
+        state.review_create_pr("  Ship PR support  ", "Body text");
+        let (req, payload) = state.write(1).expect("confirmed createPr payload");
+        assert_eq!(req, Request::CreatePr);
+        assert_eq!(
+            payload,
+            json!({
+                "action":"createPr",
+                "project":"/repo/.kettu/worktrees/feat-pr",
+                "version":1,
+                "confirmed":true,
+                "confirmToken":"0123456789abcdef0123456789abcdef",
+                "title":"Ship PR support",
+                "body":"Body text",
+                "base":"release",
+                "draft":true,
+                "expected":{
+                    "headBranch":"feature",
+                    "headOid":oid,
+                    "baseRepo":"octo/kettu",
+                    "headRepo":"octo/kettu",
+                    "headRef":"feature"
+                }
+            })
+        );
+
+        // Uncertain outcome across a session switch sets verify_pending on original workspace only.
+        state.begin_write(55, Request::CreatePr);
+        state.bind(2, "/repo");
+        assert!(state.writing());
+        let done = state.take_write(1, 55).expect("createPr resolves");
+        let _ = state.finish_write(&done, WriteOutcome::PrUncertain);
+        assert!(!state.draft.pr.verify_pending);
+
+        state.bind(1, "/repo/.kettu/worktrees/feat-pr");
+        assert!(state.draft.pr.verify_pending);
+        state.review_create_pr("Retry without refresh", "");
+        assert!(state.confirmation.is_none());
+
+        // Independent refresh_pr clears verify_pending and forces a fresh status + PR reload.
+        state.refresh_pr();
+        assert!(!state.draft.pr.verify_pending);
+        assert_eq!(state.read().unwrap().0, Request::Status);
     }
 }

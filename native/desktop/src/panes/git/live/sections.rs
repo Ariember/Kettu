@@ -1,16 +1,11 @@
-use super::{CheckState, MONO_FONT, checkbox, empty, hint, icon_tool_btn, line_counts, pane_btn};
+use super::{CheckState, MONO_FONT, checkbox, empty, hint, icon_tool_btn, pane_btn};
 use crate::{
     Workbench,
-    git_live::{
-        CheckOutcome, ChecksState, GraphRefKind, HostingProvider, Page, PrMergeable, PrReview,
-        PrState, PullRequestView, PushTarget, Repo, Request, State,
-    },
+    git_live::{GraphRefKind, Page, PushTarget, Repo, Request, State},
     ui::{Theme, col, icon, row},
 };
-use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px, uniform_list};
-use gpui_component::{
-    Sizable as _, Size, input::Input, scroll::ScrollableElement as _, tooltip::Tooltip,
-};
+use gpui::{Context, Div, FontWeight, div, prelude::*, px, uniform_list};
+use gpui_component::{Sizable as _, Size, input::Input, tooltip::Tooltip};
 use std::ops::Range;
 
 const LANE_TOKENS: [&str; 6] = [
@@ -847,235 +842,7 @@ pub(super) fn stash_section(
     .child(entries_list)
 }
 
-pub(super) fn pull_request_view(state: &State, t: Theme, cx: &Context<Workbench>) -> Div {
-    let Some(view) = &state.pr else {
-        return if state.failure == Some(Request::PullRequest) {
-            retry_empty(
-                t.tr(
-                    "Could not load pull request status.",
-                    "无法加载拉取请求状态。",
-                ),
-                t,
-                cx,
-            )
-        } else {
-            empty(
-                t.tr("Loading pull request…", "正在加载拉取请求…"),
-                false,
-                false,
-                t,
-                cx,
-            )
-        };
-    };
-
-    match view {
-        PullRequestView::Unsupported => empty(
-            t.tr(
-                "Pull request view requires a GitHub or GitLab remote.",
-                "查看拉取请求需要关联 GitHub 或 GitLab 远程仓库。",
-            ),
-            false,
-            false,
-            t,
-            cx,
-        ),
-        PullRequestView::None { provider } => empty(
-            match provider {
-                HostingProvider::Github => t.tr(
-                    "No pull request found for this branch.",
-                    "当前分支尚无拉取请求。",
-                ),
-                HostingProvider::Gitlab => t.tr(
-                    "No merge request found for this branch.",
-                    "当前分支尚无合并请求。",
-                ),
-            },
-            false,
-            true,
-            t,
-            cx,
-        ),
-        PullRequestView::Pr(pr) => {
-            let prefix = match pr.provider {
-                HostingProvider::Github => "#",
-                HostingProvider::Gitlab => "!",
-            };
-            let (state_label, state_tone) = match pr.state {
-                PrState::Open => (t.tr("Open", "开放中"), "success"),
-                PrState::Draft => (t.tr("Draft", "草稿"), "text-secondary"),
-                PrState::Merged => (t.tr("Merged", "已合并"), "project-icon-purple"),
-                PrState::Closed => (t.tr("Closed", "已关闭"), "danger"),
-            };
-            let review_badge = pr.review.map(|review| match review {
-                PrReview::Approved => (t.tr("Approved", "已批准"), "success"),
-                PrReview::ChangesRequested => (t.tr("Changes requested", "需修改"), "danger"),
-                PrReview::ReviewRequired => (t.tr("Review required", "待评审"), "warning"),
-            });
-            let (merge_label, merge_tone) = match pr.mergeable {
-                PrMergeable::Clean => (t.tr("Ready to merge", "可合并"), "success"),
-                PrMergeable::Conflicting => (t.tr("Has conflicts", "存在冲突"), "danger"),
-                PrMergeable::Blocked => (t.tr("Merge blocked", "合并受阻"), "warning"),
-                PrMergeable::Unknown => (
-                    t.tr("Merge status unknown", "合并状态未知"),
-                    "text-tertiary",
-                ),
-            };
-            let (checks_label, checks_tone) = match pr.checks.state {
-                ChecksState::Passing => (t.tr("Checks passing", "检查已通过"), "success"),
-                ChecksState::Failing => (t.tr("Checks failing", "检查失败"), "danger"),
-                ChecksState::Pending => (t.tr("Checks running", "检查进行中"), "warning"),
-                ChecksState::None => (t.tr("No checks", "无 CI 检查"), "text-tertiary"),
-            };
-            let counts_summary = if t.zh {
-                format!(
-                    "通过 {} · 失败 {} · 进行中 {}",
-                    pr.checks.passed, pr.checks.failed, pr.checks.pending
-                )
-            } else {
-                format!(
-                    "{} passed · {} failed · {} pending",
-                    pr.checks.passed, pr.checks.failed, pr.checks.pending
-                )
-            };
-
-            let mut card = col()
-                .w_full()
-                .gap(px(10.))
-                .p(px(12.))
-                .rounded(px(12.))
-                .bg(t.c("bg-surface"))
-                .border_1()
-                .border_color(t.c("border-default"))
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .child(icon("GitPullRequestIcon", 15., t.c(state_tone)))
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_size(px(12.))
-                                .text_color(t.c("text-tertiary"))
-                                .child(format!("{prefix}{}", pr.number)),
-                        )
-                        .child(pill(state_label, state_tone, t))
-                        .when_some(review_badge, |d, (label, tone)| {
-                            d.child(pill(label, tone, t))
-                        })
-                        .child(pill(merge_label, merge_tone, t)),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("text-primary"))
-                        .child(pr.title.clone()),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_size(px(11.5))
-                                .text_color(t.c("text-secondary"))
-                                .child(format!("{} ← {}", pr.base, pr.head)),
-                        )
-                        .when_some(pr.author.clone(), |d, author| {
-                            d.child(hint(format!("@{author}"), t))
-                        }),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(line_counts(pr.additions, pr.deletions, t))
-                        .child(hint(
-                            if t.zh {
-                                format!("{} 个文件", pr.changed_files)
-                            } else if pr.changed_files == 1 {
-                                "1 file".to_owned()
-                            } else {
-                                format!("{} files", pr.changed_files)
-                            },
-                            t,
-                        )),
-                );
-
-            let mut checks_box = col()
-                .w_full()
-                .gap(px(6.))
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c(checks_tone))
-                                .child(checks_label),
-                        )
-                        .child(div().flex_1())
-                        .when(pr.checks.state != ChecksState::None, |d| {
-                            d.child(hint(counts_summary, t))
-                        }),
-                );
-
-            for (idx, run) in pr.checks.runs.iter().enumerate() {
-                let (run_icon, run_tone) = match run.outcome {
-                    CheckOutcome::Passed => ("CheckmarkCircle02Icon", "success"),
-                    CheckOutcome::Failed => ("CancelCircleIcon", "danger"),
-                    CheckOutcome::Pending => ("Clock01Icon", "warning"),
-                };
-                let id: SharedString = format!("git-pr-run-{idx}").into();
-                checks_box = checks_box.child(
-                    row()
-                        .id(id)
-                        .w_full()
-                        .gap(px(6.))
-                        .py(px(2.))
-                        .child(icon(run_icon, 13., t.c(run_tone)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(t.c("text-secondary"))
-                                .child(run.name.clone()),
-                        ),
-                );
-            }
-
-            card = card.child(checks_box);
-
-            col().flex_1().min_h_0().w_full().child(
-                div()
-                    .id("git-live-pr-scroll")
-                    .size_full()
-                    .overflow_y_scrollbar()
-                    .child(col().w_full().gap(px(8.)).child(card).child(hint(
-                        t.tr(
-                            "Read-only status view from the connected Git host.",
-                            "仅展示已连接 Git 宿主返回的只读状态。",
-                        ),
-                        t,
-                    ))),
-            )
-        }
-    }
-}
-
-fn pill(label: &'static str, tone: &'static str, t: Theme) -> Div {
+pub(super) fn pill(label: &'static str, tone: &'static str, t: Theme) -> Div {
     let fg = t.c(tone);
     div()
         .flex_none()
@@ -1089,7 +856,7 @@ fn pill(label: &'static str, tone: &'static str, t: Theme) -> Div {
         .child(label)
 }
 
-fn retry_empty(message: &'static str, t: Theme, cx: &Context<Workbench>) -> Div {
+pub(super) fn retry_empty(message: &'static str, t: Theme, cx: &Context<Workbench>) -> Div {
     col()
         .flex_1()
         .min_h_0()

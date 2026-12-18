@@ -1,3 +1,4 @@
+mod pr;
 mod sections;
 
 use super::{
@@ -525,7 +526,7 @@ fn workspace(
         Page::Branches => branch_list(state, repo, t, cx),
         Page::Commits => commits(repo, t, cx),
         Page::Graph => sections::graph_view(state, width, t, cx),
-        Page::PullRequest => sections::pull_request_view(state, t, cx),
+        Page::PullRequest => pr::render(state, t, cx),
         Page::Changes | Page::Commit { .. } => changes(state, repo, width, height, t, cx),
     };
     col().size_full().min_h_0().child(tabs).child(
@@ -1564,6 +1565,98 @@ fn confirmation(
                 t.tr("Pushing…", "正在推送…")
             } else {
                 t.tr("Confirm push", "确认推送")
+            }
+        }
+        Confirmation::CreatePullRequest(plan) => {
+            let short_oid: String = plan.expected.head_oid.chars().take(8).collect();
+            let head_label = if plan.expected.head_repo == plan.expected.base_repo {
+                plan.expected.head_ref.clone()
+            } else {
+                format!("{}:{}", plan.expected.head_repo, plan.expected.head_ref)
+            };
+            let kind_label = if plan.draft {
+                t.tr("Draft pull request", "草稿拉取请求")
+            } else {
+                t.tr("Ready for review", "正式拉取请求")
+            };
+            let has_body = !plan.body.trim().is_empty();
+            body = body
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t.tr("Publish pull request to GitHub?", "在 GitHub 上发布拉取请求？")),
+                )
+                .child(snapshot_card)
+                .child(
+                    col()
+                        .w_full()
+                        .flex_none()
+                        .gap(px(4.))
+                        .p(px(8.))
+                        .rounded(px(8.))
+                        .bg(t.c("bg-subtle"))
+                        .child(hint(
+                            format!(
+                                "{}: {}",
+                                t.tr("Target repository", "目标仓库"),
+                                plan.expected.base_repo
+                            ),
+                            t,
+                        ))
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.5))
+                                .child(format!(
+                                    "{head_label} ({short_oid}) → {}",
+                                    plan.base
+                                )),
+                        )
+                        .child(hint(kind_label, t)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .rounded(px(8.))
+                                .p(px(8.))
+                                .bg(t.c("bg-subtle"))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.5))
+                                .child(plan.title.clone()),
+                        )
+                        .when(has_body, |d| {
+                            d.child(
+                                div()
+                                    .id("git-confirm-pr-body")
+                                    .max_h(px(96.))
+                                    .overflow_y_scrollbar()
+                                    .rounded(px(8.))
+                                    .p(px(8.))
+                                    .bg(t.c("bg-subtle"))
+                                    .text_size(px(12.))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(plan.body.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.c("warning"))
+                                .child(t.tr(
+                                    "External publish: gh will create a pull request on GitHub after re-checking branch, commit, upstream sync, and auth. This cannot be undone locally.",
+                                    "外部发布提示：确认后将再次核对分支、提交、上游同步与登录态并通过 gh 在 GitHub 创建拉取请求，无法在本地撤回。",
+                                )),
+                        ),
+                );
+            if busy {
+                t.tr("Creating PR…", "正在创建 PR…")
+            } else {
+                t.tr("Confirm & create PR", "确认创建 PR")
             }
         }
     };

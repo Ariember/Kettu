@@ -65,6 +65,17 @@ export async function verifyLiveGit(GitService) {
     },
   ]
   let currentPr = null
+  let toolsState = {
+    git: { found: true, version: '2.45.0' },
+    gh: { state: 'ready', version: '2.60.0', account: privateField },
+    glab: {
+      state: 'ready',
+      version: '1.40.0',
+      hosts: { 'gitlab.example.com': { state: 'ready', account: privateField } },
+    },
+  }
+  let createPrHandler
+  let branchFixtures
   let worktreeSettings = {
     branchTemplate: 'kettu/{slug}',
     copy: [],
@@ -99,15 +110,17 @@ export async function verifyLiveGit(GitService) {
             }
             return changes
           case 'git.branches':
-            return {
-              branches: [
-                { name: 'main', current: true, oid, committedAt: 1000, worktree: null },
-                { name: 'feature', current: false, oid, committedAt: 2000, worktree: null },
-                { name: 'busy', current: false, oid, committedAt: 3000, worktree: privateField },
-              ],
-              remoteBranches: [{ name: 'origin/feature', oid, committedAt: 1500 }],
-              remotes: [{ url: privateField }],
-            }
+            return (
+              branchFixtures ?? {
+                branches: [
+                  { name: 'main', current: true, oid, committedAt: 1000, worktree: null },
+                  { name: 'feature', current: false, oid, committedAt: 2000, worktree: null },
+                  { name: 'busy', current: false, oid, committedAt: 3000, worktree: privateField },
+                ],
+                remoteBranches: [{ name: 'origin/feature', oid, committedAt: 1500 }],
+                remotes: [{ url: privateField }],
+              }
+            )
           case 'projects.worktreeSettings':
             return { ...worktreeSettings }
           case 'projects.setWorktreeSettings':
@@ -155,8 +168,13 @@ export async function verifyLiveGit(GitService) {
             return { status: current, log: privateField }
           case 'git.push':
             return { status: current, log: privateField }
+          case 'git.tools':
+            return toolsState
           case 'git.currentPullRequest':
             return currentPr
+          case 'git.createPullRequest':
+            if (createPrHandler) return await createPrHandler(params)
+            return assert.fail('Unexpected git.createPullRequest')
           case 'git.fileDiff':
             return { path: params.path, ...content }
           case 'git.commitChanges':
@@ -704,14 +722,91 @@ export async function verifyLiveGit(GitService) {
   )
   assert.equal(count('git.fetch'), fetchCountBefore)
 
-  // Read-only PR view projects safe fields and never leaks URLs or private fields.
+  // W19-PR-G: tool state, canonical URL copy, merged/closed checks stripping,
+  // GitHub PR form readiness, single-use confirm token, preflight & uncertain outcome.
   current = remoteStatus
   await load()
   const prVer = token
-  assert.deepEqual(await send({ action: 'pr', project, version: prVer }), {
-    kind: 'none',
+  const prNoneBehind = await send({ action: 'pr', project, version: prVer })
+  assert.equal(prNoneBehind.kind, 'none')
+  assert.equal(prNoneBehind.provider, 'github')
+  assert.equal(prNoneBehind.canCreate, false)
+  assert.equal(prNoneBehind.blockReason, 'outOfSync')
+  assert.equal(prNoneBehind.confirmToken, null)
+
+  // gh signed-out / not-installed returns toolUnavailable without querying currentPullRequest.
+  const prCallsBeforeTools = count('git.currentPullRequest')
+  toolsState = {
+    ...toolsState,
+    gh: { state: 'signed-out', version: '2.60.0', account: privateField },
+  }
+  const signedOutView = await send({ action: 'pr', project, version: prVer })
+  assert.deepEqual(signedOutView, {
+    kind: 'toolUnavailable',
     provider: 'github',
+    state: 'signedOut',
+    loginCommand: 'gh auth login',
   })
+  toolsState = { ...toolsState, gh: { state: 'not-installed', version: null, account: null } }
+  const missingGhView = await send({ action: 'pr', project, version: prVer })
+  assert.deepEqual(missingGhView, {
+    kind: 'toolUnavailable',
+    provider: 'github',
+    state: 'notInstalled',
+    loginCommand: 'gh auth login',
+  })
+  assert.equal(count('git.currentPullRequest'), prCallsBeforeTools)
+  toolsState = { ...toolsState, gh: { state: 'ready', version: '2.60.0', account: privateField } }
+
+  // GitLab signed-out uses per-host glab state and read-only none when ready.
+  const gitlabRemote = {
+    name: 'origin',
+    url: privateField,
+    github: null,
+    gitlab: {
+      host: 'gitlab.example.com',
+      webOrigin: 'https://gitlab.example.com',
+      glabHost: 'gitlab.example.com',
+      namespace: 'team',
+      repo: 'kettu',
+      projectPath: 'team/kettu',
+    },
+  }
+  current = { ...remoteStatus, remote: gitlabRemote, push: null }
+  await load()
+  const glVer = token
+  toolsState = {
+    ...toolsState,
+    glab: {
+      state: 'ready',
+      version: '1.40.0',
+      hosts: { 'gitlab.example.com': { state: 'signed-out', account: privateField } },
+    },
+  }
+  assert.deepEqual(await send({ action: 'pr', project, version: glVer }), {
+    kind: 'toolUnavailable',
+    provider: 'gitlab',
+    state: 'signedOut',
+    loginCommand: 'glab auth login --hostname gitlab.example.com',
+  })
+  toolsState = {
+    ...toolsState,
+    glab: {
+      state: 'ready',
+      version: '1.40.0',
+      hosts: { 'gitlab.example.com': { state: 'ready', account: privateField } },
+    },
+  }
+  const glNone = await send({ action: 'pr', project, version: glVer })
+  assert.equal(glNone.kind, 'none')
+  assert.equal(glNone.provider, 'gitlab')
+  assert.equal(glNone.canCreate, false)
+  assert.equal(glNone.blockReason, 'gitlabReadOnly')
+
+  // Open PR projects canonicalUrl safely; merged PR strips Checks and Review.
+  current = remoteStatus
+  await load()
+  const prOpenVer = token
   currentPr = {
     provider: 'github',
     url: 'https://github.com/octo/kettu/pull/42?token=' + privateField,
@@ -748,13 +843,318 @@ export async function verifyLiveGit(GitService) {
     mergedAt: null,
     closedAt: null,
   }
-  const prView = await send({ action: 'pr', project, version: prVer })
+  const prView = await send({ action: 'pr', project, version: prOpenVer })
   assert.equal(prView.kind, 'pr')
   assert.equal(prView.number, 42)
   assert.equal(prView.author, 'octocat')
+  assert.equal(prView.canonicalUrl, 'https://github.com/octo/kettu/pull/42')
   assert.equal(prView.checks.runs.length, 1)
   assert.equal('url' in prView, false)
   assert.equal('url' in prView.checks.runs[0], false)
+
+  currentPr = { ...currentPr, state: 'merged' }
+  const mergedView = await send({ action: 'pr', project, version: prOpenVer })
+  assert.equal(mergedView.state, 'merged')
+  assert.equal(mergedView.review, null)
+  assert.deepEqual(mergedView.checks, { state: 'none', passed: 0, failed: 0, pending: 0, runs: [] })
+  currentPr = null
+
+  // GitHub PR creation happy path + expected target + single-use token + preflight rejections.
+  const prReadyStatus = {
+    ...remoteStatus,
+    head: { branch: 'feature', oid, detached: false },
+    defaultBranch: 'main',
+    upstream: { name: 'origin/feature', ahead: 0, behind: 0 },
+    push: {
+      kind: 'remote',
+      remote: 'origin',
+      branch: 'feature',
+      setUpstream: false,
+      github: { owner: 'octo', repo: 'kettu' },
+    },
+  }
+  const expectedTarget = {
+    headBranch: 'feature',
+    headOid: oid,
+    baseRepo: 'octo/kettu',
+    headRepo: 'octo/kettu',
+    headRef: 'feature',
+  }
+  current = prReadyStatus
+  await load()
+  const readyVer = token
+  const readyPr = await send({ action: 'pr', project, version: readyVer })
+  assert.equal(readyPr.kind, 'none')
+  assert.equal(readyPr.canCreate, true)
+  assert.equal(readyPr.defaultBase, 'main')
+  assert.deepEqual(readyPr.target, expectedTarget)
+  assert.equal(typeof readyPr.confirmToken, 'string')
+
+  // Reject unconfirmed, blank title, secret in body, same branch, and unlisted base.
+  for (const badCreate of [
+    {
+      action: 'createPr',
+      project,
+      version: readyVer,
+      confirmed: false,
+      confirmToken: readyPr.confirmToken,
+      title: 'Add PR support',
+      body: 'Summary',
+      base: 'main',
+      draft: false,
+      expected: expectedTarget,
+    },
+    {
+      action: 'createPr',
+      project,
+      version: readyVer,
+      confirmed: true,
+      confirmToken: readyPr.confirmToken,
+      title: '   ',
+      body: 'Summary',
+      base: 'main',
+      draft: false,
+      expected: expectedTarget,
+    },
+    {
+      action: 'createPr',
+      project,
+      version: readyVer,
+      confirmed: true,
+      confirmToken: readyPr.confirmToken,
+      title: 'Add PR support',
+      body: 'token=hidden-secret-value',
+      base: 'main',
+      draft: false,
+      expected: expectedTarget,
+    },
+  ]) {
+    await invalid(badCreate)
+  }
+  await assert.rejects(
+    send({
+      action: 'createPr',
+      project,
+      version: readyVer,
+      confirmed: true,
+      confirmToken: readyPr.confirmToken,
+      title: 'Same branch blocked',
+      body: '',
+      base: 'feature',
+      draft: false,
+      expected: expectedTarget,
+    }),
+    { code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    send({
+      action: 'createPr',
+      project,
+      version: readyVer,
+      confirmed: true,
+      confirmToken: readyPr.confirmToken,
+      title: 'Unlisted base blocked',
+      body: '',
+      base: 'nonexistent',
+      draft: false,
+      expected: expectedTarget,
+    }),
+    { code: 'operation_restricted' },
+  )
+  assert.equal(count('git.createPullRequest'), 0)
+
+  // Valid confirmed createPr passes exact expected target and consumes single-use token.
+  let seenCreateParams = null
+  createPrHandler = async (params) => {
+    seenCreateParams = params
+    return {
+      provider: 'github',
+      url: 'https://github.com/octo/kettu/pull/99?secret=' + privateField,
+      owner: 'octo',
+      repo: 'kettu',
+      number: 99,
+      title: params.title,
+      state: params.draft ? 'draft' : 'open',
+      head: params.expected.headRef,
+      base: params.base,
+      author: { login: 'octocat', name: privateField, bot: false },
+      review: null,
+      mergeable: 'unknown',
+      additions: 10,
+      deletions: 2,
+      changedFiles: 1,
+      checks: { state: 'none', passed: 0, failed: 0, pending: 0, runs: [] },
+      createdAt: 1,
+      updatedAt: 2,
+      mergedAt: null,
+      closedAt: null,
+    }
+  }
+  const createdResp = await send({
+    action: 'createPr',
+    project,
+    version: readyVer,
+    confirmed: true,
+    confirmToken: readyPr.confirmToken,
+    title: '  Add W19 PR support  ',
+    body: 'Detailed summary',
+    base: 'main',
+    draft: true,
+    expected: expectedTarget,
+  })
+  assert.equal(createdResp.kind, 'created')
+  assert.equal(createdResp.pr.number, 99)
+  assert.equal(createdResp.pr.state, 'draft')
+  assert.equal(createdResp.pr.canonicalUrl, 'https://github.com/octo/kettu/pull/99')
+  assert.deepEqual(seenCreateParams, {
+    projectPath: project,
+    title: 'Add W19 PR support',
+    body: 'Detailed summary',
+    base: 'main',
+    draft: true,
+    expected: expectedTarget,
+  })
+  // Replaying the same confirmToken is rejected even on a fresh view.
+  await load()
+  await assert.rejects(
+    send({
+      action: 'createPr',
+      project,
+      version: token,
+      confirmed: true,
+      confirmToken: readyPr.confirmToken,
+      title: 'Replay attempt',
+      body: '',
+      base: 'main',
+      draft: false,
+      expected: expectedTarget,
+    }),
+    { code: 'operation_restricted' },
+  )
+
+  // Preflight rejects drifted OID, gh signed out, existing PR, or missing base before calling createPullRequest.
+  const createCountBeforeGuards = count('git.createPullRequest')
+  // 1) Drifted OID
+  current = prReadyStatus
+  await load()
+  const vDrift = token
+  const pDrift = await send({ action: 'pr', project, version: vDrift })
+  current = { ...prReadyStatus, head: { ...prReadyStatus.head, oid: graphOid } }
+  await assert.rejects(
+    send({
+      action: 'createPr',
+      project,
+      version: vDrift,
+      confirmed: true,
+      confirmToken: pDrift.confirmToken,
+      title: 'Drifted',
+      body: '',
+      base: 'main',
+      draft: false,
+      expected: expectedTarget,
+    }),
+    { code: 'operation_restricted' },
+  )
+  // 2) gh signed out mid-flight
+  current = prReadyStatus
+  await load()
+  const vAuth = token
+  const pAuth = await send({ action: 'pr', project, version: vAuth })
+  toolsState = { ...toolsState, gh: { state: 'signed-out', version: '2.60.0', account: null } }
+  await assert.rejects(
+    send({
+      action: 'createPr',
+      project,
+      version: vAuth,
+      confirmed: true,
+      confirmToken: pAuth.confirmToken,
+      title: 'Signed out',
+      body: '',
+      base: 'main',
+      draft: false,
+      expected: expectedTarget,
+    }),
+    { code: 'auth_required' },
+  )
+  toolsState = { ...toolsState, gh: { state: 'ready', version: '2.60.0', account: privateField } }
+  // 3) Existing PR appeared before create
+  await load()
+  const vExist = token
+  const pExist = await send({ action: 'pr', project, version: vExist })
+  currentPr = {
+    ...createdResp.pr,
+    owner: 'octo',
+    repo: 'kettu',
+    url: 'https://github.com/octo/kettu/pull/99',
+  }
+  await assert.rejects(
+    send({
+      action: 'createPr',
+      project,
+      version: vExist,
+      confirmed: true,
+      confirmToken: pExist.confirmToken,
+      title: 'Duplicate',
+      body: '',
+      base: 'main',
+      draft: false,
+      expected: expectedTarget,
+    }),
+    { code: 'conflict' },
+  )
+  currentPr = null
+  // 4) Base branch disappeared before create
+  await load()
+  const vBase = token
+  const pBase = await send({ action: 'pr', project, version: vBase })
+  branchFixtures = {
+    branches: [{ name: 'feature', current: true, oid, committedAt: 2000, worktree: null }],
+    remoteBranches: [],
+    remotes: [],
+  }
+  current = { ...prReadyStatus, defaultBranch: null }
+  await assert.rejects(
+    send({
+      action: 'createPr',
+      project,
+      version: vBase,
+      confirmed: true,
+      confirmToken: pBase.confirmToken,
+      title: 'Missing base',
+      body: '',
+      base: 'main',
+      draft: false,
+      expected: expectedTarget,
+    }),
+    { code: 'operation_restricted' },
+  )
+  branchFixtures = undefined
+  assert.equal(count('git.createPullRequest'), createCountBeforeGuards)
+
+  // Post-dispatch failure returns uncertain without leaking raw exception text.
+  current = prReadyStatus
+  await load()
+  const vUncertain = token
+  const pUncertain = await send({ action: 'pr', project, version: vUncertain })
+  createPrHandler = async () => {
+    throw new Error('network timeout ' + privateField)
+  }
+  assert.deepEqual(
+    await send({
+      action: 'createPr',
+      project,
+      version: vUncertain,
+      confirmed: true,
+      confirmToken: pUncertain.confirmToken,
+      title: 'Uncertain publish',
+      body: '',
+      base: 'main',
+      draft: false,
+      expected: expectedTarget,
+    }),
+    { kind: 'uncertain' },
+  )
+  createPrHandler = undefined
 
   // Unsupported remote returns unsupported without calling git.currentPullRequest.
   const prCallsBefore = count('git.currentPullRequest')
