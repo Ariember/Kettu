@@ -1102,9 +1102,11 @@ mod tests {
         session.worktree = Some(crate::composer::worktree::SessionWorktree {
             branch: "kettu/feat".into(),
             path: "/project/.wt".into(),
+            cwd: Some("/project/.wt/app".into()),
             base: "main".into(),
             state: "ready".into(),
         });
+        assert_eq!(session.workspace_folder(), Some("/project/.wt/app"));
         let wt_header = Menu::for_session(
             &session,
             t,

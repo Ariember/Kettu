@@ -159,11 +159,19 @@ impl Workbench {
                 .any(|workspace| workspace.busy())
             || settings_writing;
         let running = self.sessions.iter().any(|s| s.running || s.waiting)
-            || self.live_terminal.panels.values().any(|p| {
-                p.creating()
-                    || p.tabs
-                        .iter()
-                        .any(|tab| tab.info.exit_code.is_none() && tab.info.busy)
+            || self.live_terminal.background_busy > 0
+            || self.live_terminal.panels.iter().any(|(&id, p)| {
+                self.sessions
+                    .get(id)
+                    .and_then(|s| {
+                        s.workspace_folder()
+                            .map(|folder| p.matches(folder, s.live.is_draft()))
+                    })
+                    .unwrap_or(false)
+                    && (p.creating()
+                        || p.tabs
+                            .iter()
+                            .any(|tab| tab.info.exit_code.is_none() && tab.info.busy))
             });
         let draft = self.has_unsent_draft(cx);
         let Some(reason) = warning(

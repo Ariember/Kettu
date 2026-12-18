@@ -1041,7 +1041,12 @@ fn rename_open_refs(ui: &mut ProjectFilesUi, old_path: &str, new_path: &str) {
 
 impl Workbench {
     fn file_project_index(&self) -> Option<usize> {
-        let key = self.sessions.get(self.active)?.project.trim();
+        let session = self.sessions.get(self.active)?;
+        let key = if self.live.is_some() {
+            session.workspace_folder()?
+        } else {
+            session.project.trim()
+        };
         self.panes.projects.iter().position(|p| p.key == key)
     }
 
@@ -1120,9 +1125,21 @@ impl Workbench {
 
     pub(crate) fn focus_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_pane(Some(Pane::Files), cx);
-        let index = self
-            .panes
-            .ensure_project(&self.sessions[self.active].project);
+        let key = if self.live.is_some() {
+            let Some(folder) = self
+                .sessions
+                .get(self.active)
+                .and_then(|session| session.workspace_folder())
+                .map(str::to_owned)
+            else {
+                cx.notify();
+                return;
+            };
+            folder
+        } else {
+            self.sessions[self.active].project.clone()
+        };
+        let index = self.panes.ensure_project(&key);
         let ui = &mut self.panes.files.per_project[index];
         ui.rail_open = true;
         ui.scope = RailScope::All;

@@ -56,6 +56,7 @@ interface Bindings {
   activeOptions(id: number, epoch: number): import('./replica').ActiveOptions | undefined
   draftOptions(id: number): Pick<import('./live-agents').LiveAgents, 'draftEffort'> | undefined
   project(path: unknown): string
+  workspace(id: number, path: unknown): string
   session(id: number): string
   reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
   recoverySession?(id: number): SessionView | undefined

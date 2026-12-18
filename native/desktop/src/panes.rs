@@ -110,6 +110,14 @@ impl Panes {
     }
 }
 
+fn pane_project_key(session: &crate::session::Session, pane: Pane, live: bool) -> &str {
+    if live && matches!(pane, Pane::Files | Pane::Git | Pane::Terminal) {
+        session.workspace_folder().unwrap_or("")
+    } else {
+        session.project.trim()
+    }
+}
+
 impl Workbench {
     /// Registers an explicitly user-selected local project folder for read-only native file browsing.
     /// Scans directory entries asynchronously on `background_executor` without auto-reading file contents.
@@ -146,7 +154,7 @@ impl Workbench {
             return review;
         }
         let session = &self.sessions[self.active];
-        let project = session.project.trim();
+        let project = pane_project_key(session, pane, self.live.is_some());
         let has_project = !project.is_empty();
         let has_messages = !session.messages.is_empty();
         let session_ctx = SessionCtx {
@@ -252,5 +260,48 @@ mod tests {
         assert!(panes.projects[demo_idx].local_root.is_none());
         assert!(!panes.projects[demo_idx].files.is_empty());
         assert!(!panes.projects[demo_idx].branches.is_empty());
+    }
+
+    #[test]
+    fn live_workspace_panes_index_by_workspace_folder_without_main_repo_fallback() {
+        let mut session =
+            crate::session::Session::new("/repo/main".into(), "Work", "CodexMark", Vec::new());
+
+        // Plain live session uses its non-empty project for Files/Git/Terminal.
+        for pane in [Pane::Files, Pane::Git, Pane::Terminal] {
+            assert_eq!(pane_project_key(&session, pane, true), "/repo/main");
+        }
+
+        // Ready worktree with distinct `cwd` indexes workspace panes by `cwd`,
+        // while keeping `Session.project` for Board / Artifacts and demo mode.
+        session.worktree = Some(crate::composer::worktree::SessionWorktree {
+            branch: "kettu/task".into(),
+            path: "/wt/task".into(),
+            cwd: Some("/wt/task/sub".into()),
+            base: "main".into(),
+            state: "ready".into(),
+        });
+        for pane in [Pane::Files, Pane::Git, Pane::Terminal] {
+            assert_eq!(pane_project_key(&session, pane, true), "/wt/task/sub");
+            assert_eq!(pane_project_key(&session, pane, false), "/repo/main");
+        }
+        assert_eq!(pane_project_key(&session, Pane::Board, true), "/repo/main");
+        assert_eq!(
+            pane_project_key(&session, Pane::Artifacts, true),
+            "/repo/main"
+        );
+
+        // Switching between main project and ready worktree isolates pane indices.
+        let mut panes = Panes::new(false);
+        let main_idx = panes.ensure_project("/repo/main");
+        let wt_idx = panes.ensure_project(pane_project_key(&session, Pane::Files, true));
+        assert_ne!(main_idx, wt_idx);
+
+        // Unready or corrupted worktree maps workspace panes to empty key "", never "/repo/main".
+        session.worktree.as_mut().unwrap().state = "setup-failed".into();
+        for pane in [Pane::Files, Pane::Git, Pane::Terminal] {
+            assert_eq!(pane_project_key(&session, pane, true), "");
+        }
+        assert_eq!(pane_project_key(&session, Pane::Board, true), "/repo/main");
     }
 }

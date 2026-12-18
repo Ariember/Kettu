@@ -33,6 +33,7 @@ impl State {
             workspace.pending_lines.clear();
             workspace.clipboard = None;
             workspace.confirm = None;
+            workspace.stale_docs.clear();
             workspace.documents.retain(|_, doc| doc.dirty());
         }
     }
@@ -53,6 +54,7 @@ pub(crate) struct Workspace {
     pub folder_errors: HashMap<String, Failure>,
     pub pending: HashMap<u32, Pending>,
     pub documents: HashMap<String, Document>,
+    pub stale_docs: BTreeSet<String>,
     pub pending_lines: HashMap<String, u32>,
     pub search: SearchState,
     pub clipboard: Option<FileClipboard>,
@@ -252,7 +254,56 @@ impl Workspace {
             )
         });
         self.documents.retain(|p, _| !inside(p, path));
+        self.stale_docs.retain(|p| !inside(p, path));
         self.pending_lines.retain(|p, _| !inside(p, path));
+    }
+
+    pub fn watch_session_stale(&self, owner_current: impl Fn(usize) -> bool) -> bool {
+        self.watch_session.is_some_and(|id| !owner_current(id))
+    }
+
+    pub fn mark_changed(&mut self, active_path: Option<&str>) {
+        self.refresh = true;
+        if matches!(self.confirm, Some(Confirm::Delete { .. })) {
+            self.confirm = None;
+            self.error = Some(Failure::Changed);
+        }
+        let saving_paths: BTreeSet<String> = self
+            .pending
+            .values()
+            .filter_map(|p| match &p.action {
+                Action::Write { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        self.documents.retain(|path, doc| {
+            doc.dirty()
+                || saving_paths.contains(path)
+                || active_path.is_some_and(|active| active == path)
+        });
+        let keep_active = active_path
+            .filter(|active| self.documents.contains_key(*active) || self.reading(active));
+        self.stale_docs
+            .retain(|path| keep_active.is_some_and(|active| active == path));
+        if let Some(active) = active_path
+            && !saving_paths.contains(active)
+        {
+            let can_refresh_loaded = self.documents.get(active).is_some_and(|doc| {
+                !doc.dirty()
+                    && !matches!(doc, Document::Text(text) if text.error == Some(Failure::Conflict))
+            });
+            if can_refresh_loaded || self.reading(active) {
+                self.stale_docs.insert(active.to_owned());
+            }
+        }
+    }
+
+    pub fn take_stale_doc(&mut self, path: &str) -> bool {
+        self.stale_docs.remove(path)
+    }
+
+    pub fn clear_stale_doc(&mut self, path: &str) {
+        self.stale_docs.remove(path);
     }
 
     pub fn claim(&mut self, id: usize, project: &str, token: u32) -> Option<Action> {
@@ -612,5 +663,98 @@ mod tests {
         assert_eq!(tree.kind("cache/log"), Some(Kind::File));
         assert_eq!(tree.filter("log", false).count(), 0);
         assert_eq!(tree.filter("log", true).count(), 1);
+    }
+
+    #[test]
+    fn worktree_subfolder_paths_and_tokens_stay_isolated_from_main_project() {
+        let main_root = r"E:\project";
+        let worktree_cwd = r"E:\worktrees\feat-1\packages\app";
+        assert_eq!(
+            relative_path(worktree_cwd, r"E:\worktrees\feat-1\packages\app\src\lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert!(relative_path(worktree_cwd, r"E:\project\src\lib.rs").is_none());
+        assert!(relative_path(worktree_cwd, r"E:\worktrees\feat-1\README.md").is_none());
+
+        let mut ws = Workspace::default();
+        ws.pending.insert(
+            10,
+            Pending {
+                id: 2,
+                project: worktree_cwd.into(),
+                action: Action::Read("src/lib.rs".into()),
+            },
+        );
+        assert!(ws.claim(2, main_root, 10).is_none());
+        assert!(ws.claim(1, worktree_cwd, 10).is_none());
+        assert!(matches!(
+            ws.claim(2, worktree_cwd, 10),
+            Some(Action::Read(ref p)) if p == "src/lib.rs"
+        ));
+    }
+
+    #[test]
+    fn files_changed_refreshes_clean_active_doc_once_and_preserves_writes_and_watch_rebind() {
+        let mut ws = Workspace::default();
+        ws.pending.insert(
+            1,
+            Pending {
+                id: 3,
+                project: "wt".into(),
+                action: Action::List,
+            },
+        );
+        assert!(matches!(ws.claim(3, "wt", 1), Some(Action::List)));
+        assert!(!ws.watch_session_stale(|id| id == 3));
+        assert!(ws.watch_session_stale(|id| id != 3));
+
+        ws.documents
+            .insert("active.bin".into(), Document::Binary(10));
+        ws.documents
+            .insert("background.bin".into(), Document::Binary(20));
+        ws.documents
+            .insert("saving.bin".into(), Document::Binary(30));
+        ws.pending.insert(
+            2,
+            Pending {
+                id: 3,
+                project: "wt".into(),
+                action: Action::Write {
+                    path: "saving.bin".into(),
+                    sent: "draft".into(),
+                },
+            },
+        );
+        ws.confirm = Some(Confirm::Delete {
+            id: 3,
+            path: "old.txt".into(),
+            nonce: "n1".into(),
+        });
+
+        ws.mark_changed(Some("active.bin"));
+        assert!(ws.refresh);
+        assert!(ws.confirm.is_none());
+        assert_eq!(ws.error, Some(Failure::Changed));
+        assert!(ws.documents.contains_key("active.bin"));
+        assert!(ws.documents.contains_key("saving.bin"));
+        assert!(!ws.documents.contains_key("background.bin"));
+        assert!(ws.stale_docs.contains("active.bin"));
+        assert!(!ws.stale_docs.contains("saving.bin"));
+
+        // Consuming stale marker happens once (no refresh loop).
+        assert!(ws.take_stale_doc("active.bin"));
+        assert!(!ws.take_stale_doc("active.bin"));
+
+        // Active doc that is currently saving is never marked stale; discard prompt is preserved.
+        ws.confirm = Some(Confirm::Discard {
+            path: "saving.bin".into(),
+            close: false,
+        });
+        ws.mark_changed(Some("saving.bin"));
+        assert!(!ws.stale_docs.contains("saving.bin"));
+        assert!(matches!(
+            ws.confirm,
+            Some(Confirm::Discard { ref path, close: false }) if path == "saving.bin"
+        ));
     }
 }

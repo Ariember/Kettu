@@ -150,7 +150,18 @@ impl Workbench {
         {
             return;
         }
-        let Some(panel) = self.live_terminal.panels.get(&id) else {
+        let Some(row) = self.sessions.get(id) else {
+            return;
+        };
+        let Some(workspace) = row.workspace_folder() else {
+            return;
+        };
+        let Some(panel) = self
+            .live_terminal
+            .panels
+            .get(&id)
+            .filter(|panel| panel.matches(workspace, row.live.is_draft()))
+        else {
             return;
         };
         if panel.focused() != Some(tab)

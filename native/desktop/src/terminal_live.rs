@@ -10,6 +10,33 @@ use std::{collections::HashMap, rc::Rc};
 #[derive(Default)]
 pub(crate) struct State {
     pub panels: HashMap<usize, Panel>,
+    pub background_busy: usize,
+}
+
+impl State {
+    pub(crate) fn receive_background_busy(
+        &mut self,
+        token: u32,
+        result: &Result<Value, String>,
+    ) -> bool {
+        if token != 0 {
+            return false;
+        }
+        let Ok(value) = result else {
+            return false;
+        };
+        if value.get("action").and_then(Value::as_str) != Some("background") {
+            return false;
+        }
+        if let Some(count) = value
+            .get("busyCount")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+        {
+            self.background_busy = count;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,11 +161,28 @@ pub(crate) struct Panel {
     pub focus_requested: bool,
     pub new_requested: bool,
     pub size: Option<(u16, u16)>,
+    pub preserved_drafts: usize,
+    pub reclaimed_notice: usize,
 }
 
 impl Panel {
-    fn matches(&self, project: &str, draft: bool) -> bool {
-        self.project == project && self.draft == draft
+    pub(crate) fn matches(&self, workspace: &str, draft: bool) -> bool {
+        self.project == workspace && self.draft == draft
+    }
+
+    fn is_cleanup_response(&self, token: u32, result: &Result<Value, String>) -> bool {
+        if token != 0 {
+            return self
+                .pending
+                .get(&token)
+                .is_some_and(|p| matches!(p.action, Action::Kill { .. }));
+        }
+        result
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("action"))
+            .and_then(Value::as_str)
+            == Some("removed")
     }
 
     pub fn creating(&self) -> bool {
@@ -292,6 +336,16 @@ impl Panel {
                         self.error = Some(Action::List);
                         return Some(Action::List);
                     };
+                    self.preserved_drafts = value
+                        .get("preservedDraftCount")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(0);
+                    self.reclaimed_notice = value
+                        .get("reclaimedCount")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(0);
                     self.session = session.map(str::to_owned);
                     self.loaded = true;
                     self.tabs.clear();
@@ -416,20 +470,30 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_terminal.receive_background_busy(token, &result) {
+            return;
+        }
         let Some(row) = self.sessions.get(id) else {
             return;
         };
-        let Some(panel) = self
-            .live_terminal
-            .panels
-            .get_mut(&id)
-            .filter(|panel| panel.matches(&row.project, row.live.is_draft()))
-        else {
+        let workspace = row.workspace_folder();
+        let draft = row.live.is_draft();
+        let Some(panel) = self.live_terminal.panels.get_mut(&id) else {
             return;
         };
+        let allowed = match workspace {
+            Some(folder) => {
+                panel.matches(folder, draft) || panel.is_cleanup_response(token, &result)
+            }
+            None => panel.is_cleanup_response(token, &result),
+        };
+        if !allowed {
+            return;
+        }
         let Some(action) = panel.receive(token, result) else {
             return;
         };
+        let reclaimed = std::mem::take(&mut panel.reclaimed_notice);
         if id != self.active || self.pane != Some(Pane::Terminal) {
             panel.focus_requested = false;
             panel.new_requested = false;
@@ -440,6 +504,15 @@ impl Workbench {
             && panel.error.is_none()
         {
             self.close_panel_tab(Pane::Terminal, window, cx);
+        } else if reclaimed > 0 {
+            let message = if self.theme.zh {
+                format!("已找回 {reclaimed} 个同项目后台终端。")
+            } else if reclaimed == 1 {
+                "Reclaimed 1 background terminal from this project.".to_owned()
+            } else {
+                format!("Reclaimed {reclaimed} background terminals from this project.")
+            };
+            self.notice(message, cx);
         }
         cx.notify();
     }
@@ -447,11 +520,14 @@ impl Workbench {
     pub(crate) fn load_terminals(&mut self, cx: &mut Context<Self>) {
         let id = self.active;
         let row = &self.sessions[id];
+        let Some(workspace) = row.workspace_folder() else {
+            return;
+        };
         let draft = row.live.is_draft();
         let panel = self.live_terminal.panels.entry(id).or_default();
-        if !panel.matches(&row.project, draft) {
+        if !panel.matches(workspace, draft) {
             *panel = Panel {
-                project: row.project.clone(),
+                project: workspace.to_owned(),
                 draft,
                 ..Panel::default()
             };
@@ -470,12 +546,19 @@ impl Workbench {
     ) {
         let id = self.active;
         let row = &self.sessions[id];
-        let Some(panel) = self
-            .live_terminal
-            .panels
-            .get(&id)
-            .filter(|panel| panel.matches(&row.project, row.live.is_draft()))
-        else {
+        let workspace = row.workspace_folder();
+        let draft = row.live.is_draft();
+        let is_kill = matches!(action, Action::Kill { .. });
+        let Some(panel) = self.live_terminal.panels.get(&id) else {
+            return;
+        };
+        let request_workspace = if let Some(folder) = workspace
+            && panel.matches(folder, draft)
+        {
+            folder.to_owned()
+        } else if is_kill && tab.is_some_and(|tab_id| panel.tab(tab_id).is_some()) {
+            panel.project.clone()
+        } else {
             return;
         };
         let terminal = if let Some(tab) = tab {
@@ -493,7 +576,7 @@ impl Workbench {
         } else {
             None
         };
-        data["project"] = json!(row.project);
+        data["project"] = json!(request_workspace);
         data["action"] = json!(action.name());
         let token = self.send_service("terminal", id, data, cx);
         if let Some(panel) = self.live_terminal.panels.get_mut(&id) {
@@ -673,5 +756,99 @@ mod tests {
         assert!(search.truncated);
         assert_eq!(search.truncated_reason, Some(TruncatedReason::Timeout));
         assert_eq!(search.highlights, [(0, 0, 3, true), (0, 3, 6, false)]);
+    }
+
+    #[test]
+    fn worktree_panel_rejects_main_repo_frames_and_allows_cleanup_only_when_unready() {
+        let mut panel = Panel {
+            project: "/worktrees/repo-feat/app".into(),
+            ..Panel::default()
+        };
+        panel.pending.insert(
+            1,
+            Pending {
+                action: Action::List,
+                terminal: None,
+            },
+        );
+        let main_list =
+            json!({"action":"list","project":"/repo","session":"s","tabs":[info("pty")]});
+        assert!(panel.receive(1, Ok(main_list)).is_none());
+        assert!(!panel.loaded);
+
+        let wt_list = json!({
+            "action":"list","project":"/worktrees/repo-feat/app","session":"s","tabs":[info("pty")],
+            "preservedDraftCount": 2, "reclaimedCount": 0
+        });
+        assert_eq!(panel.receive(1, Ok(wt_list)), Some(Action::List));
+        assert!(panel.loaded);
+        assert_eq!(panel.preserved_drafts, 2);
+        assert_eq!(panel.reclaimed_notice, 0);
+        assert!(panel.matches("/worktrees/repo-feat/app", false));
+        assert!(!panel.matches("/repo", false));
+
+        // While workspace becomes unready, only removed pushes and pending kill replies pass cleanup.
+        let mut late_screen = screen();
+        late_screen["project"] = json!("/worktrees/repo-feat/app");
+        assert!(!panel.is_cleanup_response(0, &Ok(late_screen)));
+        let removed = Ok(json!({
+            "action":"removed","project":"/worktrees/repo-feat/app","session":"s","terminal":"pty"
+        }));
+        assert!(panel.is_cleanup_response(0, &removed));
+
+        panel.pending.insert(
+            4,
+            Pending {
+                action: Action::Kill { close_panel: false },
+                terminal: Some("pty".into()),
+            },
+        );
+        panel.pending.insert(
+            5,
+            Pending {
+                action: Action::Input,
+                terminal: Some("pty".into()),
+            },
+        );
+        assert!(panel.is_cleanup_response(4, &Ok(json!({}))));
+        assert!(!panel.is_cleanup_response(5, &Ok(json!({}))));
+        assert_eq!(
+            panel.receive(0, removed),
+            Some(Action::Kill { close_panel: false })
+        );
+        assert!(panel.tabs.is_empty());
+    }
+
+    #[test]
+    fn background_busy_updates_independently_of_panel_banner_and_rejects_bad_frames() {
+        let mut state = State::default();
+        assert_eq!(state.background_busy, 0);
+        // Non-zero tokens and malformed counts are ignored.
+        assert!(
+            !state.receive_background_busy(1, &Ok(json!({"action":"background","busyCount":2})))
+        );
+        assert_eq!(state.background_busy, 0);
+        assert!(
+            state.receive_background_busy(0, &Ok(json!({"action":"background","busyCount":-1})))
+        );
+        assert_eq!(state.background_busy, 0);
+        // Host push updates count cleanly and survives panel replacement or banner dismissal.
+        assert!(
+            state.receive_background_busy(0, &Ok(json!({"action":"background","busyCount":2})))
+        );
+        assert_eq!(state.background_busy, 2);
+        let mut panel = Panel {
+            project: "/worktrees/repo-feat".into(),
+            preserved_drafts: 2,
+            ..Panel::default()
+        };
+        panel.preserved_drafts = 0;
+        state.panels.insert(0, panel);
+        assert_eq!(state.background_busy, 2);
+        // Clearing back to zero removes quit protection once commands end or are reclaimed.
+        assert!(
+            state.receive_background_busy(0, &Ok(json!({"action":"background","busyCount":0})))
+        );
+        assert_eq!(state.background_busy, 0);
     }
 }

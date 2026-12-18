@@ -104,11 +104,45 @@ type LiveProject = Pick<Project, 'path' | 'name' | 'missing' | 'pinnedAt'> & {
   handle?: string
   git?: boolean
 }
-type LiveWorktree = {
+export type LiveWorktree = {
   branch: string
   path: string
+  cwd?: string
   base: string
   state: WorktreeState
+}
+
+const LIVE_WORKTREE_STATES = new Set<WorktreeState>([
+  'creating',
+  'setup',
+  'setup-failed',
+  'ready',
+  'missing',
+  'removed',
+  'gone',
+])
+
+function projectLiveWorktree(worktree: SessionSummary['worktree']): LiveWorktree | undefined {
+  if (worktree == null) return undefined
+  if (typeof worktree !== 'object' || Array.isArray(worktree)) {
+    return { branch: '', path: '', base: '', state: 'missing' }
+  }
+  const branch = typeof worktree.branch === 'string' ? worktree.branch : ''
+  const wtPath = typeof worktree.path === 'string' ? worktree.path : ''
+  const base = typeof worktree.base === 'string' ? worktree.base : ''
+  const state =
+    typeof worktree.state === 'string' && LIVE_WORKTREE_STATES.has(worktree.state)
+      ? worktree.state
+      : ('missing' as const)
+  const cwd =
+    worktree.cwd === undefined ? undefined : typeof worktree.cwd === 'string' ? worktree.cwd : ''
+  return {
+    branch,
+    path: wtPath,
+    ...(cwd !== undefined && { cwd }),
+    base,
+    state,
+  }
 }
 
 type LiveSummary = Pick<
@@ -184,6 +218,7 @@ export function liveProject(
 export function liveSummary(session: SessionSummary, parentId?: string): LiveSummary {
   const { id, agentId, projectPath, title, status, createdAt, updatedAt, permissionCount } = session
   const scratch = session.scratch === true
+  const worktree = projectLiveWorktree(session.worktree)
   return {
     id,
     agentId,
@@ -201,15 +236,7 @@ export function liveSummary(session: SessionSummary, parentId?: string): LiveSum
     background: hasActiveBackgroundWork(session) || session.workPending === true,
     ...(session.attention != null && { unread: session.attention === 'unread' }),
     ...(scratch && { scratch: true as const }),
-    ...(session.worktree?.branch &&
-      session.worktree.path && {
-        worktree: {
-          branch: session.worktree.branch,
-          path: session.worktree.path,
-          base: session.worktree.base,
-          state: session.worktree.state,
-        },
-      }),
+    ...(worktree !== undefined && { worktree }),
   }
 }
 

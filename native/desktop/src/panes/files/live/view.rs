@@ -420,6 +420,9 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             )
             .when(!saving, |d| {
                 d.on_click(cx.listener(move |this, _, _, cx| {
+                    if this.file_project_index() != Some(index) {
+                        return;
+                    }
                     let ws = this.live_files.projects.entry(index).or_default();
                     if ws.saving(&reload) {
                         return;
@@ -708,6 +711,9 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                                         .text_color(t.c("danger"))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
+                                                if this.file_project_index() != Some(index) {
+                                                    return;
+                                                }
                                                 let ws = this
                                                     .live_files
                                                     .projects
@@ -817,6 +823,9 @@ fn discard(index: usize, path: String, close: bool, t: Theme, cx: &mut Context<W
             .child(pane_btn("live-discard", None, t.tr("Discard", "放弃更改"), false, false, t)
                 .role(Role::Button).aria_label(t.tr("Discard", "放弃更改"))
                 .text_color(t.c("danger")).on_click(cx.listener(move |this, _, window, cx| {
+                    if this.file_project_index() != Some(index) {
+                        return;
+                    }
                     let ws = this.live_files.projects.entry(index).or_default();
                     if ws.busy() || !matches!(&ws.confirm, Some(Confirm::Discard { path: target, .. }) if *target == path) {
                         return;

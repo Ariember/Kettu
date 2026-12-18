@@ -88,9 +88,12 @@ export async function verifyLiveFiles(FilesService) {
   let previewBytes = { kind: 'bytes', bytes: TINY_PNG }
   const service = new FilesService(
     {
-      project(candidate) {
+      workspace(_id, candidate) {
         if (candidate !== project) throw new Error('private-host-field')
         return project
+      },
+      project() {
+        throw new Error('must-not-use-ctx-project')
       },
       emit(id, data) {
         events.push({ id, data })
@@ -595,7 +598,13 @@ export async function verifyLiveFiles(FilesService) {
     }
     let grantOverride = null
     const fsService = new FilesService({
-      project: () => tempRoot,
+      workspace: (_id, candidate) => {
+        if (candidate !== tempRoot) throw new Error('workspace-mismatch')
+        return tempRoot
+      },
+      project: () => {
+        throw new Error('must-not-use-ctx-project')
+      },
       emit() {},
       port: {
         async request(method, params) {
@@ -658,6 +667,210 @@ export async function verifyLiveFiles(FilesService) {
     await rm(tempRoot, { recursive: true, force: true })
     await rm(outsideRoot, { recursive: true, force: true })
   }
+
+  // Workspace isolation: worktree subfolder differs from main project, unready worktrees reject,
+  // row switches prune watchers/confirmations, and delayed pre-read writes never mutate wrong dirs.
+  const mainRepo = 'E:\\project'
+  const worktreeCwd = 'E:\\worktrees\\feat-1\\packages\\app'
+  const wsCalls = []
+  const wsEvents = []
+  const rowBindings = new Map([
+    [1, mainRepo],
+    [2, mainRepo],
+    [3, worktreeCwd],
+    [4, null], // unready worktree (creating / setup-failed / gone / corrupted)
+  ])
+  let releaseRead
+  let pauseNextRead = false
+  let pauseNextList = false
+  let releaseList
+  const wsService = new FilesService(
+    {
+      workspace(rowId, requestedPath) {
+        const bound = rowBindings.get(rowId)
+        if (!bound) {
+          throw Object.assign(new Error('worktree_unavailable'), { code: 'project_unavailable' })
+        }
+        if (requestedPath !== bound) {
+          throw Object.assign(new Error('workspace_mismatch'), { code: 'operation_restricted' })
+        }
+        return bound
+      },
+      project() {
+        throw new Error('must-not-use-ctx-project')
+      },
+      emit(rowId, data) {
+        wsEvents.push({ id: rowId, data })
+      },
+      port: {
+        async request(method, params) {
+          wsCalls.push([method, params])
+          switch (method) {
+            case 'files.watch':
+            case 'files.unwatch':
+            case 'files.create':
+            case 'files.rename':
+            case 'files.delete':
+              return
+            case 'files.list':
+              if (pauseNextList) {
+                pauseNextList = false
+                await new Promise((resolve) => {
+                  releaseList = resolve
+                })
+              }
+              return {
+                paths: ['src/index.ts'],
+                folders: [],
+                ignoredFolders: [],
+                externalSymlinks: [],
+                truncated: false,
+              }
+            case 'files.read':
+              if (pauseNextRead) {
+                pauseNextRead = false
+                await new Promise((resolve) => {
+                  releaseRead = resolve
+                })
+              }
+              return {
+                path: params.path,
+                kind: 'text',
+                version,
+                size: 4,
+                text: 'test',
+                editable: true,
+              }
+            case 'files.write':
+              return { size: 5, version: next }
+            case 'files.search':
+              return {
+                matches: [{ path: 'src/index.ts', line: 3, text: 'hello' }],
+                truncated: false,
+              }
+            default:
+              throw new Error(`unexpected call: ${method}`)
+          }
+        },
+      },
+    },
+    { readBytes: async () => previewBytes },
+  )
+
+  let wsToken = 0
+  const wsSend = (rowId, targetPath, action, extra = {}) =>
+    wsService.handle(rowId, ++wsToken, { project: targetPath, action, ...extra })
+
+  // Worktree row operates strictly on worktreeCwd and rejects mainRepo.
+  const failed = { code: 'request_failed' }
+  await assert.rejects(wsSend(3, mainRepo, 'list'), failed)
+  await assert.rejects(wsSend(3, mainRepo, 'read', { path: 'src/index.ts' }), failed)
+  await assert.rejects(
+    wsSend(3, mainRepo, 'write', { path: 'src/index.ts', version, text: 'nope' }),
+    failed,
+  )
+  await assert.rejects(wsSend(4, mainRepo, 'list'), failed)
+  await assert.rejects(wsSend(4, worktreeCwd, 'read', { path: 'src/index.ts' }), failed)
+  assert.deepEqual(wsCalls, [])
+
+  const wtList = await wsSend(3, worktreeCwd, 'list')
+  assert.deepEqual(wtList.paths, ['src/index.ts'])
+  await wsSend(3, worktreeCwd, 'search', { query: 'hello' })
+  await wsSend(3, worktreeCwd, 'write', { path: 'src/index.ts', version, text: 'saved' })
+  assert.deepEqual(
+    wsCalls.filter(([m]) => m === 'files.search' || m === 'files.write'),
+    [
+      ['files.search', { projectPath: worktreeCwd, query: 'hello' }],
+      ['files.write', { projectPath: worktreeCwd, path: 'src/index.ts', version, text: 'saved' }],
+    ],
+  )
+
+  // Two rows watch mainRepo; when row 1 switches to worktreeCwd, mainRepo changes route only to row 2.
+  await wsSend(1, mainRepo, 'list')
+  await wsSend(2, mainRepo, 'list')
+  const delPromptMain = await wsSend(2, mainRepo, 'prepareDelete', { path: 'src/index.ts' })
+  const delPromptWt = await wsSend(3, worktreeCwd, 'prepareDelete', { path: 'src/index.ts' })
+
+  // Change in worktreeCwd invalidates worktree delete confirmation only, not mainRepo's.
+  wsService.receive({ type: 'files.changed', projectPath: worktreeCwd })
+  assert.deepEqual(wsEvents, [{ id: 3, data: { event: 'changed', project: worktreeCwd } }])
+  await assert.rejects(
+    wsSend(3, worktreeCwd, 'delete', {
+      path: 'src/index.ts',
+      nonce: delPromptWt.nonce,
+      permanently: true,
+    }),
+    blocked,
+  )
+
+  // Switch row 1 away from mainRepo; mainRepo event prunes row 1 and notifies row 2.
+  rowBindings.set(1, worktreeCwd)
+  wsEvents.length = 0
+  wsService.receive({ type: 'files.changed', projectPath: mainRepo })
+  assert.deepEqual(wsEvents, [{ id: 2, data: { event: 'changed', project: mainRepo } }])
+  // Confirm mainRepo delete prompt was invalidated by mainRepo change.
+  await assert.rejects(
+    wsSend(2, mainRepo, 'delete', {
+      path: 'src/index.ts',
+      nonce: delPromptMain.nonce,
+      permanently: true,
+    }),
+    blocked,
+  )
+
+  // When no row remains bound to mainRepo, files.changed emits nothing and unwatches mainRepo.
+  rowBindings.set(2, null)
+  wsEvents.length = 0
+  wsService.receive({ type: 'files.changed', projectPath: mainRepo })
+  assert.deepEqual(wsEvents, [])
+  assert(
+    wsCalls.some(([m, p]) => m === 'files.unwatch' && p.projectPath === mainRepo),
+    'should unwatch directory when no valid watcher row remains',
+  )
+
+  // Delayed pre-read write: row 3 becomes unavailable mid-read -> write is rejected without calling files.write.
+  const writeCountBefore = wsCalls.filter(([m]) => m === 'files.write').length
+  pauseNextRead = true
+  const delayedWrite = wsSend(3, worktreeCwd, 'write', {
+    path: 'src/index.ts',
+    version,
+    text: 'late',
+  })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  rowBindings.set(3, null)
+  releaseRead()
+  await assert.rejects(delayedWrite, blocked)
+  assert.equal(wsCalls.filter(([m]) => m === 'files.write').length, writeCountBefore)
+
+  // Delayed list: row 1 switches directory mid-list -> rejected without leaking stale listing.
+  rowBindings.set(1, worktreeCwd)
+  pauseNextList = true
+  const delayedList = wsSend(1, worktreeCwd, 'list')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  rowBindings.set(1, mainRepo)
+  releaseList()
+  await assert.rejects(delayedList, blocked)
+
+  // Session summary/removal immediately prunes stale delete confirmations and watchers.
+  await wsSend(1, mainRepo, 'list')
+  const delAfterSummary = await wsSend(1, mainRepo, 'prepareDelete', { path: 'src/index.ts' })
+  rowBindings.set(1, null)
+  wsService.receive({ type: 'session.summary', summary: { id: 's-row-1' } })
+  assert(
+    wsCalls.filter(([m, p]) => m === 'files.unwatch' && p.projectPath === mainRepo).length >= 2,
+    'session.summary should unwatch directory when its last bound row becomes unavailable',
+  )
+  rowBindings.set(1, mainRepo)
+  await assert.rejects(
+    wsSend(1, mainRepo, 'delete', {
+      path: 'src/index.ts',
+      nonce: delAfterSummary.nonce,
+      permanently: true,
+    }),
+    blocked,
+  )
+
+  await wsService.close()
 }
 
 if (import.meta.main) {

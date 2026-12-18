@@ -567,14 +567,56 @@ export interface FilesServiceOptions {
 
 export class FilesService {
   private readonly confirmations = new Map<number, Confirmation>()
-  private readonly watches = new Map<string, number>()
+  private readonly watches = new Map<string, Set<number>>()
   private readonly readBytes: PreviewBytesReader
+  private closed = false
 
   constructor(
     private readonly ctx: ServiceContext,
     options: FilesServiceOptions = {},
   ) {
     this.readBytes = options.readBytes ?? readProjectPreviewBytes
+  }
+
+  private rowMatchesWorkspace(id: number, projectPath: string): boolean {
+    try {
+      return this.ctx.workspace(id, projectPath) === projectPath
+    } catch {
+      return false
+    }
+  }
+
+  private unwatchQuietly(projectPath: string): void {
+    void this.ctx.port.request('files.unwatch', { projectPath }).catch(() => {})
+  }
+
+  private pruneWatchers(projectPath: string): Set<number> | undefined {
+    const watchers = this.watches.get(projectPath)
+    if (!watchers) return undefined
+    for (const rowId of [...watchers]) {
+      if (!this.rowMatchesWorkspace(rowId, projectPath)) {
+        watchers.delete(rowId)
+      }
+    }
+    if (watchers.size === 0) {
+      this.watches.delete(projectPath)
+      this.unwatchQuietly(projectPath)
+      return undefined
+    }
+    return watchers
+  }
+
+  private detachRowFromOtherWatches(id: number, keepPath: string | null): void {
+    for (const [watchedPath, watchers] of [...this.watches.entries()]) {
+      if (watchedPath === keepPath || !watchers.has(id)) continue
+      if (keepPath !== null || !this.rowMatchesWorkspace(id, watchedPath)) {
+        watchers.delete(id)
+        if (watchers.size === 0) {
+          this.watches.delete(watchedPath)
+          this.unwatchQuietly(watchedPath)
+        }
+      }
+    }
   }
 
   private projectNonMedia(file: Exclude<FileContent, { kind: 'media' }>) {
@@ -742,20 +784,51 @@ export class FilesService {
   }
 
   async handle(id: number, token: number, data: unknown): Promise<unknown> {
-    if (!data || typeof data !== 'object' || Array.isArray(data) || !token)
+    if (this.closed) throw new PreviewError('session_closed')
+    if (
+      !Number.isSafeInteger(id) ||
+      id < 0 ||
+      !Number.isSafeInteger(token) ||
+      token <= 0 ||
+      !data ||
+      typeof data !== 'object' ||
+      Array.isArray(data)
+    )
       throw new PreviewError('invalid_request')
     const body = data as Record<string, unknown>
     const { port } = this.ctx
     try {
-      const projectPath = this.ctx.project(body.project)
+      const projectPath = this.ctx.workspace(id, body.project)
       switch (body.action) {
         case 'list': {
           fields(body)
-          if (!this.watches.has(projectPath)) {
+          const startedWatch = !this.watches.has(projectPath)
+          if (startedWatch) {
             await port.request('files.watch', { projectPath })
           }
-          this.watches.set(projectPath, id)
-          return listing(await port.request('files.list', { projectPath }))
+          if (this.closed) {
+            if (startedWatch && !this.watches.has(projectPath)) this.unwatchQuietly(projectPath)
+            throw new PreviewError('session_closed')
+          }
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            if (startedWatch && !this.watches.has(projectPath)) this.unwatchQuietly(projectPath)
+            throw new PreviewError('operation_restricted')
+          }
+          let watchers = this.watches.get(projectPath)
+          if (!watchers) {
+            watchers = new Set()
+            this.watches.set(projectPath, watchers)
+          }
+          watchers.delete(id)
+          watchers.add(id)
+          this.detachRowFromOtherWatches(id, projectPath)
+          const list = await port.request('files.list', { projectPath })
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            this.pruneWatchers(projectPath)
+            throw new PreviewError('operation_restricted')
+          }
+          return listing(list)
         }
         case 'folder': {
           fields(body, 'path')
@@ -787,6 +860,10 @@ export class FilesService {
           if (current.kind !== 'text' || !current.version)
             throw new PreviewError('operation_restricted')
           if (current.version !== version) throw new PreviewError('conflict')
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
           const saved = await port.request('files.write', { projectPath, path, version, text })
           return { size: saved.size, version: saved.version }
         }
@@ -863,16 +940,34 @@ export class FilesService {
   }
 
   receive(event: HostEvent): void {
+    if (this.closed) return
+    if (event.type === 'session.removed' || event.type === 'session.summary') {
+      for (const [id, prompt] of [...this.confirmations.entries()]) {
+        if (!this.rowMatchesWorkspace(id, prompt.projectPath)) {
+          this.confirmations.delete(id)
+        }
+      }
+      for (const watchedPath of [...this.watches.keys()]) {
+        this.pruneWatchers(watchedPath)
+      }
+      return
+    }
     if (event.type !== 'files.changed') return
     // A path can name a different entry by the time the prompt is accepted.
     for (const [id, prompt] of this.confirmations) {
       if (prompt.projectPath === event.projectPath) this.confirmations.delete(id)
     }
-    const id = this.watches.get(event.projectPath)
-    if (id !== undefined) this.ctx.emit(id, { event: 'changed', project: event.projectPath })
+    const watchers = this.pruneWatchers(event.projectPath)
+    if (!watchers) return
+    let targetId: number | undefined
+    for (const rowId of watchers) targetId = rowId
+    if (targetId !== undefined) {
+      this.ctx.emit(targetId, { event: 'changed', project: event.projectPath })
+    }
   }
 
   async close(): Promise<void> {
+    this.closed = true
     this.confirmations.clear()
     const projects = [...this.watches.keys()]
     this.watches.clear()

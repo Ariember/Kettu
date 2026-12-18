@@ -235,7 +235,12 @@ fn commit_tab_rename(this: &mut Workbench, proj_idx: usize, cx: &mut Context<Wor
 
 impl Workbench {
     fn terminal_project_index(&self) -> Option<usize> {
-        let key = self.sessions.get(self.active)?.project.trim();
+        let session = self.sessions.get(self.active)?;
+        let key = if self.live.is_some() {
+            session.workspace_folder().unwrap_or("")
+        } else {
+            session.project.trim()
+        };
         self.panes.projects.iter().position(|p| p.key == key)
     }
 

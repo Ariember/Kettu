@@ -22,19 +22,21 @@ impl Workbench {
         let Some(session) = self.sessions.get(self.active) else {
             return false;
         };
-        let root = &session.project;
-        if !self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.projects.iter().any(|p| p.path == *root && !p.missing))
-        {
+        let Some(root) = session.workspace_folder().map(str::to_owned) else {
+            return false;
+        };
+        if !self.live.as_ref().is_some_and(|live| {
+            live.projects
+                .iter()
+                .any(|p| p.path == session.project && !p.missing)
+        }) {
             return false;
         }
-        let Some(path) = relative_path(root, path) else {
+        let Some(path) = relative_path(&root, path) else {
             self.notice(Failure::Invalid.message(self.theme), cx);
             return false;
         };
-        let index = self.panes.ensure_project(root);
+        let index = self.panes.ensure_project(&root);
         let ws = self.live_files.projects.entry(index).or_default();
         let ui = &mut self.panes.files.per_project[index];
         ws.confirm = None;
@@ -52,6 +54,8 @@ impl Workbench {
             // Replacing a single-click preview retires its outstanding read.
             ws.documents
                 .retain(|path, _| ui.tabs.iter().any(|tab| tab.path == *path));
+            ws.stale_docs
+                .retain(|path| ui.tabs.iter().any(|tab| tab.path == *path));
             ws.pending_lines
                 .retain(|path, _| ui.tabs.iter().any(|tab| tab.path == *path));
             ws.pending.retain(|_, p| {
@@ -81,7 +85,9 @@ impl Workbench {
         let Some(session) = self.sessions.get(self.active) else {
             return false;
         };
-        let root = session.project.clone();
+        let Some(root) = session.workspace_folder().map(str::to_owned) else {
+            return false;
+        };
         let Some(rel) = relative_path(&root, path) else {
             return false;
         };
@@ -117,7 +123,14 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let id = self.active;
-        let project = self.sessions[id].project.clone();
+        let Some(project) = self
+            .sessions
+            .get(id)
+            .and_then(|session| session.workspace_folder())
+            .map(str::to_owned)
+        else {
+            return;
+        };
         if project != self.panes.projects[index].key || self.live.is_none() {
             return;
         }
@@ -153,19 +166,17 @@ impl Workbench {
         if token == 0 {
             if let Ok(value) = result
                 && value["event"] == "changed"
-                && value["project"].as_str() == Some(session.project.as_str())
-                && let Some(index) = self
-                    .panes
-                    .projects
-                    .iter()
-                    .position(|p| p.key == session.project)
+                && let Some(project) = value["project"].as_str()
+                && !project.is_empty()
+                && session.workspace_folder() == Some(project)
+                && let Some(index) = self.panes.projects.iter().position(|p| p.key == project)
                 && let Some(ws) = self.live_files.projects.get_mut(&index)
             {
-                ws.refresh = true;
-                if matches!(ws.confirm, Some(Confirm::Delete { .. })) {
-                    ws.confirm = None;
-                    ws.error = Some(Failure::Changed);
-                }
+                let active_path = self.panes.files.per_project[index]
+                    .active_tab
+                    .and_then(|i| self.panes.files.per_project[index].tabs.get(i))
+                    .map(|tab| tab.path.clone());
+                ws.mark_changed(active_path.as_deref());
                 cx.notify();
             }
             return;
@@ -181,7 +192,9 @@ impl Workbench {
         let Some(pending) = ws.pending.get(&token) else {
             return;
         };
-        if pending.project != session.project || pending.project != self.panes.projects[index].key {
+        if session.workspace_folder() != Some(pending.project.as_str())
+            || pending.project != self.panes.projects[index].key
+        {
             ws.pending.remove(&token);
             ws.refresh = true;
             return;
@@ -208,7 +221,14 @@ impl Workbench {
                         return;
                     };
                     ws.visible = None;
-                    if this.sessions.get(id).is_none_or(|s| s.project != project) {
+                    if this.sessions.get(id).and_then(|s| s.workspace_folder())
+                        != Some(project.as_str())
+                        || this
+                            .panes
+                            .projects
+                            .get(index)
+                            .is_none_or(|p| p.key != project)
+                    {
                         ws.refresh = true;
                     } else {
                         match (action, result) {
@@ -247,7 +267,13 @@ impl Workbench {
                     let Some(Action::Search(query)) = ws.claim(id, &project, token) else {
                         return;
                     };
-                    if this.sessions.get(id).is_none_or(|s| s.project != project)
+                    if this.sessions.get(id).and_then(|s| s.workspace_folder())
+                        != Some(project.as_str())
+                        || this
+                            .panes
+                            .projects
+                            .get(index)
+                            .is_none_or(|p| p.key != project)
                         || ws.search.query != query
                     {
                         return;
@@ -287,7 +313,14 @@ impl Workbench {
                         let Some(Action::Preview(path)) = ws.claim(id, &project, token) else {
                             return;
                         };
-                        if this.sessions.get(id).is_none_or(|s| s.project != project) {
+                        if this.sessions.get(id).and_then(|s| s.workspace_folder())
+                            != Some(project.as_str())
+                            || this
+                                .panes
+                                .projects
+                                .get(index)
+                                .is_none_or(|p| p.key != project)
+                        {
                             return;
                         }
                         let ui = &this.panes.files.per_project[index];
@@ -296,56 +329,51 @@ impl Workbench {
                             return;
                         }
                         let wrap = ui.soft_wrap;
-                        let mut jump_editor: Option<(Entity<EditorState>, u32)> = None;
-                        let doc = match decoded {
+                        let jump_editor = match decoded {
                             Ok(DecodedPreview::Text {
                                 text,
                                 size,
                                 version,
                                 redacted,
-                            }) => {
-                                let doc = make_editor(
-                                    index,
-                                    &path,
-                                    wrap,
-                                    TextSource {
-                                        text,
-                                        size,
-                                        version,
-                                        redacted,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                                if let Document::Text(ref text_doc) = doc
-                                    && let Some(line) = ws.pending_lines.remove(&path)
-                                {
-                                    jump_editor = Some((text_doc.editor.clone(), line));
-                                }
-                                doc
-                            }
+                            }) => install_text_document(
+                                ws,
+                                index,
+                                path,
+                                wrap,
+                                TextSource {
+                                    text,
+                                    size,
+                                    version,
+                                    redacted,
+                                },
+                                window,
+                                cx,
+                            ),
                             Ok(DecodedPreview::Image(img)) => {
-                                ws.pending_lines.remove(&path);
-                                Document::Image(img)
+                                install_non_text_document(ws, path, Document::Image(img));
+                                None
                             }
                             Ok(DecodedPreview::Media(media)) => {
-                                ws.pending_lines.remove(&path);
-                                Document::Media(media)
+                                install_non_text_document(ws, path, Document::Media(media));
+                                None
                             }
                             Ok(DecodedPreview::Binary(size)) => {
-                                ws.pending_lines.remove(&path);
-                                Document::Binary(size)
+                                install_non_text_document(ws, path, Document::Binary(size));
+                                None
                             }
                             Ok(DecodedPreview::TooLarge { size, limit }) => {
-                                ws.pending_lines.remove(&path);
-                                Document::TooLarge { size, limit }
+                                install_non_text_document(
+                                    ws,
+                                    path,
+                                    Document::TooLarge { size, limit },
+                                );
+                                None
                             }
                             Err(error) => {
-                                ws.pending_lines.remove(&path);
-                                Document::Failed(error)
+                                install_non_text_document(ws, path, Document::Failed(error));
+                                None
                             }
                         };
-                        ws.documents.insert(path, doc);
                         if let Some((editor, line)) = jump_editor {
                             jump_to_line(&editor, line, window, cx);
                         }
@@ -376,53 +404,45 @@ impl Workbench {
                     ws.pending_lines.remove(&path);
                     return;
                 }
-                let mut jump_editor: Option<(Entity<EditorState>, u32)> = None;
-                let doc = match serde_json::from_value::<Content>(data) {
+                let jump_editor = match serde_json::from_value::<Content>(data) {
                     Ok(Content::Text {
                         size,
                         version,
                         redacted,
                         text,
-                    }) => {
-                        let doc = make_editor(
-                            index,
-                            &path,
-                            ui.soft_wrap,
-                            TextSource {
-                                text,
-                                size,
-                                version,
-                                redacted,
-                            },
-                            window,
-                            cx,
-                        );
-                        if let Document::Text(ref text_doc) = doc
-                            && let Some(line) = ws.pending_lines.remove(&path)
-                        {
-                            jump_editor = Some((text_doc.editor.clone(), line));
-                        }
-                        doc
-                    }
+                    }) => install_text_document(
+                        ws,
+                        index,
+                        path,
+                        ui.soft_wrap,
+                        TextSource {
+                            text,
+                            size,
+                            version,
+                            redacted,
+                        },
+                        window,
+                        cx,
+                    ),
                     Ok(Content::Binary { size }) => {
-                        ws.pending_lines.remove(&path);
-                        Document::Binary(size)
+                        install_non_text_document(ws, path, Document::Binary(size));
+                        None
                     }
                     Ok(Content::TooLarge { size, limit }) => {
-                        ws.pending_lines.remove(&path);
-                        Document::TooLarge { size, limit }
+                        install_non_text_document(ws, path, Document::TooLarge { size, limit });
+                        None
                     }
                     Err(_) => {
-                        ws.pending_lines.remove(&path);
-                        Document::Failed(Failure::Failed)
+                        install_non_text_document(ws, path, Document::Failed(Failure::Failed));
+                        None
                     }
                 };
-                ws.documents.insert(path, doc);
                 if let Some((editor, line)) = jump_editor {
                     jump_to_line(&editor, line, window, cx);
                 }
             }
             Action::Write { path, sent } => {
+                ws.clear_stale_doc(&path);
                 if let Some(Document::Text(text)) = ws.documents.get_mut(&path) {
                     if let Ok(saved) = serde_json::from_value::<Saved>(data) {
                         text.size = saved.size;
@@ -748,7 +768,23 @@ impl Workspace {
             }
             Action::Read(path) | Action::Preview(path) => {
                 self.pending_lines.remove(&path);
-                self.documents.insert(path, Document::Failed(error));
+                if self.saving(&path) {
+                    return;
+                }
+                if let Some(Document::Text(doc)) = self.documents.get_mut(&path)
+                    && doc.dirty
+                {
+                    let next_error = if error == Failure::Missing {
+                        Failure::Conflict
+                    } else {
+                        error
+                    };
+                    if doc.error != Some(Failure::Conflict) {
+                        doc.error = Some(next_error);
+                    }
+                } else {
+                    self.documents.insert(path, Document::Failed(error));
+                }
             }
             Action::Search(query) => {
                 if self.search.query == query {
@@ -773,6 +809,86 @@ struct TextSource {
     size: u64,
     version: Option<String>,
     redacted: bool,
+}
+
+fn install_text_document(
+    ws: &mut Workspace,
+    index: usize,
+    path: String,
+    wrap: bool,
+    source: TextSource,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Option<(Entity<EditorState>, u32)> {
+    let saving = ws.saving(&path);
+    let redacted = source.redacted || source.text.contains("<redacted>");
+    let incoming_version = source.version.filter(|_| !redacted);
+    if let Some(Document::Text(existing)) = ws.documents.get_mut(&path) {
+        if saving {
+            return None;
+        }
+        if existing.dirty {
+            if existing.version.as_deref() != incoming_version.as_deref() {
+                existing.error = Some(Failure::Conflict);
+            }
+            ws.pending_lines.remove(&path);
+            return None;
+        }
+        if existing.version.is_some()
+            && existing.version == incoming_version
+            && existing.baseline.as_ref() == source.text.as_str()
+            && existing.redacted == redacted
+        {
+            existing.size = source.size;
+            existing.error = None;
+            return ws
+                .pending_lines
+                .remove(&path)
+                .map(|line| (existing.editor.clone(), line));
+        }
+    }
+    let doc = make_editor(
+        index,
+        &path,
+        wrap,
+        TextSource {
+            text: source.text,
+            size: source.size,
+            version: incoming_version,
+            redacted,
+        },
+        window,
+        cx,
+    );
+    let jump = if let Document::Text(ref text_doc) = doc {
+        ws.pending_lines
+            .remove(&path)
+            .map(|line| (text_doc.editor.clone(), line))
+    } else {
+        None
+    };
+    ws.documents.insert(path, doc);
+    jump
+}
+
+fn install_non_text_document(ws: &mut Workspace, path: String, doc: Document) {
+    ws.pending_lines.remove(&path);
+    if ws.saving(&path) {
+        return;
+    }
+    if let Some(Document::Text(existing)) = ws.documents.get_mut(&path)
+        && existing.dirty
+    {
+        let next_error = match doc {
+            Document::Failed(error) if error != Failure::Missing => error,
+            _ => Failure::Conflict,
+        };
+        if existing.error != Some(Failure::Conflict) {
+            existing.error = Some(next_error);
+        }
+        return;
+    }
+    ws.documents.insert(path, doc);
 }
 
 fn make_editor(
@@ -829,6 +945,92 @@ fn make_editor(
     })
 }
 
+fn workspace_unavailable(this: &Workbench, index: usize) -> Option<(&'static str, bool)> {
+    let t = this.theme;
+    let live = this.live.as_ref()?;
+    if let Some(error) = live.error.as_deref() {
+        return Some((crate::host::live::label(error, t), false));
+    }
+    let session = this.sessions.get(this.active)?;
+    if session.project.is_empty() {
+        return Some((
+            t.tr(
+                "Choose a project to see its files.",
+                "选择一个项目以查看文件。",
+            ),
+            false,
+        ));
+    }
+    if this.host.as_ref().is_some_and(|host| host.disconnected()) {
+        return Some((Failure::Disconnected.message(t), false));
+    }
+    if !this.services_ready() {
+        return Some((
+            t.tr(
+                "Waiting for the local file service…",
+                "正在等待本机文件服务连接…",
+            ),
+            false,
+        ));
+    }
+    let Some(workspace) = session.workspace_folder() else {
+        if let Some(wt) = session.worktree.as_ref() {
+            if wt.path.is_empty() || wt.branch.is_empty() {
+                return Some((
+                    t.tr(
+                        "This session's worktree metadata is unreadable.",
+                        "此会话的工作树信息已损坏，无法访问文件。",
+                    ),
+                    false,
+                ));
+            }
+            let msg = match wt.state.as_str() {
+                "creating" => t.tr(
+                    "Preparing worktree… Files will appear when ready.",
+                    "正在准备工作树，就绪后显示文件。",
+                ),
+                "setup" => t.tr(
+                    "Running worktree setup… Files will appear when ready.",
+                    "正在初始化工作树，就绪后显示文件。",
+                ),
+                "setup-failed" => t.tr(
+                    "Worktree setup failed. Open Worktree info to retry or skip.",
+                    "工作树初始化失败，请打开工作树信息重试或跳过。",
+                ),
+                "missing" | "removed" | "gone" => t.tr(
+                    "This session's worktree is no longer available.",
+                    "此会话的工作树已不存在，无法查看文件。",
+                ),
+                _ => t.tr(
+                    "This session's worktree is unavailable.",
+                    "此会话的工作树当前不可用。",
+                ),
+            };
+            return Some((msg, true));
+        }
+        return Some((
+            t.tr("This project is unavailable.", "此项目当前不可用。"),
+            false,
+        ));
+    };
+    if !live
+        .projects
+        .iter()
+        .any(|p| p.path == session.project && !p.missing)
+        || this
+            .panes
+            .projects
+            .get(index)
+            .is_none_or(|p| p.key != workspace)
+    {
+        return Some((
+            t.tr("This project is unavailable.", "此项目当前不可用。"),
+            false,
+        ));
+    }
+    None
+}
+
 pub(super) fn prepare(
     this: &mut Workbench,
     index: usize,
@@ -837,40 +1039,14 @@ pub(super) fn prepare(
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
     let t = this.theme;
-    let project = &this.sessions[this.active].project;
-    let unavailable = if let Some(error) = this.live.as_ref()?.error.as_deref() {
-        Some(crate::host::live::label(error, t))
-    } else if project.is_empty() {
-        Some(t.tr(
-            "Choose a project to see its files.",
-            "选择一个项目以查看文件。",
-        ))
-    } else if this.host.as_ref().is_some_and(|host| host.disconnected()) {
-        Some(Failure::Disconnected.message(t))
-    } else if !this.services_ready() {
-        Some(t.tr(
-            "Waiting for the local file service…",
-            "正在等待本机文件服务连接…",
-        ))
-    } else if !this
-        .live
-        .as_ref()?
-        .projects
-        .iter()
-        .any(|p| p.path == *project && !p.missing)
-        || this.panes.projects[index].key != *project
-    {
-        Some(t.tr("This project is unavailable.", "此项目当前不可用。"))
-    } else {
-        None
-    };
-    if let Some(label) = unavailable {
+    if let Some((label, show_worktree)) = workspace_unavailable(this, index) {
         return Some(
             col()
                 .size_full()
                 .justify_center()
                 .items_center()
                 .gap(px(8.))
+                .px(px(16.))
                 .child(icon("Folder01Icon", 22., t.c("text-disabled")))
                 .child(
                     div()
@@ -878,10 +1054,39 @@ pub(super) fn prepare(
                         .text_color(t.c("text-tertiary"))
                         .child(label),
                 )
+                .when(show_worktree, |d| {
+                    d.child(
+                        pane_btn(
+                            "live-files-worktree-info",
+                            Some("GitForkIcon"),
+                            t.tr("Worktree info", "工作树信息"),
+                            false,
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_live_worktree_info(window, cx);
+                        })),
+                    )
+                })
                 .into_any_element(),
         );
     }
+    let workspace = this
+        .sessions
+        .get(this.active)
+        .and_then(|session| session.workspace_folder())?
+        .to_owned();
     inputs(this, index, window, cx);
+    let watch_stale = {
+        let sessions = &this.sessions;
+        this.live_files.projects.get(&index).is_some_and(|ws| {
+            ws.tree.is_some()
+                && ws.watch_session_stale(|id| {
+                    sessions.get(id).and_then(|s| s.workspace_folder()) == Some(workspace.as_str())
+                })
+        })
+    };
     let ui = &mut this.panes.files.per_project[index];
     let ws = this.live_files.projects.entry(index).or_default();
     if !wide && ws.wide != Some(false) && !ui.tabs.is_empty() {
@@ -897,15 +1102,19 @@ pub(super) fn prepare(
         .pending
         .values()
         .any(|p| matches!(p.action, Action::List));
-    if ws.refresh && !listing && !ws.busy() {
+    if (ws.refresh || watch_stale) && !listing && !ws.busy() {
         ws.reset_tree();
     }
     let load = ws.tree.is_none() && ws.tree_error.is_none() && !listing;
-    let read = ui
-        .active_tab
-        .and_then(|i| ui.tabs.get(i))
-        .filter(|tab| !ws.documents.contains_key(&tab.path) && !ws.reading(&tab.path))
-        .map(|tab| tab.path.clone());
+    let read = ui.active_tab.and_then(|i| ui.tabs.get(i)).and_then(|tab| {
+        if ws.reading(&tab.path) || ws.saving(&tab.path) {
+            return None;
+        }
+        let missing = !ws.documents.contains_key(&tab.path);
+        let stale = ws.stale_docs.contains(&tab.path)
+            && !ws.documents.get(&tab.path).is_some_and(Document::dirty);
+        (missing || stale).then(|| tab.path.clone())
+    });
     let mut folders = Vec::new();
     if ui.show_ignored
         && let Some(tree) = &ws.tree
@@ -927,6 +1136,9 @@ pub(super) fn prepare(
         this.files_request(index, Action::List, json!({"action":"list"}), cx);
     }
     if let Some(path) = read {
+        if let Some(ws) = this.live_files.projects.get_mut(&index) {
+            ws.take_stale_doc(&path);
+        }
         if is_media_preview_path(&path) {
             this.files_request(
                 index,

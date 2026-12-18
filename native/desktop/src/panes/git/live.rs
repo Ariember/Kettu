@@ -28,11 +28,11 @@ pub(super) fn render(
     this.ensure_git(window, cx);
     let t = this.theme;
     let state = &this.live_git;
+    let session = this.sessions.get(this.active);
+    let workspace_folder = session.and_then(|s| s.workspace_folder());
+    let worktree = session.and_then(|s| s.worktree.as_ref());
     let has_worktree = this.services_ready()
-        && this
-            .sessions
-            .get(this.active)
-            .is_some_and(|session| session.worktree.is_some());
+        && worktree.is_some_and(|wt| !wt.path.is_empty() && !wt.branch.is_empty());
     let root = col()
         .w(px(width))
         .h(px(height))
@@ -44,16 +44,31 @@ pub(super) fn render(
         let error = this.live.as_ref().and_then(|l| l.error.as_deref());
         let msg = crate::host::live::label(error.unwrap_or("connecting"), t);
         empty(msg, error.is_some(), false, t, cx)
-    } else if this.sessions[this.active].project.is_empty() {
-        empty(
-            t.tr("Choose a project to start.", "请选择一个本地项目。"),
-            false,
-            false,
-            t,
-            cx,
-        )
+    } else if workspace_folder.is_none() {
+        if let Some(wt) = worktree {
+            worktree_unavailable(wt.state.as_str(), has_worktree, t, cx)
+        } else {
+            empty(
+                t.tr("Choose a project to start.", "请选择一个本地项目。"),
+                false,
+                false,
+                t,
+                cx,
+            )
+        }
     } else {
         match &state.status {
+            None if state.writing() => empty(
+                t.tr(
+                    "Waiting for Git operation to finish…",
+                    "等待当前 Git 操作完成…",
+                ),
+                false,
+                false,
+                t,
+                cx,
+            )
+            .when(has_worktree, |d| d.child(worktree_info_btn(t, cx))),
             None if state.failure.is_some() => empty(
                 t.tr("Could not load Git status.", "无法读取 Git 状态。"),
                 true,
@@ -108,6 +123,103 @@ pub(super) fn render(
     } else {
         root.child(body).into_any_element()
     }
+}
+
+fn worktree_unavailable(state: &str, inspectable: bool, t: Theme, cx: &Context<Workbench>) -> Div {
+    let (failed, primary_action, title, detail, action_label) = match state {
+        "creating" => (
+            false,
+            false,
+            t.tr("Creating isolated worktree…", "正在创建独立工作树…"),
+            t.tr(
+                "Git stays paused until the worktree is ready. It will not fall back to the main repository.",
+                "独立工作树就绪前 Git 保持暂停，不会回退到主仓库。",
+            ),
+            t.tr("Check worktree setup", "查看工作树状态"),
+        ),
+        "setup" => (
+            false,
+            false,
+            t.tr("Running worktree setup…", "正在初始化工作树…"),
+            t.tr(
+                "Git is unavailable while setup runs. Inspect progress or logs in Worktree info.",
+                "工作树初始化完成前不可使用 Git，可在工作树信息中查看进度与日志。",
+            ),
+            t.tr("Inspect setup", "查看初始化状态"),
+        ),
+        "setup-failed" => (
+            true,
+            true,
+            t.tr("Worktree setup failed", "工作树初始化失败"),
+            t.tr(
+                "Git stays blocked on this worktree instead of falling back to the main repository. Inspect logs or retry setup.",
+                "为避免误操作主仓库，Git 不会回退到主仓。请查看日志、重试或跳过初始化。",
+            ),
+            t.tr("Inspect & retry setup", "检查并重试初始化"),
+        ),
+        "missing" | "removed" | "gone" => (
+            true,
+            false,
+            t.tr("Isolated worktree unavailable", "独立工作树不可用"),
+            t.tr(
+                "The bound worktree directory is missing or removed. Git will not fall back to the main repository.",
+                "当前会话绑定的工作树目录已缺失或移除，Git 不会静默回退到主仓库。",
+            ),
+            t.tr("Worktree info", "工作树信息"),
+        ),
+        _ => (
+            true,
+            false,
+            t.tr("Worktree workspace unavailable", "工作树目录不可用"),
+            t.tr(
+                "The session worktree is not ready or its metadata is incomplete. Git will not fall back to the main repository.",
+                "会话工作树尚未就绪或信息不完整，Git 不会回退到主仓库。",
+            ),
+            t.tr("Worktree info", "工作树信息"),
+        ),
+    };
+    col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p(px(16.))
+        .gap(px(10.))
+        .items_center()
+        .justify_center()
+        .child(icon(
+            if failed { "Alert02Icon" } else { "GitForkIcon" },
+            20.,
+            t.c(if failed { "danger" } else { "text-disabled" }),
+        ))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("text-primary"))
+                .child(title),
+        )
+        .child(
+            div()
+                .max_w(px(280.))
+                .text_size(px(11.5))
+                .text_color(t.c("text-tertiary"))
+                .child(detail),
+        )
+        .when(inspectable, |d| {
+            d.child(
+                pane_btn(
+                    "git-worktree-unavailable-inspect",
+                    Some("GitForkIcon"),
+                    action_label,
+                    primary_action,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_live_worktree_info(window, cx);
+                })),
+            )
+        })
 }
 
 fn worktree_info_btn(t: Theme, cx: &Context<Workbench>) -> gpui::Stateful<Div> {
@@ -425,6 +537,18 @@ fn workspace(
             .py(px(8.))
             .gap(px(6.))
             .child(header)
+            .when(state.writing(), |d| {
+                d.child(
+                    hint(
+                        t.tr(
+                            "A Git operation is in progress…",
+                            "有 Git 写操作正在进行中…",
+                        ),
+                        t,
+                    )
+                    .text_color(t.c("warning")),
+                )
+            })
             .when_some(sync_strip, |d, strip| d.child(strip))
             .when_some(blocked, |d, msg| {
                 d.child(hint(msg, t).text_color(t.c("danger")))

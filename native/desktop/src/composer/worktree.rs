@@ -39,8 +39,135 @@ pub(crate) struct CreateWorktree {
 pub(crate) struct SessionWorktree {
     pub branch: String,
     pub path: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub base: String,
     pub state: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LexicalRoot {
+    Posix,
+    WinDrive(u8),
+    WinUnc(String, String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LexicalWorktreePath {
+    root: LexicalRoot,
+    segments: Vec<String>,
+}
+
+/// Parses an absolute lexical worktree path without disk I/O, preserving both
+/// POSIX fixtures and Win32 drive/UNC separator and case-folding semantics.
+/// Rejects relative paths, control characters, `..` traversal, and bare roots.
+fn parse_lexical_worktree_path(raw: &str) -> Option<LexicalWorktreePath> {
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+
+    let (root, rest, win32) = if let Some(after_unc) = raw.strip_prefix(r"\\?\UNC\") {
+        parse_unc_root(after_unc)?
+    } else if let Some(after_ext) = raw.strip_prefix(r"\\?\") {
+        parse_win_drive_root(after_ext)?
+    } else if let Some(after_unc) = raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//")) {
+        parse_unc_root(after_unc)?
+    } else if let Some(drive) = parse_win_drive_root(raw) {
+        drive
+    } else if let Some(after_slash) = raw.strip_prefix('/') {
+        (LexicalRoot::Posix, after_slash, false)
+    } else {
+        return None;
+    };
+
+    let mut segments = Vec::new();
+    let seps: &[char] = if win32 { &['\\', '/'] } else { &['/'] };
+    for part in rest.split(seps) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        if win32 {
+            segments.push(part.to_lowercase());
+        } else {
+            segments.push(part.to_owned());
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(LexicalWorktreePath { root, segments })
+}
+
+fn parse_win_drive_root(s: &str) -> Option<(LexicalRoot, &str, bool)> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        Some((
+            LexicalRoot::WinDrive(bytes[0].to_ascii_lowercase()),
+            &s[3..],
+            true,
+        ))
+    } else {
+        None
+    }
+}
+
+fn parse_unc_root(after_prefix: &str) -> Option<(LexicalRoot, &str, bool)> {
+    let server_end = after_prefix.find(['\\', '/'])?;
+    let server = &after_prefix[..server_end];
+    if server.is_empty() || matches!(server, "." | "..") {
+        return None;
+    }
+    let after_server = &after_prefix[server_end + 1..];
+    let (share, rest) = match after_server.find(['\\', '/']) {
+        Some(idx) => (&after_server[..idx], &after_server[idx + 1..]),
+        None => (after_server, ""),
+    };
+    if share.is_empty() || matches!(share, "." | "..") {
+        return None;
+    }
+    Some((
+        LexicalRoot::WinUnc(server.to_lowercase(), share.to_lowercase()),
+        rest,
+        true,
+    ))
+}
+
+fn is_cwd_within_worktree(cwd: &str, worktree_path: &str) -> bool {
+    let (Some(cand), Some(base)) = (
+        parse_lexical_worktree_path(cwd),
+        parse_lexical_worktree_path(worktree_path),
+    ) else {
+        return false;
+    };
+    cand.root == base.root
+        && cand.segments.len() >= base.segments.len()
+        && cand.segments[..base.segments.len()] == base.segments[..]
+}
+
+impl SessionWorktree {
+    pub(crate) fn is_unreadable(&self) -> bool {
+        self.branch.trim().is_empty()
+            || self.branch.chars().any(char::is_control)
+            || parse_lexical_worktree_path(&self.path).is_none()
+            || self
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| !is_cwd_within_worktree(cwd, &self.path))
+    }
+
+    pub(crate) fn ready_folder(&self) -> Option<&str> {
+        if self.state != "ready" || self.is_unreadable() {
+            return None;
+        }
+        Some(self.cwd.as_deref().unwrap_or(self.path.as_str()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1767,10 +1894,23 @@ impl Workbench {
     pub(super) fn render_active_worktree_tag(&self, wt: &SessionWorktree) -> Div {
         let t = self.theme;
         let mono = self.settings.code_family();
-        let tip = if t.zh {
-            format!("在分支 {} 的工作树里工作\n{}", wt.branch, wt.path)
+        let folder = wt
+            .cwd
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(wt.path.as_str());
+        let label = if wt.branch.trim().is_empty() {
+            t.tr("Worktree unavailable", "工作树不可用")
         } else {
-            format!("Works in a worktree on {}\n{}", wt.branch, wt.path)
+            wt.branch.as_str()
+        };
+        let tip = if wt.is_unreadable() {
+            t.tr("Worktree metadata is unreadable", "工作树元数据不可读")
+                .to_owned()
+        } else if t.zh {
+            format!("在分支 {} 的工作树里工作\n{}", wt.branch, folder)
+        } else {
+            format!("Works in a worktree on {}\n{}", wt.branch, folder)
         };
         div().min_w_0().child(
             row()
@@ -1791,7 +1931,7 @@ impl Workbench {
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(t.c("composer-muted"))
-                        .child(wt.branch.clone()),
+                        .child(label.to_owned()),
                 ),
         )
     }

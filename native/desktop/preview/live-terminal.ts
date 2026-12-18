@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer'
 import process from 'node:process'
 import vm from 'node:vm'
 import type { IBufferCell, IBufferLine, Terminal } from '@xterm/xterm'
-import type { HostEvent } from '@shared/agent-host'
+import type { HostEvent, SessionSummary } from '@shared/agent-host'
 import { createRedactor, REDACTED } from '@shared/log/redact'
 import { TERMINAL_FLOW, terminalName, type TerminalInfo } from '@shared/terminal-host'
 import { version } from '../../../package.json'
@@ -12,11 +12,13 @@ import { ProjectRegistry } from '../../../src/terminal-host/projects'
 import { stripPasswordPromptSuffix } from '../../../src/terminal-host/sensitive-output'
 import type { PtySpawn, TerminalManager } from '../../../src/terminal-host/terminals'
 import type { ServiceContext } from './live-services'
+import { sessionWorkspaceFolder } from './live-workspace-folder'
 import { PreviewError } from './protocol'
 
 interface Scope {
   id: number
-  project: string
+  workspace: string
+  baseProject: string
   session: string | null
 }
 
@@ -52,6 +54,7 @@ interface Tab extends Scope {
   screen: Terminal
   timer?: NodeJS.Timeout
   search?: TabSearch
+  detached: boolean
 }
 
 const PORT = 'gpui'
@@ -103,6 +106,15 @@ function shellEnvironment(): NodeJS.ProcessEnv {
         redact(value) === value,
     ),
   )
+}
+
+function activeWorkspaceOf(summary: SessionSummary): string | null {
+  if (summary.archivedAt) return null
+  return sessionWorkspaceFolder({
+    projectPath: summary.projectPath,
+    ...(summary.scratch ? { scratch: true } : {}),
+    ...(summary.worktree ? { worktree: summary.worktree } : {}),
+  })
 }
 
 function invalid(): never {
@@ -749,6 +761,7 @@ export class TerminalService {
   private readonly tabs = new Map<string, Tab>()
   private readonly opening = new Set<Scope>()
   private readonly stopping = new Set<Promise<void>>()
+  private lastDetachedBusy = 0
   private closed = false
 
   constructor(private readonly ctx: ServiceContext) {}
@@ -767,15 +780,63 @@ export class TerminalService {
     }
   }
 
+  private matchesWorkspace(id: number, expected: string): boolean {
+    try {
+      return this.ctx.workspace(id, expected) === expected
+    } catch {
+      return false
+    }
+  }
+
+  private isDetachedDraft(tab: Tab): boolean {
+    return tab.session === null && (tab.detached || !this.matchesWorkspace(tab.id, tab.workspace))
+  }
+
+  private countDetachedBusy(): number {
+    let busy = 0
+    for (const tab of this.tabs.values()) {
+      if (tab.info.exitCode === null && tab.info.busy && this.isDetachedDraft(tab)) {
+        busy++
+      }
+    }
+    return busy
+  }
+
+  private syncDetachedBusy(): void {
+    if (this.closed) return
+    const busyCount = this.countDetachedBusy()
+    if (busyCount === this.lastDetachedBusy) return
+    this.lastDetachedBusy = busyCount
+    this.ctx.emit(0, { action: 'background', busyCount })
+  }
+
+  protected onTabInfo(info: TerminalInfo): void {
+    const tab = this.tabs.get(info.id)
+    if (!tab) return
+    tab.info = info
+    if (info.exitCode !== null && this.isDetachedDraft(tab)) {
+      this.stop(tab)
+      return
+    }
+    this.syncDetachedBusy()
+    this.schedule(tab)
+  }
+
   private schedule(tab: Tab): void {
     if (tab.timer || this.closed) return
     tab.timer = setTimeout(() => {
       tab.timer = undefined
-      if (this.closed || this.tabs.get(tab.info.id) !== tab || this.session(tab.id) !== tab.session)
+      if (
+        this.closed ||
+        this.tabs.get(tab.info.id) !== tab ||
+        tab.detached ||
+        this.session(tab.id) !== tab.session ||
+        !this.matchesWorkspace(tab.id, tab.workspace)
+      )
         return
       this.ctx.emit(tab.id, {
         action: 'screen',
-        project: tab.project,
+        project: tab.workspace,
         session: tab.session,
         ...summary(tab),
         ...display(tab.screen, tab.search),
@@ -789,6 +850,7 @@ export class TerminalService {
     tab.screen.dispose()
     tab.manager.kill(tab.info.id)
     tab.manager.dispose()
+    this.syncDetachedBusy()
   }
 
   private async create(scope: Scope, dimensions: { cols: number; rows: number }): Promise<Tab> {
@@ -801,7 +863,7 @@ export class TerminalService {
       ])
     if (!this.opening.has(scope)) throw new PreviewError('session_closed')
     const projects = new ProjectRegistry(process.platform)
-    projects.set([scope.project])
+    projects.set([scope.workspace])
     const screen = new Terminal({
       ...dimensions,
       scrollback: TERMINAL_FLOW.scrollback,
@@ -838,11 +900,7 @@ export class TerminalService {
           })
         },
         info: (info) => {
-          const tab = this.tabs.get(info.id)
-          if (tab) {
-            tab.info = info
-            this.schedule(tab)
-          }
+          this.onTabInfo(info)
         },
         // This local port stays attached until it is explicitly destroyed.
         replay: () => {},
@@ -851,17 +909,17 @@ export class TerminalService {
     })
     try {
       const info = await manager.create(PORT, {
-        projectPath: scope.project,
+        projectPath: scope.workspace,
         ...dimensions,
         ...(scope.session === null ? {} : { sessionId: scope.session }),
       })
       if (
         !this.opening.has(scope) ||
         this.session(scope.id) !== scope.session ||
-        this.ctx.project(scope.project) !== scope.project
+        !this.matchesWorkspace(scope.id, scope.workspace)
       )
         throw new PreviewError('session_closed')
-      const tab: Tab = { ...scope, screen, manager, info }
+      const tab: Tab = { ...scope, screen, manager, info, detached: false }
       this.tabs.set(info.id, tab)
       // Reply to terminal status queries (notably PSReadLine's cursor probe).
       screen.onData((reply) => {
@@ -904,24 +962,31 @@ export class TerminalService {
         invalid()
     }
     try {
-      const project = this.ctx.project(raw.project)
       const session = this.session(id)
-      const header = { project, session, action }
       if (action === 'list' || action === 'create') {
         fields(...(action === 'create' ? ['cols', 'rows'] : []))
+        const workspace = this.ctx.workspace(id, raw.project)
+        const header = { project: workspace, session, action }
         const dimensions = action === 'create' ? size(raw.cols, raw.rows) : null
-        const scope = { id, project, session }
+        const scope: Scope = { id, workspace, baseProject: workspace, session }
         this.opening.add(scope)
         try {
           if (session !== null) {
-            const rows = await this.ctx.port.request('sessions.list', {
-              projectPath: project,
-              excludeArchived: true,
-            })
-            if (!rows.some((s) => s.id === session && !s.archivedAt && s.projectPath === project))
+            const result = await this.ctx.port.request('sessions.summary', { sessionId: session })
+            const summaryRow = result?.summary ?? null
+            if (
+              !summaryRow ||
+              summaryRow.id !== session ||
+              activeWorkspaceOf(summaryRow) !== workspace
+            )
               throw new PreviewError('operation_restricted')
+            scope.baseProject = summaryRow.projectPath || workspace
           }
-          if (!this.opening.has(scope) || this.session(id) !== session)
+          if (
+            !this.opening.has(scope) ||
+            this.session(id) !== session ||
+            !this.matchesWorkspace(id, workspace)
+          )
             throw new PreviewError('session_closed')
           if (dimensions) {
             const tab = await this.create(scope, dimensions)
@@ -931,17 +996,73 @@ export class TerminalService {
           this.opening.delete(scope)
         }
         const tabs = []
-        for (const tab of this.tabs.values()) {
-          if (tab.id !== id || tab.project !== project) continue
-          if (tab.session === null && session !== null) {
-            await tab.manager.assign(project, session)
-            tab.session = session
+        let reclaimedCount = 0
+        for (const tab of [...this.tabs.values()]) {
+          if (session === null) {
+            if (tab.session !== null || tab.workspace !== workspace) continue
+            if (tab.id !== id || tab.detached) {
+              if (!this.isDetachedDraft(tab)) continue
+              if (tab.info.exitCode !== null) {
+                this.stop(tab)
+                continue
+              }
+              tab.id = id
+              tab.detached = false
+              tab.baseProject = scope.baseProject
+              reclaimedCount++
+            }
+            tabs.push(summary(tab))
+            this.schedule(tab)
+            continue
           }
-          if (tab.session !== session) continue
+          if (tab.id !== id) continue
+          if (tab.workspace !== workspace) {
+            if (tab.session === null) {
+              // Keep main-project draft PTYs alive in background for later reclaim by a local draft
+              // of the same project; never mix them into the worktree session or kill running commands.
+              if (tab.info.exitCode !== null) {
+                this.stop(tab)
+              } else {
+                tab.detached = true
+                clearTimeout(tab.timer)
+                tab.timer = undefined
+              }
+            } else if (tab.session === session) {
+              // A bound session whose active workspace moved drops its old-workspace tabs cleanly.
+              this.stop(tab)
+              this.ctx.emit(tab.id, {
+                action: 'removed',
+                project: tab.workspace,
+                session: tab.session,
+                terminal: tab.info.id,
+              })
+            }
+            continue
+          }
+          if (tab.session === null && !tab.detached) {
+            await tab.manager.assign(workspace, session)
+            tab.session = session
+            tab.baseProject = scope.baseProject
+          }
+          if (tab.session !== session || tab.detached) continue
           tabs.push(summary(tab))
           this.schedule(tab)
         }
-        return { ...header, tabs }
+        let preservedDraftCount = 0
+        if (session !== null) {
+          for (const tab of this.tabs.values()) {
+            if (
+              tab.baseProject === scope.baseProject &&
+              tab.workspace !== workspace &&
+              tab.info.exitCode === null &&
+              this.isDetachedDraft(tab)
+            ) {
+              preservedDraftCount++
+            }
+          }
+        }
+        this.syncDetachedBusy()
+        return { ...header, tabs, preservedDraftCount, reclaimedCount }
       }
       if (
         typeof action !== 'string' ||
@@ -949,8 +1070,38 @@ export class TerminalService {
       )
         invalid()
       if (typeof terminal !== 'string' || !terminal || terminal.length > 128) invalid()
+      let workspace: string
+      if (action === 'kill') {
+        fields('terminal')
+        try {
+          workspace = this.ctx.workspace(id, raw.project)
+        } catch (error) {
+          const existing = this.tabs.get(terminal)
+          if (
+            existing &&
+            !existing.detached &&
+            existing.id === id &&
+            existing.session === session &&
+            typeof raw.project === 'string' &&
+            existing.workspace === raw.project
+          ) {
+            this.stop(existing)
+            return { project: existing.workspace, session, action, terminal }
+          }
+          throw error
+        }
+      } else {
+        workspace = this.ctx.workspace(id, raw.project)
+      }
+      const header = { project: workspace, session, action }
       const tab = this.tabs.get(terminal)
-      if (!tab || tab.id !== id || tab.project !== project || tab.session !== session)
+      if (
+        !tab ||
+        tab.detached ||
+        tab.id !== id ||
+        tab.workspace !== workspace ||
+        tab.session !== session
+      )
         throw new PreviewError('not_found')
       switch (action) {
         case 'input': {
@@ -1119,28 +1270,40 @@ export class TerminalService {
       return
     const ended = (scope: Scope): boolean => {
       if (event.type === 'session.removed') return scope.session === event.sessionId
-      if (event.type === 'session.summary')
-        return scope.session === event.summary.id && !!event.summary.archivedAt
-      return !event.projects.some((p) => p.path === scope.project && !p.archivedAt && !p.missing)
+      if (event.type === 'session.summary') {
+        if (scope.session !== event.summary.id) return false
+        const nextWorkspace = activeWorkspaceOf(event.summary)
+        if (nextWorkspace !== scope.workspace) return true
+        if (event.summary.projectPath) scope.baseProject = event.summary.projectPath
+        return false
+      }
+      return !event.projects.some(
+        (p) => p.path === scope.baseProject && !p.archivedAt && !p.missing,
+      )
     }
-    for (const scope of this.opening) {
+    for (const scope of [...this.opening]) {
       if (ended(scope)) this.opening.delete(scope)
     }
-    for (const tab of this.tabs.values()) {
+    for (const tab of [...this.tabs.values()]) {
       if (ended(tab)) {
+        const detached = this.isDetachedDraft(tab)
         this.stop(tab)
-        this.ctx.emit(tab.id, {
-          action: 'removed',
-          project: tab.project,
-          session: tab.session,
-          terminal: tab.info.id,
-        })
+        if (!detached) {
+          this.ctx.emit(tab.id, {
+            action: 'removed',
+            project: tab.workspace,
+            session: tab.session,
+            terminal: tab.info.id,
+          })
+        }
       }
     }
+    this.syncDetachedBusy()
   }
 
   async close(): Promise<void> {
     this.closed = true
+    this.lastDetachedBusy = 0
     this.opening.clear()
     for (const tab of this.tabs.values()) this.stop(tab)
     await Promise.all(this.stopping)

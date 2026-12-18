@@ -487,6 +487,17 @@ impl Session {
         self.messages.is_empty() && self.live.is_draft()
     }
 
+    /// Active working directory for Files, Git, and Terminal panes.
+    /// Keeps `self.project` for sidebar grouping and new-session defaults.
+    /// Non-ready or corrupted worktrees return `None` and never fall back to `self.project`.
+    pub(crate) fn workspace_folder(&self) -> Option<&str> {
+        if let Some(worktree) = &self.worktree {
+            return worktree.ready_folder();
+        }
+        let project = self.project.trim();
+        (!project.is_empty()).then_some(project)
+    }
+
     pub(crate) fn has_swarm(&self) -> bool {
         self.host_info.swarm.is_some()
     }
@@ -1046,5 +1057,123 @@ mod tests {
         assert!(s.answer(0, true));
         assert!(!s.waiting);
         assert!(!s.answer(2, true));
+    }
+
+    #[test]
+    fn workspace_folder_uses_ready_worktree_cwd_or_path_and_never_falls_back_when_unready() {
+        let mut session = Session::new("/repo/main".into(), "Work", "CodexMark", Vec::new());
+        assert_eq!(session.workspace_folder(), Some("/repo/main"));
+
+        let empty_project = Session::new("   ".into(), "Scratch", "CodexMark", Vec::new());
+        assert_eq!(empty_project.workspace_folder(), None);
+
+        // Ready single-repo worktree resolves to its own path, distinct from Session.project.
+        session.worktree = Some(crate::composer::worktree::SessionWorktree {
+            branch: "kettu/feat".into(),
+            path: "/wt/feat".into(),
+            cwd: None,
+            base: "main".into(),
+            state: "ready".into(),
+        });
+        assert_eq!(session.workspace_folder(), Some("/wt/feat"));
+
+        // Ready task-folder worktree prefers `cwd` over container `path` and `project`.
+        session.worktree = Some(crate::composer::worktree::SessionWorktree {
+            branch: "kettu/task".into(),
+            path: "/wt/task-root".into(),
+            cwd: Some("/wt/task-root/packages/app".into()),
+            base: "main".into(),
+            state: "ready".into(),
+        });
+        assert_eq!(session.project, "/repo/main");
+        assert_eq!(
+            session.workspace_folder(),
+            Some("/wt/task-root/packages/app")
+        );
+
+        // `cwd` equal to `path` (with trailing slash) and Win32 mixed-separator/case-folded
+        // paths (drive and UNC) are allowed lexically without disk I/O.
+        for (path, cwd) in [
+            ("/wt/task-root", "/wt/task-root/"),
+            (r"C:\wt\Task", "c:/wt/task/packages/app"),
+            (r"C:\wt\Task", "c:/wt/task/"),
+            (r"\\SERVER\Share\wt", "//server/share/WT/app"),
+        ] {
+            session.worktree = Some(crate::composer::worktree::SessionWorktree {
+                branch: "kettu/task".into(),
+                path: path.into(),
+                cwd: Some(cwd.into()),
+                base: "main".into(),
+                state: "ready".into(),
+            });
+            assert_eq!(session.workspace_folder(), Some(cwd));
+        }
+
+        // Non-ready states never silently fall back to `/repo/main`.
+        for state in [
+            "creating",
+            "setup",
+            "setup-failed",
+            "missing",
+            "removed",
+            "gone",
+            "unknown",
+        ] {
+            session.worktree = Some(crate::composer::worktree::SessionWorktree {
+                branch: "kettu/pending".into(),
+                path: "/wt/pending".into(),
+                cwd: Some("/wt/pending/app".into()),
+                base: "main".into(),
+                state: state.into(),
+            });
+            assert_eq!(
+                session.workspace_folder(),
+                None,
+                "state `{state}` must not fall back to main project"
+            );
+        }
+
+        // Corrupted, escaped, prefix-colliding, traversal, or bare-root worktree metadata
+        // returns None even when state says ready and never falls back to `self.project`.
+        for (branch, path, cwd) in [
+            ("", "/wt/corrupt", None),
+            ("kettu/corrupt", "", None),
+            ("kettu/corrupt", "relative/wt", None),
+            ("kettu/corrupt", "/wt/corrupt", Some("   ")),
+            ("kettu/escape", "/wt/task-root", Some("/repo/main")),
+            (
+                "kettu/prefix",
+                "/wt/task-root",
+                Some("/wt/task-root-sibling/app"),
+            ),
+            (
+                "kettu/traverse",
+                "/wt/task-root",
+                Some("/wt/task-root/../repo/main"),
+            ),
+            ("kettu/relative", "/wt/task-root", Some("packages/app")),
+            ("kettu/bare-root", "/", Some("/repo/main")),
+            (
+                "kettu/win-prefix",
+                r"C:\wt\Task",
+                Some(r"C:\wt\Task-sibling\app"),
+            ),
+            ("kettu/win-drive", r"C:\wt\Task", Some(r"D:\wt\Task\app")),
+            ("kettu/win-root", r"C:\", Some(r"C:\repo\main")),
+            (
+                "kettu/unc-share",
+                r"\\SERVER\Share\wt",
+                Some(r"\\server\other\wt\app"),
+            ),
+        ] {
+            session.worktree = Some(crate::composer::worktree::SessionWorktree {
+                branch: branch.into(),
+                path: path.into(),
+                cwd: cwd.map(str::to_owned),
+                base: "main".into(),
+                state: "ready".into(),
+            });
+            assert_eq!(session.workspace_folder(), None);
+        }
     }
 }

@@ -443,12 +443,21 @@ pub(crate) struct Draft {
     initialized: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InFlightWrite {
+    token: u32,
+    id: usize,
+    workspace: String,
+    request: Request,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     id: usize,
-    project: String,
+    workspace: String,
     pub version: u32,
     pending: Option<(u32, Request)>,
+    active_write: Option<InFlightWrite>,
     pub failure: Option<Request>,
     pub status: Option<Snapshot>,
     pub page: Page,
@@ -467,29 +476,36 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn bind(&mut self, id: usize, project: &str) {
-        if self.id == id && self.project == project {
+    fn bind(&mut self, id: usize, workspace: &str) {
+        if self.id == id && self.workspace == workspace {
             return;
         }
+        let active_write = self.active_write.take();
         let mut saved = std::mem::take(&mut self.saved);
-        if !self.project.is_empty() {
+        if !self.workspace.is_empty() {
             saved.insert(
-                (self.id, std::mem::take(&mut self.project)),
+                (self.id, std::mem::take(&mut self.workspace)),
                 std::mem::take(&mut self.draft),
             );
         }
-        let project = project.to_owned();
+        let workspace = workspace.to_owned();
+        let draft = if workspace.is_empty() {
+            Draft::default()
+        } else {
+            saved.remove(&(id, workspace.clone())).unwrap_or_default()
+        };
         *self = Self {
             id,
-            draft: saved.remove(&(id, project.clone())).unwrap_or_default(),
+            draft,
             saved,
-            project,
+            active_write,
+            workspace,
             ..Default::default()
         };
     }
 
     pub fn project_path(&self) -> &str {
-        &self.project
+        &self.workspace
     }
 
     pub fn repo(&self) -> Option<&Repo> {
@@ -509,7 +525,71 @@ impl State {
     }
 
     pub fn writing(&self) -> bool {
-        self.pending.is_some_and(|(_, request)| request.is_write())
+        self.active_write.is_some()
+    }
+
+    fn begin_write(&mut self, token: u32, request: Request) {
+        self.active_write = Some(InFlightWrite {
+            token,
+            id: self.id,
+            workspace: self.workspace.clone(),
+            request,
+        });
+        self.pending = None;
+        self.failure = None;
+    }
+
+    fn take_write(&mut self, id: usize, token: u32) -> Option<InFlightWrite> {
+        let active = self.active_write.as_ref()?;
+        if active.id == id && active.token == token && token != 0 {
+            self.active_write.take()
+        } else {
+            None
+        }
+    }
+
+    fn draft_for_mut(&mut self, id: usize, workspace: &str) -> Option<&mut Draft> {
+        if self.id == id && self.workspace == workspace {
+            Some(&mut self.draft)
+        } else {
+            self.saved.get_mut(&(id, workspace.to_owned()))
+        }
+    }
+
+    fn finish_write(
+        &mut self,
+        write: &InFlightWrite,
+        done: bool,
+    ) -> (Option<Entity<TextareaState>>, Option<Entity<InputState>>) {
+        let mut clear_commit = None;
+        let mut clear_stash = None;
+        if done && let Some(draft) = self.draft_for_mut(write.id, &write.workspace) {
+            match write.request {
+                Request::Commit => {
+                    clear_commit = draft.input.clone();
+                    draft.selected.clear();
+                    draft.initialized = false;
+                }
+                Request::StashPush => {
+                    clear_stash = draft.stash_input.clone();
+                    draft.stash_composing = false;
+                    draft.stash_open = true;
+                }
+                _ => {}
+            }
+        }
+        let same_target = self.id == write.id && self.workspace == write.workspace;
+        let same_workspace = !write.workspace.is_empty() && self.workspace == write.workspace;
+        if same_target {
+            self.confirmation = None;
+            if matches!(write.request, Request::Commit | Request::Switch) {
+                self.page = Page::Changes;
+            }
+            self.refresh();
+        } else if same_workspace {
+            self.refresh();
+        }
+        (clear_commit, clear_stash)
     }
 
     pub fn retry_read(&mut self) {
@@ -790,10 +870,15 @@ impl State {
     }
 
     fn read(&self) -> Option<(Request, Value)> {
-        if self.pending.is_some() || self.failure.is_some() || self.confirmation.is_some() {
+        if self.workspace.is_empty()
+            || self.writing()
+            || self.pending.is_some()
+            || self.failure.is_some()
+            || self.confirmation.is_some()
+        {
             return None;
         }
-        let project = &self.project;
+        let project = &self.workspace;
         let version = self.version;
         if self.status.is_none() {
             return Some((
@@ -858,11 +943,11 @@ impl State {
     }
 
     fn write(&self, version: u32) -> Option<(Request, Value)> {
-        if version == 0 || version != self.version || self.writing() {
+        if self.workspace.is_empty() || version == 0 || version != self.version || self.writing() {
             return None;
         }
         let repo = self.repo()?;
-        let project = &self.project;
+        let project = &self.workspace;
         let pending = self.confirmation.as_ref()?;
         if !matches!(pending, Confirmation::Fetch { .. }) && repo.blocked() {
             return None;
@@ -909,9 +994,9 @@ impl State {
         }
     }
 
-    fn accepts(&self, id: usize, project: &str, token: u32) -> Option<Request> {
+    fn accepts(&self, id: usize, workspace: &str, token: u32) -> Option<Request> {
         let (pending, request) = self.pending?;
-        (self.id == id && self.project == project && pending == token && token != 0)
+        (self.id == id && self.workspace == workspace && pending == token && token != 0)
             .then_some(request)
     }
 
@@ -922,7 +1007,7 @@ impl State {
             .is_some_and(|(token, r)| r == Request::Status && data["version"] == token);
         if self.writing()
             || data["action"] != "changed"
-            || data["project"] != self.project
+            || data["project"] != self.workspace
             || (!current && !loading)
         {
             return false;
@@ -1016,9 +1101,13 @@ impl ReadResult {
 
 impl Workbench {
     pub(crate) fn ensure_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let project = &self.sessions[self.active].project;
-        self.live_git.bind(self.active, project);
-        if !self.services_ready() || project.is_empty() {
+        let workspace = self
+            .sessions
+            .get(self.active)
+            .and_then(|s| s.workspace_folder())
+            .unwrap_or("");
+        self.live_git.bind(self.active, workspace);
+        if !self.services_ready() || workspace.is_empty() {
             return;
         }
         if self.live_git.draft.input.is_none() {
@@ -1059,13 +1148,17 @@ impl Workbench {
 
     fn send_git(&mut self, request: Request, data: Value, cx: &mut Context<Self>) {
         if let Some(token) = self.send_service("git", self.active, data, cx) {
-            self.live_git.pending = Some((token, request));
-            self.live_git.failure = None;
+            if request.is_write() {
+                self.live_git.begin_write(token, request);
+            } else {
+                self.live_git.pending = Some((token, request));
+                self.live_git.failure = None;
+            }
         } else {
             self.live_git.pending = None;
-            self.live_git.failure = Some(request);
             self.live_git.confirmation = None;
             if request.is_write() {
+                self.live_git.active_write = None;
                 self.notice(
                     self.theme.tr(
                         "Git is disconnected. Refresh and try again.",
@@ -1073,14 +1166,21 @@ impl Workbench {
                     ),
                     cx,
                 );
+            } else {
+                self.live_git.failure = Some(request);
             }
         }
     }
 
     pub(crate) fn confirm_git(&mut self, version: u32, cx: &mut Context<Self>) {
-        if self.live_git.id != self.active
-            || self.live_git.project != self.sessions[self.active].project
-        {
+        let Some(workspace) = self
+            .sessions
+            .get(self.active)
+            .and_then(|s| s.workspace_folder())
+        else {
+            return;
+        };
+        if self.live_git.id != self.active || self.live_git.workspace != workspace {
             return;
         }
         if let Some((request, data)) = self.live_git.write(version) {
@@ -1108,56 +1208,17 @@ impl Workbench {
             self.receive_composer_git(token, result, window, cx);
             return;
         }
-        let Some(session) = self.sessions.get(id) else {
-            return;
-        };
-        if self.live_git.id != id || self.live_git.project != session.project {
-            return;
-        }
-        if token == 0 {
-            let reviewing = self.live_git.confirmation.is_some() && self.active == id;
-            if let Ok(data) = result
-                && self.live_git.invalidate(&data)
-            {
-                if reviewing {
-                    self.notice(
-                        self.theme.tr(
-                            "Files changed. Review your selection again.",
-                            "工作区有变化，请重新核对所选文件。",
-                        ),
-                        cx,
-                    );
-                }
-                cx.notify();
-            }
-            return;
-        }
-        let Some(request) = self.live_git.accepts(id, &session.project, token) else {
-            return;
-        };
-        if request.is_write() {
+        if let Some(write) = self.live_git.take_write(id, token) {
             let done = result.is_ok_and(|data| data["kind"] == "done");
-            self.live_git.pending = None;
-            self.live_git.confirmation = None;
-            if done
-                && request == Request::Commit
-                && let Some(input) = &self.live_git.draft.input
-            {
+            let (clear_commit, clear_stash) = self.live_git.finish_write(&write, done);
+            if let Some(input) = clear_commit {
                 input.update(cx, |state, cx| state.set_value("", window, cx));
             }
-            if done && request == Request::StashPush {
-                if let Some(input) = &self.live_git.draft.stash_input {
-                    input.update(cx, |state, cx| state.set_value("", window, cx));
-                }
-                self.live_git.draft.stash_composing = false;
-                self.live_git.draft.stash_open = true;
+            if let Some(input) = clear_stash {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
             }
-            if matches!(request, Request::Commit | Request::Switch) {
-                self.live_git.page = Page::Changes;
-            }
-            self.live_git.refresh();
             let t = self.theme;
-            let message = match (request, done) {
+            let message = match (write.request, done) {
                 (Request::Commit, true) => t.tr("Changes committed", "已提交更改"),
                 (Request::Commit, false) => t.tr(
                     "Commit failed. Review the changes and try again.",
@@ -1196,12 +1257,40 @@ impl Workbench {
                 (_, true) => t.tr("Git operation completed", "Git 操作已完成"),
                 (_, false) => t.tr("Git operation failed", "Git 操作失败"),
             };
-            if id == self.active {
-                self.notice(message, cx);
-            }
+            self.notice(message, cx);
             cx.notify();
             return;
         }
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let Some(workspace) = session.workspace_folder() else {
+            return;
+        };
+        if self.live_git.id != id || self.live_git.workspace != workspace {
+            return;
+        }
+        if token == 0 {
+            let reviewing = self.live_git.confirmation.is_some() && self.active == id;
+            if let Ok(data) = result
+                && self.live_git.invalidate(&data)
+            {
+                if reviewing {
+                    self.notice(
+                        self.theme.tr(
+                            "Files changed. Review your selection again.",
+                            "工作区有变化，请重新核对所选文件。",
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            return;
+        }
+        let Some(request) = self.live_git.accepts(id, workspace, token) else {
+            return;
+        };
         let background = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let data = background
@@ -1211,7 +1300,8 @@ impl Workbench {
                 if this
                     .sessions
                     .get(id)
-                    .and_then(|s| this.live_git.accepts(id, &s.project, token))
+                    .and_then(|s| s.workspace_folder())
+                    .and_then(|w| this.live_git.accepts(id, w, token))
                     == Some(request)
                 {
                     this.live_git.apply(token, request, data);
@@ -1324,7 +1414,7 @@ mod tests {
         assert!(state.write(4).is_none() && state.write(5).is_none());
         assert_eq!(state.draft.selected, BTreeSet::from(["b".to_owned()]));
         state.review_commit("ok");
-        state.pending = Some((6, Request::Commit));
+        state.begin_write(6, Request::Commit);
         assert!(state.write(5).is_none());
         assert!(!state.invalidate(&json!({"action":"changed","version":5,"project":"/work"})));
         assert!(state.writing());
@@ -1549,5 +1639,80 @@ mod tests {
         assert!(state.confirmation.is_none());
         state.review_push();
         assert!(state.confirmation.is_none());
+    }
+
+    #[test]
+    fn in_flight_write_survives_session_switch_and_scopes_draft_cleanup() {
+        let mut state = State::default();
+        state.bind(1, "/repo/.kettu/worktrees/feat-a");
+        load(&mut state, 10, &["a.rs", "b.rs"]);
+        state.select(Some(0));
+        state.review_commit("commit worktree");
+        assert!(state.write(10).is_some());
+        state.begin_write(42, Request::Commit);
+
+        // Switching to another session keeps writing() active and prevents concurrent reads/writes.
+        state.bind(2, "/repo");
+        assert!(state.writing());
+        assert!(state.read().is_none());
+        assert!(state.write(10).is_none());
+        state.draft.selected = BTreeSet::from(["other.rs".to_owned()]);
+        state.draft.initialized = true;
+
+        // Wrong token or wrong row id never completes the in-flight write.
+        assert!(state.take_write(2, 42).is_none());
+        assert!(state.take_write(1, 99).is_none());
+        assert!(state.writing());
+
+        // Completing the original write with success cleans only session 1's saved draft.
+        let completed = state.take_write(1, 42).expect("write should resolve");
+        assert!(!state.writing());
+        let _ = state.finish_write(&completed, true);
+        assert_eq!(
+            state.draft.selected,
+            BTreeSet::from(["other.rs".to_owned()])
+        );
+        assert!(state.draft.initialized);
+        // Session 2 can now load its own workspace.
+        assert_eq!(
+            state.read().unwrap().1,
+            json!({"action":"status","project":"/repo"})
+        );
+
+        // Returning to session 1 shows its committed selection was reset.
+        state.bind(1, "/repo/.kettu/worktrees/feat-a");
+        assert!(state.draft.selected.is_empty());
+        assert!(!state.draft.initialized);
+    }
+
+    #[test]
+    fn failed_in_flight_write_across_row_switch_preserves_draft_and_unavailable_workspace_blocks_io()
+     {
+        let mut state = State::default();
+        state.bind(3, "/repo/.kettu/worktrees/feat-b");
+        load(&mut state, 20, &["x.rs"]);
+        state.draft.stash_composing = true;
+        state.review_stash_push("wip", false);
+        state.begin_write(77, Request::StashPush);
+
+        // Worktree becomes unavailable (empty workspace folder) while write is in flight.
+        state.bind(3, "");
+        assert!(state.writing());
+        assert!(state.read().is_none());
+        assert!(state.write(20).is_none());
+        assert!(
+            state
+                .accepts(3, "/repo/.kettu/worktrees/feat-b", 77)
+                .is_none()
+        );
+
+        // Failure still resolves via take_write and preserves the original workspace's draft.
+        let failed = state.take_write(3, 77).expect("failed write must not drop");
+        assert!(!state.writing());
+        let _ = state.finish_write(&failed, false);
+        // Empty workspace still never issues status or reuses old directory.
+        assert!(state.read().is_none());
+        state.bind(3, "/repo/.kettu/worktrees/feat-b");
+        assert!(state.draft.stash_composing);
     }
 }

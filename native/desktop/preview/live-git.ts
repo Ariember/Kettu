@@ -319,26 +319,26 @@ export class GitService {
       requireValid(!this.closed && Number.isInteger(token) && token > 0 && token <= 0xffff_ffff)
       requireValid(typeof data === 'object' && data !== null && !Array.isArray(data))
       const req = data as Record<string, unknown>
-      const project = this.ctx.project(req.project)
-      if (req.action === 'status') {
-        fields(req)
-        return await this.status(id, token, project)
-      }
       if (req.action === 'workspace') {
         fields(req)
-        return await this.workspaceStatus(id, project)
+        return await this.workspaceStatus(id, this.ctx.project(req.project))
       }
       if (req.action === 'workspaceBranches') {
         fields(req)
-        return await this.workspaceBranches(project)
+        return await this.workspaceBranches(this.ctx.project(req.project))
       }
       if (req.action === 'workspaceSwitch') {
         fields(req, 'branch', 'create')
-        return await this.workspaceSwitch(project, req.branch, req.create)
+        return await this.workspaceSwitch(this.ctx.project(req.project), req.branch, req.create)
       }
       if (req.action === 'workspaceTemplate') {
         fields(req, 'branchTemplate')
-        return await this.workspaceTemplate(project, req.branchTemplate)
+        return await this.workspaceTemplate(this.ctx.project(req.project), req.branchTemplate)
+      }
+      const project = this.ctx.workspace(id, req.project)
+      if (req.action === 'status') {
+        fields(req)
+        return await this.status(id, token, project)
       }
       const view = this.view
       requireValid(
@@ -687,7 +687,17 @@ export class GitService {
       if (this.view === view) this.view = undefined
       throw error
     }
-    if (this.view !== view) return { kind: 'stale' }
+    let currentWorkspace: string
+    try {
+      currentWorkspace = this.ctx.workspace(id, project)
+    } catch {
+      if (this.view === view) this.view = undefined
+      return { kind: 'stale' }
+    }
+    if (this.view !== view || currentWorkspace !== project) {
+      if (this.view === view) this.view = undefined
+      return { kind: 'stale' }
+    }
     view.files = list.files
     const { head, operation, upstream, changes, commits } = status
     return {
@@ -755,11 +765,17 @@ export class GitService {
             throw new PreviewError('operation_restricted')
         }
       }
+      let currentWorkspace: string
+      try {
+        currentWorkspace = this.ctx.workspace(view.id, view.project)
+      } catch {
+        throw new PreviewError('operation_restricted')
+      }
       if (
         this.closed ||
         this.view !== view ||
         !canProceed(status) ||
-        this.ctx.project(view.project) !== view.project ||
+        currentWorkspace !== view.project ||
         status.repo?.root !== view.status.repo?.root ||
         status.head.oid !== view.status.head.oid ||
         status.head.branch !== view.status.head.branch

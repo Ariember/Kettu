@@ -52,36 +52,80 @@ impl Metrics {
     }
 }
 
-fn unavailable(this: &Workbench) -> Option<&'static str> {
+struct Unavailable {
+    message: &'static str,
+    inspect_worktree: bool,
+}
+
+fn unavailable(this: &Workbench) -> Option<Unavailable> {
     let t = this.theme;
     let row = &this.sessions[this.active];
     if !this.services_ready() {
-        return Some(
-            if this.live.as_ref().is_some_and(|live| live.error.is_some()) {
+        return Some(Unavailable {
+            message: if this.live.as_ref().is_some_and(|live| live.error.is_some()) {
                 t.tr("Terminal host disconnected.", "终端宿主已断开。")
             } else {
                 t.tr("Connecting…", "正在连接…")
             },
-        );
+            inspect_worktree: false,
+        });
     }
     if row.project.is_empty() {
-        return Some(t.tr(
-            "Select a project to open a terminal.",
-            "选择项目后即可打开终端。",
-        ));
+        return Some(Unavailable {
+            message: t.tr(
+                "Select a project to open a terminal.",
+                "选择项目后即可打开终端。",
+            ),
+            inspect_worktree: false,
+        });
     }
     if !this.live.as_ref().is_some_and(|live| {
         live.projects
             .iter()
             .any(|p| p.path == row.project && !p.missing)
     }) {
-        return Some(t.tr("Project folder unavailable.", "项目目录不可用。"));
+        return Some(Unavailable {
+            message: t.tr("Project folder unavailable.", "项目目录不可用。"),
+            inspect_worktree: false,
+        });
     }
     if !row.live.is_draft() && !row.live.current() {
-        return Some(if row.live.error.is_some() {
-            t.tr("Could not open this session.", "无法打开此会话。")
-        } else {
-            t.tr("Loading conversation…", "正在载入会话…")
+        return Some(Unavailable {
+            message: if row.live.error.is_some() {
+                t.tr("Could not open this session.", "无法打开此会话。")
+            } else {
+                t.tr("Loading conversation…", "正在载入会话…")
+            },
+            inspect_worktree: false,
+        });
+    }
+    if row.workspace_folder().is_none() {
+        if let Some(wt) = row.worktree.as_ref() {
+            if wt.path.is_empty() || wt.branch.is_empty() {
+                return Some(Unavailable {
+                    message: t.tr(
+                        "Worktree metadata is corrupted.",
+                        "工作树元数据已损坏，无法打开终端。",
+                    ),
+                    inspect_worktree: false,
+                });
+            }
+            let message = match wt.state.as_str() {
+                "creating" | "setup" => t.tr("Worktree is being prepared…", "工作树正在准备中…"),
+                "setup-failed" => t.tr("Worktree setup failed.", "工作树环境准备失败。"),
+                "missing" | "removed" | "gone" => {
+                    t.tr("Worktree folder is unavailable.", "工作树目录不可用。")
+                }
+                _ => t.tr("Worktree is not ready.", "工作树尚未就绪。"),
+            };
+            return Some(Unavailable {
+                message,
+                inspect_worktree: true,
+            });
+        }
+        return Some(Unavailable {
+            message: t.tr("Workspace folder unavailable.", "工作目录不可用。"),
+            inspect_worktree: false,
         });
     }
     None
@@ -1333,6 +1377,48 @@ fn viewport(
     view
 }
 
+fn preserved_drafts_strip(count: usize, t: Theme, cx: &mut Context<Workbench>) -> Div {
+    let message = if t.zh {
+        format!("已有 {count} 个主项目终端在后台继续运行，可在同项目新建本地会话并打开终端找回。")
+    } else if count == 1 {
+        "1 main-project terminal is still running in the background. Open a local new session in this project to reclaim it.".to_owned()
+    } else {
+        format!(
+            "{count} main-project terminals are still running in the background. Open a local new session in this project to reclaim them."
+        )
+    };
+    row()
+        .w_full()
+        .flex_none()
+        .gap(px(6.))
+        .px(px(8.))
+        .py(px(5.))
+        .bg(t.c("bg-subtle"))
+        .border_b_1()
+        .border_color(t.c("border-subtle"))
+        .text_size(px(11.5))
+        .text_color(t.c("text-secondary"))
+        .child(icon("ComputerTerminal01Icon", 13., t.c("text-tertiary")))
+        .child(div().flex_1().min_w_0().child(message))
+        .child(
+            icon_tool_btn(
+                "term-live-dismiss-preserved",
+                "Cancel01Icon",
+                false,
+                false,
+                t,
+            )
+            .role(Role::Button)
+            .aria_label(t.tr("Dismiss", "关闭"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
+                    panel.preserved_drafts = 0;
+                    cx.notify();
+                }
+            })),
+        )
+}
+
 fn error_strip(action: Action, t: Theme, cx: &mut Context<Workbench>) -> Div {
     let message = match action {
         Action::List => t.tr("Could not load terminals.", "无法载入终端列表。"),
@@ -1489,8 +1575,23 @@ pub(super) fn render(
         .h(px(height))
         .overflow_hidden()
         .bg(t.c("bg-app"));
-    if let Some(message) = unavailable(this) {
-        return pane.child(empty(t, message)).into_any_element();
+    if let Some(state) = unavailable(this) {
+        let body = empty(t, state.message).when(state.inspect_worktree, |d| {
+            d.child(
+                pane_btn(
+                    "term-live-inspect-worktree",
+                    Some("FolderOpenIcon"),
+                    t.tr("Inspect worktree", "检查工作树"),
+                    false,
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_live_worktree_info(window, cx);
+                })),
+            )
+        });
+        return pane.child(body).into_any_element();
     }
     this.load_terminals(cx);
     this.sync_terminal_selection(window, cx);
@@ -1524,7 +1625,11 @@ pub(super) fn render(
         this.create_live_terminal(false, cx);
     }
     let panel = &this.live_terminal.panels[&id];
+    let preserved_drafts = panel.preserved_drafts;
     pane = pane.child(tabbar(panel, t, width, cx));
+    if preserved_drafts > 0 {
+        pane = pane.child(preserved_drafts_strip(preserved_drafts, t, cx));
+    }
     let Some(left) = panel.selected else {
         let body = if panel.creating() {
             empty(t, t.tr("Starting…", "正在启动…"))

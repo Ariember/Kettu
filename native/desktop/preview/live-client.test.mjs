@@ -703,4 +703,465 @@ async function verifyProgressiveAndDraftSwitching(LiveClient, project) {
   await assert.rejects(client.loadAgents(), { code: 'request_failed' })
   assert.deepEqual(frames, [])
   await client.close()
+
+  await verifyWorkspaceFolderBinding(LiveClient)
+}
+
+async function verifyWorkspaceFolderBinding(LiveClient) {
+  const mainProject = path.resolve('wt-main-project')
+  const otherProject = path.resolve('wt-other-project')
+  const wtPath = path.resolve('wt-isolated-branch')
+  const wtRoot = path.resolve('wt-task-folder')
+  const wtCwd = path.join(wtRoot, 'packages', 'app')
+  const wtSiblingCwd = path.join(`${wtRoot}-sibling`, 'packages', 'app')
+  const wtTraversalCwd = `${wtRoot}${path.sep}..${path.sep}wt-main-project`
+  const wtBareRoot = path.parse(wtRoot).root
+  const wtUnreadyPath = path.resolve('wt-setup-pending')
+  const wtCorruptPath = path.resolve('wt-corrupt-branch')
+  const wtRemovedPath = path.resolve('wt-removed-row')
+
+  const baseSession = {
+    agentId: 'codex',
+    projectPath: mainProject,
+    title: 'Session',
+    createdAt: 100,
+    updatedAt: 200,
+    permissionCount: 0,
+    pinnedAt: null,
+    archivedAt: null,
+    status: 'ready',
+    origin: 'user',
+  }
+  const plainSession = { ...baseSession, id: 'ws-plain' }
+  const readySingle = {
+    ...baseSession,
+    id: 'ws-ready-single',
+    worktree: { branch: 'kettu/single', path: wtPath, base: 'main', state: 'ready' },
+  }
+  const readyTaskCwd = {
+    ...baseSession,
+    id: 'ws-ready-cwd',
+    worktree: {
+      branch: 'kettu/task',
+      path: wtRoot,
+      cwd: wtCwd,
+      base: 'main',
+      state: 'ready',
+    },
+  }
+  const unreadySession = {
+    ...baseSession,
+    id: 'ws-unready',
+    worktree: { branch: 'kettu/setup', path: wtUnreadyPath, base: 'main', state: 'setup' },
+  }
+  const corruptBranchSession = {
+    ...baseSession,
+    id: 'ws-corrupt-branch',
+    worktree: { branch: '', path: wtCorruptPath, base: 'main', state: 'ready' },
+  }
+  const corruptPathSession = {
+    ...baseSession,
+    id: 'ws-corrupt-path',
+    worktree: { branch: 'kettu/broken', path: '', base: 'main', state: 'ready' },
+  }
+  const corruptCwdSession = {
+    ...baseSession,
+    id: 'ws-corrupt-cwd',
+    worktree: { branch: 'kettu/broken-cwd', path: wtRoot, cwd: '', base: 'main', state: 'ready' },
+  }
+  const removableSession = {
+    ...baseSession,
+    id: 'ws-removable',
+    worktree: { branch: 'kettu/removable', path: wtRemovedPath, base: 'main', state: 'ready' },
+  }
+  const scratchSession = {
+    ...baseSession,
+    id: 'ws-scratch',
+    scratch: true,
+  }
+  const readyEqualCwd = {
+    ...baseSession,
+    id: 'ws-ready-equal-cwd',
+    worktree: {
+      branch: 'kettu/equal',
+      path: wtRoot,
+      cwd: `${wtRoot}${path.sep}`,
+      base: 'main',
+      state: 'ready',
+    },
+  }
+  const escapedMainCwd = {
+    ...baseSession,
+    id: 'ws-escaped-main',
+    worktree: {
+      branch: 'kettu/escape-main',
+      path: wtRoot,
+      cwd: mainProject,
+      base: 'main',
+      state: 'ready',
+    },
+  }
+  const escapedPrefixCwd = {
+    ...baseSession,
+    id: 'ws-escaped-prefix',
+    worktree: {
+      branch: 'kettu/escape-prefix',
+      path: wtRoot,
+      cwd: wtSiblingCwd,
+      base: 'main',
+      state: 'ready',
+    },
+  }
+  const escapedTraversalCwd = {
+    ...baseSession,
+    id: 'ws-escaped-traversal',
+    worktree: {
+      branch: 'kettu/escape-traversal',
+      path: wtRoot,
+      cwd: wtTraversalCwd,
+      base: 'main',
+      state: 'ready',
+    },
+  }
+  const pseudoReadyRoot = {
+    ...baseSession,
+    id: 'ws-bare-root',
+    worktree: {
+      branch: 'kettu/bare-root',
+      path: wtBareRoot,
+      cwd: mainProject,
+      base: 'main',
+      state: 'ready',
+    },
+  }
+  const allSessions = [
+    plainSession,
+    readySingle,
+    readyTaskCwd,
+    unreadySession,
+    corruptBranchSession,
+    corruptPathSession,
+    corruptCwdSession,
+    removableSession,
+    scratchSession,
+    readyEqualCwd,
+    escapedMainCwd,
+    escapedPrefixCwd,
+    escapedTraversalCwd,
+    pseudoReadyRoot,
+  ]
+  const byId = new Map(allSessions.map((s) => [s.id, s]))
+  const frames = []
+  const port = {
+    async request(method, params) {
+      switch (method) {
+        case 'projects.list':
+          return [
+            { name: 'main', path: mainProject, missing: false },
+            { name: 'other', path: otherProject, missing: false },
+          ]
+        case 'agents.list':
+          return []
+        case 'sessions.list':
+          return allSessions
+        case 'sessions.open': {
+          const summary = byId.get(params.sessionId)
+          return {
+            session: { ...summary, config: [], queue: [], queuePaused: false, usage: null },
+            entries: [],
+            hasMore: false,
+          }
+        }
+        case 'sessions.unwatch':
+          return
+        default:
+          throw new Error(`unexpected method in workspace binding test: ${method}`)
+      }
+    },
+  }
+
+  const client = new LiveClient(port, (frame) => frames.push(frame))
+  await client.start()
+  const catalog = frames.find((f) => f.op === 'catalog')
+  assert.ok(catalog)
+
+  // LiveSummary preserves `cwd` and preserves corrupted worktree records without dropping them.
+  const catTask = catalog.sessions.find((s) => s.id === readyTaskCwd.id)
+  assert.equal(catTask?.worktree?.path, wtRoot)
+  assert.equal(catTask?.worktree?.cwd, wtCwd)
+  const catCorruptBranch = catalog.sessions.find((s) => s.id === corruptBranchSession.id)
+  assert.deepEqual(catCorruptBranch?.worktree, {
+    branch: '',
+    path: wtCorruptPath,
+    base: 'main',
+    state: 'ready',
+  })
+  const catCorruptPath = catalog.sessions.find((s) => s.id === corruptPathSession.id)
+  assert.deepEqual(catCorruptPath?.worktree, {
+    branch: 'kettu/broken',
+    path: '',
+    base: 'main',
+    state: 'ready',
+  })
+  const catCorruptCwd = catalog.sessions.find((s) => s.id === corruptCwdSession.id)
+  assert.deepEqual(catCorruptCwd?.worktree, {
+    branch: 'kettu/broken-cwd',
+    path: wtRoot,
+    cwd: '',
+    base: 'main',
+    state: 'ready',
+  })
+
+  const openRow = async (id, sessionId, epoch) => {
+    client.processLine(JSON.stringify({ v: 1, op: 'open', id, epoch, session: sessionId }))
+    await client.drain()
+  }
+  await openRow(1, plainSession.id, 1)
+  await openRow(2, readySingle.id, 1)
+  await openRow(3, readyTaskCwd.id, 1)
+  await openRow(4, unreadySession.id, 1)
+  await openRow(5, corruptBranchSession.id, 1)
+  await openRow(6, corruptPathSession.id, 1)
+  await openRow(7, corruptCwdSession.id, 1)
+  await openRow(8, removableSession.id, 1)
+  await openRow(9, scratchSession.id, 1)
+  await openRow(10, readyEqualCwd.id, 1)
+  await openRow(11, escapedMainCwd.id, 1)
+  await openRow(12, escapedPrefixCwd.id, 1)
+  await openRow(13, escapedTraversalCwd.id, 1)
+  await openRow(14, pseudoReadyRoot.id, 1)
+
+  const { project, workspace } = client.services.bindings
+
+  // Global project() semantics remain strictly scoped to registered main projects.
+  assert.equal(project(mainProject), mainProject)
+  assert.equal(project(otherProject), otherProject)
+  assert.throws(() => project(wtPath), { code: 'project_unavailable' })
+  assert.throws(() => project(wtCwd), { code: 'project_unavailable' })
+
+  // Unbound new draft row (id 20) allows registered main projects, never any session's worktree.
+  assert.equal(workspace(20, mainProject), mainProject)
+  assert.equal(workspace(20, otherProject), otherProject)
+  assert.throws(() => workspace(20, wtPath), { code: 'project_unavailable' })
+  assert.throws(() => workspace(20, wtCwd), { code: 'project_unavailable' })
+  assert.throws(() => workspace(-1, mainProject), { code: 'invalid_session_id' })
+  assert.throws(() => workspace(20, ''), { code: 'invalid_path' })
+  assert.throws(() => workspace(20, 'relative/dir'), { code: 'invalid_path' })
+  assert.throws(() => workspace(20, `${mainProject}\n`), { code: 'invalid_path' })
+
+  // Bound plain session allows only its own project, not another registered project or worktree.
+  assert.equal(workspace(1, mainProject), mainProject)
+  assert.throws(() => workspace(1, otherProject), { code: 'project_unavailable' })
+  assert.throws(() => workspace(1, wtPath), { code: 'project_unavailable' })
+
+  // Bound ready single-repo worktree allows only wtPath; never silently falls back to mainProject.
+  assert.equal(workspace(2, wtPath), wtPath)
+  assert.throws(() => workspace(2, mainProject), { code: 'project_unavailable' })
+  assert.throws(() => workspace(2, wtCwd), { code: 'project_unavailable' })
+
+  // Bound ready task-folder worktree with cwd != path allows only cwd, not container root or mainProject.
+  assert.equal(catTask?.projectPath, mainProject)
+  assert.equal(workspace(3, wtCwd), wtCwd)
+  assert.throws(() => workspace(3, wtRoot), { code: 'project_unavailable' })
+  assert.throws(() => workspace(3, mainProject), { code: 'project_unavailable' })
+
+  // Bound ready worktree with cwd lexically equal to worktree.path (including trailing separator) is allowed.
+  assert.equal(workspace(10, wtRoot), `${wtRoot}${path.sep}`)
+  assert.throws(() => workspace(10, mainProject), { code: 'project_unavailable' })
+
+  // Escaped cwd (main project, sibling prefix collision, `..` traversal, or bare-root path) is explicitly rejected.
+  assert.throws(() => workspace(11, mainProject), { code: 'project_unavailable' })
+  assert.throws(() => workspace(11, wtRoot), { code: 'project_unavailable' })
+  assert.throws(() => workspace(12, wtSiblingCwd), { code: 'project_unavailable' })
+  assert.throws(() => workspace(12, wtRoot), { code: 'project_unavailable' })
+  assert.throws(() => workspace(12, mainProject), { code: 'project_unavailable' })
+  assert.throws(() => workspace(13, mainProject), { code: 'project_unavailable' })
+  assert.throws(() => workspace(13, wtRoot), { code: 'project_unavailable' })
+  assert.throws(() => workspace(13, wtTraversalCwd), { code: 'invalid_path' })
+  assert.throws(() => workspace(14, mainProject), { code: 'project_unavailable' })
+  assert.throws(() => workspace(14, wtBareRoot), { code: 'project_unavailable' })
+
+  // Navigating away (detach) preserves workspace authorization for in-flight / close writes.
+  client.processLine(JSON.stringify({ v: 1, op: 'detach', id: 3, epoch: 1 }))
+  await client.drain()
+  assert.equal(workspace(3, wtCwd), wtCwd)
+  assert.throws(() => workspace(3, mainProject), { code: 'project_unavailable' })
+
+  // Unready states (`creating`, `setup`, `setup-failed`, `missing`, `removed`, `gone`) reject all paths.
+  for (const state of ['creating', 'setup', 'setup-failed', 'missing', 'removed', 'gone']) {
+    client.receive({
+      type: 'session.summary',
+      summary: {
+        ...unreadySession,
+        worktree: { ...unreadySession.worktree, state },
+      },
+    })
+    assert.throws(() => workspace(4, wtUnreadyPath), { code: 'project_unavailable' })
+    assert.throws(() => workspace(4, mainProject), { code: 'project_unavailable' })
+  }
+  // Once it transitions to `ready`, only wtUnreadyPath becomes available.
+  client.receive({
+    type: 'session.summary',
+    summary: {
+      ...unreadySession,
+      worktree: { ...unreadySession.worktree, state: 'ready' },
+    },
+  })
+  assert.equal(workspace(4, wtUnreadyPath), wtUnreadyPath)
+  assert.throws(() => workspace(4, mainProject), { code: 'project_unavailable' })
+
+  // Corrupted worktrees (empty branch, empty path, empty cwd) and scratch reject all paths.
+  assert.throws(() => workspace(5, wtCorruptPath), { code: 'project_unavailable' })
+  assert.throws(() => workspace(5, mainProject), { code: 'project_unavailable' })
+  assert.throws(() => workspace(6, mainProject), { code: 'project_unavailable' })
+  assert.throws(() => workspace(7, wtRoot), { code: 'project_unavailable' })
+  assert.throws(() => workspace(7, mainProject), { code: 'project_unavailable' })
+  assert.throws(() => workspace(9, mainProject), { code: 'project_unavailable' })
+
+  // Archived, removed, or worktree-stripped sessions reject with session_closed (never fall back to draft).
+  client.receive({
+    type: 'session.summary',
+    summary: { ...removableSession, archivedAt: 500 },
+  })
+  assert.throws(() => workspace(8, wtRemovedPath), { code: 'session_closed' })
+  assert.throws(() => workspace(8, mainProject), { code: 'session_closed' })
+
+  // Stripping worktree from a worktree session revokes the session instead of falling back to mainProject.
+  const stripped = { ...readySingle }
+  delete stripped.worktree
+  client.receive({ type: 'session.summary', summary: stripped })
+  assert.throws(() => workspace(2, wtPath), { code: 'session_closed' })
+  assert.throws(() => workspace(2, mainProject), { code: 'session_closed' })
+
+  client.receive({ type: 'session.removed', sessionId: readyTaskCwd.id })
+  assert.throws(() => workspace(3, wtCwd), { code: 'session_closed' })
+  assert.throws(() => workspace(3, mainProject), { code: 'session_closed' })
+
+  await client.close()
+}
+
+export async function verifyWorkspaceLexicalBoundaries(sessionWorkspaceFolder) {
+  // Win32 drive & separator / case-folding lexical boundary semantics (no disk I/O).
+  const winBase = { projectPath: 'C:\\Repo\\Main' }
+  assert.equal(
+    sessionWorkspaceFolder(
+      {
+        ...winBase,
+        worktree: {
+          branch: 'kettu/win',
+          path: 'C:\\Worktrees\\Task',
+          cwd: 'c:/worktrees/task/Packages/App',
+          base: 'main',
+          state: 'ready',
+        },
+      },
+      'win32',
+    ),
+    'c:/worktrees/task/Packages/App',
+  )
+  assert.equal(
+    sessionWorkspaceFolder(
+      {
+        ...winBase,
+        worktree: {
+          branch: 'kettu/win-eq',
+          path: 'C:\\Worktrees\\Task',
+          cwd: 'c:/worktrees/task/',
+          base: 'main',
+          state: 'ready',
+        },
+      },
+      'win32',
+    ),
+    'c:/worktrees/task/',
+  )
+  assert.equal(
+    sessionWorkspaceFolder(
+      {
+        ...winBase,
+        worktree: {
+          branch: 'kettu/unc',
+          path: '\\\\SERVER\\Share\\wt',
+          cwd: '//server/share/WT/app',
+          base: 'main',
+          state: 'ready',
+        },
+      },
+      'win32',
+    ),
+    '//server/share/WT/app',
+  )
+  for (const bad of [
+    { path: 'C:\\Worktrees\\Task', cwd: 'C:\\Repo\\Main' },
+    { path: 'C:\\Worktrees\\Task', cwd: 'C:\\Worktrees\\Task-sibling\\App' },
+    { path: 'C:\\Worktrees\\Task', cwd: 'D:\\Worktrees\\Task\\App' },
+    { path: 'C:\\Worktrees\\Task', cwd: 'C:\\Worktrees\\Task\\..\\Repo\\Main' },
+    { path: 'C:\\', cwd: 'C:\\Repo\\Main' },
+    { path: '\\\\SERVER\\Share\\wt', cwd: '\\\\server\\other\\wt\\app' },
+  ]) {
+    assert.equal(
+      sessionWorkspaceFolder(
+        {
+          ...winBase,
+          worktree: { branch: 'kettu/bad', ...bad, base: 'main', state: 'ready' },
+        },
+        'win32',
+      ),
+      null,
+    )
+  }
+
+  // POSIX case sensitivity and prefix-collision rejection.
+  const posixBase = { projectPath: '/repo/main' }
+  assert.equal(
+    sessionWorkspaceFolder(
+      {
+        ...posixBase,
+        worktree: {
+          branch: 'kettu/posix',
+          path: '/wt/task',
+          cwd: '/wt/task/packages/app',
+          base: 'main',
+          state: 'ready',
+        },
+      },
+      'linux',
+    ),
+    '/wt/task/packages/app',
+  )
+  for (const bad of [
+    { path: '/wt/task', cwd: '/repo/main' },
+    { path: '/wt/task', cwd: '/wt/task-sibling/app' },
+    { path: '/wt/task', cwd: '/wt/Task/app' },
+    { path: '/wt/task', cwd: '/wt/task/../repo/main' },
+    { path: '/', cwd: '/repo/main' },
+  ]) {
+    assert.equal(
+      sessionWorkspaceFolder(
+        {
+          ...posixBase,
+          worktree: { branch: 'kettu/bad', ...bad, base: 'main', state: 'ready' },
+        },
+        'linux',
+      ),
+      null,
+    )
+  }
+}
+
+if (import.meta.main) {
+  const { runnerImport } = await import('vite')
+  const options = {
+    configFile: false,
+    envDir: false,
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  }
+  const [{ module }, { module: wf }] = await Promise.all([
+    runnerImport(path.join(import.meta.dirname, 'live-client.ts'), options),
+    runnerImport(path.join(import.meta.dirname, 'live-workspace-folder.ts'), options),
+  ])
+  await verifyLiveClient(module.LiveClient)
+  await verifyWorkspaceLexicalBoundaries(wf.sessionWorkspaceFolder)
+  console.log('Live client checks passed.')
 }

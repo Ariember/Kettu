@@ -140,11 +140,17 @@ impl Workbench {
             return None;
         }
         if self.live.is_some() {
+            let row = self.sessions.get(self.active)?;
+            let workspace = row.workspace_folder()?;
+            let panel = self.live_terminal.panels.get(&self.active)?;
+            if !panel.matches(workspace, row.live.is_draft()) {
+                return None;
+            }
             return Some(Owner {
                 window: window.window_handle().window_id().as_u64(),
                 session: self.active,
                 project: self.terminal_project_index().unwrap_or(usize::MAX),
-                tab: self.live_terminal.panels.get(&self.active)?.focused()?,
+                tab: panel.focused()?,
             });
         }
         Owner::current(

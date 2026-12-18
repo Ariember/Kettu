@@ -16,6 +16,7 @@ import { liveRequestsPage } from './requests'
 import { isSideOp } from './side'
 import { LiveServices, type DesktopRuntime } from './live-services'
 import { SessionDirectory, userSession } from './live-sessions'
+import { resolveWorkspacePath } from './live-workspace-folder'
 
 export { LiveAgents }
 export { AccountService } from './live-account'
@@ -137,6 +138,17 @@ export class LiveClient {
           if (typeof path !== 'string') throw new PreviewError('invalid_path')
           return this.project(path)
         },
+        workspace: (id, path) =>
+          resolveWorkspacePath(
+            {
+              boundKey: (rowId) => this.bindings.get(rowId) ?? this.sessions.rowKey(rowId),
+              session: (key) => this.sessions.get(key),
+              hasActiveSession: (key) => this.sessions.has(key),
+              project: (projectPath) => this.project(projectPath),
+            },
+            id,
+            path,
+          ),
         session: (id) => {
           const key = this.bindings.get(id)
           if (!key || !this.sessions.has(key)) throw new PreviewError('session_not_started')

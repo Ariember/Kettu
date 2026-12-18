@@ -1036,6 +1036,39 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   assert.equal(renamedSummary.op, 'summary')
   assert.equal(renamedSummary.session.title, 'Renamed parent')
   assert.equal(frames.length, 0)
+
+  // Worktree cwd and corrupted worktree metadata are preserved; same-worktree fork rejects corrupted metadata.
+  const corruptWt = {
+    branch: '',
+    path: path.resolve('session-project-corrupt-wt'),
+    base: 'main',
+    state: 'ready',
+  }
+  const cwdWt = {
+    branch: 'kettu/sub-cwd',
+    path: path.resolve('session-project-task-root'),
+    cwd: path.resolve('session-project-task-root', 'packages', 'web'),
+    base: 'main',
+    state: 'ready',
+  }
+  const liveParentBase = { ...lateParent, archivedAt: null }
+  client.receive({ type: 'session.summary', summary: { ...liveParentBase, worktree: cwdWt } })
+  const cwdFrame = frames.shift()
+  assert.equal(cwdFrame.op, 'summary')
+  assert.equal(cwdFrame.session.worktree.path, cwdWt.path)
+  assert.equal(cwdFrame.session.worktree.cwd, cwdWt.cwd)
+
+  client.receive({ type: 'session.summary', summary: { ...liveParentBase, worktree: corruptWt } })
+  const corruptFrame = frames.shift()
+  assert.equal(corruptFrame.op, 'summary')
+  assert.deepEqual(corruptFrame.session.worktree, corruptWt)
+  lookup = { summary: { ...liveParentBase, worktree: corruptWt } }
+  assert.equal(
+    (await invoke({ action: 'fork', handle: restoredParent.session.handle, worktree: 'same' }, 3))
+      .error,
+    'operation_restricted',
+  )
+
   await client.close()
 }
 

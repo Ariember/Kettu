@@ -12,6 +12,7 @@ const runnerOptions = {
 export async function verifyLiveGit(GitService) {
   const project = '/registered'
   const other = '/another'
+  const worktreeSubdir = '/registered/.kettu/worktrees/feat-a/packages/app'
   const privateField = 'private-host-field'
   const oid = 'a'.repeat(40)
   const graphOid = 'b'.repeat(40)
@@ -72,6 +73,12 @@ export async function verifyLiveGit(GitService) {
     defaultWorkspace: 'inherit',
   }
   let editDuringLoad = false
+  const rowWorkspaces = new Map([
+    [7, new Set([project, other])],
+    [8, new Set([project])],
+    [9, new Set([worktreeSubdir])],
+  ])
+  let detachDuringLoad = false
   const service = new GitService({
     port: {
       async request(method, params) {
@@ -86,6 +93,9 @@ export async function verifyLiveGit(GitService) {
                 type: 'git.changed',
                 status: { ...current, projectPath: project, updatedAt: 3 },
               })
+            }
+            if (detachDuringLoad) {
+              rowWorkspaces.delete(9)
             }
             return changes
           case 'git.branches':
@@ -166,6 +176,13 @@ export async function verifyLiveGit(GitService) {
     },
     project(path) {
       if (path !== project && path !== other) throw new Error(privateField)
+      return path
+    },
+    workspace(id, path) {
+      const allowed = rowWorkspaces.get(id)
+      if (!allowed || typeof path !== 'string' || !allowed.has(path)) {
+        throw new Error(privateField)
+      }
       return path
     },
     emit: (id, data) => events.push([id, data]),
@@ -746,6 +763,113 @@ export async function verifyLiveGit(GitService) {
   assert.deepEqual(await send({ action: 'pr', project, version: token }), { kind: 'unsupported' })
   assert.equal(count('git.currentPullRequest'), prCallsBefore)
 
+  // W16 workspace routing: regular Git uses ctx.workspace (distinct from main project),
+  // unready/detached rows are rejected without falling back to ctx.project, while composer
+  // workspace* actions stay bound to ctx.project.
+  current = { ...remoteStatus, repo: { root: worktreeSubdir, gitDir: privateField } }
+  const wtSnap = await send({ action: 'status', project: worktreeSubdir }, 9)
+  assert.equal(wtSnap.kind, 'repo')
+  const wtVer = token
+  assert.equal(calls.at(-2)[1].projectPath, worktreeSubdir)
+  assert.equal(calls.at(-1)[1].projectPath, worktreeSubdir)
+  // Row 9 is bound to worktreeSubdir; passing main project must be rejected (no silent fallback).
+  const callsBeforeMismatch = calls.length
+  await assert.rejects(send({ action: 'status', project }, 9), { code: 'request_failed' })
+  assert.equal(calls.length, callsBeforeMismatch)
+  // Unready worktree row (not in rowWorkspaces) is rejected without hitting git.status.
+  await assert.rejects(send({ action: 'status', project }, 10), { code: 'request_failed' })
+  assert.equal(calls.length, callsBeforeMismatch)
+  // Composer workspace* actions still use ctx.project even for row 10 whose worktree isn't ready.
+  const composerWs = await send({ action: 'workspace', project }, 10)
+  assert.equal(composerWs.kind, 'repo')
+  assert.equal(calls.at(-2)[1].projectPath, project)
+  // git.changed events for worktreeSubdir notify row 9 and not main project listeners.
+  events.length = 0
+  service.receive({
+    type: 'git.changed',
+    status: { ...current, projectPath: project, updatedAt: 50 },
+  })
+  assert.equal(
+    events.some(([id, ev]) => id === 9 && ev.action === 'changed'),
+    false,
+  )
+  service.receive({
+    type: 'git.changed',
+    status: { ...current, projectPath: worktreeSubdir, updatedAt: 51 },
+  })
+  assert.deepEqual(events.at(-1), [
+    9,
+    { action: 'changed', project: worktreeSubdir, version: wtVer },
+  ])
+  // Detaching row 9 between status and confirmed write aborts preflight without executing git write.
+  await send({ action: 'status', project: worktreeSubdir }, 9)
+  const wtCommitVer = token
+  rowWorkspaces.set(9, new Set([other]))
+  const commitsBeforeDetach = count('git.commitChanges')
+  await assert.rejects(
+    send(
+      {
+        action: 'commit',
+        project: worktreeSubdir,
+        version: wtCommitVer,
+        confirmed: true,
+        message: 'blocked after rebind',
+        paths: ['new.txt'],
+      },
+      9,
+    ),
+    { code: 'request_failed' },
+  )
+  // Also test row detaching during preflight right after handle() resolves workspace:
+  rowWorkspaces.set(9, new Set([worktreeSubdir]))
+  await send({ action: 'status', project: worktreeSubdir }, 9)
+  const wtPreflightVer = token
+  let revokeOnChanges = false
+  const origWorkspace = service.ctx.workspace
+  service.ctx.workspace = (id, path) => {
+    const resolved = origWorkspace(id, path)
+    if (revokeOnChanges && id === 9) {
+      revokeOnChanges = false
+      rowWorkspaces.delete(9)
+    }
+    return resolved
+  }
+  revokeOnChanges = true
+  await assert.rejects(
+    send(
+      {
+        action: 'commit',
+        project: worktreeSubdir,
+        version: wtPreflightVer,
+        confirmed: true,
+        message: 'blocked mid preflight',
+        paths: ['new.txt'],
+      },
+      9,
+    ),
+    { code: 'operation_restricted' },
+  )
+  service.ctx.workspace = origWorkspace
+  assert.equal(count('git.commitChanges'), commitsBeforeDetach)
+  // Row detaching mid status load returns stale and does not cache a writable view.
+  rowWorkspaces.set(9, new Set([worktreeSubdir]))
+  detachDuringLoad = true
+  assert.deepEqual(await send({ action: 'status', project: worktreeSubdir }, 9), { kind: 'stale' })
+  detachDuringLoad = false
+  // Missing ctx.workspace in production must NEVER fall back to ctx.project.
+  const brokenService = new GitService({
+    port: {
+      async request() {
+        assert.fail('must not call host port without ctx.workspace')
+      },
+    },
+    project: (p) => p,
+    emit: () => {},
+  })
+  await assert.rejects(brokenService.handle(7, 1, { action: 'status', project }), {
+    code: 'request_failed',
+  })
+
   await service.close()
   assert.deepEqual(
     calls.filter(([name]) => name === 'git.unwatch').map(([, p]) => [p.projectPath, p.watcher]),
@@ -753,6 +877,7 @@ export async function verifyLiveGit(GitService) {
       [project, 'gpui-git'],
       [other, 'gpui-git'],
       [project, 'gpui-git'],
+      [worktreeSubdir, 'gpui-git'],
       [project, 'gpui-composer'],
     ],
   )

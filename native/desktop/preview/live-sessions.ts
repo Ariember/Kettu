@@ -32,7 +32,11 @@ function validParentId(sessionId: string, parentId: string | null | undefined): 
 function hasLiveWorktree(s: SessionSummary): boolean {
   const worktree = s.worktree
   return (
-    !!worktree && worktree.path !== '' && worktree.state !== 'removed' && worktree.state !== 'gone'
+    !!worktree &&
+    worktree.path !== '' &&
+    worktree.branch !== '' &&
+    worktree.state !== 'removed' &&
+    worktree.state !== 'gone'
   )
 }
 
@@ -61,6 +65,8 @@ export function userSession(s: SessionSummary): boolean {
 
 function sameSessionIdentity(entry: Entry, s: SessionSummary): boolean {
   const known = entry.summary
+  // A worktree session must never silently lose its worktree metadata and fall back to projectPath.
+  if (known.worktree !== undefined && s.worktree == null) return false
   return (
     userSession(s) &&
     s.id === known.id &&
@@ -233,6 +239,10 @@ export class SessionDirectory {
 
   get(key: string): Summary | undefined {
     return this.entries.get(key)?.summary
+  }
+
+  rowKey(id: number): string | undefined {
+    return this.rows.get(id)?.summary.id
   }
 
   has(key: string): boolean {
