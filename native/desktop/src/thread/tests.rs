@@ -5,10 +5,14 @@ use gpui::{Bounds, ListAlignment, ListOffset, ListState, StyledText, point, px, 
 use crate::{Message, settings::Settings, ui::Theme};
 
 use super::{
-    ThreadState, ToolRowPlan, anchor_list_before_collapse,
-    cards::{ToolStatus, inspect_tool, summarize_tool_group, tool_has_real_body},
+    CopiedTarget, ThreadState, ToolRowPlan, anchor_list_before_collapse, assistant_closes_turn,
+    cards::{
+        ToolStatus, inspect_tool, selection_pill_origin, summarize_tool_group, tool_has_real_body,
+    },
     markdown::{CachedMarkdown, MdBlockKind},
-    selection::{PaintedSegment, SelectableId, SelectionState, TextPoint, word_bounds},
+    quote::{QuoteDraftResult, format_quote_block, merge_quote_into_draft, normalize_quote_text},
+    selection::{AnchorSpan, PaintedSegment, SelectableId, SelectionState, TextPoint, word_bounds},
+    sync_list_count, turn_changes_end, turn_reply_text,
 };
 
 fn test_theme() -> Theme {
@@ -169,11 +173,21 @@ fn selection_pill_anchor_clamps_to_viewport_and_hides_when_scrolled_out() {
         }],
         ..Default::default()
     };
-    let anchor = sel.pill_anchor().expect("visible segment fallback");
-    assert_eq!(anchor.y, px(180.0));
+    let span = sel.pill_anchor_span().expect("visible segment fallback");
+    assert_eq!(span.top, px(180.0));
+    assert_eq!(span.left, px(40.0));
+    assert_eq!(span.right, px(340.0));
+    assert_eq!(span.bottom, px(202.0));
+
+    sel.painted[0].bounds = Bounds::new(point(px(40.0), px(20.0)), size(px(300.0), px(200.0)));
+    let clamped = sel
+        .pill_anchor_span()
+        .expect("partially visible segment clamps to viewport top");
+    assert_eq!(clamped.top, px(108.0));
+    assert_eq!(clamped.bottom, px(130.0));
 
     sel.painted[0].bounds = Bounds::new(point(px(40.0), px(20.0)), size(px(300.0), px(30.0)));
-    assert!(sel.pill_anchor().is_none());
+    assert!(sel.pill_anchor_span().is_none());
 }
 
 #[test]
@@ -509,4 +523,221 @@ fn collapse_scroll_anchor_snaps_mid_item_offset_and_large_history_extracts_slice
     let extracted = sel.extract_selected_text(&segs);
     assert!(extracted.contains("Report 2500"));
     assert!(extracted.contains("Week 2500"));
+}
+
+#[test]
+fn quote_formatting_handles_multiline_markdown_non_ascii_and_draft_limits() {
+    assert_eq!(normalize_quote_text("  \r\n\t  "), "");
+    assert_eq!(format_quote_block("   \n\n  "), None);
+
+    let md = "  ## 标题 🦊\r\n\r\n\r\n> nested quote\r\n```rs\nlet x = 1;\n```\n\n- item 1\n  ";
+    let block = format_quote_block(md).expect("formatted quote");
+    assert_eq!(
+        block,
+        "> ## 标题 🦊\n>\n> > nested quote\n> ```rs\n> let x = 1;\n> ```\n>\n> - item 1"
+    );
+
+    assert_eq!(
+        merge_quote_into_draft("", "第一行\n\n第二行", None),
+        QuoteDraftResult::Merged("> 第一行\n>\n> 第二行\n\n".into())
+    );
+    // Preserve leading indentation and avoid quadruple newlines on repeated quotes.
+    assert_eq!(
+        merge_quote_into_draft("  已有草稿 🦊\n\n", "引用内容", None),
+        QuoteDraftResult::Merged("  已有草稿 🦊\n\n> 引用内容\n\n".into())
+    );
+
+    // Surrogate-pair emoji counts as 2 UTF-16 code units.
+    let emoji = "🦊";
+    let expected = "> 🦊\n\n";
+    let exact_units = expected.encode_utf16().count();
+    assert_eq!(exact_units, 6);
+    assert_eq!(
+        merge_quote_into_draft("", emoji, Some(exact_units)),
+        QuoteDraftResult::Merged(expected.into())
+    );
+    assert_eq!(
+        merge_quote_into_draft("", emoji, Some(exact_units - 1)),
+        QuoteDraftResult::TooLong
+    );
+}
+
+#[test]
+fn selection_overlay_origin_centers_flips_and_clamps_in_narrow_viewports() {
+    let vp = Bounds::new(point(px(20.0), px(100.0)), size(px(300.0), px(400.0)));
+    let pill = size(px(140.0), px(30.0));
+
+    // Normal placement: centered horizontally and 6px above selection.
+    let mid = AnchorSpan {
+        left: px(120.0),
+        right: px(220.0),
+        top: px(240.0),
+        bottom: px(260.0),
+    };
+    let origin = selection_pill_origin(mid, pill, vp);
+    assert_eq!(origin, point(px(100.0), px(204.0)));
+
+    // Near top edge: flips below selection.
+    let near_top = AnchorSpan {
+        left: px(120.0),
+        right: px(220.0),
+        top: px(110.0),
+        bottom: px(130.0),
+    };
+    assert_eq!(
+        selection_pill_origin(near_top, pill, vp),
+        point(px(100.0), px(136.0))
+    );
+
+    // Near right edge in a narrow pane: clamped inside right padding.
+    let narrow_vp = Bounds::new(point(px(0.0), px(0.0)), size(px(180.0), px(200.0)));
+    let right_span = AnchorSpan {
+        left: px(150.0),
+        right: px(175.0),
+        top: px(80.0),
+        bottom: px(100.0),
+    };
+    assert_eq!(
+        selection_pill_origin(right_span, pill, narrow_vp),
+        point(px(32.0), px(44.0))
+    );
+
+    // Cross-message painted fallback separates distinct messages with a blank line,
+    // and quoted_mark shifts on prepended pages.
+    let layout = StyledText::new("第一条").layout().clone();
+    let mut thread = ThreadState {
+        last_active: Some(0),
+        ..Default::default()
+    };
+    {
+        let mut sel = thread.selection.borrow_mut();
+        sel.anchor = Some(TextPoint {
+            node: SelectableId {
+                msg_ix: 1,
+                seg_ix: 0,
+            },
+            byte_ix: 0,
+        });
+        sel.head = Some(TextPoint {
+            node: SelectableId {
+                msg_ix: 2,
+                seg_ix: 0,
+            },
+            byte_ix: "第二条".len(),
+        });
+        sel.quoted_mark = sel.ordered_range();
+        sel.painted = vec![
+            PaintedSegment {
+                node: SelectableId {
+                    msg_ix: 1,
+                    seg_ix: 0,
+                },
+                bounds: Bounds::new(point(px(0.0), px(120.0)), size(px(100.0), px(20.0))),
+                layout: layout.clone(),
+                raw_text: "第一条".into(),
+                pad_bytes: Arc::from([]),
+                links: Arc::from([]),
+            },
+            PaintedSegment {
+                node: SelectableId {
+                    msg_ix: 2,
+                    seg_ix: 0,
+                },
+                bounds: Bounds::new(point(px(0.0), px(160.0)), size(px(100.0), px(20.0))),
+                layout,
+                raw_text: "第二条".into(),
+                pad_bytes: Arc::from([]),
+                links: Arc::from([]),
+            },
+        ];
+        assert_eq!(sel.extract_selected_text(&[]), "第一条\n\n第二条");
+        sel.dragging = true;
+        assert!(sel.pill_anchor_span().is_none());
+    }
+    thread.changed(0, 0, 10);
+    assert_eq!(
+        thread
+            .selection
+            .borrow()
+            .quoted_mark
+            .map(|(s, e)| (s.node.msg_ix, e.node.msg_ix)),
+        Some((11, 12))
+    );
+}
+
+#[test]
+fn assistant_turn_closing_and_reply_text_join_multi_segment_turns() {
+    let tool = || Message::Tool {
+        title: "Read a.rs".into(),
+        body: "fn main() {}".into(),
+        info: None,
+        expanded: false,
+    };
+    let messages = vec![
+        Message::User("Turn 1".into()),
+        Message::Assistant("Part 1".into()),
+        tool(),
+        Message::Assistant("Part 2".into()),
+        tool(),
+        Message::User("Turn 2".into()),
+        Message::Assistant("Streaming…".into()),
+    ];
+
+    assert!(!assistant_closes_turn(&messages, 1, true, false));
+    assert!(assistant_closes_turn(&messages, 3, true, false));
+    assert_eq!(turn_reply_text(&messages, 3), "Part 1\n\nPart 2");
+    assert_eq!(turn_changes_end(&messages, 3), 5);
+
+    // Active running turn does not close until finished.
+    assert!(!assistant_closes_turn(&messages, 6, true, false));
+    assert!(!assistant_closes_turn(&messages, 6, false, true));
+    assert!(assistant_closes_turn(&messages, 6, false, false));
+    assert_eq!(turn_reply_text(&messages, 6), "Streaming…");
+}
+
+#[test]
+fn scroll_anchor_helpers_preserve_position_on_append_and_turn_collapse() {
+    let list = ListState::new(6, ListAlignment::Top, px(540.0));
+    list.pause_following_tail();
+    list.scroll_to(ListOffset {
+        item_ix: 2,
+        offset_in_item: px(44.0),
+    });
+
+    // Incremental count sync keeps the reading anchor intact.
+    sync_list_count(&list, 10);
+    assert_eq!(list.item_count(), 10);
+    assert_eq!(list.logical_scroll_top().item_ix, 2);
+    assert_eq!(list.logical_scroll_top().offset_in_item, px(44.0));
+
+    // When a finished turn folds a tool run that holds the top anchor, snap to run_start.
+    let mut settings = Settings::default();
+    settings.collapse_after_turn = true;
+    settings.auto_expand_tools = true;
+    let thread = ThreadState::default();
+    let tool = || Message::Tool {
+        title: "Read".into(),
+        body: "content".into(),
+        info: None,
+        expanded: false,
+    };
+    let messages = vec![
+        Message::User("Run".into()),
+        tool(),
+        tool(),
+        tool(),
+        Message::Assistant("Done".into()),
+    ];
+    thread.anchor_finished_turn_runs(0, &messages, 1, &settings, &list);
+    assert_eq!(list.logical_scroll_top().item_ix, 1);
+    assert_eq!(list.logical_scroll_top().offset_in_item, px(0.0));
+
+    // Clearing selection also clears selection copy state without dropping message copy state.
+    let mut state = ThreadState::default();
+    state.copied = Some((CopiedTarget::Selection, 1));
+    state.clear_selection();
+    assert!(state.copied.is_none());
+    state.copied = Some((CopiedTarget::Message(0, 1), 2));
+    state.clear_selection();
+    assert_eq!(state.copied, Some((CopiedTarget::Message(0, 1), 2)));
 }

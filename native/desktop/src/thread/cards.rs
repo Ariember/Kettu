@@ -588,25 +588,45 @@ pub(super) fn render_user_message(
 // ---------- Assistant Reply Footer ----------
 
 pub(super) fn render_assistant_footer(
-    raw_markdown: &str,
+    reply_markdown: SharedString,
     session_ix: usize,
     msg_ix: usize,
+    focused: bool,
+    archived: bool,
+    fork_anchor: Option<String>,
     t: Theme,
     copied: Option<CopiedTarget>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let is_copied = copied == Some(CopiedTarget::Message(session_ix, msg_ix));
-    let copy_str: SharedString = raw_markdown.trim().to_string().into();
+    let copy_str = reply_markdown.clone();
+    let quote_str = reply_markdown;
+    let copy_label = if is_copied {
+        t.tr("Copied", "已复制")
+    } else {
+        t.tr("Copy reply", "复制回复")
+    };
+    let quote_label = t.tr("Quote in composer", "引用到输入框");
+    let fork_label = t.tr("Fork from here", "从这里另开会话");
+    let key = ((session_ix as u64) << 32) | (msg_ix as u64);
 
     row()
         .w_full()
         .h(px(28.0))
         .gap(px(4.0))
-        .opacity(if is_copied { 1.0 } else { 0.0 })
-        .group_hover("assistant-row", |s| s.opacity(1.0))
         .child(
             row()
-                .id(("ast-copy", msg_ix as u64))
+                .id(("ast-copy", key))
+                .role(gpui::Role::Button)
+                .aria_label(copy_label)
+                .opacity(if is_copied { 1.0 } else { 0.0 })
+                .group_hover("assistant-row", |s| s.opacity(1.0))
+                .when(focused, |d| {
+                    d.focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.opacity(1.0).bg(t.c("thread-hover")))
+                })
+                .tooltip(move |window, cx| Tooltip::new(copy_label).build(window, cx))
                 .gap(px(4.0))
                 .h(px(22.0))
                 .px(px(6.0))
@@ -620,7 +640,10 @@ pub(super) fn render_assistant_footer(
                     t.c("thread-faint")
                 })
                 .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("thread-ink")))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_str.to_string()));
@@ -640,8 +663,76 @@ pub(super) fn render_assistant_footer(
                         t.c("thread-muted")
                     },
                 ))
-                .when(is_copied, |d| d.child(t.tr("Copied", "已复制"))),
+                .when(is_copied, |d| d.child(copy_label)),
         )
+        .when(!archived, |d| {
+            d.child(
+                row()
+                    .id(("ast-quote", key))
+                    .role(gpui::Role::Button)
+                    .aria_label(quote_label)
+                    .opacity(if is_copied { 1.0 } else { 0.0 })
+                    .group_hover("assistant-row", |s| s.opacity(1.0))
+                    .when(focused, |b| {
+                        b.focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.opacity(1.0).bg(t.c("thread-hover")))
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(quote_label).build(window, cx))
+                    .gap(px(4.0))
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(t.c("thread-faint"))
+                    .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("thread-ink")))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.quote_into_composer(session_ix, &quote_str, window, cx);
+                    }))
+                    .child(icon("QuoteDownIcon", 13.0, t.c("thread-muted"))),
+            )
+        })
+        .when_some(fork_anchor, |d, anchor| {
+            d.child(
+                row()
+                    .id(("ast-fork", key))
+                    .role(gpui::Role::Button)
+                    .aria_label(fork_label)
+                    .opacity(if is_copied { 1.0 } else { 0.0 })
+                    .group_hover("assistant-row", |s| s.opacity(1.0))
+                    .when(focused, |b| {
+                        b.focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.opacity(1.0).bg(t.c("thread-hover")))
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(fork_label).build(window, cx))
+                    .gap(px(4.0))
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(t.c("thread-faint"))
+                    .hover(|s| s.bg(t.c("thread-hover")).text_color(t.c("thread-ink")))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.fork_live_reply(session_ix, anchor.clone(), cx) {
+                            this.thread.clear_selection();
+                        }
+                    }))
+                    .child(icon("GitForkIcon", 13.0, t.c("thread-muted"))),
+            )
+        })
 }
 
 // ---------- Tool Call Card ----------
@@ -3325,20 +3416,38 @@ pub(super) fn render_jump_to_latest(
     running: bool,
     waiting: bool,
     unseen_ended: bool,
+    failed: bool,
     hovered: bool,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let show_dots = !hovered && (running || waiting);
-    let arrow_color = if unseen_ended && !running && !waiting {
+    let arrow_color = if !running && !waiting && failed && unseen_ended {
+        t.c("danger")
+    } else if unseen_ended && !running && !waiting {
         t.c("send")
     } else {
         t.c("thread-ink")
+    };
+    let label = if waiting {
+        t.tr("Waiting for input — jump to latest", "等待回复 — 回到底部")
+    } else if running {
+        t.tr("Working — jump to latest", "运行中 — 回到底部")
+    } else if failed && unseen_ended {
+        t.tr("Turn failed — jump to latest", "回复失败 — 回到底部")
+    } else if unseen_ended {
+        t.tr("New reply — jump to latest", "有新回复 — 回到底部")
+    } else {
+        t.tr("Jump to latest", "回到底部")
     };
 
     let pill = with_shadows(
         div()
             .id("thread-jump-latest")
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
             .w(px(34.0))
             .h(px(34.0))
             .rounded(px(999.0))
@@ -3350,6 +3459,8 @@ pub(super) fn render_jump_to_latest(
             .justify_center()
             .cursor_pointer()
             .hover(|s| s.bg(t.c("bg-app")).border_color(t.c("border-strong")))
+            .focus_visible(|s| s.border_color(t.c("focus")))
+            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
             .on_hover(cx.listener(|this, is_hovered, _, cx| {
                 let next = this.thread.selection.borrow().pointer_moved && *is_hovered;
                 if this.thread.jump_hovered != next {
@@ -3357,7 +3468,10 @@ pub(super) fn render_jump_to_latest(
                     cx.notify();
                 }
             }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.jump_thread_to_bottom(cx);
@@ -3380,59 +3494,127 @@ pub(super) fn render_jump_to_latest(
         .child(pill)
 }
 
-pub(super) fn render_selection_copy_pill(
-    anchor_pt: gpui::Point<gpui::Pixels>,
+pub(super) fn selection_pill_origin(
+    span: super::selection::AnchorSpan,
+    pill_size: gpui::Size<gpui::Pixels>,
     viewport: gpui::Bounds<gpui::Pixels>,
+) -> gpui::Point<gpui::Pixels> {
+    let pad_x = px(8.0);
+    let pad_y = px(6.0);
+    let gap_y = px(6.0);
+    let center_x = (span.left + span.right) * 0.5;
+    let min_x = viewport.left() + pad_x;
+    let max_x = (viewport.right() - pill_size.width - pad_x).max(min_x);
+    let x = (center_x - pill_size.width * 0.5).clamp(min_x, max_x);
+
+    let min_y = viewport.top() + pad_y;
+    let max_y = (viewport.bottom() - pill_size.height - pad_y).max(min_y);
+    let above_y = span.top - pill_size.height - gap_y;
+    let y = if above_y >= min_y {
+        above_y.clamp(min_y, max_y)
+    } else {
+        (span.bottom + gap_y).clamp(min_y, max_y)
+    };
+    gpui::point(x, y)
+}
+
+pub(super) fn render_selection_toolbar(
+    session_ix: usize,
+    archived: bool,
+    max_width: gpui::Pixels,
     t: Theme,
     copied: bool,
     cx: &mut Context<Workbench>,
-) -> Div {
-    let rel_x = f32::from(anchor_pt.x - viewport.left())
-        .clamp(8.0, (f32::from(viewport.size.width) - 86.0).max(8.0));
-    let max_y = (f32::from(viewport.size.height) - 34.0).max(6.0);
-    let raw_y = f32::from(anchor_pt.y - viewport.top()) - 34.0;
-    let rel_y = if raw_y < 6.0 {
-        (raw_y + 58.0).clamp(6.0, max_y)
+) -> gpui::Stateful<Div> {
+    let quote_tip = t.tr("Quote in composer", "引用到输入框");
+    let copy_label = if copied {
+        t.tr("Copied", "已复制")
     } else {
-        raw_y.clamp(6.0, max_y)
+        t.tr("Copy", "复制")
     };
 
-    let pill = with_shadows(
+    with_shadows(
         row()
-            .id("thread-selection-copy-pill")
-            .gap(px(5.0))
-            .h(px(28.0))
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .cursor_pointer()
+            .id("thread-selection-toolbar")
+            .h(px(30.0))
+            .max_w(max_width.max(px(80.0)))
+            .px(px(4.0))
+            .gap(px(2.0))
+            .rounded(px(8.0))
             .bg(t.c("tooltip-bg"))
             .when(t.dark, |d| d.border_1().border_color(t.c("border-strong")))
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(t.c("tooltip-fg"))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
                 cx.stop_propagation();
-                this.copy_thread_selection(cx);
-            }))
-            .child(icon(
-                if copied { "Tick02Icon" } else { "Copy01Icon" },
-                13.0,
-                if copied {
-                    t.c("success")
-                } else {
-                    t.c("tooltip-fg")
-                },
-            ))
-            .child(if copied {
-                t.tr("Copied", "已复制")
-            } else {
-                t.tr("Copy", "复制")
-            }),
+            })
+            .when(!archived, |d| {
+                d.child(
+                    row()
+                        .id("thread-selection-quote-pill")
+                        .role(gpui::Role::Button)
+                        .aria_label(quote_tip)
+                        .tooltip(move |window, cx| Tooltip::new(quote_tip).build(window, cx))
+                        .gap(px(4.0))
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("tooltip-fg").opacity(0.14)))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.quote_thread_selection(session_ix, window, cx);
+                        }))
+                        .child(icon("QuoteDownIcon", 13.0, t.c("tooltip-fg")))
+                        .child(t.tr("Quote", "引用")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .mx(px(1.0))
+                        .bg(t.c("tooltip-fg").opacity(0.18)),
+                )
+            })
+            .child(
+                row()
+                    .id("thread-selection-copy-pill")
+                    .role(gpui::Role::Button)
+                    .aria_label(copy_label)
+                    .gap(px(4.0))
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("tooltip-fg").opacity(0.14)))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.copy_thread_selection(cx);
+                    }))
+                    .child(icon(
+                        if copied { "Tick02Icon" } else { "Copy01Icon" },
+                        13.0,
+                        if copied {
+                            t.c("success")
+                        } else {
+                            t.c("tooltip-fg")
+                        },
+                    ))
+                    .child(copy_label),
+            ),
         float_shadows(t),
-    );
-
-    div().absolute().left(px(rel_x)).top(px(rel_y)).child(pill)
+    )
 }
 
 #[cfg(test)]

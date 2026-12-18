@@ -34,9 +34,28 @@ struct Reply {
     project_failed: bool,
 }
 
+fn valid_anchor(anchor: &str) -> bool {
+    anchor.len() == 64
+        && anchor
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForkWorktree {
+    New,
+    Same,
+}
+
 enum Change {
     Rename(Option<String>),
     Pin(bool),
+    MarkUnread(bool),
+    RegenerateTitle(String),
+    Fork {
+        worktree: Option<ForkWorktree>,
+        anchor: Option<String>,
+    },
     Archive,
     Restore {
         active: usize,
@@ -50,6 +69,29 @@ impl Change {
         match self {
             Self::Rename(title) => json!({"action":"rename", "handle":handle, "title":title}),
             Self::Pin(pinned) => json!({"action":"pin", "handle":handle, "pinned":pinned}),
+            Self::MarkUnread(unread) => {
+                json!({"action":"markUnread", "handle":handle, "unread":unread})
+            }
+            Self::RegenerateTitle(language) => {
+                json!({"action":"regenerateTitle", "handle":handle, "language":language})
+            }
+            Self::Fork { worktree, anchor } => {
+                let mut payload = json!({"action":"fork", "handle":handle});
+                let object = payload.as_object_mut().unwrap();
+                if let Some(worktree) = worktree {
+                    object.insert(
+                        "worktree".into(),
+                        json!(match worktree {
+                            ForkWorktree::New => "new",
+                            ForkWorktree::Same => "same",
+                        }),
+                    );
+                }
+                if let Some(anchor) = anchor {
+                    object.insert("anchor".into(), json!(anchor));
+                }
+                payload
+            }
             Self::Archive => json!({"action":"archive", "handle":handle}),
             Self::Restore { .. } => json!({"action":"restore", "handle":handle}),
         }
@@ -69,6 +111,28 @@ impl Change {
                 reply.action == "rename" && (title.is_none() || s.title == *title)
             }
             Self::Pin(value) => reply.action == "pin" && s.pinned_at.is_some() == *value,
+            Self::MarkUnread(unread) => {
+                reply.action == "markUnread"
+                    && s.unread.is_some_and(|value| {
+                        value == *unread
+                            || (*unread
+                                && (s.permission_count > 0 || matches!(s.status, Status::Failed)))
+                    })
+            }
+            Self::RegenerateTitle(_) => {
+                reply.action == "regenerateTitle"
+                    && s.title
+                        .as_deref()
+                        .is_some_and(|title| !title.trim().is_empty())
+            }
+            Self::Fork { .. } => {
+                reply.action == "fork"
+                    && !reply.project_failed
+                    && reply.project.is_none()
+                    && s.pinned_at.is_none()
+                    && !s.child
+                    && s.handle.as_ref().is_some_and(|handle| !handle.is_empty())
+            }
             Self::Archive => reply.action == "archive",
             Self::Restore { .. } => reply.action == "restore",
         }
@@ -81,6 +145,15 @@ impl Change {
                 "Could not update the pinned session.",
                 "未能更新会话置顶状态。",
             ),
+            Self::MarkUnread(_) => t.tr(
+                "Could not update the unread state.",
+                "未能更新会话未读状态。",
+            ),
+            Self::RegenerateTitle(_) => t.tr(
+                "Could not regenerate the session title.",
+                "未能重新生成会话标题。",
+            ),
+            Self::Fork { .. } => t.tr("Could not fork the session.", "未能复制为新会话。"),
             Self::Archive => t.tr("Could not archive the session.", "未能归档会话。"),
             Self::Restore { .. } => t.tr("Could not restore the session.", "未能恢复会话。"),
         }
@@ -103,8 +176,36 @@ impl Slot {
         self.change.is_some()
     }
 
+    pub(crate) fn regenerating(&self) -> bool {
+        self.change
+            .as_ref()
+            .is_some_and(|p| matches!(p.change, Change::RegenerateTitle(_)))
+    }
+
+    pub(crate) fn forking(&self) -> bool {
+        self.change
+            .as_ref()
+            .is_some_and(|p| matches!(p.change, Change::Fork { .. }))
+    }
+
     pub(crate) fn can_pin(&self) -> bool {
         !self.child
+    }
+
+    pub(crate) fn can_fork(&self) -> bool {
+        !self.child
+    }
+
+    pub(crate) fn is_unlisted(&self) -> bool {
+        self.unlisted
+    }
+
+    pub(crate) fn copy_id(&self) -> Option<&str> {
+        if self.unlisted {
+            None
+        } else {
+            self.session_key()
+        }
     }
 
     fn take_change(&mut self, token: u32) -> Option<Change> {
@@ -142,6 +243,25 @@ impl Session {
         (sending || self.archive_busy()).then(|| super::label("archive_busy", t))
     }
 
+    pub(crate) fn has_live_worktree(&self) -> bool {
+        self.worktree.as_ref().is_some_and(|worktree| {
+            !worktree.path.is_empty() && worktree.state != "removed" && worktree.state != "gone"
+        })
+    }
+
+    pub(crate) fn fork_blocker(&self, t: Theme) -> Option<&'static str> {
+        matches!(
+            self.host_info.status,
+            Some(Status::Starting | Status::Failed | Status::AuthRequired)
+        )
+        .then(|| {
+            t.tr(
+                "Wait for the session to be ready before forking.",
+                "请等待会话就绪后再复制。",
+            )
+        })
+    }
+
     fn same_session(&self, s: &Summary) -> bool {
         self.live.session_key() == Some(s.id.as_str())
             && self.live.agent_id == s.agent_id
@@ -152,9 +272,43 @@ impl Session {
     fn owns_summary(&self, s: &Summary) -> bool {
         self.live.handle == s.handle && self.same_session(s)
     }
+
+    fn accepts_fork(&self, s: &Summary, by_reply: bool) -> bool {
+        self.live
+            .session_key()
+            .is_some_and(|key| key != s.id.as_str())
+            && (by_reply || self.live.agent_id == s.agent_id)
+            && self.project == s.project_path
+    }
+
+    fn apply_catalog_summary(&mut self, summary: Summary, untitled: &'static str, visible: bool) {
+        self.live.error = None;
+        self.apply_summary(summary, untitled);
+        if visible {
+            self.unread = false;
+        }
+    }
+
+    fn apply_saved_summary(&mut self, summary: Summary, untitled: &'static str, visible: bool) {
+        let was_running = self.running;
+        let explicit_unread = summary.unread;
+        self.apply_summary(summary, untitled);
+        if self.archived {
+            return;
+        }
+        if visible {
+            self.unread = false;
+        } else if explicit_unread.is_none() && was_running && !self.running {
+            self.unread = true;
+        }
+    }
 }
 
 impl Workbench {
+    fn is_session_visible(&self, id: usize) -> bool {
+        self.page == Page::Chat && (self.active == id || self.split.contains(id))
+    }
+
     pub(crate) fn session_change_blocker(&self, id: usize) -> Option<&'static str> {
         self.live.as_ref()?;
         let row = &self.sessions[id];
@@ -165,6 +319,10 @@ impl Workbench {
             Some(super::label("not_found", t))
         } else if row.live.handle.is_none() {
             Some(t.tr("Wait for the session to be saved.", "请等待会话保存完成。"))
+        } else if row.live.regenerating() {
+            Some(t.tr("Regenerating title…", "正在重新生成标题…"))
+        } else if row.live.forking() {
+            Some(t.tr("Forking session…", "正在复制会话…"))
         } else if row.live.changing() {
             Some(t.tr("Saving session changes…", "正在保存会话更改…"))
         } else {
@@ -230,6 +388,187 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn toggle_session_unread(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
+        if self.is_session_visible(id) {
+            self.notice(
+                self.theme
+                    .tr("This session is in view.", "此会话当前可见。"),
+                cx,
+            );
+            return false;
+        }
+        let unread = !self.sessions[id].unread;
+        if self.live.is_some() {
+            return self.change_session(id, Change::MarkUnread(unread), cx);
+        }
+        self.sessions[id].unread = unread;
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn regenerate_live_session_title(
+        &mut self,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none() {
+            return false;
+        }
+        let language = self.theme.tr("en", "zh-CN").to_owned();
+        if self.change_session(id, Change::RegenerateTitle(language), cx) {
+            self.notice(
+                self.theme.tr("Regenerating title…", "正在重新生成标题…"),
+                cx,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn fork_live_session(
+        &mut self,
+        id: usize,
+        same_worktree: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none() {
+            return false;
+        }
+        let t = self.theme;
+        if !self.sessions[id].live.can_fork() {
+            self.notice(
+                t.tr(
+                    "Only top-level sessions can be forked.",
+                    "只能复制顶层会话。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        if let Some(reason) = self.sessions[id].fork_blocker(t) {
+            self.notice(reason, cx);
+            return false;
+        }
+        let live_worktree = self.sessions[id].has_live_worktree();
+        if same_worktree && !live_worktree {
+            self.notice(super::label("not_found", t), cx);
+            return false;
+        }
+        let worktree = if same_worktree {
+            Some(ForkWorktree::Same)
+        } else if live_worktree {
+            Some(ForkWorktree::New)
+        } else {
+            None
+        };
+        if self.change_session(
+            id,
+            Change::Fork {
+                worktree,
+                anchor: None,
+            },
+            cx,
+        ) {
+            self.notice(t.tr("Forking session…", "正在复制会话…"), cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn live_reply_anchor(&self, id: usize, index: usize) -> Option<String> {
+        self.live.as_ref()?;
+        let row = self.sessions.get(id)?;
+        if self.session_change_blocker(id).is_some()
+            || !row.live.current()
+            || !row.live.can_fork()
+            || row.fork_blocker(self.theme).is_some()
+        {
+            return None;
+        }
+        if !matches!(
+            row.messages.get(index),
+            Some(crate::session::Message::Assistant(_))
+        ) {
+            return None;
+        }
+        let anchor = self.host.as_ref()?.message_anchor(id, index)?;
+        valid_anchor(anchor).then(|| anchor.to_owned())
+    }
+
+    pub(crate) fn fork_live_reply(
+        &mut self,
+        id: usize,
+        anchor: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none() || id >= self.sessions.len() {
+            return false;
+        }
+        let t = self.theme;
+        if let Some(reason) = self.session_change_blocker(id) {
+            self.notice(reason, cx);
+            return false;
+        }
+        if !self.sessions[id].live.can_fork() {
+            self.notice(
+                t.tr(
+                    "Only top-level sessions can be forked.",
+                    "只能复制顶层会话。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        if let Some(reason) = self.sessions[id].fork_blocker(t) {
+            self.notice(reason, cx);
+            return false;
+        }
+        let verified = self.sessions[id].live.current()
+            && valid_anchor(&anchor)
+            && self
+                .host
+                .as_ref()
+                .and_then(|host| host.message_index(id, &anchor))
+                .is_some_and(|index| {
+                    self.host
+                        .as_ref()
+                        .and_then(|host| host.message_anchor(id, index))
+                        == Some(anchor.as_str())
+                        && matches!(
+                            self.sessions[id].messages.get(index),
+                            Some(crate::session::Message::Assistant(_))
+                        )
+                });
+        if !verified {
+            self.notice(
+                t.tr(
+                    "This reply can no longer be forked. Refresh the conversation and try again.",
+                    "无法从这条回复复制会话，请刷新会话后重试。",
+                ),
+                cx,
+            );
+            return false;
+        }
+        let worktree = self.sessions[id]
+            .has_live_worktree()
+            .then_some(ForkWorktree::New);
+        if self.change_session(
+            id,
+            Change::Fork {
+                worktree,
+                anchor: Some(anchor),
+            },
+            cx,
+        ) {
+            self.notice(t.tr("Forking session…", "正在复制会话…"), cx);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn archive_live_session(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         self.change_session(id, Change::Archive, cx)
     }
@@ -279,9 +618,12 @@ impl Workbench {
                 .push(Session::blank(String::new(), self.theme));
             self.sessions.len() - 1
         });
-        let row = &mut self.sessions[id];
-        row.live.error = None;
-        row.apply_summary(summary, self.theme.tr("Untitled session", "未命名会话"));
+        let visible = self.is_session_visible(id);
+        self.sessions[id].apply_catalog_summary(
+            summary,
+            self.theme.tr("Untitled session", "未命名会话"),
+            visible,
+        );
         id
     }
 
@@ -361,14 +703,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        let row = &mut self.sessions[id];
-        if !row.owns_summary(&summary) {
+        if !self.sessions[id].owns_summary(&summary) {
             return Err("invalid_session_id");
         }
-        let was_running = row.running;
+        let visible = self.is_session_visible(id);
+        let row = &mut self.sessions[id];
         let was_waiting = row.waiting;
         let was_archived = row.archived;
-        row.apply_summary(summary, self.theme.tr("Untitled session", "未命名会话"));
+        row.apply_saved_summary(
+            summary,
+            self.theme.tr("Untitled session", "未命名会话"),
+            visible,
+        );
         if row.archived {
             if !was_archived {
                 self.leave_removed_session(id, window, cx);
@@ -377,9 +723,6 @@ impl Workbench {
                 }
             }
             return Ok(());
-        }
-        if was_running && !row.running && (id != self.active || self.page != Page::Chat) {
-            row.unread = true;
         }
         if was_archived {
             self.live
@@ -469,11 +812,26 @@ impl Workbench {
         };
         let t = self.theme;
         let mut project_failed = false;
+        let mut forked_id = None;
         let reply = result
             .and_then(|data| serde_json::from_value::<Reply>(data).map_err(|_| "conflict".into()))
             .and_then(|reply| {
                 if !change.confirmed(&reply) {
                     return Err("conflict".into());
+                }
+                if let Change::Fork { anchor, .. } = &change {
+                    if !self.sessions[id].accepts_fork(&reply.session, anchor.is_some())
+                        || self
+                            .live
+                            .as_ref()
+                            .unwrap()
+                            .rows
+                            .contains_key(&reply.session.id)
+                    {
+                        return Err("conflict".into());
+                    }
+                    forked_id = Some(self.catalog_row(reply.session));
+                    return Ok(());
                 }
                 self.update_saved_session(id, reply.session, window, cx)
                     .map_err(String::from)?;
@@ -493,7 +851,41 @@ impl Workbench {
                 "session_busy" if matches!(change, Change::Archive) => {
                     super::label("archive_busy", t)
                 }
-                "session_busy" | "not_found" => super::label(&error, t),
+                "session_busy" if matches!(change, Change::Fork { .. }) => t.tr(
+                    "Wait for the session to be ready before forking.",
+                    "请等待会话就绪后再复制。",
+                ),
+                "invalid_entry" | "invalid_request"
+                    if matches!(
+                        change,
+                        Change::Fork {
+                            anchor: Some(_),
+                            ..
+                        }
+                    ) =>
+                {
+                    t.tr(
+                        "This reply can no longer be forked. Refresh the conversation and try again.",
+                        "无法从这条回复复制会话，请刷新会话后重试。",
+                    )
+                }
+                "empty_text" if matches!(change, Change::RegenerateTitle(_)) => t.tr(
+                    "Send a message before regenerating the title.",
+                    "请先发送消息再重新生成标题。",
+                ),
+                "agent_unavailable" if matches!(change, Change::Fork { .. }) => t.tr(
+                    "This agent is unavailable or does not support forking.",
+                    "当前智能体不可用或不支持复制会话。",
+                ),
+                "agent_unavailable" if matches!(change, Change::RegenerateTitle(_)) => t.tr(
+                    "No lightweight model is available to regenerate the title.",
+                    "没有可用于重新生成标题的轻量模型。",
+                ),
+                "operation_restricted" if matches!(change, Change::Fork { .. }) => t.tr(
+                    "Only top-level sessions can be forked.",
+                    "只能复制顶层会话。",
+                ),
+                "auth_required" | "session_busy" | "not_found" => super::label(&error, t),
                 "invalid_session_id" | "conflict" => t.tr(
                     "Could not confirm this change. Reconnect to check the session.",
                     "未能确认更改，请重新连接并核对会话。",
@@ -508,6 +900,19 @@ impl Workbench {
         }
         match change {
             Change::Pin(true) => self.sidebar.pinned_collapsed = false,
+            Change::RegenerateTitle(_) => {
+                self.notice(t.tr("Title updated.", "已更新会话标题。"), cx);
+            }
+            Change::Fork { .. } => {
+                if let Some(new_id) = forked_id {
+                    if self.overlay.is_none() {
+                        self.open_session(new_id, window, cx);
+                        self.locate_active_session(cx);
+                    } else {
+                        self.notice(t.tr("Forked session created.", "已复制为新会话。"), cx);
+                    }
+                }
+            }
             Change::Restore {
                 active,
                 page,
@@ -651,5 +1056,205 @@ mod tests {
         assert!(!row.pinned && !row.archived);
         assert_eq!(row.live.session_key(), Some("saved"));
         assert!(row.live.handle.is_none());
+    }
+
+    #[test]
+    fn unread_and_regenerate_and_fork_replies_require_exact_confirmation() {
+        let mut row = saved();
+        assert_eq!(row.live.copy_id(), Some("saved"));
+        assert!(row.live.can_fork());
+
+        let mark_unread = Change::MarkUnread(true);
+        assert_eq!(
+            mark_unread.request("current"),
+            json!({"action": "markUnread", "handle": "current", "unread": true})
+        );
+        assert!(!mark_unread.confirmed(&Reply {
+            action: "markUnread".into(),
+            session: summary(json!({})),
+            project: None,
+            project_failed: false,
+        }));
+        assert!(!mark_unread.confirmed(&Reply {
+            action: "markUnread".into(),
+            session: summary(json!({"unread": false})),
+            project: None,
+            project_failed: false,
+        }));
+        assert!(mark_unread.confirmed(&Reply {
+            action: "markUnread".into(),
+            session: summary(json!({"unread": true})),
+            project: None,
+            project_failed: false,
+        }));
+        assert!(mark_unread.confirmed(&Reply {
+            action: "markUnread".into(),
+            session: summary(json!({"unread": false, "permissionCount": 1})),
+            project: None,
+            project_failed: false,
+        }));
+        let mark_read = Change::MarkUnread(false);
+        assert!(!mark_read.confirmed(&Reply {
+            action: "markUnread".into(),
+            session: summary(json!({"unread": true})),
+            project: None,
+            project_failed: false,
+        }));
+        assert!(mark_read.confirmed(&Reply {
+            action: "markUnread".into(),
+            session: summary(json!({"unread": false})),
+            project: None,
+            project_failed: false,
+        }));
+
+        let regen = Change::RegenerateTitle("zh-CN".into());
+        assert_eq!(
+            regen.request("current"),
+            json!({"action": "regenerateTitle", "handle": "current", "language": "zh-CN"})
+        );
+        assert!(!regen.confirmed(&Reply {
+            action: "regenerateTitle".into(),
+            session: summary(json!({"title": "   "})),
+            project: None,
+            project_failed: false,
+        }));
+        assert!(regen.confirmed(&Reply {
+            action: "regenerateTitle".into(),
+            session: summary(json!({"title": "AI 标题"})),
+            project: None,
+            project_failed: false,
+        }));
+
+        let fork = Change::Fork {
+            worktree: Some(ForkWorktree::Same),
+            anchor: None,
+        };
+        assert_eq!(
+            fork.request("current"),
+            json!({"action": "fork", "handle": "current", "worktree": "same"})
+        );
+        let reply_anchor = "a".repeat(64);
+        assert!(valid_anchor(&reply_anchor));
+        assert!(!valid_anchor("not-a-hex-anchor"));
+        assert!(!valid_anchor(&"A".repeat(64)));
+        let reply_fork = Change::Fork {
+            worktree: Some(ForkWorktree::New),
+            anchor: Some(reply_anchor.clone()),
+        };
+        assert_eq!(
+            reply_fork.request("current"),
+            json!({
+                "action": "fork",
+                "handle": "current",
+                "worktree": "new",
+                "anchor": reply_anchor,
+            })
+        );
+        let valid_fork = summary(json!({
+            "id": "forked",
+            "handle": "fork-handle",
+            "title": "Original (fork)",
+            "createdAt": 10,
+            "updatedAt": 10,
+            "unread": false
+        }));
+        assert!(fork.confirmed(&Reply {
+            action: "fork".into(),
+            session: summary(json!({
+                "id": "forked",
+                "handle": "fork-handle",
+                "title": "Original (fork)",
+                "createdAt": 10,
+                "updatedAt": 10,
+                "unread": false
+            })),
+            project: None,
+            project_failed: false,
+        }));
+        assert!(row.accepts_fork(&valid_fork, false));
+        assert!(!row.accepts_fork(
+            &summary(json!({"id": "saved", "handle": "fork-handle"})),
+            false
+        ));
+        assert!(!row.accepts_fork(
+            &summary(json!({
+                "id": "forked",
+                "handle": "fork-handle",
+                "projectPath": "/other"
+            })),
+            false
+        ));
+        let takeover_fork = summary(json!({
+            "id": "forked",
+            "handle": "fork-handle",
+            "agentId": "claude-code"
+        }));
+        assert!(!row.accepts_fork(&takeover_fork, false));
+        assert!(row.accepts_fork(&takeover_fork, true));
+        assert!(!fork.confirmed(&Reply {
+            action: "fork".into(),
+            session: summary(json!({"id": "forked", "handle": "fork-handle", "pinnedAt": 2})),
+            project: None,
+            project_failed: false,
+        }));
+        assert!(!fork.confirmed(&Reply {
+            action: "fork".into(),
+            session: summary(json!({"id": "forked", "handle": "fork-handle", "child": true})),
+            project: None,
+            project_failed: false,
+        }));
+        assert!(!fork.confirmed(&Reply {
+            action: "fork".into(),
+            session: summary(json!({"id": "forked", "handle": ""})),
+            project: None,
+            project_failed: false,
+        }));
+        row.live.unlisted = true;
+        assert_eq!(row.live.copy_id(), None);
+    }
+
+    #[test]
+    fn unread_reconciles_visible_sessions_reconnects_and_legacy_fallback() {
+        let mut hidden = saved();
+        hidden.apply_catalog_summary(summary(json!({"unread": true})), "Untitled", false);
+        assert!(hidden.unread);
+
+        // Visible active/split rows must never be marked unread on reconnect or summary push.
+        let mut active = saved();
+        active.apply_catalog_summary(summary(json!({"unread": true})), "Untitled", true);
+        assert!(!active.unread);
+        active.apply_saved_summary(
+            summary(json!({"status": "running", "unread": false})),
+            "Untitled",
+            true,
+        );
+        active.apply_saved_summary(
+            summary(json!({"status": "ready", "unread": true})),
+            "Untitled",
+            true,
+        );
+        assert!(!active.unread);
+
+        // Explicit `unread: false` prevents false unread when a turn finishes already read elsewhere.
+        hidden.apply_saved_summary(
+            summary(json!({"status": "running", "unread": false})),
+            "Untitled",
+            false,
+        );
+        assert!(!hidden.unread && hidden.running);
+        hidden.apply_saved_summary(
+            summary(json!({"status": "ready", "unread": false})),
+            "Untitled",
+            false,
+        );
+        assert!(!hidden.unread);
+
+        // Legacy payload without `unread` keeps turn-completion inference for hidden rows only.
+        hidden.apply_saved_summary(summary(json!({"status": "running"})), "Untitled", false);
+        hidden.apply_saved_summary(summary(json!({"status": "ready"})), "Untitled", false);
+        assert!(hidden.unread);
+        // Reconnect with explicit `unread: false` clears persisted unread.
+        hidden.apply_catalog_summary(summary(json!({"unread": false})), "Untitled", false);
+        assert!(!hidden.unread);
     }
 }

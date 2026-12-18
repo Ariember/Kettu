@@ -7,8 +7,8 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke,
-    Pixels, Point, Role, ScrollHandle, Window, div, prelude::*, px,
+    AnyElement, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, KeyDownEvent,
+    Keystroke, Pixels, Point, Role, ScrollHandle, Window, div, prelude::*, px,
 };
 use gpui_component::tooltip::Tooltip;
 use std::time::{Duration, Instant};
@@ -24,6 +24,8 @@ enum Command {
     Regenerate,
     Pin,
     Read,
+    Fork,
+    ForkSame,
     NewSession,
     Split,
     Right,
@@ -98,6 +100,7 @@ impl Item {
 
 #[derive(Default)]
 struct Placement {
+    is_live: bool,
     in_header: bool,
     split: bool,
     shown: bool,
@@ -121,6 +124,7 @@ impl Menu {
             &app.sessions[id],
             app.theme,
             Placement {
+                is_live: app.live.is_some(),
                 in_header,
                 split: app.split.is_split(),
                 shown,
@@ -149,13 +153,18 @@ impl Menu {
             Some("R"),
         )
         .disabled(place.change_blocked);
-        let regenerate = Item::new(
-            Regenerate,
-            "SparklesIcon",
-            t.tr("Regenerate title with AI", "用 AI 重新生成标题"),
-            None,
-        )
-        .disabled(unavailable);
+        let regenerate_label = if session.live.regenerating() {
+            t.tr("Regenerating title…", "正在重新生成标题…")
+        } else {
+            t.tr("Regenerate title with AI", "用 AI 重新生成标题")
+        };
+        let regenerate = Item::new(Regenerate, "SparklesIcon", regenerate_label, None).disabled(
+            if place.is_live {
+                place.change_blocked
+            } else {
+                unavailable
+            },
+        );
         let pin = if session.pinned {
             Item::new(Pin, "PinOffIcon", t.tr("Unpin", "取消置顶"), Some("P"))
         } else {
@@ -167,22 +176,67 @@ impl Menu {
                 "只能置顶顶层会话。",
             ))
         }));
+        let live_worktree = session.has_live_worktree();
+        let fork_disabled = if !place.is_live {
+            unavailable
+        } else {
+            place
+                .change_blocked
+                .or_else(|| {
+                    (!session.live.can_fork()).then_some(t.tr(
+                        "Only top-level sessions can be forked.",
+                        "只能复制顶层会话。",
+                    ))
+                })
+                .or_else(|| session.fork_blocker(t))
+        };
+        let fork_label = if session.live.forking() {
+            t.tr("Forking session…", "正在复制会话…")
+        } else if live_worktree {
+            t.tr("Fork in a new worktree", "复制到新工作树")
+        } else if in_header {
+            t.tr("Fork from here", "从这里另开会话")
+        } else {
+            t.tr("Fork", "复制为新会话")
+        };
+        let fork = Item::new(Fork, "GitForkIcon", fork_label, Some("F")).disabled(fork_disabled);
+        let fork_same = live_worktree.then(|| {
+            Item::new(
+                ForkSame,
+                "GitForkIcon",
+                t.tr("Fork in the same worktree", "复制到当前工作树"),
+                None,
+            )
+            .disabled(fork_disabled)
+        });
+        let copy_disabled = if place.is_live {
+            if session.live.is_unlisted() {
+                Some(crate::host::live::label("not_found", t))
+            } else if session.live.copy_id().is_none() {
+                Some(t.tr("Wait for the session to be saved.", "请等待会话保存完成。"))
+            } else {
+                None
+            }
+        } else {
+            Some(t.tr(
+                "This preview has no saved session ID.",
+                "预览会话没有已保存的会话 ID。",
+            ))
+        };
         let copy = Item::new(
             CopyId,
             "Copy01Icon",
             t.tr("Copy session ID", "复制会话 ID"),
             None,
         )
-        .disabled(Some(t.tr(
-            "This preview has no saved session ID.",
-            "预览会话没有已保存的会话 ID。",
-        )));
+        .disabled(copy_disabled);
         let mut items = Vec::new();
         if in_header {
+            items.extend([rename, regenerate, pin, fork]);
+            if let Some(same) = fork_same {
+                items.push(same);
+            }
             items.extend([
-                rename,
-                regenerate,
-                pin,
                 Item::new(
                     Terminal,
                     "ComputerTerminal01Icon",
@@ -203,18 +257,26 @@ impl Menu {
                 Item::new(Read, "ViewIcon", read_label, Some("U")).disabled(
                     place
                         .visible
-                        .then_some(t.tr("This session is in view.", "此会话当前可见。")),
+                        .then_some(t.tr("This session is in view.", "此会话当前可见。"))
+                        .or(if place.is_live {
+                            place.change_blocked
+                        } else {
+                            None
+                        }),
                 ),
                 rename,
                 regenerate,
-                Item::new(
-                    NewSession,
-                    "Add01Icon",
-                    t.tr("New session", "新建会话"),
-                    None,
-                )
-                .separated(),
+                fork.separated(),
             ]);
+            if let Some(same) = fork_same {
+                items.push(same);
+            }
+            items.push(Item::new(
+                NewSession,
+                "Add01Icon",
+                t.tr("New session", "新建会话"),
+                None,
+            ));
             if !place.shown {
                 items.push(
                     Item::new(
@@ -273,7 +335,14 @@ impl Menu {
                 t.tr("Delete…", "删除…"),
                 Some("Backspace"),
             )
-            .disabled(unavailable),
+            .disabled(if place.is_live {
+                Some(t.tr(
+                    "Use Archive to remove a session from the sidebar.",
+                    "请使用“归档”将会话移出侧栏。",
+                ))
+            } else {
+                unavailable
+            }),
         );
         items[ending].separator = true;
         let sides = [
@@ -415,25 +484,49 @@ impl Workbench {
             Some(Overlay::SessionMore(id, _)) => (id, true),
             _ => return,
         };
-        let session = &mut self.sessions[id];
         match command {
             Command::Rename => self.rename_session(id, in_header, window, cx),
+            Command::Regenerate => {
+                if self.regenerate_live_session_title(id, cx) {
+                    self.dismiss(window, cx);
+                }
+            }
             Command::Pin => {
                 self.toggle_session_pin(id, cx);
                 self.dismiss(window, cx);
             }
             Command::Read => {
-                session.unread = !session.unread;
-                self.dismiss(window, cx);
+                if self.toggle_session_unread(id, cx) {
+                    self.dismiss(window, cx);
+                }
+            }
+            Command::Fork => {
+                if self.fork_live_session(id, false, cx) {
+                    self.dismiss(window, cx);
+                }
+            }
+            Command::ForkSame => {
+                if self.fork_live_session(id, true, cx) {
+                    self.dismiss(window, cx);
+                }
             }
             Command::NewSession | Command::Leave => {
-                let project = session.project.clone();
+                let project = self.sessions[id].project.clone();
                 self.new_session(Some(project), window, cx);
             }
             Command::Terminal => {
                 self.focus_split(id, window, cx);
                 self.dismiss(window, cx);
                 self.show_pane(Some(Pane::Terminal), cx);
+            }
+            Command::CopyId => {
+                if self.live.is_some()
+                    && let Some(key) = self.sessions[id].live.copy_id().map(str::to_owned)
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(key));
+                    self.notice(self.theme.tr("Copied the session ID", "已复制会话 ID"), cx);
+                    self.dismiss(window, cx);
+                }
             }
             Command::Right | Command::Below => {
                 self.open_session_in_split(id, command == Command::Below, window, cx)
@@ -447,7 +540,7 @@ impl Workbench {
                 self.export_conversation(id, window, cx);
             }
             Command::Archive => self.archive(id, window, cx),
-            Command::Split | Command::Regenerate | Command::CopyId | Command::Delete => {}
+            Command::Split | Command::Delete => {}
         }
     }
 
@@ -874,5 +967,73 @@ mod tests {
         assert_eq!(right.y + right.height, 685.);
         let sub = right.submenu(right.y, 960., 690., 32.);
         assert!(sub.x + sub.width < right.x);
+    }
+
+    #[test]
+    fn live_menu_enables_real_session_actions_without_preview_copy() {
+        let t = sample_theme(true);
+        let mut session = Session::blank("/project".into(), t);
+        let draft = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                is_live: true,
+                change_blocked: Some("请等待会话保存完成。"),
+                ..Default::default()
+            },
+        );
+        let find =
+            |menu: &Menu, cmd: Command| menu.items.iter().find(|i| i.command == cmd).copied();
+        assert_eq!(
+            find(&draft, Command::CopyId).unwrap().disabled,
+            Some("请等待会话保存完成。")
+        );
+        assert_eq!(command(&draft, "f"), None);
+        assert_eq!(command(&draft, "u"), None);
+        assert_eq!(
+            find(&draft, Command::Delete).unwrap().disabled,
+            Some("请使用“归档”将会话移出侧栏。")
+        );
+
+        let saved_row = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                is_live: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            find(&saved_row, Command::Regenerate).unwrap().disabled,
+            None
+        );
+        assert_eq!(command(&saved_row, "f"), Some(Command::Fork));
+        assert_eq!(command(&saved_row, "u"), Some(Command::Read));
+        assert!(find(&saved_row, Command::ForkSame).is_none());
+
+        session.worktree = Some(crate::composer::worktree::SessionWorktree {
+            branch: "kettu/feat".into(),
+            path: "/project/.wt".into(),
+            base: "main".into(),
+            state: "ready".into(),
+        });
+        let wt_header = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                is_live: true,
+                in_header: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            find(&wt_header, Command::Fork).unwrap().title,
+            "复制到新工作树"
+        );
+        assert_eq!(
+            find(&wt_header, Command::ForkSame).unwrap().title,
+            "复制到当前工作树"
+        );
+        assert_eq!(find(&wt_header, Command::ForkSame).unwrap().disabled, None);
     }
 }

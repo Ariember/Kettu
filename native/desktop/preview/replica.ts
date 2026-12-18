@@ -25,6 +25,7 @@ import {
   displayInfo,
   isRunningStatus,
   mapSessionQueue,
+  messageAnchor,
   MessageMapper,
   PreviewError,
   sameWireMessage,
@@ -138,6 +139,9 @@ function formValues(fields: FormField[], answers: QuestionAnswer[]): FormValues 
 
 interface SessionSlot {
   readonly permissionReplies: Map<string, string>
+  readonly entryAnchors: Map<string, string>
+  replyAnchorState: ThreadState | null
+  replyByAnchor: Map<string, string | null>
   readonly id: number
   readonly sessionId: string
   gen: number
@@ -243,6 +247,54 @@ export class ReplicaManager {
   }
 
   /**
+   * Resolves an opaque live message anchor in the currently visible replica to its unique
+   * non-streaming agent entry id. Rejects fake, stale, detached, non-agent or ambiguous anchors.
+   */
+  forkReplyEntry(id: number, sessionId: string, anchor: string): string | undefined {
+    if (!this.live || this.closed || !/^[a-f0-9]{64}$/.test(anchor)) return undefined
+    const slot = this.slotsById.get(id)
+    if (!slot || slot.sessionId !== sessionId || this.slotsBySessionId.get(sessionId) !== slot)
+      return undefined
+    if (slot.suppressEmit || !slot.lastSent) return undefined
+    this.applyIncomingLiveBatches(slot)
+    if (slot.snapshotInFlight || slot.pendingOverflowed || slot.pendingBeforeSnapshot.length)
+      return undefined
+    const state = slot.state
+    if (!state || state.session.id !== slot.sessionId) return undefined
+
+    let paintedMatches = 0
+    for (const message of slot.lastSent.messages) {
+      if (message.kind === 'assistant' && message.anchor === anchor) {
+        if (++paintedMatches > 1) return undefined
+      }
+    }
+    if (paintedMatches !== 1) return undefined
+
+    if (slot.replyAnchorState !== state) {
+      const byAnchor = new Map<string, string | null>()
+      for (const entryId of state.order) {
+        const entry = state.byId[entryId]
+        if (entry?.kind !== 'agent' || entry.streaming || entry.markdown.length === 0) continue
+        let key = slot.entryAnchors.get(entryId)
+        if (key === undefined) {
+          key = messageAnchor(slot.sessionId, entryId)
+          slot.entryAnchors.set(entryId, key)
+        }
+        byAnchor.set(key, byAnchor.has(key) ? null : entryId)
+      }
+      slot.replyByAnchor = byAnchor
+      slot.replyAnchorState = state
+    }
+
+    const entryId = slot.replyByAnchor.get(anchor)
+    if (!entryId) return undefined
+    const entry = state.byId[entryId]
+    return entry?.kind === 'agent' && !entry.streaming && entry.markdown.length > 0
+      ? entryId
+      : undefined
+  }
+
+  /**
    * Registers `(id, sessionId)`, watches and opens the session while buffering any pre-snapshot or
    * out-of-order `session.patches`, and waits until its initial snapshot has settled.
    */
@@ -258,6 +310,9 @@ export class ReplicaManager {
     }
     const slot: SessionSlot = {
       permissionReplies: new Map(),
+      entryAnchors: new Map(),
+      replyAnchorState: null,
+      replyByAnchor: new Map(),
       id,
       sessionId,
       gen: ++this.nextGen,

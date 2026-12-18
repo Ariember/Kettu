@@ -73,6 +73,10 @@ export class LiveClient {
       this.drafts.has(id) ||
       this.activeDraftChecks.has(id) ||
       this.preview?.req.id === id,
+    (id, sessionId, anchor) =>
+      !this.closing && this.epochs.has(id) && this.bindings.get(id) === sessionId
+        ? this.replicas.forkReplyEntry(id, sessionId, anchor)
+        : undefined,
   )
   private readonly bindings = new Map<number, string>()
   private readonly epochs = new Map<number, number>()

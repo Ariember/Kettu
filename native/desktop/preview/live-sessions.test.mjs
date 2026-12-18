@@ -4,7 +4,15 @@ import console from 'node:console'
 import path from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 
-export async function verifyLiveSessions(LiveClient) {
+function makePortError(PortError, code, message) {
+  if (PortError) return new PortError({ code, message })
+  const error = new Error(message)
+  error.name = 'PortRequestError'
+  error.code = code
+  return error
+}
+
+export async function verifyLiveSessions(LiveClient, PortError) {
   const hidden = 'private-host-field-041'
   const projectPath = path.resolve('session-project')
   const saved = {
@@ -41,7 +49,9 @@ export async function verifyLiveSessions(LiveClient) {
   const frames = []
   const params = (name) => calls.filter(([method]) => method === name).map(([, data]) => data)
   const mutations = () =>
-    calls.filter(([name]) => /^sessions\.(rename|pin|archive|unarchive)$/.test(name))
+    calls.filter(([name]) =>
+      /^sessions\.(rename|pin|markUnread|regenerateTitle|fork|archive|unarchive)$/.test(name),
+    )
   let client
   let lookup
   let snapshot = {}
@@ -52,6 +62,12 @@ export async function verifyLiveSessions(LiveClient) {
   let rejectWrite = false
   let ignoreWrite = false
   let broadcast = false
+  let regenerateResponse
+  let regenerateError
+  let forkResponse
+  let forkError
+  let forkCount = 0
+  let openEntries = new Map()
   const port = {
     async request(method, data) {
       calls.push([method, data])
@@ -99,7 +115,7 @@ export async function verifyLiveSessions(LiveClient) {
               usage: null,
               error: null,
             },
-            entries: [],
+            entries: openEntries.get(record.id) ?? [],
             older: null,
             plan: null,
             seq: 1,
@@ -110,9 +126,58 @@ export async function verifyLiveSessions(LiveClient) {
           return
         case 'sessions.rename':
         case 'sessions.pin':
+        case 'sessions.markUnread':
+        case 'sessions.regenerateTitle':
+        case 'sessions.fork':
         case 'sessions.archive':
         case 'sessions.unarchive':
           if (rejectWrite) throw new Error(hidden)
+          if (method === 'sessions.regenerateTitle') {
+            if (regenerateError) throw regenerateError
+            const nextTitle =
+              regenerateResponse !== undefined
+                ? regenerateResponse
+                : {
+                    title: data.language === 'zh-CN' ? 'AI 中文标题' : 'AI English Title',
+                    agent: hidden,
+                    fallbackFrom: hidden,
+                  }
+            if (!ignoreWrite && typeof nextTitle?.title === 'string' && nextTitle.title.trim()) {
+              record.title = nextTitle.title
+              if (broadcast) client.receive({ type: 'session.summary', summary: { ...record } })
+            }
+            return nextTitle
+          }
+          if (method === 'sessions.fork') {
+            if (forkError) throw forkError
+            if (forkResponse !== undefined) return forkResponse
+            const forked = {
+              ...record,
+              id: `fork-${++forkCount}`,
+              title: `${record.title ?? 'Session'} (fork)`,
+              createdAt: 100 + forkCount,
+              updatedAt: 100 + forkCount,
+              pinnedAt: null,
+              archivedAt: null,
+              attention: 'none',
+              acpSessionId: hidden,
+              provider: { providerId: hidden },
+              error: hidden,
+              ...(record.worktree && data.worktree !== 'same'
+                ? {
+                    worktree: {
+                      ...record.worktree,
+                      branch: `${record.worktree.branch}-fork-${forkCount}`,
+                      path: `${record.worktree.path}-fork-${forkCount}`,
+                    },
+                  }
+                : {}),
+            }
+            records.push(forked)
+            // Real host broadcasts session.summary before sessions.fork resolves.
+            client.receive({ type: 'session.summary', summary: { ...forked } })
+            return { ...forked }
+          }
           if (afterWrite) {
             lookup = { summary: afterWrite }
             return
@@ -120,6 +185,9 @@ export async function verifyLiveSessions(LiveClient) {
           if (ignoreWrite) return
           if (method === 'sessions.rename') record.title = data.title ?? 'Generated'
           if (method === 'sessions.pin') record.pinnedAt = data.pinned ? 3 : null
+          if (method === 'sessions.markUnread') {
+            record.attention = data.unread ? 'unread' : 'none'
+          }
           if (method === 'sessions.archive') {
             record.archivedAt = 4
             record.pinnedAt = null
@@ -142,7 +210,7 @@ export async function verifyLiveSessions(LiveClient) {
       },
       {
         profile: '',
-        settings: { remember: async (id) => remembered.push(id) },
+        settings: { remember: async (id) => remembered.push(id), locale: () => 'en' },
         agentsReady: () => Promise.resolve(),
       },
     )
@@ -408,16 +476,359 @@ export async function verifyLiveSessions(LiveClient) {
   assert.equal(frames.shift().session.archivedAt, null)
   assert.equal(await checkProject(projectPath), 'project_unavailable')
   await client.close()
+
+  // Live menu actions: persistent markUnread, explicit regenerateTitle, and whole-session fork.
+  saved.archivedAt = null
+  saved.attention = 'none'
+  other.attention = 'unread'
+  projects = [project]
+  const liveCatalog = await connect()
+  const savedLive = liveCatalog.find((s) => s.id === 'saved')
+  const otherLive = liveCatalog.find((s) => s.id === 'other')
+  const childLive = liveCatalog.find((s) => s.id === 'child')
+  const scratchLive = liveCatalog.find((s) => s.id === 'scratch')
+  assert.equal(savedLive.unread, false)
+  assert.equal(otherLive.unread, true)
+  assert.equal('unread' in scratchLive, false)
+
+  // Reject malformed inputs before any host RPC runs.
+  const callsBeforeBad = calls.length
+  for (const bad of [
+    { action: 'markUnread', handle: savedLive.handle, unread: 1 },
+    { action: 'markUnread', handle: savedLive.handle, unread: true, sessionId: 'other' },
+    { action: 'regenerateTitle', handle: savedLive.handle, language: 'fr' },
+    { action: 'regenerateTitle', handle: savedLive.handle, prompt: hidden },
+    { action: 'fork', handle: savedLive.handle, entryId: 'msg-1' },
+    { action: 'fork', handle: savedLive.handle, worktree: 'other' },
+  ]) {
+    assert.ok((await invoke(bad)).error)
+  }
+  assert.equal(calls.length, callsBeforeBad)
+
+  // Persistent markUnread + conflict/mask handling + reconnect preservation.
+  frames.length = 0
+  const markedUnread = await invoke({
+    action: 'markUnread',
+    handle: savedLive.handle,
+    unread: true,
+  })
+  assert.equal(markedUnread.data.action, 'markUnread')
+  assert.equal(markedUnread.data.session.unread, true)
+  assert.deepEqual(params('sessions.markUnread').at(-1), { sessionId: 'saved', unread: true })
+  assert.equal(frames.shift()?.session?.unread, true)
+  ignoreWrite = true
+  assert.equal(
+    (await invoke({ action: 'markUnread', handle: savedLive.handle, unread: false })).error,
+    'conflict',
+  )
+  ignoreWrite = false
+  afterWrite = { ...saved, attention: undefined }
+  assert.equal(
+    (await invoke({ action: 'markUnread', handle: savedLive.handle, unread: false })).error,
+    'conflict',
+  )
+  afterWrite = { ...saved, attention: 'bogus' }
+  assert.equal(
+    (await invoke({ action: 'markUnread', handle: savedLive.handle, unread: false })).error,
+    'request_failed',
+  )
+  lookup = afterWrite = undefined
+  const markedRead = await invoke({ action: 'markUnread', handle: savedLive.handle, unread: false })
+  assert.equal(markedRead.data.session.unread, false)
+  // Higher-priority permission attention does not falsely conflict when marking unread.
+  afterWrite = { ...saved, attention: 'permission', permissionCount: 1 }
+  const maskedUnread = await invoke({
+    action: 'markUnread',
+    handle: savedLive.handle,
+    unread: true,
+  })
+  assert.equal(maskedUnread.data.session.unread, false)
+  lookup = afterWrite = undefined
+  await invoke({ action: 'markUnread', handle: savedLive.handle, unread: true })
+  assert.equal(saved.attention, 'unread')
+
+  // Explicit regenerateTitle (never automatic), language allowlist, empty-session error, conflict.
+  regenerateError = makePortError(PortError, 'conflict', hidden)
+  assert.equal(
+    (await invoke({ action: 'regenerateTitle', handle: savedLive.handle, language: 'zh-CN' }))
+      .error,
+    'empty_text',
+  )
+  regenerateError = undefined
+  regenerateResponse = { title: '   ' }
+  assert.equal(
+    (await invoke({ action: 'regenerateTitle', handle: savedLive.handle })).error,
+    'request_failed',
+  )
+  regenerateResponse = undefined
+  ignoreWrite = true
+  assert.equal(
+    (await invoke({ action: 'regenerateTitle', handle: savedLive.handle, language: 'en' })).error,
+    'conflict',
+  )
+  ignoreWrite = false
+  const regenZh = await invoke({
+    action: 'regenerateTitle',
+    handle: savedLive.handle,
+    language: 'zh-CN',
+  })
+  assert.equal(regenZh.data.action, 'regenerateTitle')
+  assert.equal(regenZh.data.session.title, 'AI 中文标题')
+  assert.deepEqual(params('sessions.regenerateTitle').at(-1), {
+    sessionId: 'saved',
+    language: 'zh-CN',
+  })
+  const regenDefault = await invoke({ action: 'regenerateTitle', handle: savedLive.handle })
+  assert.equal(regenDefault.data.session.title, 'AI English Title')
+  assert.deepEqual(params('sessions.regenerateTitle').at(-1), {
+    sessionId: 'saved',
+    language: 'en',
+  })
+
+  // Whole-session fork: validation, SessionDirectory tracking, worktree modes, no source damage.
+  assert.equal(
+    (await invoke({ action: 'fork', handle: childLive.handle }, 3)).error,
+    'operation_restricted',
+  )
+  assert.equal(
+    (await invoke({ action: 'fork', handle: savedLive.handle, worktree: 'same' })).error,
+    'operation_restricted',
+  )
+  for (const status of ['starting', 'failed', 'auth_required']) {
+    lookup = { summary: { ...saved, status } }
+    assert.equal((await invoke({ action: 'fork', handle: savedLive.handle })).error, 'session_busy')
+  }
+  lookup = undefined
+  for (const badFork of [
+    null,
+    { ...saved },
+    { ...other },
+    { ...saved, id: 'bad-origin', origin: 'subagent' },
+    { ...saved, id: 'bad-archived', archivedAt: 1 },
+    { ...saved, id: 'bad-pinned', pinnedAt: 1 },
+    { ...saved, id: 'bad-child', parentId: 'saved' },
+    { ...saved, id: 'bad-project', projectPath: unrelated.path },
+    { ...saved, id: 'bad-agent', agentId: 'claude-code' },
+    { ...saved, id: 'bad-scratch', scratch: true },
+  ]) {
+    forkResponse = badFork
+    assert.ok((await invoke({ action: 'fork', handle: savedLive.handle })).error)
+  }
+  forkResponse = undefined
+  forkError = makePortError(PortError, 'agent_unavailable', hidden)
+  assert.equal(
+    (await invoke({ action: 'fork', handle: savedLive.handle })).error,
+    'agent_unavailable',
+  )
+  forkError = undefined
+
+  // Open the source row first and confirm forking preserves the open row and tracks the new fork.
+  send({ op: 'open', session: 'saved', epoch: 1 })
+  await client.drain()
+  frames.length = 0
+  const forkedRes = await invoke({ action: 'fork', handle: savedLive.handle })
+  assert.equal(forkedRes.data.action, 'fork')
+  const forked = forkedRes.data.session
+  assert.equal(forked.id, 'fork-1')
+  assert.equal(forked.projectPath, projectPath)
+  assert.equal(forked.unread, false)
+  assert.equal(typeof forked.handle, 'string')
+  assert.notEqual(forked.handle, savedLive.handle)
+  assert.deepEqual(params('sessions.fork').at(-1), { sessionId: 'saved' })
+
+  // The new fork is immediately openable, rememberable, and manageable on its own row index.
+  send({ op: 'open', id: 8, session: forked.id, epoch: 4 })
+  await client.drain()
+  assert(frames.some((frame) => frame.op === 'thread' && frame.id === 8 && frame.epoch === 4))
+  frames.length = 0
+  assert.equal(
+    (await invoke({ action: 'remember', session: forked.id }, 0, 'settings')).data.remembered,
+    true,
+  )
+  const renamedFork = await invoke({ action: 'rename', handle: forked.handle, title: 'Forked' }, 8)
+  assert.equal(renamedFork.data.session.title, 'Forked')
+  assert.equal(saved.title, 'AI English Title')
+
+  // Worktree fork supports both new and same modes.
+  saved.worktree = {
+    branch: 'kettu/main-wt',
+    path: path.resolve('session-project-wt'),
+    base: 'main',
+    state: 'ready',
+  }
+  const wtNew = await invoke({ action: 'fork', handle: savedLive.handle, worktree: 'new' })
+  assert.equal(wtNew.data.session.id, 'fork-2')
+  assert.notEqual(wtNew.data.session.worktree.path, saved.worktree.path)
+  assert.deepEqual(params('sessions.fork').at(-1), { sessionId: 'saved', worktree: 'new' })
+  const wtSame = await invoke({ action: 'fork', handle: savedLive.handle, worktree: 'same' })
+  assert.equal(wtSame.data.session.id, 'fork-3')
+  assert.equal(wtSame.data.session.worktree.path, saved.worktree.path)
+  assert.deepEqual(params('sessions.fork').at(-1), { sessionId: 'saved', worktree: 'same' })
+  await client.close()
+
+  // Reconnect reads back persisted unread state and forked sessions cleanly.
+  frames.length = 0
+  const reconnected = await connect()
+  assert.equal(reconnected.find((s) => s.id === 'saved')?.unread, true)
+  assert.equal(reconnected.find((s) => s.id === 'fork-1')?.title, 'Forked')
+  assert.equal(reconnected.find((s) => s.id === 'fork-3')?.worktree?.path, saved.worktree.path)
+
+  // Reply-anchor fork: identical-text assistant replies resolve to distinct entryIds,
+  // while raw entryId, fake, non-agent/notice, streaming, cross-session and stale anchors fail.
+  const reSaved = reconnected.find((s) => s.id === 'saved')
+  const reOther = reconnected.find((s) => s.id === 'other')
+  openEntries = new Map([
+    [
+      'saved',
+      [
+        { kind: 'user', id: 'u-1', content: [{ type: 'text', text: 'First question' }] },
+        { kind: 'agent', id: 'a-1', markdown: 'Same reply', streaming: false },
+        { kind: 'notice', id: 'n-1', title: 'Notice', description: 'Not an agent reply' },
+        { kind: 'user', id: 'u-2', content: [{ type: 'text', text: 'Second question' }] },
+        { kind: 'agent', id: 'a-2', markdown: 'Same reply', streaming: false },
+        { kind: 'agent', id: 'a-live', markdown: 'Streaming reply', streaming: true },
+      ],
+    ],
+    [
+      'other',
+      [
+        { kind: 'user', id: 'o-u-1', content: [{ type: 'text', text: 'Other prompt' }] },
+        { kind: 'agent', id: 'o-a-1', markdown: 'Same reply', streaming: false },
+      ],
+    ],
+  ])
+  frames.length = 0
+  send({ op: 'open', id: 1, session: 'saved', epoch: 10 })
+  send({ op: 'open', id: 2, session: 'other', epoch: 11 })
+  await client.drain()
+  const savedThread = frames.find((frame) => frame.op === 'thread' && frame.id === 1)
+  const otherThread = frames.find((frame) => frame.op === 'thread' && frame.id === 2)
+  assert.ok(savedThread && otherThread)
+  const userMsg = savedThread.messages[0]
+  const firstSame = savedThread.messages[1]
+  const noticeMsg = savedThread.messages[2]
+  const secondSame = savedThread.messages[4]
+  const streamingMsg = savedThread.messages[5]
+  const otherReply = otherThread.messages[1]
+  assert.equal(firstSame.kind, 'assistant')
+  assert.equal(secondSame.kind, 'assistant')
+  assert.equal(firstSame.text, 'Same reply')
+  assert.equal(secondSame.text, 'Same reply')
+  assert.notEqual(firstSame.anchor, secondSame.anchor)
+  assert.equal(noticeMsg.kind, 'assistant')
+  assert.notEqual(otherReply.anchor, firstSame.anchor)
+
+  const forkCallsBeforeReject = params('sessions.fork').length
+  // Malformed anchor & raw entryId rejected at protocol parsing.
+  for (const bad of [
+    { action: 'fork', handle: reSaved.handle, anchor: 'a-1' },
+    { action: 'fork', handle: reSaved.handle, anchor: 'A'.repeat(64) },
+    { action: 'fork', handle: reSaved.handle, anchor: firstSame.anchor, entryId: 'a-1' },
+  ]) {
+    assert.ok((await invoke(bad, 1)).error)
+  }
+  // Fake, user, notice (renders as assistant), streaming, and cross-session anchors rejected.
+  for (const badAnchor of [
+    '0'.repeat(64),
+    userMsg.anchor,
+    noticeMsg.anchor,
+    streamingMsg.anchor,
+    otherReply.anchor,
+  ]) {
+    assert.equal(
+      (await invoke({ action: 'fork', handle: reSaved.handle, anchor: badAnchor }, 1)).error,
+      'invalid_entry',
+    )
+  }
+  assert.equal(params('sessions.fork').length, forkCallsBeforeReject)
+
+  // Forking first vs second identical-text reply sends the exact respective entryId and keeps safe worktree default.
+  const firstFork = await invoke(
+    { action: 'fork', handle: reSaved.handle, worktree: 'new', anchor: firstSame.anchor },
+    1,
+  )
+  assert.equal(firstFork.data.action, 'fork')
+  assert.notEqual(firstFork.data.session.worktree.path, saved.worktree.path)
+  assert.deepEqual(params('sessions.fork').at(-1), {
+    sessionId: 'saved',
+    entryId: 'a-1',
+    worktree: 'new',
+  })
+
+  const secondFork = await invoke(
+    { action: 'fork', handle: reSaved.handle, anchor: secondSame.anchor },
+    1,
+  )
+  assert.equal(secondFork.data.action, 'fork')
+  assert.notEqual(secondFork.data.session.id, firstFork.data.session.id)
+  assert.deepEqual(params('sessions.fork').at(-1), {
+    sessionId: 'saved',
+    entryId: 'a-2',
+  })
+
+  // Reply fork after a takeover allows the earlier writer's agentId while keeping ownership checks.
+  forkResponse = {
+    ...saved,
+    id: 'fork-takeover',
+    agentId: 'claude-code',
+    createdAt: 200,
+    updatedAt: 200,
+    pinnedAt: null,
+    archivedAt: null,
+    attention: 'none',
+  }
+  const takeoverFork = await invoke(
+    { action: 'fork', handle: reSaved.handle, anchor: firstSame.anchor },
+    1,
+  )
+  assert.equal(takeoverFork.data.session.id, 'fork-takeover')
+  assert.equal(takeoverFork.data.session.agentId, 'claude-code')
+  forkResponse = undefined
+
+  // Stale anchor after thread.reset removes the entry is rejected.
+  client.receive({
+    type: 'session.patches',
+    batch: {
+      sessionId: 'saved',
+      seq: 2,
+      from: 2,
+      patches: [
+        {
+          op: 'thread.reset',
+          entries: [{ kind: 'agent', id: 'a-new', markdown: 'Fresh reply', streaming: false }],
+        },
+      ],
+    },
+  })
+  assert.equal(
+    (await invoke({ action: 'fork', handle: reSaved.handle, anchor: firstSame.anchor }, 1)).error,
+    'invalid_entry',
+  )
+
+  // Stale anchor after detaching the row is rejected without calling sessions.fork.
+  send({ op: 'detach', id: 2, epoch: 11 })
+  await client.drain()
+  const forkCallsBeforeDetached = params('sessions.fork').length
+  assert.equal(
+    (await invoke({ action: 'fork', handle: reOther.handle, anchor: otherReply.anchor }, 2)).error,
+    'invalid_entry',
+  )
+  assert.equal(params('sessions.fork').length, forkCallsBeforeDetached)
+  await client.close()
 }
 
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
-  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-client.ts'), {
+  const options = {
     configFile: false,
     envDir: false,
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
-  })
-  await verifyLiveSessions(module.LiveClient)
+  }
+  const [{ module }, { module: rpc }] = await Promise.all([
+    runnerImport(path.join(import.meta.dirname, 'live-client.ts'), options),
+    runnerImport(path.resolve(import.meta.dirname, '../../../src/shared/port-rpc.ts'), options),
+  ])
+  await verifyLiveSessions(module.LiveClient, rpc.PortRequestError)
   console.log('Live session management checks passed.')
 }

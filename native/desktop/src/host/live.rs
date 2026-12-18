@@ -104,6 +104,8 @@ pub(super) struct Summary {
     #[serde(default)]
     background: bool,
     #[serde(default)]
+    pub(super) unread: Option<bool>,
+    #[serde(default)]
     worktree: Option<crate::composer::worktree::SessionWorktree>,
 }
 
@@ -292,6 +294,11 @@ impl Session {
             self.live.error = None;
         }
         self.archived = summary.archived_at.is_some();
+        if self.archived {
+            self.unread = false;
+        } else if let Some(unread) = summary.unread {
+            self.unread = unread;
+        }
         self.project = summary.project_path;
         self.worktree = summary.worktree;
         self.started_at = time::OffsetDateTime::from_unix_timestamp_nanos(
@@ -1181,5 +1188,42 @@ mod tests {
         assert_eq!((failure.id, failure.epoch), (4, Some(9)));
         assert_eq!(failure.action, "open");
         assert_eq!(failure.error, "snapshot_failed");
+    }
+
+    #[test]
+    fn summary_unread_syncs_explicit_state_and_preserves_legacy_payloads() {
+        let make = |extra: serde_json::Value| -> Summary {
+            let mut record = json!({
+                "id": "saved",
+                "agentId": "codex",
+                "projectPath": "/project",
+                "title": "Earlier",
+                "createdAt": 2000,
+                "updatedAt": 4000,
+                "permissionCount": 0,
+                "status": "closed"
+            });
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            from_value(record).unwrap()
+        };
+
+        let mut row = draft();
+        row.apply_summary(make(json!({"unread": true})), "Untitled session");
+        assert!(row.unread);
+        // Legacy summary without `unread` keeps prior state intact.
+        row.apply_summary(make(json!({})), "Untitled session");
+        assert!(row.unread);
+        // Explicit `unread: false` clears the flag on reconnect or read.
+        row.apply_summary(make(json!({"unread": false})), "Untitled session");
+        assert!(!row.unread);
+        // Archiving always clears unread even if an old payload carried it.
+        row.apply_summary(
+            make(json!({"unread": true, "archivedAt": 5000})),
+            "Untitled session",
+        );
+        assert!(row.archived && !row.unread);
     }
 }

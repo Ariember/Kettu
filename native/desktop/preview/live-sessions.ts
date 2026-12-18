@@ -1,16 +1,44 @@
 import { randomUUID } from 'node:crypto'
 import type { SessionSummary } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
+import { PortRequestError } from '@shared/port-rpc'
 import { liveProject, liveSummary } from './live-protocol'
 import type { ServiceContext } from './live-services'
 import { parseEntryId, parseU32, PreviewError, toSafeErrorCode } from './protocol'
 
-type Summary = ReturnType<typeof liveSummary> & { handle: string }
+type Summary = ReturnType<typeof liveSummary> & { handle: string; unread?: boolean }
 interface Entry {
   summary: Summary
   hostProjectPath: string
   row?: number
   archiving: boolean
+}
+
+function projectSummary(s: SessionSummary, handle: string): Summary {
+  const base = liveSummary(s) as ReturnType<typeof liveSummary> & { unread?: boolean }
+  if (typeof base.unread === 'boolean') return { ...base, handle }
+  return s.attention === undefined
+    ? { ...base, handle }
+    : { ...base, unread: s.attention === 'unread', handle }
+}
+
+function hasLiveWorktree(s: SessionSummary): boolean {
+  const worktree = s.worktree
+  return (
+    !!worktree && worktree.path !== '' && worktree.state !== 'removed' && worktree.state !== 'gone'
+  )
+}
+
+function portErrorCode(error: unknown): string | undefined {
+  if (error instanceof PortRequestError) return error.code
+  if (
+    error instanceof Error &&
+    error.name === 'PortRequestError' &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+  )
+    return (error as { code: string }).code
+  return undefined
 }
 
 export function userSession(s: SessionSummary): boolean {
@@ -39,12 +67,19 @@ function sameSession(known: Summary, s: SessionSummary): boolean {
 function validateRecord(s: SessionSummary): void {
   const timestamp = (value: number | null) =>
     value === null || (Number.isSafeInteger(value) && value >= 0)
+  const attentionValid =
+    s.attention === undefined ||
+    s.attention === 'none' ||
+    s.attention === 'permission' ||
+    s.attention === 'unread' ||
+    s.attention === 'error'
   if (
     !s.projectPath ||
     !Number.isSafeInteger(s.createdAt) ||
     !timestamp(s.pinnedAt) ||
     !timestamp(s.archivedAt) ||
-    (s.title !== null && typeof s.title !== 'string')
+    (s.title !== null && typeof s.title !== 'string') ||
+    !attentionValid
   )
     throw new PreviewError('request_failed')
 }
@@ -57,7 +92,18 @@ export class SessionDirectory {
   private readonly rows = new Map<number, Entry>()
   private readonly removed = new Set<string>()
 
-  constructor(private readonly pending: (id: number) => boolean) {}
+  constructor(
+    private readonly pending: (id: number) => boolean,
+    private readonly resolveForkReply?: (
+      id: number,
+      sessionId: string,
+      anchor: string,
+    ) => string | undefined,
+  ) {}
+
+  forkReply(id: number, sessionId: string, anchor: string): string | undefined {
+    return this.resolveForkReply?.(id, sessionId, anchor)
+  }
 
   get(key: string): Summary | undefined {
     return this.entries.get(key)?.summary
@@ -77,11 +123,11 @@ export class SessionDirectory {
     const known = this.entries.get(s.id)
     if (known) {
       if (!sameSession(known.summary, s)) throw new PreviewError('invalid_session_id')
-      known.summary = { ...liveSummary(s), handle: known.summary.handle }
+      known.summary = projectSummary(s, known.summary.handle)
       return known.summary
     }
     if (!userSession(s) || this.removed.has(s.id)) throw new PreviewError('operation_restricted')
-    const summary = { ...liveSummary(s), handle: randomUUID() }
+    const summary = projectSummary(s, randomUUID())
     const entry = { summary, hostProjectPath: s.projectPath, archiving: false }
     this.entries.set(s.id, entry)
     this.handles.set(summary.handle, entry)
@@ -130,6 +176,9 @@ export class SessionDirectory {
 type Change =
   | { action: 'rename'; handle: string; title: string | null }
   | { action: 'pin'; handle: string; pinned: boolean }
+  | { action: 'markUnread'; handle: string; unread: boolean }
+  | { action: 'regenerateTitle'; handle: string; language?: 'en' | 'zh-CN' }
+  | { action: 'fork'; handle: string; worktree?: 'new' | 'same'; anchor?: string }
   | { action: 'archive' | 'restore'; handle: string }
 
 function parse(data: unknown): Change | { action: 'list'; page: number } {
@@ -167,6 +216,31 @@ function parse(data: unknown): Change | { action: 'list'; page: number } {
       fields('handle', 'pinned')
       if (typeof raw.pinned !== 'boolean') throw new PreviewError('invalid_request')
       return { action, handle, pinned: raw.pinned }
+    case 'markUnread':
+      fields('handle', 'unread')
+      if (typeof raw.unread !== 'boolean') throw new PreviewError('invalid_request')
+      return { action, handle, unread: raw.unread }
+    case 'regenerateTitle': {
+      fields('handle', 'language')
+      const { language } = raw
+      if (language !== undefined && language !== 'en' && language !== 'zh-CN')
+        throw new PreviewError('invalid_request')
+      return { action, handle, ...(language !== undefined ? { language } : {}) }
+    }
+    case 'fork': {
+      fields('handle', 'worktree', 'anchor')
+      const { worktree, anchor } = raw
+      if (worktree !== undefined && worktree !== 'new' && worktree !== 'same')
+        throw new PreviewError('invalid_request')
+      if (anchor !== undefined && (typeof anchor !== 'string' || !/^[a-f0-9]{64}$/.test(anchor)))
+        throw new PreviewError('invalid_request')
+      return {
+        action,
+        handle,
+        ...(worktree !== undefined ? { worktree } : {}),
+        ...(anchor !== undefined ? { anchor } : {}),
+      }
+    }
     case 'archive':
     case 'restore':
       fields('handle')
@@ -276,11 +350,59 @@ export class SessionsService {
     await this.ctx.port.request('sessions.archive', { sessionId, subSessions: false })
   }
 
-  private async change(entry: Entry, req: Change) {
+  private async fork(
+    id: number,
+    entry: Entry,
+    before: SessionSummary,
+    worktree?: 'new' | 'same',
+    anchor?: string,
+  ) {
+    if (before.parentId != null) throw new PreviewError('operation_restricted')
+    if (
+      before.status === 'starting' ||
+      before.status === 'failed' ||
+      before.status === 'auth_required'
+    )
+      throw new PreviewError('session_busy')
+    if (worktree === 'same' && !hasLiveWorktree(before))
+      throw new PreviewError('operation_restricted')
+    let entryId: string | undefined
+    if (anchor !== undefined) {
+      entryId = this.ctx.sessionDirectory.forkReply(id, before.id, anchor)
+      if (!entryId) throw new PreviewError('invalid_entry')
+    }
+    const forked = await this.ctx.port.request('sessions.fork', {
+      sessionId: before.id,
+      ...(entryId ? { entryId } : {}),
+      ...(worktree ? { worktree } : {}),
+    })
+    if (!forked || typeof forked !== 'object' || Array.isArray(forked))
+      throw new PreviewError('request_failed')
+    if (!userSession(forked)) throw new PreviewError('operation_restricted')
+    validateRecord(forked)
+    if (
+      forked.id === before.id ||
+      this.ctx.sessionDirectory.get(forked.id) !== undefined ||
+      this.ctx.sessionDirectory.get(before.id)?.handle !== entry.summary.handle ||
+      forked.archivedAt !== null ||
+      forked.pinnedAt !== null ||
+      forked.parentId !== null ||
+      Boolean(forked.scratch) !== Boolean(before.scratch) ||
+      forked.projectPath !== entry.hostProjectPath ||
+      (anchor === undefined && forked.agentId !== before.agentId)
+    )
+      throw new PreviewError('conflict')
+    const session = this.ctx.sessionDirectory.track(forked)
+    return { action: 'fork', session }
+  }
+
+  private async change(id: number, entry: Entry, req: Change) {
     const before = await this.read(entry)
     if ((before.archivedAt != null) !== (req.action === 'restore'))
       throw new PreviewError('conflict')
     const sessionId = before.id
+    if (req.action === 'fork') return this.fork(id, entry, before, req.worktree, req.anchor)
+    let regeneratedTitle: string | undefined
     switch (req.action) {
       case 'rename':
         await this.ctx.port.request('sessions.rename', { sessionId, title: req.title })
@@ -289,6 +411,30 @@ export class SessionsService {
         if (before.parentId != null) throw new PreviewError('operation_restricted')
         await this.ctx.port.request('sessions.pin', { sessionId, pinned: req.pinned })
         break
+      case 'markUnread':
+        await this.ctx.port.request('sessions.markUnread', { sessionId, unread: req.unread })
+        break
+      case 'regenerateTitle': {
+        let generated: { title?: unknown }
+        try {
+          generated = await this.ctx.port.request('sessions.regenerateTitle', {
+            sessionId,
+            language: req.language ?? this.ctx.locale(),
+          })
+        } catch (error) {
+          if (portErrorCode(error) === 'conflict') throw new PreviewError('empty_text')
+          throw error
+        }
+        if (
+          !generated ||
+          typeof generated !== 'object' ||
+          typeof generated.title !== 'string' ||
+          !generated.title.trim()
+        )
+          throw new PreviewError('request_failed')
+        regeneratedTitle = generated.title
+        break
+      }
       case 'archive':
         if (busy(liveSummary(before))) throw new PreviewError('session_busy')
         await this.archive(entry)
@@ -303,7 +449,11 @@ export class SessionsService {
     if (
       (after.archivedAt != null) !== (req.action === 'archive') ||
       (req.action === 'pin' && (after.pinnedAt != null) !== req.pinned) ||
-      (req.action === 'rename' && req.title !== null && after.title !== req.title)
+      (req.action === 'rename' && req.title !== null && after.title !== req.title) ||
+      (req.action === 'regenerateTitle' && after.title !== regeneratedTitle) ||
+      (req.action === 'markUnread' &&
+        (after.attention === undefined ||
+          (req.unread ? after.attention === 'none' : after.attention === 'unread')))
     )
       throw new PreviewError('conflict')
     const session = this.ctx.sessionDirectory.track(after)
@@ -328,11 +478,18 @@ export class SessionsService {
       if (req.action === 'list') return await this.list(req.page)
       const entry = this.ctx.sessionDirectory.manage(id, req.handle, req.action)
       try {
-        return await this.change(entry, req)
+        return await this.change(id, entry, req)
       } finally {
         entry.archiving = false
       }
     } catch (error) {
+      const code = portErrorCode(error)
+      if (code === 'agent_unavailable') throw new PreviewError('agent_unavailable')
+      if (code === 'auth_required') throw new PreviewError('auth_required')
+      if (code === 'busy') throw new PreviewError('session_busy')
+      if (code === 'not_found') throw new PreviewError('not_found')
+      if (code === 'restricted') throw new PreviewError('operation_restricted')
+      if (code === 'invalid_params') throw new PreviewError('invalid_request')
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
     }
   }

@@ -47,6 +47,14 @@ pub(super) struct SourceSegment {
     pub pad_bytes: Arc<[usize]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct AnchorSpan {
+    pub left: Pixels,
+    pub right: Pixels,
+    pub top: Pixels,
+    pub bottom: Pixels,
+}
+
 #[derive(Default)]
 pub(super) struct SelectionState {
     pub anchor: Option<TextPoint>,
@@ -58,6 +66,7 @@ pub(super) struct SelectionState {
     pub painted: Vec<PaintedSegment>,
     pub down_point: Option<Point<Pixels>>,
     pub hovered_link: Option<(SelectableId, usize)>,
+    pub quoted_mark: Option<(TextPoint, TextPoint)>,
 }
 
 impl SelectionState {
@@ -91,6 +100,14 @@ impl SelectionState {
         {
             node.msg_ix += delta;
         }
+        if let Some((start, end)) = &mut self.quoted_mark {
+            if start.node.msg_ix >= from {
+                start.node.msg_ix += delta;
+            }
+            if end.node.msg_ix >= from {
+                end.node.msg_ix += delta;
+            }
+        }
         for seg in &mut self.painted {
             if seg.node.msg_ix >= from {
                 seg.node.msg_ix += delta;
@@ -109,6 +126,12 @@ impl SelectionState {
             .is_some_and(|(node, _)| node.msg_ix >= msg_count)
         {
             self.hovered_link = None;
+        }
+        if self
+            .quoted_mark
+            .is_some_and(|(s, e)| s.node.msg_ix >= msg_count || e.node.msg_ix >= msg_count)
+        {
+            self.quoted_mark = None;
         }
     }
 
@@ -152,20 +175,16 @@ impl SelectionState {
 
     pub fn range_for_node(&self, node: SelectableId, text_len: usize) -> Option<Range<usize>> {
         let (start, end) = self.ordered_range()?;
-        if node < start.node || node > end.node {
-            return None;
-        }
-        let from = if node == start.node {
-            start.byte_ix.min(text_len)
-        } else {
-            0
-        };
-        let to = if node == end.node {
-            end.byte_ix.min(text_len)
-        } else {
-            text_len
-        };
-        (from < to).then_some(from..to)
+        range_within_bounds(start, end, node, text_len)
+    }
+
+    pub fn quoted_range_for_node(
+        &self,
+        node: SelectableId,
+        text_len: usize,
+    ) -> Option<Range<usize>> {
+        let (start, end) = self.quoted_mark?;
+        range_within_bounds(start, end, node, text_len)
     }
 
     pub fn hit_link_at(&self, pos: Point<Pixels>) -> Option<SharedString> {
@@ -267,50 +286,102 @@ impl SelectionState {
         });
     }
 
-    pub fn pill_anchor(&self) -> Option<Point<Pixels>> {
+    pub fn pill_anchor_span(&self) -> Option<AnchorSpan> {
         if self.dragging {
             return None;
         }
         let (start, end) = self.ordered_range()?;
         let vp = self.viewport_bounds;
         let has_vp = vp.size.width > px(1.0) && vp.size.height > px(1.0);
-        let in_vp = |p: Point<Pixels>| !has_vp || (p.y >= vp.top() && p.y <= vp.bottom());
+        let span_visible =
+            |span: AnchorSpan| !has_vp || (span.bottom > vp.top() && span.top < vp.bottom());
+
+        let first_line_span = |seg: &PaintedSegment, from_ix: usize, to_ix: usize| -> AnchorSpan {
+            let line_h = seg.layout.line_height().max(px(18.0));
+            let seg_left = seg.bounds.left();
+            let seg_right = seg.bounds.right().max(seg_left);
+            let from = clamp_char_boundary(&seg.raw_text, from_ix);
+            let to = clamp_char_boundary(&seg.raw_text, to_ix);
+            let start_pt = seg
+                .layout
+                .position_for_index(from)
+                .unwrap_or(seg.bounds.origin);
+            let end_pt = seg
+                .layout
+                .position_for_index(to)
+                .unwrap_or_else(|| point(seg_right, start_pt.y));
+            let same_line = (end_pt.y - start_pt.y).abs() < line_h * 0.5;
+            let left = if same_line {
+                start_pt.x.min(end_pt.x).clamp(seg_left, seg_right)
+            } else {
+                start_pt.x.clamp(seg_left, seg_right)
+            };
+            let right = if same_line {
+                start_pt.x.max(end_pt.x).clamp(left, seg_right)
+            } else {
+                seg_right
+            };
+            AnchorSpan {
+                left,
+                right,
+                top: start_pt.y,
+                bottom: start_pt.y + line_h,
+            }
+        };
 
         for seg in &self.painted {
             if seg.node == start.node {
-                let ix = clamp_char_boundary(&seg.raw_text, start.byte_ix);
-                let pt = seg
-                    .layout
-                    .position_for_index(ix)
-                    .unwrap_or(seg.bounds.origin);
-                if in_vp(pt) {
-                    return Some(pt);
+                let to_ix = if end.node == start.node {
+                    end.byte_ix
+                } else {
+                    seg.raw_text.len()
+                };
+                let span = first_line_span(seg, start.byte_ix, to_ix);
+                if span_visible(span) {
+                    return Some(span);
                 }
             }
         }
         for seg in self.painted.iter().rev() {
             if seg.node == end.node {
-                let ix = clamp_char_boundary(&seg.raw_text, end.byte_ix);
-                let pt = seg
-                    .layout
-                    .position_for_index(ix)
-                    .unwrap_or(seg.bounds.origin);
-                if in_vp(pt) {
-                    return Some(pt);
+                let from_ix = if start.node == end.node {
+                    start.byte_ix
+                } else {
+                    0
+                };
+                let span = first_line_span(seg, from_ix, end.byte_ix);
+                if span_visible(span) {
+                    return Some(span);
                 }
             }
         }
         for seg in &self.painted {
             if seg.node >= start.node && seg.node <= end.node {
+                let seg_left = seg.bounds.left();
+                let seg_right = seg.bounds.right().max(seg_left);
                 if !has_vp {
-                    return Some(seg.bounds.origin);
+                    let seg_top = seg.bounds.top();
+                    let seg_bottom = seg.bounds.bottom().max(seg_top);
+                    let line_h = (seg_bottom - seg_top).min(px(22.0));
+                    return Some(AnchorSpan {
+                        left: seg_left,
+                        right: seg_right,
+                        top: seg_top,
+                        bottom: seg_top + line_h,
+                    });
                 }
                 if seg.bounds.bottom() > vp.top() && seg.bounds.top() < vp.bottom() {
-                    let y = seg
-                        .bounds
-                        .top()
-                        .clamp(vp.top() + px(8.0), vp.bottom() - px(8.0));
-                    return Some(point(seg.bounds.left(), y));
+                    let min_top = (vp.top() + px(8.0)).min(vp.bottom());
+                    let max_top = (vp.bottom() - px(8.0)).max(min_top);
+                    let top = seg.bounds.top().clamp(min_top, max_top);
+                    let visible_bottom = seg.bounds.bottom().min(vp.bottom()).max(top);
+                    let line_h = (visible_bottom - top).min(px(22.0));
+                    return Some(AnchorSpan {
+                        left: seg_left,
+                        right: seg_right,
+                        top,
+                        bottom: top + line_h,
+                    });
                 }
             }
         }
@@ -356,6 +427,7 @@ impl SelectionState {
         }
 
         if out.is_empty() {
+            let mut prev_painted_msg: Option<usize> = None;
             for seg in &self.painted {
                 if seg.node < start.node || seg.node > end.node {
                     continue;
@@ -375,14 +447,41 @@ impl SelectionState {
                     continue;
                 }
                 if !out.is_empty() {
-                    out.push('\n');
+                    if prev_painted_msg.is_some_and(|m| m != seg.node.msg_ix) {
+                        out.push_str("\n\n");
+                    } else {
+                        out.push('\n');
+                    }
                 }
+                prev_painted_msg = Some(seg.node.msg_ix);
                 append_stripped(&mut out, text, from..to, &seg.pad_bytes);
             }
         }
 
         out
     }
+}
+
+fn range_within_bounds(
+    start: TextPoint,
+    end: TextPoint,
+    node: SelectableId,
+    text_len: usize,
+) -> Option<Range<usize>> {
+    if node < start.node || node > end.node {
+        return None;
+    }
+    let from = if node == start.node {
+        start.byte_ix.min(text_len)
+    } else {
+        0
+    };
+    let to = if node == end.node {
+        end.byte_ix.min(text_len)
+    } else {
+        text_len
+    };
+    (from < to).then_some(from..to)
 }
 
 fn byte_at_layout(layout: &TextLayout, text: &str, pos: Point<Pixels>) -> usize {
@@ -602,9 +701,14 @@ impl Element for SelectableText {
     ) {
         let layout = self.styled_text.layout();
 
-        let (sel_range, hovered_link_ix) = {
+        let (sel_range, quoted_range, hovered_link_ix) = {
             let sel = self.selection.borrow();
             let range = sel.range_for_node(self.node, self.raw_text.len());
+            let quoted = if range.is_none() {
+                sel.quoted_range_for_node(self.node, self.raw_text.len())
+            } else {
+                None
+            };
             let hovered_ix =
                 if !sel.dragging && bounds.contains(&sel.pointer) && !self.links.is_empty() {
                     layout
@@ -614,7 +718,7 @@ impl Element for SelectableText {
                 } else {
                     None
                 };
-            (range, hovered_ix)
+            (range, quoted, hovered_ix)
         };
 
         window.set_cursor_style(
@@ -658,6 +762,21 @@ impl Element for SelectableText {
         }
 
         let _ = layout.paint_background(window, cx);
+
+        if let Some(range) = quoted_range {
+            paint_span_quads(
+                layout,
+                &self.raw_text,
+                bounds,
+                range,
+                SpanPaint {
+                    color: self.selection_color,
+                    radius: px(2.5),
+                    inset_y: px(0.5),
+                },
+                window,
+            );
+        }
 
         if let Some(range) = sel_range {
             paint_span_quads(

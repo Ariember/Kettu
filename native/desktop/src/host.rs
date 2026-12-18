@@ -512,6 +512,10 @@ impl Host {
             .iter()
             .position(|key| key.as_deref() == Some(anchor))
     }
+
+    pub(crate) fn message_anchor(&self, id: usize, index: usize) -> Option<&str> {
+        self.sessions.get(&id)?.anchors.get(index)?.as_deref()
+    }
     pub(crate) fn pending_prompt(&self, id: usize) -> Option<String> {
         Some(self.sessions.get(&id)?.prompt.as_ref()?.displayed())
     }
