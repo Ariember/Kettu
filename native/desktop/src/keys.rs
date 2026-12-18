@@ -59,12 +59,14 @@ fn terminal_copy_key(stroke: &Keystroke, is_mac: bool, is_live: bool, ctrl_c_cop
 
 impl Workbench {
     fn cycle_session(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.sessions.len();
-        let step = if forward { 1 } else { n - 1 };
-        if let Some(id) = (1..n).map(|i| (self.active + i * step) % n).find(|&id| {
-            let s = &self.sessions[id];
-            !s.archived && !s.is_draft()
-        }) {
+        let order = self.visible_sidebar_sessions();
+        let current = (self.page == Page::Chat
+            && self
+                .sessions
+                .get(self.active)
+                .is_some_and(|s| s.session_available() && !s.is_draft()))
+        .then_some(self.active);
+        if let Some(id) = crate::sidebar::step_in_order(&order, current, forward) {
             self.open_session(id, window, cx);
         }
     }
@@ -270,10 +272,8 @@ impl Workbench {
                 return;
             } else if self.page == Page::Chat && self.split.is_split() {
                 self.close_split(self.active, window, cx);
-            } else if self.can_back() {
-                self.back(window, cx);
-            } else {
-                self.new_session(None, window, cx);
+            } else if self.page == Page::Chat {
+                self.leave_active_session(window, cx);
             }
         } else if matches("Mod+Q") {
             if self.can_close_window(window, cx) {
@@ -300,7 +300,8 @@ impl Workbench {
                 self.page == Page::Chat && !self.sessions[self.active].messages.is_empty();
             match action {
                 "newSession" => {
-                    self.new_session(Some(self.sessions[self.active].project.clone()), window, cx)
+                    let project = self.new_session_shortcut_project();
+                    self.new_session(project, window, cx);
                 }
                 "newSessionNoProject" => self.new_session(None, window, cx),
                 "searchSessions" => self.search(window, cx),

@@ -351,15 +351,37 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn new_session(
-        &mut self,
-        project: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn project_is_available(&self, path: &str) -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        match &self.live {
+            Some(live) => live
+                .projects
+                .iter()
+                .any(|p| !p.missing && p.path == trimmed),
+            None => true,
+        }
+    }
+
+    pub(crate) fn leave_project_for(&self, index: usize) -> Option<String> {
+        let session = self.sessions.get(index)?;
+        resolve_leave_project(session, |path| self.project_is_available(path))
+    }
+
+    pub(crate) fn new_session_shortcut_project(&self) -> Option<String> {
+        resolve_new_session_project(
+            self.page,
+            self.sessions.get(self.active),
+            |path| self.project_is_available(path),
+            self.default_draft_project(),
+        )
+    }
+
+    fn draft_session_id(&mut self, project: Option<String>) -> usize {
         let project = project.unwrap_or_default();
-        let id = self
-            .sessions
+        self.sessions
             .iter()
             .enumerate()
             .position(|(index, s)| {
@@ -378,8 +400,31 @@ impl Workbench {
                 }
                 self.sessions.push(session);
                 self.sessions.len() - 1
-            });
+            })
+    }
+
+    pub(crate) fn new_session(
+        &mut self,
+        project: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.draft_session_id(project);
         self.open_session(id, window, cx);
+    }
+
+    pub(crate) fn leave_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Chat {
+            return;
+        }
+        let Some(sess) = self.sessions.get(self.active) else {
+            return;
+        };
+        if sess.is_draft() {
+            return;
+        }
+        let target = self.leave_project_for(self.active);
+        self.new_session(target, window, cx);
     }
 
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -487,19 +532,31 @@ impl Workbench {
             }
             return;
         }
+        let fallback_project = self.leave_project_for(index);
+        let place = self.place();
         if self.split.contains(index) {
             self.close_split(index, window, cx);
         }
         self.sessions[index].archived = true;
         if self.active == index {
-            if let Some(id) = self.sessions.iter().position(|s| !s.archived) {
-                self.open_session(id, window, cx);
+            let draft_id = self.draft_session_id(fallback_project);
+            if place.page == Page::Chat && place.settings.is_none() {
+                self.open_session(draft_id, window, cx);
             } else {
-                self.new_session(None, window, cx);
+                self.restore(
+                    Place {
+                        session: draft_id,
+                        ..place
+                    },
+                    window,
+                    cx,
+                );
             }
         }
         self.history.remove_session(index);
-        self.dismiss(window, cx);
+        if self.overlay != Some(Overlay::Settings) {
+            self.dismiss(window, cx);
+        }
     }
 
     pub(crate) fn leave_removed_session(
@@ -509,6 +566,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let place = self.place();
+        let fallback_project = self.leave_project_for(index);
+        let was_active = self.active == index;
         self.dismiss_unapplied_turn_undo_for(index, cx);
         if self.split.contains(index) {
             // Removing a pane is not a new visit. Keep the forward stack and
@@ -518,18 +577,15 @@ impl Workbench {
             self.history = history;
         }
         if self.active == index {
-            if let Some(session) = self.sessions.iter().position(Session::session_available) {
-                self.restore(
-                    Place {
-                        session,
-                        ..place.clone()
-                    },
-                    window,
-                    cx,
-                );
-            } else {
-                self.new_session(None, window, cx);
-            }
+            let session = self.draft_session_id(fallback_project);
+            self.restore(
+                Place {
+                    session,
+                    ..place.clone()
+                },
+                window,
+                cx,
+            );
         }
         if self.page != place.page
             || self.place().subpage != place.subpage
@@ -548,7 +604,7 @@ impl Workbench {
             self.overlay,
             Some(Overlay::Session(i, _) | Overlay::SessionMore(i, _) | Overlay::Rename(i, _))
                 if i == index
-        ) || (self.overlay == Some(Overlay::Handoff) && self.active == index)
+        ) || (self.overlay == Some(Overlay::Handoff) && was_active)
         {
             self.dismiss(window, cx);
         }
@@ -726,9 +782,57 @@ impl Workbench {
     }
 }
 
+fn resolve_leave_project(
+    session: &Session,
+    project_available: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if session.live.is_scratch() || session.project.trim().is_empty() {
+        return None;
+    }
+    project_available(&session.project).then(|| session.project.clone())
+}
+
+fn resolve_new_session_project(
+    page: Page,
+    active: Option<&Session>,
+    project_available: impl Fn(&str) -> bool,
+    remembered: Option<String>,
+) -> Option<String> {
+    if page == Page::Chat
+        && let Some(sess) = active
+    {
+        if sess.is_draft() {
+            let project = sess.project.trim();
+            if !project.is_empty() && project_available(project) {
+                return Some(sess.project.clone());
+            }
+            return None;
+        }
+        if sess.live.is_scratch() || sess.project.trim().is_empty() {
+            return None;
+        }
+        if project_available(&sess.project) {
+            return Some(sess.project.clone());
+        }
+    }
+    remembered.filter(|p| !p.trim().is_empty() && project_available(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::{FAKE_AGENT, Message};
+
+    fn real_session(project: &str, key: &str, scratch: bool) -> Session {
+        let mut session = Session::new(
+            project.into(),
+            key,
+            FAKE_AGENT,
+            vec![Message::User("hello".into())],
+        );
+        session.live.bind_test_hierarchy(key, None, scratch);
+        session
+    }
 
     #[test]
     fn live_pages_open_new_surfaces_while_keeping_remote_desktop_closed() {
@@ -745,5 +849,103 @@ mod tests {
             assert!(page.available_in_live(), "{page:?} should be open in live");
         }
         assert!(!Page::RemoteDesktop.available_in_live());
+    }
+
+    #[test]
+    fn leave_project_keeps_valid_project_and_falls_back_to_no_project_for_scratch_or_missing() {
+        let avail = |p: &str| p == "/repo";
+        let normal = real_session("/repo", "s1", false);
+        let missing = real_session("/gone", "s2", false);
+        let scratch = real_session("", "s3", true);
+
+        assert_eq!(
+            resolve_leave_project(&normal, avail).as_deref(),
+            Some("/repo")
+        );
+        assert_eq!(resolve_leave_project(&missing, avail), None);
+        assert_eq!(resolve_leave_project(&scratch, avail), None);
+    }
+
+    #[test]
+    fn new_session_shortcut_uses_valid_context_explicit_no_project_or_remembered_project() {
+        let avail = |p: &str| p == "/repo" || p == "/remembered";
+        let normal = real_session("/repo", "s1", false);
+        let missing = real_session("/gone", "s2", false);
+        let scratch = real_session("", "s3", true);
+        let draft_proj = Session::new("/repo".into(), "d1", FAKE_AGENT, vec![]);
+        let draft_none = Session::new(String::new(), "d2", FAKE_AGENT, vec![]);
+
+        // Active Chat session with valid project keeps it.
+        assert_eq!(
+            resolve_new_session_project(
+                Page::Chat,
+                Some(&normal),
+                avail,
+                Some("/remembered".into())
+            )
+            .as_deref(),
+            Some("/repo")
+        );
+        // Active scratch session opens No project explicitly instead of jumping to remembered.
+        assert_eq!(
+            resolve_new_session_project(
+                Page::Chat,
+                Some(&scratch),
+                avail,
+                Some("/remembered".into())
+            ),
+            None
+        );
+        // Active session with missing/archived project falls back to remembered valid project.
+        assert_eq!(
+            resolve_new_session_project(
+                Page::Chat,
+                Some(&missing),
+                avail,
+                Some("/remembered".into())
+            )
+            .as_deref(),
+            Some("/remembered")
+        );
+        // Existing draft keeps its selected project or explicit No project.
+        assert_eq!(
+            resolve_new_session_project(
+                Page::Chat,
+                Some(&draft_proj),
+                avail,
+                Some("/remembered".into())
+            )
+            .as_deref(),
+            Some("/repo")
+        );
+        assert_eq!(
+            resolve_new_session_project(
+                Page::Chat,
+                Some(&draft_none),
+                avail,
+                Some("/remembered".into())
+            ),
+            None
+        );
+        // Non-Chat page falls back to remembered project if available, else No project.
+        assert_eq!(
+            resolve_new_session_project(
+                Page::Overview,
+                Some(&normal),
+                avail,
+                Some("/remembered".into())
+            )
+            .as_deref(),
+            Some("/remembered")
+        );
+        assert_eq!(
+            resolve_new_session_project(
+                Page::Overview,
+                Some(&normal),
+                avail,
+                Some("/missing".into())
+            ),
+            None
+        );
     }
 }

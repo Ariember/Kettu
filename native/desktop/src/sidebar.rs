@@ -1,10 +1,12 @@
 mod archives;
 mod children;
+mod navigation;
 mod peek;
 pub(crate) mod plan_ring;
 pub(crate) mod projects;
 mod rows;
 pub(crate) mod tasks;
+pub(crate) use navigation::step_in_order;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
