@@ -1,33 +1,243 @@
-use super::{Action, Failure, Pending, Tree, Workspace, relative_path};
+use super::{Action, Failure, Kind, Pending, Tree, Workspace, parent, relative_path};
 use gpui::SharedString;
+use std::collections::{HashMap, HashSet};
 
-// Match the desktop mention menu. Apply the limit after filtering the index.
+// Match the desktop mention menu. Apply the limit after filtering and ranking the index.
 const LIMIT: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MentionItem {
+    pub path: SharedString,
+    pub folder: bool,
+    pub accessed: bool,
+}
 
 pub(crate) struct Matches {
     query: String,
+    access_fingerprint: u64,
+    #[cfg_attr(not(any(test, feature = "visual-tests")), allow(dead_code))]
     pub paths: Vec<SharedString>,
+    pub items: Vec<MentionItem>,
     pub more: bool,
     pub truncated: bool,
 }
 
+fn is_safe_mention_path(path: &str) -> bool {
+    relative_path("", path).as_deref() == Some(path)
+        && !path.contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+fn is_separator(c: char) -> bool {
+    matches!(c, '/' | '-' | '_' | '.' | ' ')
+}
+
+fn score_mention_path(
+    needle: &str,
+    q_chars: &[char],
+    display_lower: &str,
+    folder: bool,
+) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let clean_path = display_lower.trim_end_matches('/');
+    let name_start = clean_path.rfind('/').map_or(0, |i| i + 1);
+    let basename = &clean_path[name_start..];
+    let query_trimmed = needle.trim_end_matches('/');
+
+    // Fast exact/substring path gives strong, predictable priority for CJK, spaces, and paths.
+    if let Some(pos) = display_lower.find(needle) {
+        let mut score: i32 = 200;
+        if display_lower == needle || (!query_trimmed.is_empty() && basename == query_trimmed) {
+            score += 180;
+        } else if !query_trimmed.is_empty() && basename.starts_with(query_trimmed) {
+            score += 120;
+        } else if pos == 0 {
+            score += 90;
+        } else if pos >= name_start {
+            score += 60;
+        }
+        if pos == 0
+            || display_lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(is_separator)
+        {
+            score += 40;
+        }
+        if needle.ends_with('/') && folder {
+            score += 30;
+        }
+        return Some(score - (display_lower.chars().count() as i32).min(120));
+    }
+
+    // Fallback ordered character subsequence match (UTF-8 safe, ignoring spaces in query).
+    if q_chars.is_empty() {
+        return Some(0);
+    }
+    // Reject non-matching paths without allocating Vec<char> on large repositories.
+    let mut scan = display_lower.chars();
+    for &qc in q_chars {
+        scan.find(|&hc| hc == qc)?;
+    }
+    let hay: Vec<char> = display_lower.chars().collect();
+    let name_char_start = display_lower[..name_start].chars().count();
+    let mut positions = vec![0usize; q_chars.len()];
+    let mut at = 0usize;
+    for &qc in q_chars {
+        let rel = hay[at..].iter().position(|&hc| hc == qc)?;
+        at += rel + 1;
+    }
+    let mut back = at.saturating_sub(1);
+    for i in (0..q_chars.len()).rev() {
+        while hay[back] != q_chars[i] {
+            back -= 1;
+        }
+        positions[i] = back;
+        back = back.saturating_sub(1);
+    }
+    let mut score: i32 = 0;
+    for (i, &idx) in positions.iter().enumerate() {
+        score += 2;
+        if i > 0 && positions[i - 1] + 1 == idx {
+            score += 8;
+        }
+        if idx == 0 || is_separator(hay[idx - 1]) {
+            score += 6;
+        }
+        if idx >= name_char_start {
+            score += 4;
+        }
+    }
+    Some(score - (hay.len() as i32).min(120))
+}
+
+fn build_access_weights(accessed_files: &[String]) -> (HashMap<&str, i32>, HashMap<&str, i32>) {
+    let mut files: HashMap<&str, i32> = HashMap::new();
+    let mut folders: HashMap<&str, i32> = HashMap::new();
+    for (rank, raw) in accessed_files.iter().enumerate() {
+        let path = raw.as_str();
+        let recency = 64_i32.saturating_sub(rank as i32).max(8);
+        files
+            .entry(path)
+            .and_modify(|w| *w = (*w + 4).min(96))
+            .or_insert(recency);
+        let mut ancestor = parent(path);
+        let mut depth = 0_i32;
+        while !ancestor.is_empty() {
+            let folder_bonus = (32_i32.saturating_sub(rank as i32) - depth * 4).max(4);
+            folders
+                .entry(ancestor)
+                .and_modify(|w| {
+                    if folder_bonus > *w {
+                        *w = folder_bonus;
+                    }
+                })
+                .or_insert(folder_bonus);
+            ancestor = parent(ancestor);
+            depth += 1;
+        }
+    }
+    (files, folders)
+}
+
 impl Tree {
-    fn match_files(&self, query: &str) -> Matches {
+    fn match_mentions(
+        &self,
+        query: &str,
+        accessed_files: &[String],
+        access_fingerprint: u64,
+    ) -> Matches {
         let needle = query.replace('\\', "/").to_lowercase();
-        let mut files = self.filter(&needle, false).filter(|entry| {
-            // Never turn an absolute or ambiguous name into a different mention.
-            let path = entry.path.as_ref();
-            relative_path("", path).as_deref() == Some(path)
-                && !path
-                    .contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        let q_chars: Vec<char> = needle.chars().filter(|c| !c.is_whitespace()).collect();
+        let (file_weights, folder_weights) = build_access_weights(accessed_files);
+        let empty_query = needle.is_empty();
+
+        let mut scored: Vec<(i32, bool, SharedString, bool)> = Vec::new();
+        for (lower, entry) in &self.names {
+            if entry.ignored || entry.kind != Kind::File || !is_safe_mention_path(&entry.path) {
+                continue;
+            }
+            let base_score = if empty_query {
+                0
+            } else {
+                let Some(score) = score_mention_path(&needle, &q_chars, lower, false) else {
+                    continue;
+                };
+                score
+            };
+            let access = file_weights.get(entry.path.as_ref()).copied().unwrap_or(0);
+            let total = if empty_query {
+                access * 16
+            } else {
+                base_score + access
+            };
+            scored.push((total, false, entry.path.clone(), access > 0));
+        }
+
+        let mut seen_folders: HashSet<&str> = HashSet::new();
+        for entries in self.children.values() {
+            for entry in entries {
+                if entry.ignored
+                    || entry.kind != Kind::Folder
+                    || !seen_folders.insert(entry.path.as_ref())
+                    || !is_safe_mention_path(&entry.path)
+                {
+                    continue;
+                }
+                let base_score = if empty_query {
+                    0
+                } else {
+                    let display_lower = format!("{}/", entry.path.to_lowercase());
+                    let Some(score) = score_mention_path(&needle, &q_chars, &display_lower, true)
+                    else {
+                        continue;
+                    };
+                    score
+                };
+                let access = folder_weights
+                    .get(entry.path.as_ref())
+                    .copied()
+                    .unwrap_or(0);
+                let total = if empty_query {
+                    access * 16
+                } else {
+                    base_score + access
+                };
+                scored.push((total, true, entry.path.clone(), access > 0));
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.as_ref().cmp(b.2.as_ref()))
         });
-        let paths = files.by_ref().take(LIMIT).map(|e| e.path.clone()).collect();
+
+        let more = scored.len() > LIMIT;
+        scored.truncate(LIMIT);
+        let paths = scored.iter().map(|(_, _, path, _)| path.clone()).collect();
+        let items = scored
+            .into_iter()
+            .map(|(_, folder, path, accessed)| MentionItem {
+                path,
+                folder,
+                accessed,
+            })
+            .collect();
         Matches {
             query: query.to_owned(),
+            access_fingerprint,
             paths,
-            more: files.next().is_some(),
+            items,
+            more,
             truncated: self.truncated,
         }
+    }
+
+    #[cfg(test)]
+    fn match_files(&self, query: &str) -> Matches {
+        self.match_mentions(query, &[], 0)
     }
 }
 
@@ -87,17 +297,31 @@ impl Workspace {
 
     // Store just the current query on the tree that produced it. Replacing a
     // listing invalidates its rows even if the new tree has the same length.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn prepare_mentions(&mut self, query: &str) -> bool {
+        self.prepare_mentions_weighted(query, &[], 0)
+    }
+
+    pub(crate) fn prepare_mentions_weighted(
+        &mut self,
+        query: &str,
+        accessed_files: &[String],
+        access_fingerprint: u64,
+    ) -> bool {
         if !self.refresh
             && let Some(tree) = &mut self.tree
-            && tree.mentions.as_ref().is_none_or(|m| m.query != query)
+            && tree
+                .mentions
+                .as_ref()
+                .is_none_or(|m| m.query != query || m.access_fingerprint != access_fingerprint)
         {
-            tree.mentions = Some(tree.match_files(query));
+            tree.mentions = Some(tree.match_mentions(query, accessed_files, access_fingerprint));
             return true;
         }
         false
     }
 
+    #[cfg_attr(not(any(test, feature = "visual-tests")), allow(dead_code))]
     pub(crate) fn mentions(&self, query: &str) -> Result<Option<&Matches>, Failure> {
         if self.refresh {
             return Ok(None);
@@ -110,6 +334,24 @@ impl Workspace {
             .as_ref()
             .and_then(|tree| tree.mentions.as_ref())
             .filter(|m| m.query == query))
+    }
+
+    pub(crate) fn mentions_weighted(
+        &self,
+        query: &str,
+        access_fingerprint: u64,
+    ) -> Result<Option<&Matches>, Failure> {
+        if self.refresh {
+            return Ok(None);
+        }
+        if let Some(error) = self.tree_error {
+            return Err(error);
+        }
+        Ok(self
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.mentions.as_ref())
+            .filter(|m| m.query == query && m.access_fingerprint == access_fingerprint))
     }
 }
 
@@ -159,12 +401,53 @@ mod tests {
             .unwrap(),
         );
         let all = tree.match_files("");
-        let paths: Vec<&str> = all.paths.iter().map(|p| p.as_ref()).collect();
-        assert_eq!(paths, ["Src/Test file.rs", "src/说明.md"]);
+        let files: Vec<&str> = all
+            .items
+            .iter()
+            .filter(|item| !item.folder)
+            .map(|item| item.path.as_ref())
+            .collect();
+        let folders: Vec<&str> = all
+            .items
+            .iter()
+            .filter(|item| item.folder)
+            .map(|item| item.path.as_ref())
+            .collect();
+        assert_eq!(files, ["Src/Test file.rs", "src/说明.md"]);
+        assert_eq!(folders, ["Src", "empty", "src"]);
         assert!(!all.more);
         assert_eq!(tree.match_files("src\\TEST").paths[0], "Src/Test file.rs");
         assert_eq!(tree.match_files("说明").paths[0], "src/说明.md");
+        assert_eq!(tree.match_files("empty").items[0].path, "empty");
+        assert!(tree.match_files("empty").items[0].folder);
         assert!(tree.match_files("private").paths.is_empty());
+        assert!(tree.match_files("cache").paths.is_empty());
+        assert!(tree.match_files("outside").paths.is_empty());
+    }
+
+    #[test]
+    fn session_access_weights_boost_recent_files_and_parent_folders() {
+        let tree = listing(&["a/alpha.rs", "z/target.rs", "src/panes/files.rs"], false);
+        let accessed = vec!["src/panes/files.rs".to_owned(), "z/target.rs".to_owned()];
+        let empty = tree.match_mentions("", &accessed, 42);
+        assert_eq!(empty.items[0].path, "src/panes/files.rs");
+        assert!(empty.items[0].accessed);
+        assert!(!empty.items[0].folder);
+        assert_eq!(empty.items[1].path, "z/target.rs");
+        assert!(empty.items[1].accessed);
+        // Ancestor folder of accessed file outranks untouched folders.
+        let folder_order: Vec<&str> = empty
+            .items
+            .iter()
+            .filter(|item| item.folder)
+            .map(|item| item.path.as_ref())
+            .collect();
+        assert_eq!(folder_order[0], "src/panes");
+
+        // Folder slash query prioritizes matching folder cleanly.
+        let slash = tree.match_mentions("src/panes/", &accessed, 42);
+        assert_eq!(slash.items[0].path, "src/panes");
+        assert!(slash.items[0].folder);
     }
 
     #[test]

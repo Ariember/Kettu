@@ -209,6 +209,23 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
     let disabled = ws.busy() || text.is_some_and(|doc| doc.error == Some(Failure::Conflict));
     let copied = ui.copied_path.as_ref() == Some(path);
     let copy = path.clone();
+    let mention_path = path.clone();
+    let can_ref = can_reference_in_chat(this, index);
+    let valid_ref_path = relative_path("", path).as_deref() == Some(path.as_str())
+        && ws
+            .tree
+            .as_ref()
+            .is_none_or(|tree| !matches!(tree.kind(path), Some(Kind::Folder | Kind::External)));
+    let has_line_ref = !preview
+        && text
+            .and_then(|doc| active_editor_line_range(&doc.editor, cx))
+            .is_some();
+    let ref_enabled = can_ref.is_some() && valid_ref_path;
+    let ref_label = if has_line_ref {
+        t.tr("Reference line in chat", "引用行到聊天")
+    } else {
+        t.tr("Reference in chat", "引用到聊天")
+    };
     let save_path = path.clone();
     let reload = path.clone();
     let zoom_out_path = path.clone();
@@ -267,6 +284,45 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     12.,
                     t.c("text-tertiary"),
                 )),
+        )
+        .child(
+            tool(
+                "live-mention-file",
+                "AtIcon",
+                ref_label,
+                false,
+                !ref_enabled,
+                t,
+            )
+            .when_some(can_ref.filter(|_| valid_ref_path), |d, (owner, ws_root)| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    let lines = if !preview {
+                        this.live_files
+                            .projects
+                            .get(&index)
+                            .and_then(|ws| ws.documents.get(&mention_path))
+                            .and_then(|doc| match doc {
+                                Document::Text(text) => active_editor_line_range(&text.editor, cx),
+                                _ => None,
+                            })
+                    } else {
+                        None
+                    };
+                    reference_in_chat(
+                        this,
+                        index,
+                        crate::composer::mentions::FileMentionRequest {
+                            session: owner,
+                            workspace: &ws_root,
+                            path: &mention_path,
+                            folder: false,
+                            lines,
+                        },
+                        window,
+                        cx,
+                    );
+                }))
+            }),
         )
         .when(image.is_some(), |d| {
             d.child(
@@ -1250,6 +1306,7 @@ pub(crate) fn rail(
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let can_ref = can_reference_in_chat(this, index);
     let ui = &this.panes.files.per_project[index];
     let ws = this.live_files.projects.entry(index).or_default();
     let selected_path = ui.selected_path.clone();
@@ -1524,6 +1581,40 @@ pub(crate) fn rail(
                             }))
                         }),
                     )
+                    .child({
+                        let is_folder = selected == Some(Kind::Folder);
+                        let sel_path = sel.to_owned();
+                        let label = if is_folder {
+                            t.tr("Reference folder in chat", "引用文件夹到聊天")
+                        } else {
+                            t.tr("Reference file in chat", "引用文件到聊天")
+                        };
+                        tool(
+                            "live-mention-item",
+                            "AtIcon",
+                            label,
+                            false,
+                            can_ref.is_none(),
+                            t,
+                        )
+                        .when_some(can_ref, |d, (owner, ws_root)| {
+                            d.on_click(cx.listener(move |this, _, window, cx| {
+                                reference_in_chat(
+                                    this,
+                                    index,
+                                    crate::composer::mentions::FileMentionRequest {
+                                        session: owner,
+                                        workspace: &ws_root,
+                                        path: &sel_path,
+                                        folder: is_folder,
+                                        lines: None,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        })
+                    })
                     .child(
                         tool(
                             "live-copy-rel",

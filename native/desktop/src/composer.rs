@@ -6,6 +6,7 @@ mod completions;
 mod input_history;
 mod lightbox;
 mod live;
+pub(crate) mod mentions;
 mod models;
 mod panes;
 pub(crate) mod stash;
@@ -567,13 +568,9 @@ fn active_slash_query(text: &str) -> Option<&str> {
     crate::commands_live::active_slash_token(text).map(|(_, query)| query)
 }
 
+#[cfg(test)]
 fn active_mention_query(text: &str) -> Option<(usize, &str)> {
-    let (at, sign) = text.rmatch_indices(['@', '＠']).next()?;
-    if at > 0 && !text[..at].chars().next_back()?.is_whitespace() {
-        return None;
-    }
-    let tail = &text[at + sign.len()..];
-    (!tail.contains(char::is_whitespace)).then_some((at, tail))
+    mentions::mention_at(text, text.len()).map(|span| (span.start, span.query))
 }
 
 // Textarea uses shell-faint (42% ink) for its placeholder. The chat composer
@@ -961,15 +958,27 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
+        let end = text.len();
+        self.set_value_with_selection(text, end..end, window, cx);
+    }
+
+    pub(super) fn set_value_with_selection(
+        &mut self,
+        text: String,
+        selection: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
         self.open_menu = None;
         self.input_history.clear();
         self.committed = self.input.update(cx, |state, cx| {
             state.set_value(text, window, cx);
             // Multiline set_value resets to 0..0. Restore the caret even when
             // search still owns focus, without focusing a background editor.
-            let end = state.text().len();
-            if end > 0 {
-                state.set_selected_range(end..end, cx);
+            let current = state.text().to_string();
+            let clamped = mentions::clamp_selection(&current, selection);
+            if clamped != (0..0) {
+                state.set_selected_range(clamped, cx);
             }
             state.text().clone()
         });
@@ -1348,21 +1357,69 @@ impl Workbench {
             return;
         }
         self.composer.open_menu = None;
+        self.composer.input_history.clear();
         let current = self.composer.value(cx);
-        let needs_space = !current.is_empty() && !current.ends_with(char::is_whitespace);
-        let insertion = if needs_space {
-            format!(" {sign}")
-        } else {
-            sign.to_string()
-        };
+        let selection = self.composer.input.read(cx).selected_range();
+        let (updated, caret) = mentions::insert_sign_at(&current, selection, sign);
         self.composer.committed = self.composer.input.update(cx, |state, cx| {
-            state.insert(insertion, window, cx);
+            state.set_value(updated, window, cx);
+            let now = state.text().to_string();
+            let pos = mentions::clamp_char_boundary(&now, caret);
+            state.set_selected_range(pos..pos, cx);
             state.focus(window, cx);
             state.text().clone()
         });
         let updated = self.composer.value(cx);
         self.sync_inline_trigger_menu(&updated, window, cx);
         cx.notify();
+    }
+
+    pub(crate) fn insert_live_file_mention(
+        &mut self,
+        request: mentions::FileMentionRequest<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none()
+            || self.page != Page::Chat
+            || self.active != request.session
+            || self.onboarding.is_some()
+            || self.overlay.is_some()
+            || self.composer.is_composing(cx)
+        {
+            return false;
+        }
+        let Some(session) = self.sessions.get(self.active) else {
+            return false;
+        };
+        if session.archived || session.workspace_folder() != Some(request.workspace) {
+            return false;
+        }
+        if !self.live.as_ref().is_some_and(|live| {
+            live.error.is_none()
+                && live
+                    .projects
+                    .iter()
+                    .any(|p| !p.missing && p.path == session.project)
+        }) {
+            return false;
+        }
+        let Some(token) =
+            mentions::format_mention_token(request.path, request.folder, request.lines)
+        else {
+            return false;
+        };
+        let current = self.composer.value(cx);
+        let selection = self.composer.input.read(cx).selected_range();
+        let (updated, caret) = mentions::insert_reference_at(&current, selection, &token);
+        self.composer
+            .set_value_with_selection(updated, caret..caret, window, cx);
+        self.composer.focus(window, cx);
+        if self.panel_covers_chat(window) {
+            self.notice(self.theme.tr("Referenced in chat", "已引用到聊天"), cx);
+        }
+        cx.notify();
+        true
     }
 
     pub(crate) fn attach_paths(
@@ -4888,6 +4945,7 @@ mod tests {
         assert_eq!(active_slash_query("/rev"), Some("rev"));
         assert_eq!(active_slash_query("/review now"), None);
         assert_eq!(active_mention_query("check @src/rep"), Some((6, "src/rep")));
+        assert_eq!(active_mention_query("请看@src/说明"), Some((6, "src/说明")));
         assert_eq!(active_mention_query("email@domain.com"), None);
     }
 

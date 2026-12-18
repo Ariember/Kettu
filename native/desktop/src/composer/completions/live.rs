@@ -1,6 +1,5 @@
 use super::{
-    Choice, Choices, ComposerMenu, MentionTarget, Workbench, active_mention_query,
-    active_slash_query,
+    Choice, Choices, ComposerMenu, MentionTarget, Workbench, active_slash_query, mentions,
 };
 use crate::{
     commands_live::{AgentState, LiveCommand, apply_slash_draft, filter_commands},
@@ -134,8 +133,8 @@ impl Feedback {
 }
 
 impl MentionTarget {
-    fn current(&self, session: usize, project: &str) -> bool {
-        self.session == session && self.project == project
+    fn current(&self, session: usize, project: &str, workspace_root: &str) -> bool {
+        self.session == session && self.project == project && self.workspace_root == workspace_root
     }
 
     fn files<'a>(
@@ -143,28 +142,32 @@ impl MentionTarget {
         state: &'a State,
         session: usize,
         project: &str,
+        workspace_root: &str,
         query: &str,
     ) -> Result<&'a Matches, Feedback> {
-        if !self.current(session, project) {
+        if !self.current(session, project, workspace_root) {
             return Err(Feedback::Loading);
         }
         state
             .projects
             .get(&self.workspace)
             .ok_or(Feedback::Loading)?
-            .mentions(query)
+            .mentions_weighted(query, self.access_fingerprint)
             .map_err(Feedback::Failed)?
             .ok_or(Feedback::Loading)
     }
 }
 
 impl Workbench {
-    fn mention_project(&self) -> Result<&Project, Feedback> {
+    fn mention_project(&self) -> Result<(&Project, &str), Feedback> {
         let live = self.live.as_ref().ok_or(Feedback::Unavailable)?;
         let session = self
             .sessions
             .get(self.active)
             .ok_or(Feedback::Unavailable)?;
+        if session.archived {
+            return Err(Feedback::Unavailable);
+        }
         let project = session.project.as_str();
         if project.is_empty() {
             return Err(Feedback::SelectProject);
@@ -179,10 +182,16 @@ impl Workbench {
         if !self.services_ready() {
             return Err(Feedback::Connecting);
         }
-        live.projects
+        let found = live
+            .projects
             .iter()
             .find(|p| !p.missing && p.path == project)
-            .ok_or(Feedback::Unavailable)
+            .ok_or(Feedback::Unavailable)?;
+        let workspace_root = session.workspace_folder().ok_or(Feedback::Unavailable)?;
+        if workspace_root.trim() != workspace_root {
+            return Err(Feedback::Unavailable);
+        }
+        Ok((found, workspace_root))
     }
 
     pub(in crate::composer) fn prepare_live_mentions(
@@ -190,14 +199,14 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, query)) = active_mention_query(&self.composer.value(cx)) {
-            self.prepare_mention_list(query, false, window, cx);
+        if let Some(query) = self.active_mention_query_at_caret(cx) {
+            self.prepare_mention_list(&query, false, window, cx);
         }
     }
 
     pub(super) fn retry_live_mentions(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some((_, query)) = active_mention_query(&self.composer.value(cx)) {
-            self.prepare_mention_list(query, true, window, cx);
+        if let Some(query) = self.active_mention_query_at_caret(cx) {
+            self.prepare_mention_list(&query, true, window, cx);
             cx.notify();
         }
     }
@@ -215,72 +224,92 @@ impl Workbench {
         {
             return;
         }
-        let Ok(project) = self.mention_project() else {
+        let Ok((project, workspace_root)) = self.mention_project() else {
             self.composer.mention_target = None;
             return;
         };
         let id = self.active;
+        let project_path = project.path.clone();
+        let workspace_root = workspace_root.to_owned();
+        let accessed =
+            mentions::session_accessed_paths(&self.sessions[id].messages, &workspace_root);
+        let access_fingerprint = mentions::access_fingerprint(&accessed);
         let current = self
             .composer
             .mention_target
             .as_ref()
-            .filter(|target| target.current(id, &project.path));
+            .filter(|target| target.current(id, &project_path, &workspace_root));
         let index = if let Some(target) = current {
             target.workspace
         } else {
             if retry {
                 return;
             }
-            let project = project.path.clone();
-            let workspace = self.panes.ensure_project(&project);
+            let workspace = self.panes.ensure_project(&workspace_root);
             self.composer.mention_target = Some(MentionTarget {
                 session: id,
-                project,
+                project: project_path,
+                workspace_root: workspace_root.clone(),
                 workspace,
+                access_fingerprint,
             });
             self.composer.highlight.reset();
             workspace
         };
+        if let Some(target) = self.composer.mention_target.as_mut() {
+            target.access_fingerprint = access_fingerprint;
+        }
         let ws = self.live_files.projects.entry(index).or_default();
         if retry && ws.tree_error.is_none() {
             return;
         }
-        let project = &self.sessions[id].project;
         let load = ws.needs_mention_list(
-            project,
+            &workspace_root,
             |owner| {
                 self.sessions
                     .get(owner)
-                    .is_some_and(|s| s.project == *project)
+                    .and_then(|s| s.workspace_folder())
+                    .is_some_and(|root| root == workspace_root)
             },
             retry,
         );
         if load {
-            // The existing Files receiver checks the session, project and token
-            // before installing a tree. The typed query never leaves the editor.
-            let project = project.clone();
-            let token =
-                self.send_service("files", id, json!({"action":"list","project":project}), cx);
+            // The existing Files receiver checks the session, workspace folder and
+            // token before installing a tree. The typed query never leaves the editor.
+            let token = self.send_service(
+                "files",
+                id,
+                json!({"action":"list","project":workspace_root}),
+                cx,
+            );
             self.live_files
                 .projects
                 .entry(index)
                 .or_default()
-                .start_mention_list(id, project, token);
-        } else if ws.prepare_mentions(query) {
+                .start_mention_list(id, workspace_root, token);
+        } else if ws.prepare_mentions_weighted(query, &accessed, access_fingerprint) {
             self.composer.highlight.reset();
         }
     }
 
     pub(super) fn live_mention_choices(&self, query: &str) -> Choices {
-        let result = self.mention_project().and_then(|project| {
-            let matches = self
-                .composer
-                .mention_target
-                .as_ref()
-                .ok_or(Feedback::Loading)?
-                .files(&self.live_files, self.active, &project.path, query)?;
-            Ok((project, matches))
-        });
+        let result = self
+            .mention_project()
+            .and_then(|(project, workspace_root)| {
+                let matches = self
+                    .composer
+                    .mention_target
+                    .as_ref()
+                    .ok_or(Feedback::Loading)?
+                    .files(
+                        &self.live_files,
+                        self.active,
+                        &project.path,
+                        workspace_root,
+                        query,
+                    )?;
+                Ok((project, matches))
+            });
         match result {
             Err(feedback) => Choices {
                 feedback: Some(feedback),
@@ -290,11 +319,13 @@ impl Workbench {
                 let scope = SharedString::from(project.name.clone());
                 Choices {
                     rows: matches
-                        .paths
+                        .items
                         .iter()
-                        .map(|path| Choice::File {
-                            path: path.clone(),
+                        .map(|item| Choice::File {
+                            path: item.path.clone(),
                             scope: scope.clone(),
+                            folder: item.folder,
+                            accessed: item.accessed,
                         })
                         .collect(),
                     feedback: if matches.truncated {
@@ -440,7 +471,9 @@ mod tests {
         let target = MentionTarget {
             session: 4,
             project: "/one".into(),
+            workspace_root: "/one".into(),
             workspace: 2,
+            access_fingerprint: 0,
         };
         let mut state = State::default();
         let ws = state.projects.entry(2).or_default();
@@ -455,29 +488,50 @@ mod tests {
             .unwrap(),
         );
         assert!(ws.prepare_mentions("src"));
-        assert_eq!(
-            target.files(&state, 4, "/one", "src").unwrap().paths[0],
-            "src/one.rs"
-        );
-        for (session, project, query) in
-            [(5, "/one", "src"), (4, "/two", "src"), (4, "/one", "two")]
-        {
+        let matched = target.files(&state, 4, "/one", "/one", "src").unwrap();
+        let matched_paths: Vec<&str> = matched.paths.iter().map(|p| p.as_ref()).collect();
+        assert_eq!(matched_paths, ["src", "src/one.rs"]);
+        assert_eq!(matched.items.len(), 2);
+        assert_eq!(matched.items[0].path, "src");
+        assert!(matched.items[0].folder);
+        assert!(!matched.items[0].accessed);
+        assert_eq!(matched.items[1].path, "src/one.rs");
+        assert!(!matched.items[1].folder);
+        assert!(!matched.items[1].accessed);
+        for (session, project, workspace_root, query) in [
+            (5, "/one", "/one", "src"),
+            (4, "/two", "/one", "src"),
+            (4, "/one", "/one-wt", "src"),
+            (4, "/one", "/one", "two"),
+        ] {
             assert!(matches!(
-                target.files(&state, session, project, query),
+                target.files(&state, session, project, workspace_root, query),
                 Err(Feedback::Loading)
             ));
         }
         let ws = state.projects.get_mut(&2).unwrap();
+        assert!(ws.prepare_mentions("src/one"));
+        let file_only = target.files(&state, 4, "/one", "/one", "src/one").unwrap();
+        let file_only_paths: Vec<&str> = file_only.paths.iter().map(|p| p.as_ref()).collect();
+        assert_eq!(file_only_paths, ["src/one.rs"]);
+        assert_eq!(file_only.items.len(), 1);
+        assert_eq!(file_only.items[0].path, "src/one.rs");
+        assert!(!file_only.items[0].folder);
+        assert!(matches!(
+            target.files(&state, 4, "/one", "/one", "src"),
+            Err(Feedback::Loading)
+        ));
+        let ws = state.projects.get_mut(&2).unwrap();
         ws.refresh = true;
         assert!(matches!(
-            target.files(&state, 4, "/one", "src"),
+            target.files(&state, 4, "/one", "/one", "src/one"),
             Err(Feedback::Loading)
         ));
         let ws = state.projects.get_mut(&2).unwrap();
         ws.reset_tree();
         ws.tree_error = Some(Failure::Restricted);
         assert!(matches!(
-            target.files(&state, 4, "/one", "src"),
+            target.files(&state, 4, "/one", "/one", "src/one"),
             Err(Feedback::Failed(Failure::Restricted))
         ));
     }

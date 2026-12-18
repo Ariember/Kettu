@@ -6,19 +6,20 @@ use gpui::{
     App, Context, FontWeight, Role, ScrollHandle, SharedString, Window, div, prelude::*, px,
 };
 
-use super::{
-    ComposerMenu, SLASH_COMMANDS, SlashSpec, Workbench, active_mention_query, active_slash_query,
-};
+use super::{ComposerMenu, SLASH_COMMANDS, SlashSpec, Workbench, active_slash_query, mentions};
 use crate::{
     commands_live::{CommandKind, LiveCommand},
     ui::{col, icon, row, scrollbar},
 };
 use live::Feedback;
+use std::collections::BTreeSet;
 
 pub(super) struct MentionTarget {
     session: usize,
     project: String,
+    workspace_root: String,
     workspace: usize,
+    access_fingerprint: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +66,8 @@ enum Choice {
     File {
         path: SharedString,
         scope: SharedString,
+        folder: bool,
+        accessed: bool,
     },
 }
 
@@ -79,17 +82,34 @@ impl Choices {
         match accept {
             Accept::Enter | Accept::Tab => self.rows.get(highlighted),
             // The same row can acquire a different meaning after a refresh.
-            Accept::Click(index, name) => self.rows.get(index).filter(|row| row.name() == name),
+            Accept::Click(index, name) => {
+                self.rows.get(index).filter(|row| row.click_token() == name)
+            }
         }
     }
 }
 
 impl Choice {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn name(&self) -> &str {
         match self {
             Self::Slash(spec) => spec.command,
             Self::LiveSlash(cmd) => &cmd.command,
             Self::File { path, .. } => path,
+        }
+    }
+
+    fn click_token(&self) -> String {
+        match self {
+            Self::Slash(spec) => spec.command.to_owned(),
+            Self::LiveSlash(cmd) => cmd.command.to_string(),
+            Self::File { path, folder, .. } => {
+                if *folder {
+                    format!("{path}/")
+                } else {
+                    path.to_string()
+                }
+            }
         }
     }
 }
@@ -111,13 +131,43 @@ fn file_rows(query: &str, files: Vec<(String, String)>) -> Vec<Choice> {
         .map(|(path, scope)| Choice::File {
             path: path.into(),
             scope: scope.into(),
+            folder: false,
+            accessed: false,
         })
         .collect()
 }
 
+fn preview_mention_rows(query: &str, files: Vec<(String, String)>) -> Vec<Choice> {
+    let needle = query.replace('\\', "/").to_lowercase();
+    let mut folders = BTreeSet::<(String, String)>::new();
+    for (path, scope) in &files {
+        let mut cursor = path.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            folders.insert((parent.to_owned(), scope.clone()));
+            cursor = parent;
+        }
+    }
+    let mut rows = file_rows(&needle, files);
+    for (folder, scope) in folders {
+        let display = format!("{}/", folder.to_lowercase());
+        if display.contains(&needle) {
+            rows.push(Choice::File {
+                path: folder.into(),
+                scope: scope.into(),
+                folder: true,
+                accessed: false,
+            });
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
 fn replace_mention(text: &str, path: &str) -> Option<String> {
-    let (at, _) = active_mention_query(text)?;
-    Some(format!("{}@{path} ", &text[..at]))
+    mentions::replace_mention_at(text, text.len()..text.len(), path, false).map(|(next, _)| next)
 }
 
 // Demo/--test-host static commands can clear drafts; only trigger on a leading `/`.
@@ -131,9 +181,15 @@ fn slash_query_for_mode(text: &str, live: bool) -> Option<&str> {
         .filter(|rest| !rest.contains(char::is_whitespace))
 }
 
-// Inline completion replaces only the last token in committed text.
+// Slash completion replaces only the last token in committed text.
 fn can_complete(composing: bool, selection: std::ops::Range<usize>, end: usize) -> bool {
     !composing && selection == (end..end)
+}
+
+// Mention completion works at any collapsed caret (including mid-sentence), never during
+// IME preedit or with a non-empty selection.
+fn can_complete_mention(composing: bool, text: &str, selection: std::ops::Range<usize>) -> bool {
+    !composing && mentions::active_mention_in_selection(text, selection).is_some()
 }
 
 impl Workbench {
@@ -146,22 +202,36 @@ impl Workbench {
         }
     }
 
+    pub(super) fn active_mention_query_at_caret(&self, cx: &App) -> Option<String> {
+        let input = self.composer.input.read(cx);
+        if input.is_composing() {
+            let committed = self.composer.committed.to_string();
+            let caret = mentions::clamp_char_boundary(&committed, input.selected_range().start);
+            return mentions::mention_at(&committed, caret).map(|span| span.query.to_owned());
+        }
+        let text = input.text().to_string();
+        mentions::active_mention_in_selection(&text, input.selected_range())
+            .map(|span| span.query.to_owned())
+    }
+
     pub(super) fn sync_inline_trigger_menu(
         &mut self,
         text: &str,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if slash_query_for_mode(text, self.live.is_some()).is_some() {
+        let selection = self.composer.input.read(cx).selected_range();
+        let at_end = selection == (text.len()..text.len());
+        if at_end && slash_query_for_mode(text, self.live.is_some()).is_some() {
             self.composer.open_menu = Some(ComposerMenu::Slash);
             if self.live.is_some() {
                 self.prepare_live_commands(false, window, cx);
             }
-        } else if let Some((_, query)) = active_mention_query(text) {
+        } else if let Some(span) = mentions::active_mention_in_selection(text, selection) {
             self.composer.open_menu = Some(ComposerMenu::Mention);
             if self.live.is_some() {
                 // A keyboard choice can arrive before the next paint.
-                self.prepare_mention_list(query, false, window, cx);
+                self.prepare_mention_list(span.query, false, window, cx);
             }
         } else {
             self.dismiss_inline_menu();
@@ -170,10 +240,11 @@ impl Workbench {
         self.composer.highlight.reset();
     }
 
-    fn inline_choices(&self, text: &str) -> Choices {
+    fn inline_choices(&self, cx: &App) -> Choices {
+        let text = self.composer.value(cx);
         let rows = match self.composer.open_menu {
             Some(ComposerMenu::Slash) => {
-                let Some(query) = slash_query_for_mode(text, self.live.is_some()) else {
+                let Some(query) = slash_query_for_mode(&text, self.live.is_some()) else {
                     return Choices::default();
                 };
                 if self.live.is_some() {
@@ -182,13 +253,13 @@ impl Workbench {
                 slash_rows(query)
             }
             Some(ComposerMenu::Mention) => {
-                let Some((_, query)) = active_mention_query(text) else {
+                let Some(query) = self.active_mention_query_at_caret(cx) else {
                     return Choices::default();
                 };
                 if self.live.is_some() {
-                    return self.live_mention_choices(query);
+                    return self.live_mention_choices(&query);
                 }
-                file_rows(query, self.preview_mention_candidates())
+                preview_mention_rows(&query, self.preview_mention_candidates())
             }
             _ => Vec::new(),
         };
@@ -199,23 +270,30 @@ impl Workbench {
     }
 
     pub(super) fn inline_open(&self, cx: &App) -> bool {
-        if !matches!(
-            self.composer.open_menu,
-            Some(ComposerMenu::Slash | ComposerMenu::Mention)
-        ) {
+        let Some(kind) = self.composer.open_menu else {
             return false;
-        }
+        };
         let input = self.composer.input.read(cx);
-        can_complete(
-            input.is_composing(),
-            input.selected_range(),
-            input.text().len(),
-        )
+        match kind {
+            ComposerMenu::Slash => can_complete(
+                input.is_composing(),
+                input.selected_range(),
+                input.text().len(),
+            ),
+            ComposerMenu::Mention => {
+                if input.is_composing() {
+                    return false;
+                }
+                let text = input.text().to_string();
+                can_complete_mention(false, &text, input.selected_range())
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn step_inline(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) {
         if self.composer.editor_focused(window, cx) && self.inline_open(cx) {
-            let count = self.inline_choices(&self.composer.value(cx)).rows.len();
+            let count = self.inline_choices(cx).rows.len();
             if self.composer.highlight.step(count, down) {
                 cx.stop_propagation();
                 cx.notify();
@@ -233,7 +311,8 @@ impl Workbench {
             return false;
         }
         let text = self.composer.value(cx);
-        let choices = self.inline_choices(&text);
+        let selection = self.composer.input.read(cx).selected_range();
+        let choices = self.inline_choices(cx);
         let Some(choice) = choices.selection(self.composer.highlight.index, accept) else {
             if matches!(accept, Accept::Enter)
                 && let Some(feedback) = choices.feedback
@@ -252,11 +331,14 @@ impl Workbench {
         match choice {
             Choice::Slash(spec) => self.apply_slash_command(spec.command, window, cx),
             Choice::LiveSlash(cmd) => return self.apply_live_slash_choice(cmd, window, cx),
-            Choice::File { path, .. } => {
-                let Some(updated) = replace_mention(&text, path) else {
+            Choice::File { path, folder, .. } => {
+                let Some((updated, caret)) =
+                    mentions::replace_mention_at(&text, selection, path, *folder)
+                else {
                     return false;
                 };
-                self.composer.set_value(updated, window, cx);
+                self.composer
+                    .set_value_with_selection(updated, caret..caret, window, cx);
                 self.composer.focus(window, cx);
                 cx.notify();
             }
@@ -283,11 +365,11 @@ impl Workbench {
             (
                 "composer-menu-mention",
                 "composer-mention-item",
-                t.tr("Files", "文件"),
-                t.tr("No matching files", "没有匹配的文件"),
+                t.tr("Files & folders", "文件与文件夹"),
+                t.tr("No matching files or folders", "没有匹配的文件或文件夹"),
             )
         };
-        let choices = self.inline_choices(&self.composer.value(cx));
+        let choices = self.inline_choices(cx);
         let mut panel = col().gap(px(2.)).child(
             div()
                 .px(px(8.))
@@ -360,7 +442,7 @@ impl Workbench {
                 .track_scroll(&highlight.scroll);
             for (idx, choice) in choices.rows.into_iter().enumerate() {
                 let selected = idx == highlight.index;
-                let name = choice.name().to_owned();
+                let name = choice.click_token();
                 let line = row();
                 #[cfg(feature = "visual-tests")]
                 let line = crate::ui::test_target(line, &format!("{item_id}-{idx}"));
@@ -520,25 +602,75 @@ impl Workbench {
                                     ),
                             )
                     }
-                    Choice::File { path, scope } => line
-                        .h(px(30.))
-                        .aria_description(scope.clone())
-                        .child(
-                            row()
-                                .gap(px(7.))
-                                .min_w_0()
-                                .flex_1()
-                                .child(icon("File02Icon", 14., t.c("text-secondary")))
-                                .child(div().text_size(px(12.5)).truncate().child(path)),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(100.))
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(t.c("text-tertiary"))
-                                .child(scope),
-                        ),
+                    Choice::File {
+                        path,
+                        scope,
+                        folder,
+                        accessed,
+                    } => {
+                        let display = if folder {
+                            SharedString::from(format!("{path}/"))
+                        } else {
+                            path
+                        };
+                        let glyph = if folder { "Folder01Icon" } else { "File02Icon" };
+                        let folder_badge = t.tr("Folder", "文件夹");
+                        let recent_badge = t.tr("Recent", "近期");
+                        line.h(px(30.))
+                            .aria_description(if folder {
+                                SharedString::from(format!("{folder_badge} · {scope}"))
+                            } else {
+                                scope.clone()
+                            })
+                            .child(
+                                row()
+                                    .gap(px(7.))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(icon(glyph, 14., t.c("text-secondary")))
+                                    .child(div().text_size(px(12.5)).truncate().child(display)),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .flex_shrink_0()
+                                    .when(accessed, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(t.c("control-on-tint"))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.c("control-on"))
+                                                .child(recent_badge),
+                                        )
+                                    })
+                                    .when(folder, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(t.c("bg-subtle"))
+                                                .text_size(px(10.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(folder_badge),
+                                        )
+                                    })
+                                    .when(!folder, |r| {
+                                        r.child(
+                                            div()
+                                                .max_w(px(96.))
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(scope),
+                                        )
+                                    }),
+                            )
+                    }
                 };
                 list = list.child(line);
             }
@@ -560,10 +692,10 @@ impl Workbench {
 
     #[cfg(feature = "visual-tests")]
     pub(crate) fn highlighted_completion(&self, cx: &App) -> Option<String> {
-        self.inline_choices(&self.composer.value(cx))
+        self.inline_choices(cx)
             .rows
             .get(self.composer.highlight.index)
-            .map(|choice| choice.name().to_owned())
+            .map(Choice::click_token)
     }
 }
 
@@ -620,11 +752,17 @@ mod tests {
 
     #[test]
     fn preedit_moved_caret_and_selection_never_accept_a_completion() {
-        let end = "检查 @文件".len();
+        let text = "检查 @文件 后文";
+        let end = text.len();
+        let mid = "检查 @文件".len();
         assert!(!can_complete(true, end..end, end));
         assert!(!can_complete(false, 0..0, end));
         assert!(!can_complete(false, 0..end, end));
         assert!(can_complete(false, end..end, end));
+        assert!(!can_complete_mention(true, text, mid..mid));
+        assert!(!can_complete_mention(false, text, 0..mid));
+        assert!(!can_complete_mention(false, text, end..end));
+        assert!(can_complete_mention(false, text, mid..mid));
     }
 
     #[test]

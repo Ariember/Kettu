@@ -1417,3 +1417,177 @@ fn save(this: &mut Workbench, index: usize, path: &str, cx: &mut Context<Workben
         cx,
     );
 }
+
+#[derive(Clone, Copy)]
+struct ReferenceTargetCheck<'a> {
+    live_active: bool,
+    on_chat: bool,
+    blocked_overlay: bool,
+    same_project_index: bool,
+    archived: bool,
+    project_available: bool,
+    workspace_folder: Option<&'a str>,
+    pane_project_key: Option<&'a str>,
+}
+
+fn validate_live_reference_target(check: ReferenceTargetCheck<'_>) -> Option<String> {
+    if !check.live_active
+        || !check.on_chat
+        || check.blocked_overlay
+        || !check.same_project_index
+        || check.archived
+        || !check.project_available
+    {
+        return None;
+    }
+    let workspace = check.workspace_folder?;
+    if workspace.trim() != workspace || check.pane_project_key != Some(workspace) {
+        return None;
+    }
+    Some(workspace.to_owned())
+}
+
+pub(super) fn can_reference_in_chat(this: &Workbench, index: usize) -> Option<(usize, String)> {
+    let session_ix = this.active;
+    let session = this.sessions.get(session_ix)?;
+    let project_available = this.live.as_ref().is_some_and(|live| {
+        live.error.is_none()
+            && live
+                .projects
+                .iter()
+                .any(|p| !p.missing && p.path == session.project)
+    });
+    let workspace = validate_live_reference_target(ReferenceTargetCheck {
+        live_active: this.live.is_some(),
+        on_chat: this.page == crate::Page::Chat,
+        blocked_overlay: this.onboarding.is_some() || this.overlay.is_some(),
+        same_project_index: this.file_project_index() == Some(index),
+        archived: session.archived,
+        project_available,
+        workspace_folder: session.workspace_folder(),
+        pane_project_key: this.panes.projects.get(index).map(|p| p.key.as_str()),
+    })?;
+    Some((session_ix, workspace))
+}
+
+pub(super) fn active_editor_line_range(
+    editor: &Entity<EditorState>,
+    cx: &gpui::App,
+) -> Option<(u32, u32)> {
+    let state = editor.read(cx);
+    let rope = state.text();
+    let len = rope.len();
+    let range = state.selected_range();
+    let start = range.start.min(len);
+    let end = range.end.min(len);
+    let (lo, hi) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let start_pos = rope.offset_to_position(lo);
+    let end_pos = rope.offset_to_position(hi);
+    crate::composer::mentions::editor_line_range(
+        lo != hi,
+        start_pos.line,
+        end_pos.line,
+        end_pos.character,
+    )
+}
+
+pub(super) fn reference_in_chat(
+    this: &mut Workbench,
+    index: usize,
+    request: crate::composer::mentions::FileMentionRequest<'_>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> bool {
+    let Some((session_ix, workspace)) = can_reference_in_chat(this, index) else {
+        return false;
+    };
+    if session_ix != request.session || workspace != request.workspace {
+        return false;
+    }
+    let Some(clean) = relative_path(&workspace, request.path) else {
+        return false;
+    };
+    if clean != request.path {
+        return false;
+    }
+    let tree_kind = this
+        .live_files
+        .projects
+        .get(&index)
+        .and_then(|ws| ws.tree.as_ref())
+        .and_then(|tree| tree.kind(&clean));
+    if request.folder {
+        if tree_kind != Some(Kind::Folder) {
+            return false;
+        }
+    } else if matches!(tree_kind, Some(Kind::Folder | Kind::External)) {
+        return false;
+    }
+    this.insert_live_file_mention(
+        crate::composer::mentions::FileMentionRequest {
+            session: session_ix,
+            workspace: &workspace,
+            path: &clean,
+            folder: request.folder,
+            lines: request.lines,
+        },
+        window,
+        cx,
+    )
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::{ReferenceTargetCheck, validate_live_reference_target};
+
+    #[test]
+    fn reference_target_requires_matching_active_session_and_workspace_folder() {
+        let base = ReferenceTargetCheck {
+            live_active: true,
+            on_chat: true,
+            blocked_overlay: false,
+            same_project_index: true,
+            archived: false,
+            project_available: true,
+            workspace_folder: Some("/repo/wt-a"),
+            pane_project_key: Some("/repo/wt-a"),
+        };
+        assert_eq!(
+            validate_live_reference_target(base).as_deref(),
+            Some("/repo/wt-a")
+        );
+        // Switched worktree, unready worktree, archived session, or non-live mode fail closed.
+        assert!(
+            validate_live_reference_target(ReferenceTargetCheck {
+                workspace_folder: Some("/repo/wt-b"),
+                ..base
+            })
+            .is_none()
+        );
+        assert!(
+            validate_live_reference_target(ReferenceTargetCheck {
+                workspace_folder: None,
+                ..base
+            })
+            .is_none()
+        );
+        assert!(
+            validate_live_reference_target(ReferenceTargetCheck {
+                archived: true,
+                ..base
+            })
+            .is_none()
+        );
+        assert!(
+            validate_live_reference_target(ReferenceTargetCheck {
+                live_active: false,
+                ..base
+            })
+            .is_none()
+        );
+    }
+}

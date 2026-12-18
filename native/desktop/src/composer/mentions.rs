@@ -1,0 +1,409 @@
+//! Mid-sentence `@` mention detection, caret-preserving replacement, session access
+//! extraction, and Files-pane reference formatting. Pure UTF-8 byte-safe helpers.
+use crate::files_live::relative_path;
+use crate::session::Message;
+use std::ops::Range;
+
+const MAX_SESSION_ACCESS_PATHS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MentionSpan<'a> {
+    /// Byte offset of the `@` or full-width `＠` sign.
+    pub start: usize,
+    /// Byte offset of the caret (exclusive end of the active query).
+    pub end: usize,
+    /// Text typed between the sign and the caret.
+    pub query: &'a str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileMentionRequest<'a> {
+    pub session: usize,
+    pub workspace: &'a str,
+    pub path: &'a str,
+    pub folder: bool,
+    pub lines: Option<(u32, u32)>,
+}
+
+/// Whether a trigger sign at byte offset `at` starts a mention word:
+/// at the start of text, after whitespace, or after non-ASCII text (CJK, emoji, etc.).
+/// Rejects ASCII characters before `@` so `email@domain.com` and `a@b` stay plain text.
+fn starts_word(text: &str, at: usize) -> bool {
+    if at == 0 {
+        return true;
+    }
+    let Some(prev) = text.get(..at).and_then(|prefix| prefix.chars().next_back()) else {
+        return false;
+    };
+    prev.is_whitespace() || !prev.is_ascii()
+}
+
+fn is_at_sign(c: char) -> bool {
+    matches!(c, '@' | '\u{FF20}')
+}
+
+pub(crate) fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut pos = offset.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+pub(crate) fn clamp_selection(text: &str, range: Range<usize>) -> Range<usize> {
+    let start = clamp_char_boundary(text, range.start);
+    let end = clamp_char_boundary(text, range.end);
+    if start > end { end..end } else { start..end }
+}
+
+/// Finds the active `@` mention directly preceding `caret` within the current
+/// non-whitespace word. Returns `None` if `caret` is out of bounds, not on a UTF-8
+/// boundary, or not inside a valid word-starting mention.
+pub(crate) fn mention_at(text: &str, caret: usize) -> Option<MentionSpan<'_>> {
+    if caret > text.len() || !text.is_char_boundary(caret) {
+        return None;
+    }
+    for (idx, ch) in text[..caret].char_indices().rev() {
+        if ch.is_whitespace() {
+            return None;
+        }
+        if is_at_sign(ch) {
+            if starts_word(text, idx) {
+                let sign_len = ch.len_utf8();
+                return Some(MentionSpan {
+                    start: idx,
+                    end: caret,
+                    query: &text[idx + sign_len..caret],
+                });
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Mention lookup for a collapsed selection only; non-empty selections never trigger completion.
+pub(crate) fn active_mention_in_selection(
+    text: &str,
+    selection: Range<usize>,
+) -> Option<MentionSpan<'_>> {
+    if selection.start != selection.end {
+        return None;
+    }
+    mention_at(text, selection.start)
+}
+
+/// Formats a safe project-relative file or folder reference token:
+/// - File: `@src/main.rs`
+/// - Folder: `@src/panes/`
+/// - File with line(s): `@src/main.rs#L12` or `@src/main.rs#L12-20`
+pub(crate) fn format_mention_token(
+    path: &str,
+    folder: bool,
+    lines: Option<(u32, u32)>,
+) -> Option<String> {
+    if path.is_empty()
+        || path.contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        || relative_path("", path).as_deref() != Some(path)
+    {
+        return None;
+    }
+    if folder {
+        return Some(format!("@{path}/"));
+    }
+    if let Some((start, end)) = lines {
+        if start == 0 || end == 0 {
+            return Some(format!("@{path}"));
+        }
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if lo == hi {
+            return Some(format!("@{path}#L{lo}"));
+        }
+        return Some(format!("@{path}#L{lo}-{hi}"));
+    }
+    Some(format!("@{path}"))
+}
+
+/// Replaces only `[span.start .. span.end]` with the formatted mention token and a
+/// trailing space (reusing an existing space right after the caret), preserving all
+/// prefix and suffix text. Returns `(updated_text, new_caret)`.
+pub(crate) fn replace_mention_at(
+    text: &str,
+    selection: Range<usize>,
+    path: &str,
+    folder: bool,
+) -> Option<(String, usize)> {
+    let span = active_mention_in_selection(text, selection)?;
+    let token = format_mention_token(path, folder, None)?;
+    let prefix = &text[..span.start];
+    let suffix = &text[span.end..];
+    let updated = if suffix.starts_with(' ') {
+        format!("{prefix}{token}{suffix}")
+    } else {
+        format!("{prefix}{token} {suffix}")
+    };
+    let caret = prefix.len() + token.len() + 1;
+    Some((updated, caret))
+}
+
+/// Inserts a trigger sign (`@` or `/`) at `selection`, replacing any selected range
+/// while preserving suffix text, prepending a space when needed, and returning the
+/// new caret immediately after the sign.
+pub(crate) fn insert_sign_at(text: &str, selection: Range<usize>, sign: char) -> (String, usize) {
+    let range = clamp_selection(text, selection);
+    let prefix = &text[..range.start];
+    let suffix = &text[range.end..];
+    let needs_space = !prefix.is_empty() && !prefix.ends_with(char::is_whitespace);
+    let mut updated =
+        String::with_capacity(text.len() + sign.len_utf8() + usize::from(needs_space));
+    updated.push_str(prefix);
+    if needs_space {
+        updated.push(' ');
+    }
+    updated.push(sign);
+    let caret = updated.len();
+    updated.push_str(suffix);
+    (updated, caret)
+}
+
+/// Inserts a formatted reference token (e.g. `@src/main.rs#L10-15` or `@src/panes/`)
+/// at the composer's current caret/selection without altering attachments or suffix text.
+/// Adds a leading space after non-whitespace text and a trailing space (reusing an
+/// existing space immediately after the selection).
+pub(crate) fn insert_reference_at(
+    text: &str,
+    selection: Range<usize>,
+    token: &str,
+) -> (String, usize) {
+    let range = clamp_selection(text, selection);
+    let prefix = &text[..range.start];
+    let suffix = &text[range.end..];
+    let needs_lead = !prefix.is_empty() && !prefix.ends_with(char::is_whitespace);
+    let has_trailing_space = suffix.starts_with(' ');
+    let mut updated = String::with_capacity(text.len() + token.len() + 2);
+    updated.push_str(prefix);
+    if needs_lead {
+        updated.push(' ');
+    }
+    updated.push_str(token);
+    let caret = if has_trailing_space {
+        let pos = updated.len() + 1;
+        updated.push_str(suffix);
+        pos
+    } else {
+        updated.push(' ');
+        let pos = updated.len();
+        updated.push_str(suffix);
+        pos
+    };
+    (updated, caret)
+}
+
+/// Converts 0-based editor selection/cursor line positions into an optional 1-based
+/// inclusive line range for Files-to-chat references:
+/// - Non-empty selection: 1-based inclusive range (excluding a trailing line whose
+///   selection end sits at column 0).
+/// - Collapsed caret past line 1: single 1-based line.
+/// - Collapsed caret on line 1 (default unopened/top position): `None` (whole file).
+pub(crate) fn editor_line_range(
+    has_selection: bool,
+    start_line: u32,
+    end_line: u32,
+    end_character: u32,
+) -> Option<(u32, u32)> {
+    if has_selection {
+        let (lo_line, hi_line, hi_col) = if start_line <= end_line {
+            (start_line, end_line, end_character)
+        } else {
+            (end_line, start_line, u32::MAX)
+        };
+        let start = lo_line.saturating_add(1);
+        let end = if hi_col == 0 && hi_line > lo_line {
+            hi_line
+        } else {
+            hi_line.saturating_add(1)
+        }
+        .max(start);
+        return Some((start, end));
+    }
+    if start_line > 0 {
+        let line = start_line.saturating_add(1);
+        return Some((line, line));
+    }
+    None
+}
+
+/// Extracts workspace-relative file paths read or edited in the current session's
+/// messages, ordered newest-first (capped for bounded ranking cost). Paths outside
+/// `workspace_root` or containing unsafe segments are dropped.
+pub(crate) fn session_accessed_paths(messages: &[Message], workspace_root: &str) -> Vec<String> {
+    if workspace_root.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for msg in messages.iter().rev() {
+        if out.len() >= MAX_SESSION_ACCESS_PATHS {
+            break;
+        }
+        let Message::Tool {
+            info: Some(info), ..
+        } = msg
+        else {
+            continue;
+        };
+        if !matches!(info.kind.as_str(), "read" | "edit" | "move") {
+            continue;
+        }
+        for raw in info
+            .path
+            .as_deref()
+            .into_iter()
+            .chain(info.changes.iter().map(|c| c.path.as_str()))
+        {
+            if out.len() >= MAX_SESSION_ACCESS_PATHS {
+                break;
+            }
+            if let Some(rel) = relative_path(workspace_root, raw)
+                && !rel.contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            {
+                out.push(rel);
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic FNV-1a fingerprint over the ordered accessed paths so mention cache
+/// invalidates only when the current session's accessed paths actually change.
+pub(crate) fn access_fingerprint(paths: &[String]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for path in paths {
+        for &b in path.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{FileChange, ToolInfo};
+    use std::sync::Arc;
+
+    #[test]
+    fn mid_sentence_mention_handles_utf8_cjk_emoji_selection_and_suffix() {
+        let text = "请看🚀@src/说明 后文保留";
+        let caret = "请看🚀@src/说明".len();
+        let span = mention_at(text, caret).unwrap();
+        assert_eq!(span.query, "src/说明");
+        assert_eq!(span.end, caret);
+
+        // Replacing mid-sentence preserves suffix and reuses existing space.
+        let (updated, new_caret) =
+            replace_mention_at(text, caret..caret, "src/说明 文档.md", false).unwrap();
+        assert_eq!(updated, "请看🚀@src/说明 文档.md 后文保留");
+        assert_eq!(&updated[..new_caret], "请看🚀@src/说明 文档.md ");
+        assert_eq!(&updated[new_caret..], "后文保留");
+
+        // Folder mention adds trailing `/` and inserts space before CJK suffix.
+        let text_no_space = "比较＠pan后文";
+        let caret_no_space = "比较＠pan".len();
+        let (folder_updated, folder_caret) = replace_mention_at(
+            text_no_space,
+            caret_no_space..caret_no_space,
+            "src/panes",
+            true,
+        )
+        .unwrap();
+        assert_eq!(folder_updated, "比较@src/panes/ 后文");
+        assert_eq!(&folder_updated[..folder_caret], "比较@src/panes/ ");
+        assert_eq!(&folder_updated[folder_caret..], "后文");
+
+        // Non-empty selection and email addresses never trigger mention replacement.
+        assert!(active_mention_in_selection(text, 0..caret).is_none());
+        assert!(mention_at("email@domain.com", "email@domain.com".len()).is_none());
+        assert!(mention_at("mail＠example.org", "mail＠example.org".len()).is_none());
+        assert!(mention_at("check @old.rs next", "check @old.rs next".len()).is_none());
+    }
+
+    #[test]
+    fn insert_sign_and_reference_preserve_suffix_spaces_and_line_ranges() {
+        let (signed, caret) = insert_sign_at("先看后文", "先看".len().."先看".len(), '@');
+        assert_eq!(signed, "先看 @后文");
+        assert_eq!(&signed[..caret], "先看 @");
+
+        let token = format_mention_token("src/Test file.rs", false, Some((12, 18))).unwrap();
+        assert_eq!(token, "@src/Test file.rs#L12-18");
+        let (inserted, ref_caret) =
+            insert_reference_at("检查这段 后文", "检查这段".len().."检查这段".len(), &token);
+        assert_eq!(inserted, "检查这段 @src/Test file.rs#L12-18 后文");
+        assert_eq!(&inserted[..ref_caret], "检查这段 @src/Test file.rs#L12-18 ");
+
+        // Folder token never attaches lines and unsafe paths are rejected.
+        assert_eq!(
+            format_mention_token("src/panes", true, Some((1, 2))).as_deref(),
+            Some("@src/panes/")
+        );
+        assert!(format_mention_token("../secret.txt", false, None).is_none());
+        assert!(format_mention_token("src/.git/config", false, None).is_none());
+        assert!(format_mention_token("src/a\u{202e}rs", false, None).is_none());
+
+        // Editor line range rules: selection excludes col-0 trailing line; caret at line 1 omits #L.
+        assert_eq!(editor_line_range(false, 0, 0, 0), None);
+        assert_eq!(editor_line_range(false, 4, 4, 2), Some((5, 5)));
+        assert_eq!(editor_line_range(true, 3, 5, 0), Some((4, 5)));
+        assert_eq!(editor_line_range(true, 3, 5, 4), Some((4, 6)));
+    }
+
+    #[test]
+    fn session_accessed_paths_scopes_strictly_to_active_workspace() {
+        let root = r"E:\worktrees\feat-1";
+        let tool = |kind: &str, path: Option<&str>, changes: &[&str]| Message::Tool {
+            title: String::new(),
+            body: String::new(),
+            info: Some(Arc::new(ToolInfo {
+                kind: kind.into(),
+                status: "completed".into(),
+                path: path.map(str::to_owned),
+                changes: changes
+                    .iter()
+                    .map(|p| FileChange {
+                        path: (*p).into(),
+                        created: false,
+                        additions: 1,
+                        deletions: 0,
+                        preview: String::new(),
+                    })
+                    .collect(),
+                review: None,
+            })),
+            expanded: false,
+        };
+        let messages = vec![
+            tool("read", Some(r"E:\worktrees\feat-1\src\old.rs"), &[]),
+            tool(
+                "execute",
+                Some(r"E:\worktrees\feat-1\src\ignored_cmd.rs"),
+                &[],
+            ),
+            tool("read", Some(r"E:\other\outside.rs"), &[]),
+            tool(
+                "edit",
+                None,
+                &[r"E:\worktrees\feat-1\src\new.rs", "../escape.rs"],
+            ),
+        ];
+        assert_eq!(
+            session_accessed_paths(&messages, root),
+            vec!["src/new.rs", "src/old.rs"]
+        );
+    }
+}
