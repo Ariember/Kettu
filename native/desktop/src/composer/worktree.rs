@@ -74,10 +74,8 @@ fn parse_lexical_worktree_path(raw: &str) -> Option<LexicalWorktreePath> {
         parse_unc_root(after_unc)?
     } else if let Some(drive) = parse_win_drive_root(raw) {
         drive
-    } else if let Some(after_slash) = raw.strip_prefix('/') {
-        (LexicalRoot::Posix, after_slash, false)
     } else {
-        return None;
+        (LexicalRoot::Posix, raw.strip_prefix('/')?, false)
     };
 
     let mut segments = Vec::new();
