@@ -6,22 +6,35 @@ import { PortRequestError } from '@shared/port-rpc'
 import type { ThreadEntry } from '@shared/thread'
 import type { ServiceContext } from './live-services'
 import { parseEntryId, PreviewError, toSafeErrorCode } from './protocol'
+import { parseDecisionNote, parseDecisionOptionId } from './review-decisions'
 import { projectReviewEntry, type WireReviewDecision } from './review-entries'
 
 type ReviewServiceContext = ServiceContext & {
   reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
 }
 
-const DECIDE_KEYS = new Set(['action', 'anchor', 'decision', 'digest', 'confirmed'])
+const DECIDE_KEYS = new Set([
+  'action',
+  'anchor',
+  'decision',
+  'digest',
+  'confirmed',
+  'optionId',
+  'note',
+])
 const HEX_64_RE = /^[a-f0-9]{64}$/
 
 const VALID_DECISIONS = new Set<WireReviewDecision>([
+  'pick',
+  'revise',
+  'none',
   'change',
   'keep',
   'remember',
   'skip',
   'confirm',
   'decline',
+  'stop',
   'use',
   'all',
   'undo',
@@ -42,6 +55,8 @@ interface ParsedDecideRequest {
   decision: WireReviewDecision
   digest: string
   confirmed: boolean
+  optionId?: string
+  note?: string
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -74,12 +89,37 @@ function parseRequest(data: unknown): ParsedDecideRequest {
   if (data.confirmed !== undefined && typeof data.confirmed !== 'boolean') {
     throw new PreviewError('invalid_request')
   }
+
+  let optionId: string | undefined
+  if (data.optionId !== undefined) {
+    if (decision !== 'pick') throw new PreviewError('unexpected_field')
+    optionId = parseDecisionOptionId(data.optionId)
+    if (!optionId) throw new PreviewError('invalid_request')
+  } else if (decision === 'pick') {
+    throw new PreviewError('invalid_request')
+  }
+
+  let note: string | undefined
+  if (data.note !== undefined) {
+    if (decision !== 'pick' && decision !== 'revise' && decision !== 'none') {
+      throw new PreviewError('unexpected_field')
+    }
+    const parsedNote = parseDecisionNote(data.note)
+    if (parsedNote === undefined) throw new PreviewError('invalid_request')
+    if (parsedNote.length > 0) note = parsedNote
+  }
+  if (decision === 'revise' && !note) {
+    throw new PreviewError('empty_text')
+  }
+
   return {
     action: 'decide',
     anchor,
     decision,
     digest,
     confirmed: data.confirmed === true,
+    ...(optionId !== undefined ? { optionId } : {}),
+    ...(note !== undefined ? { note } : {}),
   }
 }
 
@@ -161,7 +201,7 @@ export class ReviewService {
     }
 
     try {
-      const openArtifactId = await this.dispatch(sessionId, entryId, entry, req.decision)
+      const openArtifactId = await this.dispatch(sessionId, entryId, entry, req)
       return {
         ok: true,
         anchor: req.anchor,
@@ -178,9 +218,170 @@ export class ReviewService {
     sessionId: string,
     entryId: string,
     entry: ThreadEntry,
-    decision: WireReviewDecision,
+    req: ParsedDecideRequest,
   ): Promise<string | undefined> {
+    const { decision } = req
     switch (entry.kind) {
+      case 'decision':
+        if (entry.status === 'waiting') {
+          if (decision === 'pick') {
+            if (!req.optionId || !entry.options.some((opt) => opt.id === req.optionId)) {
+              throw new PreviewError('invalid_request')
+            }
+            await this.context.port.request('decisions.answer', {
+              sessionId,
+              entryId,
+              kind: 'pick',
+              optionId: req.optionId,
+              ...(req.note ? { note: req.note } : {}),
+            })
+            return undefined
+          }
+          if (decision === 'revise') {
+            if (!req.note) throw new PreviewError('empty_text')
+            await this.context.port.request('decisions.answer', {
+              sessionId,
+              entryId,
+              kind: 'revise',
+              note: req.note,
+            })
+            return undefined
+          }
+          if (decision === 'none') {
+            await this.context.port.request('decisions.answer', {
+              sessionId,
+              entryId,
+              kind: 'none',
+              ...(req.note ? { note: req.note } : {}),
+            })
+            return undefined
+          }
+        }
+        if (entry.status === 'answered' && decision === 'undo') {
+          await this.context.port.request('decisions.undo', { sessionId, entryId })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'control_ask':
+        if (entry.outcome === null && decision === 'skip') {
+          await this.context.port.request('control.answerAsk', {
+            sessionId,
+            entryId,
+            outcome: 'skipped',
+          })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'surface_access':
+        if (entry.decision === null && decision === 'decline') {
+          await this.context.port.request('surfaces.answerAccess', {
+            sessionId,
+            entryId,
+            decision: 'deny',
+          })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'device_access':
+        if (entry.decision === null && decision === 'decline') {
+          await this.context.port.request('devices.answerAccess', {
+            sessionId,
+            entryId,
+            decision: 'deny',
+          })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'computer_app':
+        if (entry.decision === null && decision === 'decline') {
+          await this.context.port.request('computer.answerApp', {
+            sessionId,
+            entryId,
+            decision: 'deny',
+          })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'computer_setup':
+        if (entry.outcome === null && decision === 'decline') {
+          await this.context.port.request('computer.declineSetup', { sessionId, entryId })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'browser_origin':
+        if (entry.decision === null && decision === 'decline') {
+          await this.context.port.request('browser.answerOrigin', {
+            sessionId,
+            entryId,
+            decision: 'deny',
+          })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'file_access':
+        if (entry.source === 'tool' && entry.outcome === null && decision === 'decline') {
+          await this.context.port.request('fileAccess.decline', { sessionId, entryId })
+          return undefined
+        }
+        if (
+          entry.source === 'fallback' &&
+          entry.outcome === null &&
+          !entry.dismissed &&
+          decision === 'decline'
+        ) {
+          await this.context.port.request('fileAccess.dismissFallback', { sessionId, entryId })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'problem_report':
+        if (entry.outcome === null && decision === 'skip') {
+          await this.context.port.request('sessions.answerReport', {
+            sessionId,
+            entryId,
+            outcome: { kind: 'skipped' },
+          })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'ssh_access':
+        if (entry.outcome === null && decision === 'decline') {
+          await this.context.port.request('sessions.answerSshAccess', {
+            sessionId,
+            entryId,
+            decision: 'deny',
+          })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
+      case 'ssh_exec':
+        if (entry.outcome === null && entry.phase === 'pending_exec' && decision === 'decline') {
+          await this.context.port.request('sessions.answerSshExec', {
+            sessionId,
+            entryId,
+            decision: 'deny',
+          })
+          return undefined
+        }
+        if (entry.outcome === null && entry.phase === 'pending_rollout' && decision === 'stop') {
+          await this.context.port.request('sessions.answerSshRollout', {
+            sessionId,
+            entryId,
+            decision: 'stop',
+          })
+          return undefined
+        }
+        throw new PreviewError('operation_restricted')
+
       case 'settings_change':
         if (entry.outcome === null && (decision === 'change' || decision === 'keep')) {
           await this.context.port.request('settings.answerChange', {

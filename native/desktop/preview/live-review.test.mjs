@@ -663,6 +663,433 @@ export async function verifyLiveReview(ReviewService, projectReviewEntry, PortRe
     },
   )
 
+  // 6. Decision cards: projection, visual-preview notice, pick/revise/none/undo, stale version & note guards.
+  const BLOB_CANARY = 'e'.repeat(64)
+  const decisionV1 = register({
+    kind: 'decision',
+    id: 'entry-dec-1',
+    format: 1,
+    version: 1,
+    title: 'Choose landing hero layout',
+    context: 'Compare the editorial split vs centered card.',
+    compare: 'swipe',
+    blocking: true,
+    status: 'waiting',
+    answer: null,
+    fallbackMarkdown: 'fallback',
+    at: 1_700_000_000_000,
+    after: null,
+    options: [
+      {
+        id: 'opt-split',
+        label: 'Editorial split',
+        summary: 'Left copy, right visual canvas',
+        then: 'Apply split grid tokens and update header spacing.',
+        recommended: true,
+        preview: {
+          kind: 'image',
+          blob: BLOB_CANARY,
+          mimeType: 'image/png',
+          width: 720,
+          height: 480,
+        },
+      },
+      {
+        id: 'opt-card',
+        label: 'Centered card',
+        summary: 'Single column hero with compact CTA',
+        then: 'Keep current layout structure and swap hero typography.',
+        role: 'current',
+        preview: {
+          kind: 'html',
+          htmlBlob: BLOB_CANARY,
+          pngBlob: BLOB_CANARY,
+          width: 640,
+          height: 420,
+        },
+      },
+    ],
+  })
+  assert.ok(decisionV1.projected)
+  const decJson = JSON.stringify(decisionV1.projected)
+  assert.ok(!decJson.includes(BLOB_CANARY), 'blob hashes must never leak')
+  assert.ok(!decJson.includes('entry-dec-1'), 'entryId must never leak')
+  assert.equal(decisionV1.projected.review.kind, 'decision')
+  assert.equal(decisionV1.projected.review.version, 1)
+  assert.equal(decisionV1.projected.review.options.length, 2)
+  assert.equal(decisionV1.projected.review.options[0].letter, 'A')
+  assert.equal(decisionV1.projected.review.options[0].recommended, true)
+  assert.ok(decisionV1.projected.review.options[0].previewNote.includes('720×480'))
+  assert.ok(decisionV1.projected.review.warning.includes('not rendered inline'))
+
+  // Reject pick without optionId, with unknown optionId, or without confirmed: true.
+  await assert.rejects(
+    () =>
+      service.handle(0, 20, {
+        action: 'decide',
+        anchor: decisionV1.anchor,
+        decision: 'pick',
+        digest: decisionV1.projected.review.digest,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 21, {
+        action: 'decide',
+        anchor: decisionV1.anchor,
+        decision: 'pick',
+        optionId: 'nonexistent',
+        digest: decisionV1.projected.review.digest,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 22, {
+        action: 'decide',
+        anchor: decisionV1.anchor,
+        decision: 'pick',
+        optionId: 'opt-split',
+        digest: decisionV1.projected.review.digest,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // Reject revise with empty/whitespace note.
+  await assert.rejects(
+    () =>
+      service.handle(0, 23, {
+        action: 'decide',
+        anchor: decisionV1.anchor,
+        decision: 'revise',
+        note: '   ',
+        digest: decisionV1.projected.review.digest,
+      }),
+    { name: 'PreviewError', code: 'empty_text' },
+  )
+
+  // Reject optionId/note on non-decision entries.
+  await assert.rejects(
+    () =>
+      service.handle(0, 24, {
+        action: 'decide',
+        anchor: validMemory.anchor,
+        decision: 'skip',
+        note: 'unexpected note',
+        digest: validMemory.projected.review.digest,
+      }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
+
+  // Execute valid pick with optional note, revise with required note, and none.
+  await service.handle(0, 25, {
+    action: 'decide',
+    anchor: decisionV1.anchor,
+    decision: 'pick',
+    optionId: 'opt-split',
+    note: 'Make CTA contrast stronger',
+    digest: decisionV1.projected.review.digest,
+    confirmed: true,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'decisions.answer',
+    {
+      sessionId,
+      entryId: 'entry-dec-1',
+      kind: 'pick',
+      optionId: 'opt-split',
+      note: 'Make CTA contrast stronger',
+    },
+  ])
+
+  await service.handle(0, 26, {
+    action: 'decide',
+    anchor: decisionV1.anchor,
+    decision: 'revise',
+    note: 'Try a darker palette',
+    digest: decisionV1.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'decisions.answer',
+    {
+      sessionId,
+      entryId: 'entry-dec-1',
+      kind: 'revise',
+      note: 'Try a darker palette',
+    },
+  ])
+
+  await service.handle(0, 27, {
+    action: 'decide',
+    anchor: decisionV1.anchor,
+    decision: 'none',
+    digest: decisionV1.projected.review.digest,
+    confirmed: true,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'decisions.answer',
+    {
+      sessionId,
+      entryId: 'entry-dec-1',
+      kind: 'none',
+    },
+  ])
+
+  // Version bump invalidates v1 digest cleanly.
+  entries.set(decisionV1.anchor, {
+    ...entries.get(decisionV1.anchor),
+    version: 2,
+  })
+  await assert.rejects(
+    () =>
+      service.handle(0, 28, {
+        action: 'decide',
+        anchor: decisionV1.anchor,
+        decision: 'pick',
+        optionId: 'opt-split',
+        digest: decisionV1.projected.review.digest,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Answered decision supports undo; expired decision rejects all actions.
+  entries.set(decisionV1.anchor, {
+    ...entries.get(decisionV1.anchor),
+    status: 'answered',
+    answer: {
+      kind: 'pick',
+      optionId: 'opt-split',
+      optionLabel: 'A · Editorial split',
+      answeredAt: 1_700_000_005_000,
+    },
+  })
+  const decisionAnswered = projectReviewEntry(entries.get(decisionV1.anchor))
+  assert.deepEqual(
+    decisionAnswered.review.actions.map((a) => a.id),
+    ['undo'],
+  )
+  await service.handle(0, 29, {
+    action: 'decide',
+    anchor: decisionV1.anchor,
+    decision: 'undo',
+    digest: decisionAnswered.review.digest,
+    confirmed: true,
+  })
+  assert.deepEqual(calls.at(-1), ['decisions.undo', { sessionId, entryId: 'entry-dec-1' }])
+
+  entries.set(decisionV1.anchor, {
+    ...entries.get(decisionV1.anchor),
+    status: 'expired',
+    answer: null,
+  })
+  const decisionExpired = projectReviewEntry(entries.get(decisionV1.anchor))
+  assert.deepEqual(decisionExpired.review.actions, [])
+  await assert.rejects(
+    () =>
+      service.handle(0, 30, {
+        action: 'decide',
+        anchor: decisionV1.anchor,
+        decision: 'none',
+        digest: decisionExpired.review.digest,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // 7. Blocking waiting cards: trusted summary, no raw command/path/secret leaks, explicit safe decline/skip/stop only.
+  const controlAsk = register({
+    kind: 'control_ask',
+    id: 'entry-ca-1',
+    surface: 'browser',
+    step: 'sign_in',
+    target: `https://alice:pw@login.example.com/auth?token=${SECRET}`,
+    reason: 'Complete SSO login',
+    outcome: null,
+    after: null,
+  })
+  assert.ok(!JSON.stringify(controlAsk.projected).includes(SECRET))
+  assert.ok(!JSON.stringify(controlAsk.projected).includes('alice:pw'))
+  assert.deepEqual(
+    controlAsk.projected.review.actions.map((a) => a.id),
+    ['skip'],
+  )
+  await service.handle(0, 31, {
+    action: 'decide',
+    anchor: controlAsk.anchor,
+    decision: 'skip',
+    digest: controlAsk.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'control.answerAsk',
+    { sessionId, entryId: 'entry-ca-1', outcome: 'skipped' },
+  ])
+
+  const surfaceAccess = register({
+    kind: 'surface_access',
+    id: 'entry-sa-1',
+    surface: 'browser',
+    targetId: 'tab-9',
+    targetName: 'Upload portal',
+    browserUpload: {
+      url: `https://bob:pass@upload.example.com/files?key=${SECRET}`,
+      files: [{ path: `${ABS_PATH}\\invoice.pdf`, name: 'invoice.pdf', size: 1024 }],
+    },
+    decision: null,
+    after: null,
+  })
+  assert.ok(!JSON.stringify(surfaceAccess.projected).includes(SECRET))
+  assert.ok(!JSON.stringify(surfaceAccess.projected).includes('Alice'))
+  assert.deepEqual(
+    surfaceAccess.projected.review.actions.map((a) => a.id),
+    ['decline'],
+  )
+  await service.handle(0, 32, {
+    action: 'decide',
+    anchor: surfaceAccess.anchor,
+    decision: 'decline',
+    digest: surfaceAccess.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'surfaces.answerAccess',
+    { sessionId, entryId: 'entry-sa-1', decision: 'deny' },
+  ])
+
+  const deviceAccess = register({
+    kind: 'device_access',
+    id: 'entry-da-1',
+    deviceId: 'dev-secret-id',
+    deviceName: 'Pixel 9',
+    decision: null,
+    after: null,
+  })
+  assert.ok(!JSON.stringify(deviceAccess.projected).includes('dev-secret-id'))
+  await service.handle(0, 33, {
+    action: 'decide',
+    anchor: deviceAccess.anchor,
+    decision: 'decline',
+    digest: deviceAccess.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'devices.answerAccess',
+    { sessionId, entryId: 'entry-da-1', decision: 'deny' },
+  ])
+
+  const computerApp = register({
+    kind: 'computer_app',
+    id: 'entry-capp-1',
+    requestId: 77,
+    appId: 'com.example.mail',
+    appName: 'Mail',
+    decision: null,
+    after: null,
+  })
+  await service.handle(0, 34, {
+    action: 'decide',
+    anchor: computerApp.anchor,
+    decision: 'decline',
+    digest: computerApp.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'computer.answerApp',
+    { sessionId, entryId: 'entry-capp-1', decision: 'deny' },
+  ])
+
+  const sshAccess = register({
+    kind: 'ssh_access',
+    id: 'entry-ssha-1',
+    targets: [
+      { id: 'srv-prod', alias: 'prod-web-1', endpoint: 'root@10.0.0.5:22', tier: 'production' },
+    ],
+    requestedLevel: 'exec',
+    reason: 'Inspect service logs',
+    defaultDurationMinutes: 15,
+    expiresAt: 1_900_000_000_000,
+    outcome: null,
+    after: null,
+  })
+  assert.ok(!JSON.stringify(sshAccess.projected).includes('10.0.0.5'))
+  assert.deepEqual(
+    sshAccess.projected.review.actions.map((a) => a.id),
+    ['decline'],
+  )
+  await service.handle(0, 35, {
+    action: 'decide',
+    anchor: sshAccess.anchor,
+    decision: 'decline',
+    digest: sshAccess.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'sessions.answerSshAccess',
+    { sessionId, entryId: 'entry-ssha-1', decision: 'deny' },
+  ])
+
+  const sshExec = register({
+    kind: 'ssh_exec',
+    id: 'entry-sshe-1',
+    targets: [
+      { id: 'srv-prod', alias: 'prod-web-1', endpoint: 'root@10.0.0.5:22', tier: 'production' },
+    ],
+    command: `rm -rf /var/data && curl -H "Authorization: Bearer ${SECRET}" https://internal`,
+    cwd: '/root/secret',
+    hasProduction: true,
+    highRiskMatches: [{ id: 'rm-rf', label: 'Recursive delete' }],
+    defaultCanary: true,
+    canaryTargetAlias: 'prod-web-1',
+    fullAccessOverride: false,
+    expiresAt: 1_900_000_000_000,
+    phase: 'pending_exec',
+    outcome: null,
+    after: null,
+  })
+  const sshExecJson = JSON.stringify(sshExec.projected)
+  assert.ok(!sshExecJson.includes('rm -rf'), 'raw ssh command must never leak')
+  assert.ok(!sshExecJson.includes(SECRET), 'secret must never leak')
+  assert.ok(!sshExecJson.includes('/root/secret'), 'raw cwd must never leak')
+  assert.deepEqual(
+    sshExec.projected.review.actions.map((a) => a.id),
+    ['decline'],
+  )
+  await service.handle(0, 36, {
+    action: 'decide',
+    anchor: sshExec.anchor,
+    decision: 'decline',
+    digest: sshExec.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'sessions.answerSshExec',
+    { sessionId, entryId: 'entry-sshe-1', decision: 'deny' },
+  ])
+
+  // SSH pending_rollout exposes stop only -> sessions.answerSshRollout { decision: 'stop' }.
+  entries.set(sshExec.anchor, {
+    ...entries.get(sshExec.anchor),
+    phase: 'pending_rollout',
+  })
+  const sshRollout = projectReviewEntry(entries.get(sshExec.anchor))
+  assert.deepEqual(
+    sshRollout.review.actions.map((a) => a.id),
+    ['stop'],
+  )
+  await service.handle(0, 37, {
+    action: 'decide',
+    anchor: sshExec.anchor,
+    decision: 'stop',
+    digest: sshRollout.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'sessions.answerSshRollout',
+    { sessionId, entryId: 'entry-sshe-1', decision: 'stop' },
+  ])
+
+  // Legacy project_hooks hides raw shell target and allows no actions.
+  const hooksJson = JSON.stringify(hooksLegacy.projected)
+  assert.ok(!hooksJson.includes('echo check'), 'raw hook shell target must not leak')
+  assert.deepEqual(hooksLegacy.projected.review.actions, [])
+
   // Closed service rejects further actions.
   await service.close()
   await assert.rejects(

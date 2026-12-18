@@ -1,16 +1,19 @@
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, InteractiveElement as _, MouseButton, ParentElement as _,
-    Role, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    BoxShadow, Context, Div, Entity, FontWeight, InteractiveElement as _, MouseButton,
+    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, px,
 };
+use gpui_component::input::{Input, InputState};
 
 use crate::{
     Workbench,
+    keys::matches_binding,
     ui::{Theme, col, icon, row},
 };
 
 use super::{
-    Review, ReviewAction, ReviewActionStyle, ReviewDecision, ReviewDecisionRequest, ReviewKind,
-    ReviewRisk, ReviewStatus, ReviewUnsupported, State,
+    NoteMode, Review, ReviewAction, ReviewActionStyle, ReviewDecision, ReviewDecisionRequest,
+    ReviewKind, ReviewOption, ReviewRisk, ReviewStatus, ReviewUnsupported, State,
 };
 
 pub(crate) struct RenderOpts<'a> {
@@ -26,6 +29,7 @@ pub(crate) struct RenderOpts<'a> {
 
 fn kind_icon(kind: ReviewKind) -> &'static str {
     match kind {
+        ReviewKind::Decision => "SparklesIcon",
         ReviewKind::SettingsChange => "Settings02Icon",
         ReviewKind::Memory => "AiBrain01Icon",
         ReviewKind::RoutineChange => "TimeScheduleIcon",
@@ -43,8 +47,15 @@ fn kind_icon(kind: ReviewKind) -> &'static str {
         }
         ReviewKind::ExtensionChange | ReviewKind::MarketPublish => "PackageIcon",
         ReviewKind::Artifact => "Layers01Icon",
+        ReviewKind::ControlAsk | ReviewKind::BrowserOrigin => "BrowserIcon",
+        ReviewKind::ProblemReport => "AlertCircleIcon",
         ReviewKind::Git => "GitBranchIcon",
-        ReviewKind::SshAccess
+        ReviewKind::SurfaceAccess
+        | ReviewKind::DeviceAccess
+        | ReviewKind::ComputerApp
+        | ReviewKind::ComputerSetup
+        | ReviewKind::FileAccess
+        | ReviewKind::SshAccess
         | ReviewKind::SshExec
         | ReviewKind::SshAlert
         | ReviewKind::PluginDenial => "Shield01Icon",
@@ -57,6 +68,7 @@ fn kind_icon(kind: ReviewKind) -> &'static str {
 
 fn kind_label(kind: ReviewKind, t: Theme) -> &'static str {
     match kind {
+        ReviewKind::Decision => t.tr("Decision", "方案决策"),
         ReviewKind::SettingsChange => t.tr("Settings", "设置变更"),
         ReviewKind::Memory => t.tr("Memory", "记忆"),
         ReviewKind::RoutineChange => t.tr("Routine", "自动化"),
@@ -65,6 +77,14 @@ fn kind_label(kind: ReviewKind, t: Theme) -> &'static str {
         ReviewKind::McpChange => t.tr("MCP", "MCP 服务"),
         ReviewKind::ExtensionChange => t.tr("Extension", "扩展变更"),
         ReviewKind::Artifact => t.tr("Artifact", "产物"),
+        ReviewKind::ControlAsk => t.tr("Handoff step", "人工步骤"),
+        ReviewKind::SurfaceAccess => t.tr("Surface access", "界面授权"),
+        ReviewKind::DeviceAccess => t.tr("Device access", "设备授权"),
+        ReviewKind::ComputerApp => t.tr("Computer use", "应用控制"),
+        ReviewKind::ComputerSetup => t.tr("Computer setup", "权限配置"),
+        ReviewKind::BrowserOrigin => t.tr("Browser site", "站点访问"),
+        ReviewKind::FileAccess => t.tr("File access", "文件访问"),
+        ReviewKind::ProblemReport => t.tr("Problem report", "问题报告"),
         ReviewKind::ProjectHooks => t.tr("Project hooks", "项目钩子"),
         ReviewKind::BotTargetAccess => t.tr("Bot access", "机器人权限"),
         ReviewKind::BotSshAccess => t.tr("Bot SSH", "机器人 SSH"),
@@ -118,6 +138,9 @@ fn status_badge(status: ReviewStatus, t: Theme) -> (&'static str, &'static str, 
 
 fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static str {
     match decision {
+        ReviewDecision::Pick => t.tr("Choose selected", "确认所选方案"),
+        ReviewDecision::Revise => t.tr("Ask to revise", "要求修改"),
+        ReviewDecision::None => t.tr("None of these", "都不选"),
         ReviewDecision::Change => t.tr("Change", "应用修改"),
         ReviewDecision::Keep => t.tr("Don't change", "保持不变"),
         ReviewDecision::Remember => match review.op.as_deref() {
@@ -135,6 +158,7 @@ fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static
             _ => t.tr("Confirm", "确认"),
         },
         ReviewDecision::Decline => t.tr("Decline", "拒绝"),
+        ReviewDecision::Stop => t.tr("Stop rollout", "停止发布"),
         ReviewDecision::Use => t.tr("Allow listed", "允许以上项"),
         ReviewDecision::All => t.tr("Allow all", "始终允许此目录"),
         ReviewDecision::Undo => t.tr("Undo", "撤销"),
@@ -142,25 +166,67 @@ fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static
     }
 }
 
-fn confirm_prompt(review: &Review, decision: ReviewDecision, t: Theme) -> &'static str {
+fn confirm_prompt(
+    review: &Review,
+    decision: ReviewDecision,
+    option_id: Option<&str>,
+    t: Theme,
+) -> String {
     match decision {
-        ReviewDecision::All => t.tr(
-            "Confirm allowing all current and future config in this folder?",
-            "再次确认：允许此目录当前及后续所有配置？",
-        ),
-        ReviewDecision::Undo => t.tr("Confirm undoing this change?", "再次确认撤销此项更改？"),
-        ReviewDecision::Confirm if review.op.as_deref() == Some("delete") => t.tr(
-            "Confirm permanent deletion after reviewing scope above?",
-            "已核对上方影响范围，再次确认删除？",
-        ),
-        ReviewDecision::Remember if review.op.as_deref() == Some("forget") => t.tr(
-            "Confirm forgetting this memory entry?",
-            "已核对上方内容，再次确认遗忘此条记忆？",
-        ),
-        _ => t.tr(
-            "Reviewed the scope above — confirm applying this action?",
-            "已核对上方影响范围，再次确认执行此操作？",
-        ),
+        ReviewDecision::Pick => {
+            if let Some(opt) = option_id.and_then(|id| review.options.iter().find(|o| o.id == id)) {
+                if t.zh {
+                    format!(
+                        "已核对方案差异与未渲染预览提示，再次确认选择 {} · {}？",
+                        opt.letter, opt.label
+                    )
+                } else {
+                    format!(
+                        "Confirm picking {} · {} after reviewing differences and preview notices?",
+                        opt.letter, opt.label
+                    )
+                }
+            } else {
+                t.tr(
+                    "Confirm picking the selected option?",
+                    "再次确认选择当前方案？",
+                )
+                .to_owned()
+            }
+        }
+        ReviewDecision::None => t
+            .tr(
+                "Confirm answering that none of these options fit?",
+                "再次确认提交“都不选”？",
+            )
+            .to_owned(),
+        ReviewDecision::All => t
+            .tr(
+                "Confirm allowing all current and future config in this folder?",
+                "再次确认：允许此目录当前及后续所有配置？",
+            )
+            .to_owned(),
+        ReviewDecision::Undo => t
+            .tr("Confirm undoing this change?", "再次确认撤销此项更改？")
+            .to_owned(),
+        ReviewDecision::Confirm if review.op.as_deref() == Some("delete") => t
+            .tr(
+                "Confirm permanent deletion after reviewing scope above?",
+                "已核对上方影响范围，再次确认删除？",
+            )
+            .to_owned(),
+        ReviewDecision::Remember if review.op.as_deref() == Some("forget") => t
+            .tr(
+                "Confirm forgetting this memory entry?",
+                "已核对上方内容，再次确认遗忘此条记忆？",
+            )
+            .to_owned(),
+        _ => t
+            .tr(
+                "Reviewed the scope above — confirm applying this action?",
+                "已核对上方影响范围，再次确认执行此操作？",
+            )
+            .to_owned(),
     }
 }
 
@@ -175,8 +241,8 @@ fn unsupported_text(reason: ReviewUnsupported, t: Theme) -> &'static str {
             "旧版项目钩子记录（仅只读展示）。",
         ),
         ReviewUnsupported::UnsupportedKind | ReviewUnsupported::Unknown => t.tr(
-            "This operation is not supported for execution in this view.",
-            "当前视图暂不支持直接执行此操作。",
+            "Granting or approving is disabled in this view; only safe decline/skip/stop is offered where available.",
+            "当前视图已禁用批准/授权，仅在支持时提供安全拒绝、跳过或停止操作。",
         ),
     }
 }
@@ -187,8 +253,12 @@ fn error_text(code: &str, t: Theme) -> &'static str {
             t.tr("Already answered elsewhere.", "该请求已在别处处理。")
         }
         "conflict" => t.tr(
-            "State changed since this card was shown.",
-            "卡片状态已变化或已过期，请以最新状态为准。",
+            "State or version changed since this card was shown.",
+            "卡片状态或版本已变化/过期，请以最新状态为准。",
+        ),
+        "empty_text" => t.tr(
+            "Please enter a note explaining the requested revision.",
+            "请先填写修改说明后再提交。",
         ),
         "not_found" => t.tr(
             "This request or target is no longer available.",
@@ -226,17 +296,221 @@ fn preview_excerpt(preview: &str, expanded: bool) -> (String, bool) {
     (format!("{clipped}…"), true)
 }
 
+fn note_editor(input: &Entity<InputState>, label: &'static str, focused: bool, t: Theme) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_key_down(|event, _, cx| {
+            let key = &event.keystroke;
+            if key.is_ime_in_progress() {
+                return;
+            }
+            if matches!(key.key.as_str(), "pageup" | "pagedown" | "escape")
+                || ["Mod+A", "Mod+C", "Mod+Home", "Mod+End"]
+                    .iter()
+                    .any(|binding| matches_binding(key, binding))
+            {
+                cx.stop_propagation();
+            }
+        })
+        .child(
+            Input::new(input)
+                .aria_label(label.to_owned())
+                .disabled(!focused)
+                .w_full()
+                .text_size(px(t.ui))
+                .text_color(t.c("text-primary")),
+        )
+}
+
+fn render_option_row(
+    option: &ReviewOption,
+    selected: bool,
+    interactive: bool,
+    digest: String,
+    opts: &RenderOpts<'_>,
+    idx: usize,
+    cx: &mut Context<Workbench>,
+) -> gpui::Stateful<Div> {
+    let t = opts.t;
+    let key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8) | (idx as u64);
+    let session_ix = opts.session_ix;
+    let anchor = opts.anchor.map(str::to_owned);
+    let option_id = option.id.clone();
+
+    row()
+        .id(("rv-opt", key))
+        .role(Role::Button)
+        .aria_label(format!("{} · {}", option.letter, option.label))
+        .w_full()
+        .min_w_0()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(7.0))
+        .items_start()
+        .bg(if selected {
+            t.c("control-on-tint")
+        } else {
+            t.c("bg-surface")
+        })
+        .border_1()
+        .border_color(if selected {
+            t.c("control-on")
+        } else {
+            t.c("border-subtle")
+        })
+        .when(interactive, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.border_color(t.c("border-strong")))
+                .when(opts.focused, |b| {
+                    b.focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(anchor) = anchor.clone() {
+                        this.select_review_option(
+                            session_ix,
+                            anchor,
+                            digest.clone(),
+                            option_id.clone(),
+                            cx,
+                        );
+                    }
+                }))
+        })
+        .child(
+            row()
+                .flex_none()
+                .justify_center()
+                .size(px(20.0))
+                .rounded(px(5.0))
+                .bg(if selected {
+                    t.c("control-on")
+                } else {
+                    t.c("bg-subtle")
+                })
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if selected {
+                    t.c("primary-foreground")
+                } else {
+                    t.c("text-secondary")
+                })
+                .child(option.letter.clone()),
+        )
+        .child(
+            col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.0))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(t.ui))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("thread-ink"))
+                                .child(option.label.clone()),
+                        )
+                        .when(option.recommended, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.c("control-on-tint"))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("control-on"))
+                                    .child(t.tr("Recommended", "推荐")),
+                            )
+                        })
+                        .when(option.current, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.c("bg-subtle"))
+                                    .text_size(px(10.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(t.tr("Current", "当前方案")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(t.ui - 0.5))
+                        .text_color(t.c("text-primary"))
+                        .child(option.summary.clone()),
+                )
+                .when(!option.then.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(t.ui - 1.0))
+                            .text_color(t.c("thread-muted"))
+                            .child(format!("{} {}", t.tr("Next:", "后续："), option.then)),
+                    )
+                })
+                .when(!option.preview_note.is_empty(), |d| {
+                    d.child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(4.0))
+                            .items_center()
+                            .child(icon("InformationCircleIcon", 12.0, t.c("attention")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(t.ui - 1.5))
+                                    .text_color(t.c("attention"))
+                                    .child(option.preview_note.clone()),
+                            ),
+                    )
+                }),
+        )
+        .when(selected, |d| {
+            d.child(div().flex_none().pt(px(2.0)).child(icon(
+                "Tick02Icon",
+                14.0,
+                t.c("control-on"),
+            )))
+        })
+}
+
 fn render_action_button(
     review: &Review,
     action: &ReviewAction,
     opts: &RenderOpts<'_>,
-    anchor: Option<String>,
+    selected_option: Option<String>,
     disabled: bool,
     idx: usize,
     cx: &mut Context<Workbench>,
 ) -> gpui::Stateful<Div> {
     let t = opts.t;
     let label = action_label(review, action.id, t);
+    let pick_missing = action.id == ReviewDecision::Pick && selected_option.is_none();
+    let effective_disabled = disabled || pick_missing;
     let (bg, fg, border) = match action.style {
         ReviewActionStyle::Primary => (
             t.c("control-on"),
@@ -251,14 +525,18 @@ fn render_action_button(
     let glyph = match action.id {
         ReviewDecision::Undo => Some("ArrowTurnBackwardIcon"),
         ReviewDecision::Open => Some("ArrowUpRight01Icon"),
-        ReviewDecision::Keep | ReviewDecision::Skip | ReviewDecision::Decline => {
-            Some("Cancel01Icon")
-        }
+        ReviewDecision::Revise => Some("RefreshIcon"),
+        ReviewDecision::Keep
+        | ReviewDecision::Skip
+        | ReviewDecision::Decline
+        | ReviewDecision::Stop
+        | ReviewDecision::None => Some("Cancel01Icon"),
         _ => Some("Tick02Icon"),
     };
     let key = ((opts.session_ix as u64) << 32) | ((opts.msg_ix as u64) << 8) | (idx as u64);
     let session_ix = opts.session_ix;
     let msg_ix = opts.msg_ix;
+    let anchor = opts.anchor.map(str::to_owned);
     let digest = review.digest.clone();
     let decision = action.id;
     let needs_confirm = action.confirm;
@@ -277,8 +555,8 @@ fn render_action_button(
         .text_size(px(t.ui - 0.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
-        .when(disabled, |d| d.opacity(0.45))
-        .when(!disabled, |d| {
+        .when(effective_disabled, |d| d.opacity(0.45))
+        .when(!effective_disabled, |d| {
             d.cursor_pointer()
                 .hover(|s| s.opacity(0.9))
                 .when(opts.focused, |b| {
@@ -290,13 +568,31 @@ fn render_action_button(
                     window.prevent_default();
                     cx.stop_propagation();
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     let Some(anchor) = anchor.clone() else {
                         return;
                     };
+                    if decision == ReviewDecision::Revise {
+                        this.open_review_note(
+                            session_ix,
+                            anchor,
+                            digest.clone(),
+                            NoteMode::Revise,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
                     if needs_confirm {
-                        this.arm_review_confirm(session_ix, anchor, digest.clone(), decision, cx);
+                        this.arm_review_confirm(
+                            session_ix,
+                            anchor,
+                            digest.clone(),
+                            decision,
+                            selected_option.clone(),
+                            cx,
+                        );
                     } else {
                         this.send_review_decision(
                             ReviewDecisionRequest {
@@ -306,6 +602,8 @@ fn render_action_button(
                                 digest: digest.clone(),
                                 decision,
                                 confirmed: false,
+                                option_id: None,
+                                note: None,
                             },
                             cx,
                         );
@@ -335,7 +633,13 @@ pub(crate) fn render_card(
     let armed = anchor_str.and_then(|a| state.armed_for(opts.session_ix, a, &review.digest));
     let card_error = anchor_str.and_then(|a| state.error_for(opts.session_ix, a, &review.digest));
     let awaiting = anchor_str.and_then(|a| state.awaiting_for(opts.session_ix, a, &review.digest));
+    let selected_option =
+        anchor_str.and_then(|a| state.selected_option_for(opts.session_ix, a, &review.digest));
+    let note_draft = anchor_str.and_then(|a| state.note_for(opts.session_ix, a, &review.digest));
     let preview_expanded = anchor_str.is_some_and(|a| state.preview_expanded(opts.session_ix, a));
+    let options_expanded = anchor_str.map_or(pending, |a| {
+        state.options_expanded(opts.session_ix, a, pending)
+    });
 
     let border_color = if pending {
         match review.risk {
@@ -416,6 +720,20 @@ pub(crate) fn render_card(
                                 .text_color(t.c("text-secondary"))
                                 .child(kind_label(review.kind, t)),
                         )
+                        .when_some(review.version, |d, ver| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.c("bg-subtle"))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("thread-muted"))
+                                    .child(format!("v{ver}")),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -600,7 +918,94 @@ pub(crate) fn render_card(
         card = card.child(rows_box);
     }
 
-    // Optional bounded preview block (memory body / routine prompt / bot role)
+    // Expandable decision options section
+    if !review.options.is_empty() {
+        let toggle_key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+        let toggle_anchor = anchor_str.map(str::to_owned);
+        let session_ix = opts.session_ix;
+        let opt_header = if options_expanded {
+            if t.zh {
+                format!("收起 {} 个候选方案", review.options.len())
+            } else {
+                format!("Hide {} options", review.options.len())
+            }
+        } else if t.zh {
+            format!("展开 {} 个候选方案", review.options.len())
+        } else {
+            format!("Show {} options", review.options.len())
+        };
+
+        let mut opt_section = col().w_full().min_w_0().gap(px(6.0));
+        if toggle_anchor.is_some() {
+            opt_section = opt_section.child(
+                row()
+                    .id(("rv-opts-toggle", toggle_key))
+                    .role(Role::Button)
+                    .aria_label(opt_header.clone())
+                    .gap(px(4.0))
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("control-on"))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(anchor) = toggle_anchor.clone() {
+                            this.toggle_review_options(session_ix, anchor, cx);
+                        }
+                    }))
+                    .child(icon(
+                        if options_expanded {
+                            "ArrowDown01Icon"
+                        } else {
+                            "ArrowRight01Icon"
+                        },
+                        12.0,
+                        t.c("control-on"),
+                    ))
+                    .child(opt_header),
+            );
+        }
+
+        if options_expanded {
+            let can_select = pending
+                && opts.live_ready
+                && anchor_str.is_some()
+                && opts.focused
+                && !in_flight
+                && awaiting.is_none();
+            let mut opt_box = col()
+                .w_full()
+                .min_w_0()
+                .rounded(px(7.0))
+                .bg(t.c("bg-code-block"))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .p(px(8.0))
+                .gap(px(6.0));
+            for (idx, option) in review.options.iter().enumerate() {
+                let is_sel = selected_option == Some(option.id.as_str());
+                opt_box = opt_box.child(render_option_row(
+                    option,
+                    is_sel,
+                    can_select,
+                    review.digest.clone(),
+                    &opts,
+                    idx,
+                    cx,
+                ));
+            }
+            opt_section = opt_section.child(opt_box);
+        }
+
+        card = card.child(opt_section);
+    }
+
+    // Optional bounded preview block (decision context / memory body / routine prompt / bot role)
     if let Some(preview) = review.preview.as_ref().filter(|p| !p.is_empty()) {
         let (shown_text, collapsible) = preview_excerpt(preview, preview_expanded);
         let toggle_key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
@@ -667,6 +1072,133 @@ pub(crate) fn render_card(
         );
     }
 
+    // Inline note / revision input drawer (for decision cards)
+    if let Some(draft) = note_draft
+        && pending
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+        && opts.live_ready
+        && !in_flight
+        && awaiting.is_none()
+    {
+        let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+        let session_ix = opts.session_ix;
+        let msg_ix = opts.msg_ix;
+        let close_anchor = anchor.clone();
+        let submit_digest = review.digest.clone();
+        let is_revise = draft.mode == NoteMode::Revise;
+        let field_label = if is_revise {
+            t.tr("Revision feedback (required)", "修改要求（必填）")
+        } else {
+            t.tr("Optional note for your decision", "附加备注（可选）")
+        };
+
+        card = card.child(
+            col()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(7.0))
+                .bg(t.c("bg-subtle"))
+                .border_1()
+                .border_color(if draft.missing_note {
+                    t.c("danger")
+                } else {
+                    t.c("border-default")
+                })
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-secondary"))
+                        .child(field_label),
+                )
+                .child(note_editor(&draft.input, field_label, opts.focused, t))
+                .when(draft.missing_note, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("danger"))
+                            .child(t.tr(
+                                "Enter revision instructions before sending.",
+                                "请填写修改说明后再提交。",
+                            )),
+                    )
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            row()
+                                .id(("rv-note-close", key))
+                                .role(Role::Button)
+                                .aria_label(t.tr("Close note", "关闭备注"))
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .bg(t.c("bg-surface"))
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(t.c("text-primary"))
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_review_note(session_ix, &close_anchor, cx);
+                                }))
+                                .child(if is_revise {
+                                    t.tr("Cancel", "取消")
+                                } else {
+                                    t.tr("Hide note", "收起备注")
+                                }),
+                        )
+                        .when(is_revise, |d| {
+                            let send_label = t.tr("Send revision", "提交修改要求");
+                            d.child(
+                                row()
+                                    .id(("rv-note-send", key))
+                                    .role(Role::Button)
+                                    .aria_label(send_label)
+                                    .gap(px(5.0))
+                                    .h(px(26.0))
+                                    .px(px(11.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.c("control-on"))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("primary-foreground"))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.submit_review_revise(
+                                            session_ix,
+                                            msg_ix,
+                                            anchor.clone(),
+                                            submit_digest.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon("Tick02Icon", 12.5, t.c("primary-foreground")))
+                                    .child(send_label),
+                            )
+                        }),
+                ),
+        );
+    }
+
     // Unsupported / incomplete scope notice
     if let Some(reason) = review.unsupported {
         card = card.child(
@@ -688,6 +1220,7 @@ pub(crate) fn render_card(
         let retry_anchor = anchor_str.map(str::to_owned);
         let retry_digest = review.digest.clone();
         let retry_decision = err.decision;
+        let retry_option = selected_option.map(str::to_owned);
         let session_ix = opts.session_ix;
         let msg_ix = opts.msg_ix;
         let retry_needs_confirm = review
@@ -698,7 +1231,8 @@ pub(crate) fn render_card(
         let can_retry = opts.live_ready
             && retry_anchor.is_some()
             && !in_flight
-            && review.actions.iter().any(|a| a.id == retry_decision);
+            && review.actions.iter().any(|a| a.id == retry_decision)
+            && (retry_decision != ReviewDecision::Pick || retry_option.is_some());
 
         card = card.child(
             row()
@@ -742,17 +1276,29 @@ pub(crate) fn render_card(
                                 window.prevent_default();
                                 cx.stop_propagation();
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 let Some(anchor) = retry_anchor.clone() else {
                                     return;
                                 };
+                                if retry_decision == ReviewDecision::Revise {
+                                    this.open_review_note(
+                                        session_ix,
+                                        anchor,
+                                        retry_digest.clone(),
+                                        NoteMode::Revise,
+                                        window,
+                                        cx,
+                                    );
+                                    return;
+                                }
                                 if retry_needs_confirm {
                                     this.arm_review_confirm(
                                         session_ix,
                                         anchor,
                                         retry_digest.clone(),
                                         retry_decision,
+                                        retry_option.clone(),
                                         cx,
                                     );
                                 } else {
@@ -764,6 +1310,8 @@ pub(crate) fn render_card(
                                             digest: retry_digest.clone(),
                                             decision: retry_decision,
                                             confirmed: false,
+                                            option_id: None,
+                                            note: None,
                                         },
                                         cx,
                                     );
@@ -802,7 +1350,7 @@ pub(crate) fn render_card(
                     "主机已应答，等待会话状态同步…",
                 )),
         );
-    } else if let Some(armed_decision) = armed
+    } else if let Some(armed_confirm) = armed
         && let Some(anchor) = anchor_str.map(str::to_owned)
         && opts.live_ready
     {
@@ -811,6 +1359,8 @@ pub(crate) fn render_card(
         let msg_ix = opts.msg_ix;
         let cancel_anchor = anchor.clone();
         let confirm_digest = review.digest.clone();
+        let armed_decision = armed_confirm.decision;
+        let armed_option = armed_confirm.option_id.clone();
         let is_danger = review
             .actions
             .iter()
@@ -841,7 +1391,12 @@ pub(crate) fn render_card(
                         .text_size(px(t.ui - 0.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.c("text-primary"))
-                        .child(confirm_prompt(review, armed_decision, t)),
+                        .child(confirm_prompt(
+                            review,
+                            armed_decision,
+                            armed_option.as_deref(),
+                            t,
+                        )),
                 )
                 .child(
                     row()
@@ -907,6 +1462,22 @@ pub(crate) fn render_card(
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
+                                    let note = if matches!(
+                                        armed_decision,
+                                        ReviewDecision::Pick | ReviewDecision::None
+                                    ) {
+                                        let Some(note) = this.read_optional_review_note(
+                                            session_ix,
+                                            &anchor,
+                                            &confirm_digest,
+                                            cx,
+                                        ) else {
+                                            return;
+                                        };
+                                        note
+                                    } else {
+                                        None
+                                    };
                                     this.send_review_decision(
                                         ReviewDecisionRequest {
                                             session_ix,
@@ -915,6 +1486,8 @@ pub(crate) fn render_card(
                                             digest: confirm_digest.clone(),
                                             decision: armed_decision,
                                             confirmed: true,
+                                            option_id: armed_option.clone(),
+                                            note,
                                         },
                                         cx,
                                     );
@@ -926,14 +1499,60 @@ pub(crate) fn render_card(
         );
     } else if !review.actions.is_empty() {
         let disabled = !opts.live_ready || anchor_str.is_none() || !opts.focused;
-        let anchor_owned = anchor_str.map(str::to_owned);
+        let selected_owned = selected_option.map(str::to_owned);
         let mut bar = row().w_full().flex_wrap().justify_end().gap(px(8.0));
+
+        // Optional note button for pending decision cards when note drawer is closed.
+        if review.kind == ReviewKind::Decision
+            && pending
+            && note_draft.is_none()
+            && !disabled
+            && let Some(anchor) = anchor_str.map(str::to_owned)
+        {
+            let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+            let session_ix = opts.session_ix;
+            let digest = review.digest.clone();
+            let note_label = t.tr("Add note", "附加备注");
+            bar = bar.child(
+                row()
+                    .id(("rv-note-open", key))
+                    .role(Role::Button)
+                    .aria_label(note_label)
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .cursor_pointer()
+                    .text_size(px(t.ui - 0.5))
+                    .text_color(t.c("text-secondary"))
+                    .hover(|s| s.text_color(t.c("text-primary")))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_review_note(
+                            session_ix,
+                            anchor.clone(),
+                            digest.clone(),
+                            NoteMode::Optional,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(note_label),
+            );
+        }
+
         for (idx, action) in review.actions.iter().enumerate() {
             bar = bar.child(render_action_button(
                 review,
                 action,
                 &opts,
-                anchor_owned.clone(),
+                selected_owned.clone(),
                 disabled,
                 idx,
                 cx,

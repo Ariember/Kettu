@@ -2,7 +2,8 @@
 //! for GPUI `--live` mode (`review` service).
 use std::collections::{HashMap, HashSet};
 
-use gpui::{Context, Window};
+use gpui::{AppContext as _, Context, Entity, Window};
+use gpui_component::input::InputState;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -14,6 +15,7 @@ pub(crate) use view::{RenderOpts, render_card};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReviewKind {
+    Decision,
     SettingsChange,
     Memory,
     RoutineChange,
@@ -22,6 +24,14 @@ pub(crate) enum ReviewKind {
     McpChange,
     ExtensionChange,
     Artifact,
+    ControlAsk,
+    SurfaceAccess,
+    DeviceAccess,
+    ComputerApp,
+    ComputerSetup,
+    BrowserOrigin,
+    FileAccess,
+    ProblemReport,
     ProjectHooks,
     BotTargetAccess,
     BotSshAccess,
@@ -76,12 +86,16 @@ fn default_risk() -> ReviewRisk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReviewDecision {
+    Pick,
+    Revise,
+    None,
     Change,
     Keep,
     Remember,
     Skip,
     Confirm,
     Decline,
+    Stop,
     Use,
     All,
     Undo,
@@ -91,12 +105,16 @@ pub(crate) enum ReviewDecision {
 impl ReviewDecision {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Pick => "pick",
+            Self::Revise => "revise",
+            Self::None => "none",
             Self::Change => "change",
             Self::Keep => "keep",
             Self::Remember => "remember",
             Self::Skip => "skip",
             Self::Confirm => "confirm",
             Self::Decline => "decline",
+            Self::Stop => "stop",
             Self::Use => "use",
             Self::All => "all",
             Self::Undo => "undo",
@@ -144,6 +162,23 @@ pub(crate) struct ReviewRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReviewOption {
+    pub id: String,
+    pub letter: String,
+    pub label: String,
+    pub summary: String,
+    #[serde(default)]
+    pub then: String,
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default)]
+    pub preview_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) struct Review {
     pub kind: ReviewKind,
     pub status: ReviewStatus,
@@ -153,9 +188,13 @@ pub(crate) struct Review {
     #[serde(default)]
     pub op: Option<String>,
     #[serde(default)]
+    pub version: Option<u32>,
+    #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
     pub rows: Vec<ReviewRow>,
+    #[serde(default)]
+    pub options: Vec<ReviewOption>,
     #[serde(default)]
     pub preview: Option<String>,
     #[serde(default)]
@@ -185,12 +224,32 @@ pub(super) struct CardError {
 pub(super) struct ArmedConfirm {
     pub digest: String,
     pub decision: ReviewDecision,
+    pub option_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AwaitingSync {
     pub digest: String,
     pub decision: ReviewDecision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectedOption {
+    digest: String,
+    option_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoteMode {
+    Optional,
+    Revise,
+}
+
+pub(super) struct NoteDraft {
+    pub digest: String,
+    pub mode: NoteMode,
+    pub input: Entity<InputState>,
+    pub missing_note: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +260,8 @@ pub(crate) struct ReviewDecisionRequest {
     pub digest: String,
     pub decision: ReviewDecision,
     pub confirmed: bool,
+    pub option_id: Option<String>,
+    pub note: Option<String>,
 }
 
 #[derive(Default)]
@@ -209,7 +270,10 @@ pub(crate) struct State {
     armed: HashMap<(usize, String), ArmedConfirm>,
     errors: HashMap<(usize, String), CardError>,
     awaiting_sync: HashMap<(usize, String), AwaitingSync>,
+    selected_options: HashMap<(usize, String), SelectedOption>,
+    note_inputs: HashMap<(usize, String), NoteDraft>,
     expanded_previews: HashSet<(usize, String)>,
+    collapsed_options: HashSet<(usize, String)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,11 +306,10 @@ impl State {
         row_id: usize,
         anchor: &str,
         digest: &str,
-    ) -> Option<ReviewDecision> {
+    ) -> Option<&ArmedConfirm> {
         self.armed
             .get(&(row_id, anchor.to_owned()))
             .filter(|item| item.digest == digest)
-            .map(|item| item.decision)
     }
 
     pub(super) fn error_for(
@@ -272,9 +335,34 @@ impl State {
             .map(|item| item.decision)
     }
 
+    pub(super) fn selected_option_for(
+        &self,
+        row_id: usize,
+        anchor: &str,
+        digest: &str,
+    ) -> Option<&str> {
+        self.selected_options
+            .get(&(row_id, anchor.to_owned()))
+            .filter(|item| item.digest == digest)
+            .map(|item| item.option_id.as_str())
+    }
+
+    pub(super) fn note_for(&self, row_id: usize, anchor: &str, digest: &str) -> Option<&NoteDraft> {
+        self.note_inputs
+            .get(&(row_id, anchor.to_owned()))
+            .filter(|item| item.digest == digest)
+    }
+
     pub(super) fn preview_expanded(&self, row_id: usize, anchor: &str) -> bool {
         self.expanded_previews
             .contains(&(row_id, anchor.to_owned()))
+    }
+
+    pub(super) fn options_expanded(&self, row_id: usize, anchor: &str, pending: bool) -> bool {
+        let toggled = self
+            .collapsed_options
+            .contains(&(row_id, anchor.to_owned()));
+        if pending { !toggled } else { toggled }
     }
 
     fn apply_response(
@@ -322,6 +410,8 @@ impl State {
                     return None;
                 }
                 self.errors.remove(&key);
+                self.selected_options.remove(&key);
+                self.note_inputs.remove(&key);
                 if resp.decision == ReviewDecision::Open {
                     return resp.open_artifact_id.filter(|s| !s.trim().is_empty());
                 }
@@ -351,12 +441,42 @@ impl State {
 }
 
 impl Workbench {
-    pub(crate) fn arm_review_confirm(
+    pub(crate) fn select_review_option(
         &mut self,
         session_ix: usize,
         anchor: String,
         digest: String,
-        decision: ReviewDecision,
+        option_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+            || option_id.trim().is_empty()
+        {
+            return;
+        }
+        if self.live_review.is_in_flight(session_ix, &anchor, &digest) {
+            return;
+        }
+        let key = (session_ix, anchor);
+        self.live_review.armed.remove(&key);
+        self.live_review.errors.remove(&key);
+        self.live_review
+            .selected_options
+            .insert(key, SelectedOption { digest, option_id });
+        cx.notify();
+    }
+
+    pub(crate) fn open_review_note(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        mode: NoteMode,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.live.is_none()
@@ -371,10 +491,144 @@ impl Workbench {
             return;
         }
         let key = (session_ix, anchor);
+        self.live_review.armed.remove(&key);
         self.live_review.errors.remove(&key);
-        self.live_review
-            .armed
-            .insert(key, ArmedConfirm { digest, decision });
+        let placeholder = match mode {
+            NoteMode::Revise => self
+                .theme
+                .tr("Describe what to revise…", "请填写需要修改的具体说明…"),
+            NoteMode::Optional => self.theme.tr("Optional note…", "可选备注…"),
+        };
+        if let Some(draft) = self
+            .live_review
+            .note_inputs
+            .get_mut(&key)
+            .filter(|draft| draft.digest == digest)
+        {
+            draft.mode = mode;
+            draft.missing_note = false;
+            let input = draft.input.clone();
+            input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            input.update(cx, |s, cx| s.focus(window, cx));
+            self.live_review.note_inputs.insert(
+                key,
+                NoteDraft {
+                    digest,
+                    mode,
+                    input,
+                    missing_note: false,
+                },
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_review_note(
+        &mut self,
+        session_ix: usize,
+        anchor: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .live_review
+            .note_inputs
+            .remove(&(session_ix, anchor.to_owned()))
+            .is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_review_revise(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        anchor: String,
+        digest: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (session_ix, anchor.clone());
+        let Some(draft) = self
+            .live_review
+            .note_inputs
+            .get(&key)
+            .filter(|d| d.digest == digest)
+        else {
+            return;
+        };
+        let input = draft.input.clone();
+        let (composing, raw_note) = {
+            let state = input.read(cx);
+            (state.is_composing(), state.value().to_string())
+        };
+        if composing {
+            self.notice(
+                self.theme
+                    .tr("Finish composing first.", "请先完成输入法组字。"),
+                cx,
+            );
+            return;
+        }
+        let trimmed = raw_note.trim().to_owned();
+        if trimmed.is_empty() {
+            if let Some(draft) = self.live_review.note_inputs.get_mut(&key) {
+                draft.missing_note = true;
+            }
+            input.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        self.send_review_decision(
+            ReviewDecisionRequest {
+                session_ix,
+                msg_ix,
+                anchor,
+                digest,
+                decision: ReviewDecision::Revise,
+                confirmed: false,
+                option_id: None,
+                note: Some(trimmed),
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn arm_review_confirm(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        decision: ReviewDecision,
+        option_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+        {
+            return;
+        }
+        if decision == ReviewDecision::Pick && option_id.as_deref().is_none_or(str::is_empty) {
+            return;
+        }
+        if self.live_review.is_in_flight(session_ix, &anchor, &digest) {
+            return;
+        }
+        let key = (session_ix, anchor);
+        self.live_review.errors.remove(&key);
+        self.live_review.armed.insert(
+            key,
+            ArmedConfirm {
+                digest,
+                decision,
+                option_id,
+            },
+        );
         cx.notify();
     }
 
@@ -403,6 +657,42 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn toggle_review_options(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (session_ix, anchor);
+        if !self.live_review.collapsed_options.remove(&key) {
+            self.live_review.collapsed_options.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn read_optional_review_note(
+        &mut self,
+        session_ix: usize,
+        anchor: &str,
+        digest: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Option<String>> {
+        let Some(draft) = self.live_review.note_for(session_ix, anchor, digest) else {
+            return Some(None);
+        };
+        let state = draft.input.read(cx);
+        if state.is_composing() {
+            self.notice(
+                self.theme
+                    .tr("Finish composing first.", "请先完成输入法组字。"),
+                cx,
+            );
+            return None;
+        }
+        let trimmed = state.value().trim().to_owned();
+        Some((!trimmed.is_empty()).then_some(trimmed))
+    }
+
     pub(crate) fn send_review_decision(
         &mut self,
         req: ReviewDecisionRequest,
@@ -415,6 +705,8 @@ impl Workbench {
             digest,
             decision,
             confirmed,
+            option_id,
+            note,
         } = req;
         if self.live.is_none()
             || !self.services_ready()
@@ -441,7 +733,15 @@ impl Workbench {
                 crate::Message::Tool {
                     info: Some(info), ..
                 } => info.review.as_ref().is_some_and(|review| {
+                    let option_ok = decision != ReviewDecision::Pick
+                        || option_id
+                            .as_deref()
+                            .is_some_and(|id| review.options.iter().any(|o| o.id == id));
+                    let note_ok = decision != ReviewDecision::Revise
+                        || note.as_deref().is_some_and(|n| !n.trim().is_empty());
                     review.digest == digest
+                        && option_ok
+                        && note_ok
                         && review
                             .actions
                             .iter()
@@ -456,14 +756,26 @@ impl Workbench {
             return;
         }
 
-        let payload = json!({
-            "action": "decide",
-            "anchor": anchor,
-            "decision": decision.as_str(),
-            "digest": digest,
-            "confirmed": confirmed,
-        });
-        if let Some(token) = self.send_service("review", session_ix, payload, cx) {
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("decide"));
+        payload.insert("anchor".into(), json!(anchor));
+        payload.insert("decision".into(), json!(decision.as_str()));
+        payload.insert("digest".into(), json!(digest));
+        payload.insert("confirmed".into(), json!(confirmed));
+        if decision == ReviewDecision::Pick
+            && let Some(id) = option_id
+        {
+            payload.insert("optionId".into(), json!(id));
+        }
+        if matches!(
+            decision,
+            ReviewDecision::Pick | ReviewDecision::Revise | ReviewDecision::None
+        ) && let Some(text) = note.filter(|s| !s.trim().is_empty())
+        {
+            payload.insert("note".into(), json!(text));
+        }
+
+        if let Some(token) = self.send_service("review", session_ix, Value::Object(payload), cx) {
             let key = (session_ix, anchor.clone());
             self.live_review.armed.remove(&key);
             self.live_review.errors.remove(&key);
@@ -511,35 +823,65 @@ mod tests {
     }
 
     #[test]
-    fn review_deserializes_wire_payload_and_unknown_variants_safely() {
+    fn review_deserializes_decision_blocking_and_unknown_variants_safely() {
         let digest = hex('a');
         let raw = json!({
-            "kind": "settings_change",
+            "kind": "decision",
             "status": "pending",
             "digest": digest,
-            "risk": "high",
-            "op": "change",
-            "summary": "1 setting",
-            "rows": [{
-                "label": "Agent › Permission mode",
-                "before": "Ask",
-                "value": "Full access",
-                "warning": "Runs commands without asking"
-            }],
-            "warning": "Sensitive setting",
+            "risk": "caution",
+            "op": "swipe",
+            "version": 2,
+            "summary": "v2 · 2 options",
+            "rows": [{ "label": "Version", "value": "v2" }],
+            "options": [
+                {
+                    "id": "opt-a",
+                    "letter": "A",
+                    "label": "Editorial split",
+                    "summary": "Left copy, right visual",
+                    "then": "Apply split tokens",
+                    "recommended": true,
+                    "previewNote": "Image preview (720×480) — visual media not rendered inline"
+                },
+                {
+                    "id": "opt-b",
+                    "letter": "B",
+                    "label": "Centered card",
+                    "summary": "Compact CTA",
+                    "then": "Keep layout",
+                    "current": true,
+                    "previewNote": "Interactive HTML preview — visual media not rendered inline"
+                }
+            ],
+            "warning": "Visual media not rendered inline",
             "actions": [
-                { "id": "change", "style": "primary", "confirm": true },
-                { "id": "keep", "style": "secondary" }
+                { "id": "pick", "style": "primary", "confirm": true },
+                { "id": "revise", "style": "secondary" },
+                { "id": "none", "style": "secondary", "confirm": true }
             ]
         });
-        let parsed: Review = serde_json::from_value(raw).expect("valid review");
-        assert_eq!(parsed.kind, ReviewKind::SettingsChange);
+        let parsed: Review = serde_json::from_value(raw).expect("valid decision review");
+        assert_eq!(parsed.kind, ReviewKind::Decision);
         assert_eq!(parsed.status, ReviewStatus::Pending);
-        assert_eq!(parsed.risk, ReviewRisk::High);
-        assert_eq!(parsed.rows.len(), 1);
-        assert_eq!(parsed.actions.len(), 2);
+        assert_eq!(parsed.version, Some(2));
+        assert_eq!(parsed.options.len(), 2);
+        assert!(parsed.options[0].recommended);
+        assert!(parsed.options[1].current);
+        assert_eq!(parsed.actions.len(), 3);
         assert!(parsed.actions[0].confirm);
-        assert!(!parsed.actions[1].confirm);
+
+        let blocking = json!({
+            "kind": "ssh_exec",
+            "status": "pending",
+            "digest": hex('c'),
+            "risk": "high",
+            "actions": [{ "id": "stop", "style": "danger" }],
+            "unsupported": "unsupported_kind"
+        });
+        let parsed_blocking: Review = serde_json::from_value(blocking).expect("valid blocking");
+        assert_eq!(parsed_blocking.kind, ReviewKind::SshExec);
+        assert_eq!(parsed_blocking.actions[0].id, ReviewDecision::Stop);
 
         let future = json!({
             "kind": "future_kind",
@@ -554,10 +896,23 @@ mod tests {
     }
 
     #[test]
-    fn state_verifies_token_row_and_digest_and_rejects_mismatched_results() {
+    fn state_verifies_token_row_digest_and_clears_selection_on_answer() {
         let anchor = hex('1');
         let digest = hex('2');
         let mut state = State::default();
+
+        state.selected_options.insert(
+            (0, anchor.clone()),
+            SelectedOption {
+                digest: digest.clone(),
+                option_id: "opt-a".into(),
+            },
+        );
+        assert_eq!(
+            state.selected_option_for(0, &anchor, &digest),
+            Some("opt-a")
+        );
+        assert_eq!(state.selected_option_for(0, &anchor, &hex('9')), None);
 
         state.in_flight.insert(
             7,
@@ -565,11 +920,11 @@ mod tests {
                 row_id: 0,
                 anchor: anchor.clone(),
                 digest: digest.clone(),
-                decision: ReviewDecision::Confirm,
+                decision: ReviewDecision::Pick,
             },
         );
 
-        // Wrong row id must not apply or record awaiting_sync.
+        // Wrong row id must not apply or clear selection.
         assert_eq!(
             state.apply_response(
                 1,
@@ -577,22 +932,26 @@ mod tests {
                 Ok(json!({
                     "ok": true,
                     "anchor": anchor,
-                    "decision": "confirm",
+                    "decision": "pick",
                     "digest": digest,
                 }))
             ),
             None
         );
         assert!(state.awaiting_for(0, &anchor, &digest).is_none());
+        assert_eq!(
+            state.selected_option_for(0, &anchor, &digest),
+            Some("opt-a")
+        );
 
-        // Valid response marks awaiting_sync for exact digest only.
+        // Valid response marks awaiting_sync and clears selected option.
         state.in_flight.insert(
             8,
             InFlight {
                 row_id: 0,
                 anchor: anchor.clone(),
                 digest: digest.clone(),
-                decision: ReviewDecision::Confirm,
+                decision: ReviewDecision::Pick,
             },
         );
         assert_eq!(
@@ -602,7 +961,7 @@ mod tests {
                 Ok(json!({
                     "ok": true,
                     "anchor": anchor,
-                    "decision": "confirm",
+                    "decision": "pick",
                     "digest": digest,
                 }))
             ),
@@ -610,9 +969,9 @@ mod tests {
         );
         assert_eq!(
             state.awaiting_for(0, &anchor, &digest),
-            Some(ReviewDecision::Confirm)
+            Some(ReviewDecision::Pick)
         );
-        assert_eq!(state.awaiting_for(0, &anchor, &hex('9')), None);
+        assert_eq!(state.selected_option_for(0, &anchor, &digest), None);
 
         // Host failure records error bound to digest and clears awaiting_sync.
         state.in_flight.insert(

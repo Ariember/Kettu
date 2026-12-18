@@ -16,12 +16,19 @@ import type {
   BotSshAccessEntry,
   BotTargetAccessEntry,
   BotWorkRequestEntry,
+  BrowserOriginEntry,
+  ComputerAppEntry,
+  ComputerSetupEntry,
+  ControlAskEntry,
+  DeviceAccessEntry,
   ExtensionChangeEntry,
+  FileAccessEntry,
   GitEntry,
   MarketPublishEntry,
   McpChangeEntry,
   MemoryWriteEntry,
   PluginDenialEntry,
+  ProblemReportEntry,
   ProjectHooksEntry,
   ProjectMcpEntry,
   RemoteDelegationEntry,
@@ -31,12 +38,17 @@ import type {
   SshAccessEntry,
   SshAlertEntry,
   SshExecEntry,
+  SurfaceAccessEntry,
   TakeoverEntry,
   TaskDeliveryEntry,
   ThreadEntry,
 } from '@shared/thread'
+import { projectDecisionEntry, type WireReviewOption } from './review-decisions'
+
+export type { WireReviewOption } from './review-decisions'
 
 export type WireReviewKind =
+  | 'decision'
   | 'settings_change'
   | 'memory'
   | 'routine_change'
@@ -45,6 +57,14 @@ export type WireReviewKind =
   | 'mcp_change'
   | 'extension_change'
   | 'artifact'
+  | 'control_ask'
+  | 'surface_access'
+  | 'device_access'
+  | 'computer_app'
+  | 'computer_setup'
+  | 'browser_origin'
+  | 'file_access'
+  | 'problem_report'
   | 'project_hooks'
   | 'bot_target_access'
   | 'bot_ssh_access'
@@ -70,7 +90,20 @@ export type WireReviewStatus =
 export type WireReviewRisk = 'info' | 'caution' | 'high'
 
 export type WireReviewDecision =
-  'change' | 'keep' | 'remember' | 'skip' | 'confirm' | 'decline' | 'use' | 'all' | 'undo' | 'open'
+  | 'pick'
+  | 'revise'
+  | 'none'
+  | 'change'
+  | 'keep'
+  | 'remember'
+  | 'skip'
+  | 'confirm'
+  | 'decline'
+  | 'stop'
+  | 'use'
+  | 'all'
+  | 'undo'
+  | 'open'
 
 export type WireReviewUnsupported = 'unsupported_kind' | 'incomplete_scope' | 'legacy_closed'
 
@@ -94,8 +127,10 @@ export interface WireReview {
   digest: string
   risk: WireReviewRisk
   op?: string
+  version?: number
   summary?: string
   rows: WireReviewRow[]
+  options?: WireReviewOption[]
   preview?: string
   warning?: string
   actions: WireReviewAction[]
@@ -1305,8 +1340,16 @@ function projectArtifact(entry: ArtifactEntry): ProjectedReviewEntry {
 
 function projectProjectHooks(entry: ProjectHooksEntry): ProjectedReviewEntry {
   const rows: WireReviewRow[] = []
-  for (const hook of entry.hooks.slice(0, MAX_SCOPE_ITEMS)) {
-    pushRow(rows, hook.event, sanitizeCommandOrTarget(hook.target), { mono: true })
+  const events = Array.from(
+    new Set(entry.hooks.map((h) => sanitizeLine(h.event, MAX_LABEL_CHARS)).filter(Boolean)),
+  )
+  pushRow(
+    rows,
+    'Declared hooks',
+    `${entry.hooks.length} hook${entry.hooks.length === 1 ? '' : 's'}`,
+  )
+  if (events.length > 0) {
+    pushRow(rows, 'Events', events.slice(0, MAX_SCOPE_ITEMS).join(', '), { mono: true })
   }
   const status: WireReviewStatus =
     entry.decision === null
@@ -1324,12 +1367,348 @@ function projectProjectHooks(entry: ProjectHooksEntry): ProjectedReviewEntry {
     risk: 'info',
     summary: entry.decision
       ? `Legacy hooks decision: ${entry.decision}`
-      : 'Legacy project hooks record',
+      : 'Legacy project hooks record (no longer active)',
     rows,
     actions: [],
     unsupported: 'legacy_closed',
   }
   return { title: 'Project hooks (legacy)', body: buildBody(review), review }
+}
+
+function projectControlAsk(entry: ControlAskEntry): ProjectedReviewEntry {
+  const pending = entry.outcome === null
+  const rows: WireReviewRow[] = []
+  pushRow(rows, 'Surface', entry.surface)
+  pushRow(rows, 'Step', entry.step)
+  if (entry.target) {
+    pushRow(
+      rows,
+      'Target',
+      /^https?:\/\//i.test(entry.target.trim())
+        ? sanitizeUrl(entry.target)
+        : sanitizeLine(entry.target, MAX_VALUE_CHARS),
+    )
+  }
+  if (entry.reason) pushRow(rows, 'Reason', entry.reason)
+
+  const status: WireReviewStatus = pending
+    ? 'pending'
+    : entry.outcome === 'done'
+      ? 'applied'
+      : entry.outcome === 'skipped'
+        ? 'declined'
+        : 'ended'
+
+  const review: WireReview = {
+    kind: 'control_ask',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      surface: entry.surface,
+      step: entry.step,
+      outcome: entry.outcome,
+    }),
+    risk: pending ? 'caution' : 'info',
+    op: entry.step,
+    summary: pending
+      ? 'Interactive handoff step cannot be completed in this desktop view; you may skip it.'
+      : `Outcome: ${entry.outcome ?? ''}`,
+    rows,
+    actions: pending ? [{ id: 'skip', style: 'secondary' }] : [],
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return {
+    title: sanitizeLine(`Control handoff · ${entry.surface}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
+}
+
+function projectSurfaceAccess(entry: SurfaceAccessEntry): ProjectedReviewEntry {
+  const pending = entry.decision === null
+  const rows: WireReviewRow[] = []
+  pushRow(rows, 'Surface', entry.surface)
+  pushRow(rows, 'Target', entry.targetName || entry.surface)
+  const flags: string[] = []
+  if (entry.readOnly) flags.push('read-only')
+  if (entry.passwords) flags.push('password typing enabled')
+  if (entry.rename) flags.push(`rename to ${sanitizeLine(entry.rename, 40)}`)
+  if (entry.browserTarget) flags.push('cross-profile browser switch')
+  if (flags.length > 0) pushRow(rows, 'Scope', flags.join(' · '))
+  if (entry.browserUpload) {
+    pushRow(rows, 'Upload destination', sanitizeUrl(entry.browserUpload.url), { mono: true })
+    const fileNames = entry.browserUpload.files
+      .slice(0, 8)
+      .map((f) => safePathBasename(f.name || f.path))
+      .filter(Boolean)
+    pushRow(
+      rows,
+      'Local files',
+      `${entry.browserUpload.files.length} file${entry.browserUpload.files.length === 1 ? '' : 's'}${fileNames.length > 0 ? ` (${fileNames.join(', ')})` : ''}`,
+    )
+  }
+
+  const status: WireReviewStatus = pending
+    ? 'pending'
+    : entry.decision === 'allow'
+      ? entry.revoked
+        ? 'undone'
+        : 'applied'
+      : entry.decision === 'deny'
+        ? 'declined'
+        : 'expired'
+
+  const review: WireReview = {
+    kind: 'surface_access',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      surface: entry.surface,
+      decision: entry.decision,
+      revoked: entry.revoked === true,
+    }),
+    risk: pending ? 'high' : 'info',
+    op: entry.surface,
+    summary: pending
+      ? 'Granting terminal or browser surface access is disabled here; you may explicitly deny it.'
+      : `Access ${entry.revoked ? 'revoked' : (entry.decision ?? '')}`,
+    rows,
+    ...(pending && (entry.passwords || entry.browserUpload)
+      ? { warning: 'High-risk request involving password entry or local file upload.' }
+      : {}),
+    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return {
+    title: sanitizeLine(`Surface access · ${entry.surface}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
+}
+
+function projectDeviceAccess(entry: DeviceAccessEntry): ProjectedReviewEntry {
+  const pending = entry.decision === null
+  const rows: WireReviewRow[] = []
+  pushRow(rows, 'Device', entry.deviceName || 'Mobile device')
+  const status: WireReviewStatus = pending
+    ? 'pending'
+    : entry.decision === 'deny'
+      ? 'declined'
+      : entry.decision === 'timeout'
+        ? 'expired'
+        : entry.revoked
+          ? 'undone'
+          : 'applied'
+
+  const review: WireReview = {
+    kind: 'device_access',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      decision: entry.decision,
+      revoked: entry.revoked === true,
+    }),
+    risk: pending ? 'high' : 'info',
+    summary: pending
+      ? 'Granting mobile device control is disabled here; you may explicitly deny it.'
+      : `Device access ${entry.revoked ? 'revoked' : (entry.decision ?? '')}`,
+    rows,
+    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return {
+    title: sanitizeLine(`Device access · ${entry.deviceName || 'Device'}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
+}
+
+function projectComputerApp(entry: ComputerAppEntry): ProjectedReviewEntry {
+  const pending = entry.decision === null
+  const rows: WireReviewRow[] = []
+  pushRow(rows, 'Application', entry.appName || 'Desktop app')
+  if (entry.workSessionTitle) pushRow(rows, 'From session', entry.workSessionTitle)
+
+  const status: WireReviewStatus = pending
+    ? 'pending'
+    : entry.decision === 'deny'
+      ? 'declined'
+      : entry.decision === 'timeout'
+        ? 'expired'
+        : 'applied'
+
+  const review: WireReview = {
+    kind: 'computer_app',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      appName: entry.appName,
+      decision: entry.decision,
+    }),
+    risk: pending ? 'high' : 'info',
+    summary: pending
+      ? 'Granting desktop app control is disabled here; you may explicitly deny it.'
+      : `App access ${entry.decision ?? ''}`,
+    rows,
+    warning: pending
+      ? 'Allowing desktop app control lets the agent inspect and operate windows in this app.'
+      : undefined,
+    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return {
+    title: sanitizeLine(`Computer use · ${entry.appName || 'App'}`, MAX_TITLE_CHARS),
+    body: buildBody(review),
+    review,
+  }
+}
+
+function projectComputerSetup(entry: ComputerSetupEntry): ProjectedReviewEntry {
+  const pending = entry.outcome === null
+  const rows: WireReviewRow[] = []
+  if (entry.steps.length > 0) pushRow(rows, 'Required setup', entry.steps.join(', '))
+  if (entry.done.length > 0) pushRow(rows, 'Completed', entry.done.join(', '))
+  if (entry.workSessionTitle) pushRow(rows, 'From session', entry.workSessionTitle)
+
+  const status: WireReviewStatus = pending
+    ? 'pending'
+    : entry.outcome === 'ready'
+      ? 'applied'
+      : entry.outcome === 'declined'
+        ? 'declined'
+        : 'expired'
+
+  const review: WireReview = {
+    kind: 'computer_setup',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      steps: entry.steps,
+      done: entry.done,
+      outcome: entry.outcome,
+    }),
+    risk: pending ? 'caution' : 'info',
+    summary: pending
+      ? 'Computer-use permissions cannot be enabled from this thread card; you may decline.'
+      : `Setup ${entry.outcome ?? ''}`,
+    rows,
+    actions: pending ? [{ id: 'decline', style: 'secondary' }] : [],
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return { title: 'Computer use setup', body: buildBody(review), review }
+}
+
+function projectBrowserOrigin(entry: BrowserOriginEntry): ProjectedReviewEntry {
+  const pending = entry.decision === null
+  const rows: WireReviewRow[] = []
+  pushRow(rows, 'Site', sanitizeUrl(entry.origin), { mono: true })
+
+  const status: WireReviewStatus = pending
+    ? 'pending'
+    : entry.decision === 'deny'
+      ? 'declined'
+      : entry.decision === 'timeout'
+        ? 'expired'
+        : 'applied'
+
+  const review: WireReview = {
+    kind: 'browser_origin',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      origin: entry.origin,
+      decision: entry.decision,
+    }),
+    risk: pending ? 'caution' : 'info',
+    summary: pending
+      ? 'Browser origin approval is disabled in this desktop view; you may explicitly deny it.'
+      : `Origin ${entry.decision ?? ''}`,
+    rows,
+    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return { title: 'Browser site access', body: buildBody(review), review }
+}
+
+function projectFileAccess(entry: FileAccessEntry): ProjectedReviewEntry {
+  const pending =
+    entry.source === 'tool' ? entry.outcome === null : entry.outcome === null && !entry.dismissed
+  const rows: WireReviewRow[] = []
+  pushRow(rows, 'Access', entry.access)
+  const names = entry.paths
+    .slice(0, 6)
+    .map((p) => safePathBasename(p))
+    .filter(Boolean)
+  pushRow(
+    rows,
+    entry.hasDirectory ? 'Protected folders' : 'Protected files',
+    `${entry.paths.length} item${entry.paths.length === 1 ? '' : 's'}${names.length > 0 ? ` (${names.join(', ')})` : ''}`,
+  )
+  if (entry.reason) pushRow(rows, 'Reason', entry.reason)
+
+  const status: WireReviewStatus = pending
+    ? 'pending'
+    : entry.dismissed || entry.outcome === 'declined'
+      ? 'declined'
+      : entry.outcome === 'not_applicable'
+        ? 'ended'
+        : 'applied'
+
+  const review: WireReview = {
+    kind: 'file_access',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      source: entry.source,
+      outcome: entry.outcome,
+      dismissed: entry.dismissed === true,
+    }),
+    risk: pending ? 'high' : 'info',
+    op: entry.source,
+    summary: pending
+      ? 'Granting protected OS file access is disabled here; you may decline or dismiss.'
+      : `File access ${entry.dismissed ? 'dismissed' : (entry.outcome ?? '')}`,
+    rows,
+    actions: pending ? [{ id: 'decline', style: 'secondary' }] : [],
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return { title: 'Protected file access', body: buildBody(review), review }
+}
+
+function projectProblemReport(entry: ProblemReportEntry): ProjectedReviewEntry {
+  const pending = entry.outcome === null
+  const rows: WireReviewRow[] = []
+  pushRow(rows, 'Report', sanitizeLine(entry.title, MAX_VALUE_CHARS) || 'Problem report')
+  const status: WireReviewStatus = pending
+    ? 'pending'
+    : entry.outcome?.kind === 'skipped'
+      ? 'declined'
+      : 'applied'
+
+  const review: WireReview = {
+    kind: 'problem_report',
+    status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      outcome: entry.outcome,
+    }),
+    risk: pending ? 'caution' : 'info',
+    summary: pending
+      ? 'Submitting diagnostic reports is disabled in this view; you may skip it.'
+      : `Report ${entry.outcome?.kind ?? ''}`,
+    rows,
+    actions: pending ? [{ id: 'skip', style: 'secondary' }] : [],
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return { title: 'Problem report', body: buildBody(review), review }
 }
 
 function projectBotTargetAccess(entry: BotTargetAccessEntry): ProjectedReviewEntry {
@@ -1467,67 +1846,129 @@ function projectReadOnlyApproval(
 }
 
 function projectSshAccess(entry: SshAccessEntry): ProjectedReviewEntry {
+  const pending = entry.outcome === null
   const rows: WireReviewRow[] = []
   pushRow(
     rows,
     'Targets',
     entry.targets
       .slice(0, 8)
-      .map((t) => `${t.alias} (${t.tier})`)
+      .map((t) => `${sanitizeLine(t.alias, 40)} (${t.tier})`)
       .join(', '),
   )
-  pushRow(rows, 'Level', entry.requestedLevel)
+  if (entry.groupLabel) pushRow(rows, 'Group', entry.groupLabel)
+  pushRow(rows, 'Requested level', entry.requestedLevel)
+  pushRow(rows, 'Default lease', `${entry.defaultDurationMinutes} min`)
   if (entry.reason) pushRow(rows, 'Reason', entry.reason)
-  const status: WireReviewStatus = !entry.outcome
+  const status: WireReviewStatus = pending
     ? 'pending'
-    : entry.outcome.kind === 'granted'
-      ? 'applied'
-      : entry.outcome.kind === 'denied'
+    : entry.outcome!.kind === 'granted'
+      ? entry.outcome!.revoked
+        ? 'undone'
+        : 'applied'
+      : entry.outcome!.kind === 'denied'
         ? 'declined'
-        : entry.outcome.kind
-  return projectReadOnlyApproval(
-    'ssh_access',
-    'Managed SSH access',
+        : entry.outcome!.kind
+
+  const review: WireReview = {
+    kind: 'ssh_access',
     status,
-    rows,
-    status === 'pending'
-      ? 'SSH lease approvals are not executable in this desktop view.'
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      requestedLevel: entry.requestedLevel,
+      targetIds: entry.targets.map((t) => t.id),
+      outcome: entry.outcome,
+    }),
+    risk: pending ? 'high' : 'info',
+    summary: pending
+      ? 'Granting SSH leases is disabled in this view; you may explicitly deny the request.'
       : `SSH lease ${status}`,
-    { kind: entry.kind, id: entry.id, outcome: entry.outcome },
-  )
+    rows,
+    ...(pending
+      ? {
+          warning:
+            'SSH access grants remote host capabilities and is restricted from approval here.',
+        }
+      : {}),
+    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return { title: 'Managed SSH access', body: buildBody(review), review }
 }
 
 function projectSshExec(entry: SshExecEntry): ProjectedReviewEntry {
+  const pendingExec = entry.outcome === null && entry.phase === 'pending_exec'
+  const pendingRollout = entry.outcome === null && entry.phase === 'pending_rollout'
+  const pending = entry.outcome === null
   const rows: WireReviewRow[] = []
   pushRow(
     rows,
     'Targets',
     entry.targets
       .slice(0, 8)
-      .map((t) => `${t.alias} (${t.tier})`)
+      .map((t) => `${sanitizeLine(t.alias, 40)} (${t.tier})`)
       .join(', '),
   )
-  pushRow(rows, 'Command', sanitizeCommandOrTarget(entry.command), { mono: true })
+  pushRow(rows, 'Phase', entry.phase)
+  if (entry.canaryTargetAlias) {
+    pushRow(rows, 'Canary host', sanitizeLine(entry.canaryTargetAlias, 60))
+  }
   if (entry.hasProduction) pushRow(rows, 'Environment', 'Includes production hosts')
-  const status: WireReviewStatus = !entry.outcome
+  if (entry.highRiskMatches.length > 0) {
+    pushRow(
+      rows,
+      'Risk warnings',
+      `${entry.highRiskMatches.length} high-risk pattern${entry.highRiskMatches.length === 1 ? '' : 's'} detected`,
+    )
+  }
+  const status: WireReviewStatus = pending
     ? 'pending'
-    : entry.outcome.kind === 'done'
+    : entry.outcome!.kind === 'done'
       ? 'applied'
-      : entry.outcome.kind === 'denied'
+      : entry.outcome!.kind === 'denied'
         ? 'declined'
-        : entry.outcome.kind === 'expired' || entry.outcome.kind === 'ended'
-          ? entry.outcome.kind
+        : entry.outcome!.kind === 'expired' || entry.outcome!.kind === 'ended'
+          ? entry.outcome!.kind
           : 'failed'
-  return projectReadOnlyApproval(
-    'ssh_exec',
-    'Managed SSH command',
+
+  const actions: WireReviewAction[] = pendingExec
+    ? [{ id: 'decline', style: 'danger' }]
+    : pendingRollout
+      ? [{ id: 'stop', style: 'danger' }]
+      : []
+
+  const review: WireReview = {
+    kind: 'ssh_exec',
     status,
+    digest: computeDigest({
+      kind: entry.kind,
+      id: entry.id,
+      phase: entry.phase,
+      hasProduction: entry.hasProduction,
+      targetIds: entry.targets.map((t) => t.id),
+      outcome: entry.outcome,
+    }),
+    risk: pending ? 'high' : 'info',
+    op: entry.phase,
+    summary: pendingExec
+      ? 'Remote SSH command execution is disabled here (raw command hidden); you may deny it.'
+      : pendingRollout
+        ? 'Continuing SSH rollout is disabled here; you may stop the rollout.'
+        : pending
+          ? `SSH command ${entry.phase}`
+          : `SSH command ${status}`,
     rows,
-    status === 'pending'
-      ? 'SSH execution approvals are not executable in this desktop view.'
-      : `SSH command ${status}`,
-    { kind: entry.kind, id: entry.id, phase: entry.phase, outcome: entry.outcome },
-  )
+    ...(pending
+      ? {
+          warning:
+            'Raw SSH command text is withheld for safety; remote execution cannot be approved here.',
+        }
+      : {}),
+    actions,
+    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+  }
+  return { title: 'Managed SSH command', body: buildBody(review), review }
 }
 
 function projectSshAlert(entry: SshAlertEntry): ProjectedReviewEntry {
@@ -1842,6 +2283,14 @@ function projectPluginDenial(entry: PluginDenialEntry): ProjectedReviewEntry {
  */
 export function projectReviewEntry(entry: ThreadEntry): ProjectedReviewEntry | null {
   switch (entry.kind) {
+    case 'decision':
+      return projectDecisionEntry(entry, {
+        sanitizeLine,
+        sanitizeMultiline,
+        computeDigest,
+        buildBody,
+        pushRow,
+      })
     case 'settings_change':
       return projectSettingsChange(entry)
     case 'memory':
@@ -1858,6 +2307,22 @@ export function projectReviewEntry(entry: ThreadEntry): ProjectedReviewEntry | n
       return projectExtensionChange(entry)
     case 'artifact':
       return projectArtifact(entry)
+    case 'control_ask':
+      return projectControlAsk(entry)
+    case 'surface_access':
+      return projectSurfaceAccess(entry)
+    case 'device_access':
+      return projectDeviceAccess(entry)
+    case 'computer_app':
+      return projectComputerApp(entry)
+    case 'computer_setup':
+      return projectComputerSetup(entry)
+    case 'browser_origin':
+      return projectBrowserOrigin(entry)
+    case 'file_access':
+      return projectFileAccess(entry)
+    case 'problem_report':
+      return projectProblemReport(entry)
     case 'project_hooks':
       return projectProjectHooks(entry)
     case 'bot_target_access':
