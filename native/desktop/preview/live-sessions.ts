@@ -10,16 +10,23 @@ type Summary = ReturnType<typeof liveSummary> & { handle: string; unread?: boole
 interface Entry {
   summary: Summary
   hostProjectPath: string
+  rawParentId: string | null
   row?: number
   archiving: boolean
 }
 
-function projectSummary(s: SessionSummary, handle: string): Summary {
-  const base = liveSummary(s) as ReturnType<typeof liveSummary> & { unread?: boolean }
+function projectSummary(s: SessionSummary, handle: string, parentId?: string): Summary {
+  const base = liveSummary(s, parentId) as ReturnType<typeof liveSummary> & { unread?: boolean }
   if (typeof base.unread === 'boolean') return { ...base, handle }
   return s.attention === undefined
     ? { ...base, handle }
     : { ...base, unread: s.attention === 'unread', handle }
+}
+
+function validParentId(sessionId: string, parentId: string | null | undefined): string | null {
+  if (parentId == null || parentId === sessionId) return null
+  if (parseEntryId(parentId) === undefined || /[\ud800-\udfff]/u.test(parentId)) return null
+  return parentId
 }
 
 function hasLiveWorktree(s: SessionSummary): boolean {
@@ -96,6 +103,8 @@ export class SessionDirectory {
   private readonly handles = new Map<string, Entry>()
   private readonly rows = new Map<number, Entry>()
   private readonly removed = new Set<string>()
+  private readonly byRawParent = new Map<string, Set<Entry>>()
+  private childListener?: (sessions: Summary[]) => void
 
   constructor(
     private readonly pending: (id: number) => boolean,
@@ -105,6 +114,118 @@ export class SessionDirectory {
       anchor: string,
     ) => string | undefined,
   ) {}
+
+  onChildrenChanged(listener: ((sessions: Summary[]) => void) | undefined): void {
+    this.childListener = listener
+  }
+
+  private nextLinkableParent(entry: Entry): Entry | undefined {
+    if (entry.rawParentId === null || entry.summary.archivedAt != null) return undefined
+    const parent = this.entries.get(entry.rawParentId)
+    if (!parent || parent.summary.archivedAt != null) return undefined
+    if (parent.summary.id === entry.summary.id) return undefined
+    if (Boolean(parent.summary.scratch) !== Boolean(entry.summary.scratch)) return undefined
+    if (parent.hostProjectPath !== entry.hostProjectPath) return undefined
+    return parent
+  }
+
+  private canLinkParent(
+    child: { id: string; scratch: boolean; hostProjectPath: string; archivedAt: number | null },
+    parent: Entry | undefined,
+  ): boolean {
+    if (!parent || child.archivedAt != null || parent.summary.archivedAt != null) return false
+    if (parent.summary.id === child.id) return false
+    if (Boolean(parent.summary.scratch) !== child.scratch) return false
+    if (parent.hostProjectPath !== child.hostProjectPath) return false
+    // Walk linkable rawParentId edges so cycles break symmetrically regardless of arrival order,
+    // while non-cyclic descendants of a cycle remain linked to their now-top-level parent.
+    const seen = new Set<string>([child.id])
+    let cursor: Entry | undefined = parent
+    while (cursor !== undefined) {
+      const cid = cursor.summary.id
+      if (cid === child.id) return false
+      if (seen.has(cid)) return true
+      seen.add(cid)
+      if (
+        cursor.rawParentId === child.id &&
+        cursor.summary.archivedAt == null &&
+        Boolean(cursor.summary.scratch) === child.scratch &&
+        cursor.hostProjectPath === child.hostProjectPath
+      ) {
+        return false
+      }
+      cursor = this.nextLinkableParent(cursor)
+    }
+    return true
+  }
+
+  private resolveVisibleParent(
+    child: { id: string; scratch: boolean; hostProjectPath: string; archivedAt: number | null },
+    rawParentId: string | null,
+  ): string | undefined {
+    if (rawParentId === null) return undefined
+    const parent = this.entries.get(rawParentId)
+    return this.canLinkParent(child, parent) ? parent!.summary.id : undefined
+  }
+
+  private indexRawParent(entry: Entry, rawParentId: string | null): void {
+    if (entry.rawParentId === rawParentId) return
+    if (entry.rawParentId !== null) {
+      const prior = this.byRawParent.get(entry.rawParentId)
+      prior?.delete(entry)
+      if (prior && prior.size === 0) this.byRawParent.delete(entry.rawParentId)
+    }
+    entry.rawParentId = rawParentId
+    if (rawParentId !== null) {
+      let set = this.byRawParent.get(rawParentId)
+      if (!set) {
+        set = new Set()
+        this.byRawParent.set(rawParentId, set)
+      }
+      set.add(entry)
+    }
+  }
+
+  private reconcileDescendantsOf(startId: string, notify: boolean): void {
+    const changed: Summary[] = []
+    const visited = new Set<string>([startId])
+    const queue: string[] = [startId]
+    while (queue.length > 0) {
+      const pid = queue.shift()!
+      const children = this.byRawParent.get(pid)
+      if (!children) continue
+      const parent = this.entries.get(pid)
+      for (const child of children) {
+        const prev = child.summary.parentId
+        const next = this.canLinkParent(
+          {
+            id: child.summary.id,
+            scratch: Boolean(child.summary.scratch),
+            hostProjectPath: child.hostProjectPath,
+            archivedAt: child.summary.archivedAt,
+          },
+          parent,
+        )
+          ? parent!.summary.id
+          : undefined
+        if (next !== prev) {
+          if (next !== undefined) {
+            child.summary.parentId = next
+          } else {
+            delete child.summary.parentId
+          }
+          if (notify) changed.push({ ...child.summary })
+        }
+        if (!visited.has(child.summary.id)) {
+          visited.add(child.summary.id)
+          queue.push(child.summary.id)
+        }
+      }
+    }
+    if (notify && changed.length > 0) {
+      this.childListener?.(changed)
+    }
+  }
 
   forkReply(id: number, sessionId: string, anchor: string): string | undefined {
     return this.resolveForkReply?.(id, sessionId, anchor)
@@ -137,6 +258,7 @@ export class SessionDirectory {
   }
 
   track(s: SessionSummary): Summary {
+    const rawParentId = validParentId(s.id, s.parentId)
     const known = this.entries.get(s.id)
     if (known) {
       if (
@@ -145,23 +267,53 @@ export class SessionDirectory {
           (known.summary.archivedAt != null || s.archivedAt != null))
       )
         throw new PreviewError('invalid_session_id')
-      known.summary = projectSummary(s, known.summary.handle)
+      this.indexRawParent(known, rawParentId)
+      const parentId = this.resolveVisibleParent(
+        {
+          id: s.id,
+          scratch: Boolean(s.scratch),
+          hostProjectPath: known.hostProjectPath,
+          archivedAt: s.archivedAt,
+        },
+        rawParentId,
+      )
+      known.summary = projectSummary(s, known.summary.handle, parentId)
+      this.reconcileDescendantsOf(s.id, true)
       return known.summary
     }
     if (!userSession(s) || this.removed.has(s.id)) throw new PreviewError('operation_restricted')
-    const summary = projectSummary(s, randomUUID())
-    const entry = { summary, hostProjectPath: s.projectPath, archiving: false }
+    const parentId = this.resolveVisibleParent(
+      {
+        id: s.id,
+        scratch: Boolean(s.scratch),
+        hostProjectPath: s.projectPath,
+        archivedAt: s.archivedAt,
+      },
+      rawParentId,
+    )
+    const summary = projectSummary(s, randomUUID(), parentId)
+    const entry: Entry = {
+      summary,
+      hostProjectPath: s.projectPath,
+      rawParentId: null,
+      archiving: false,
+    }
     this.entries.set(s.id, entry)
     this.handles.set(summary.handle, entry)
+    this.indexRawParent(entry, rawParentId)
+    this.reconcileDescendantsOf(s.id, true)
     return summary
   }
 
   remove(key: string): boolean {
     const entry = this.entries.get(key)
     if (!entry) return false
+    this.indexRawParent(entry, null)
     this.handles.delete(entry.summary.handle)
     this.entries.delete(key)
     this.removed.add(key)
+    // Removal already broadcasts `{ event: 'removed', key }`, which clears child links on Rust.
+    this.reconcileDescendantsOf(key, false)
     return true
   }
 
@@ -286,7 +438,15 @@ export class SessionsService {
   // Cursors contain host identifiers. Only accept pages reached through this client's list.
   private readonly cursors: string[] = []
 
-  constructor(private readonly ctx: ServiceContext) {}
+  constructor(private readonly ctx: ServiceContext) {
+    this.ctx.sessionDirectory.onChildrenChanged((sessions) => {
+      this.ctx.emit(0, { event: 'children', sessions })
+    })
+  }
+
+  async close(): Promise<void> {
+    this.ctx.sessionDirectory.onChildrenChanged(undefined)
+  }
 
   private async list(page: number) {
     if (page > this.cursors.length) throw new PreviewError('invalid_request')

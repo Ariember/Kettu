@@ -125,6 +125,7 @@ type LiveSummary = Pick<
   | 'archivedAt'
 > & {
   child: boolean
+  parentId?: string
   background: boolean
   unread?: boolean
   scratch?: true
@@ -179,7 +180,7 @@ export function liveProject(
   }
 }
 
-export function liveSummary(session: SessionSummary): LiveSummary {
+export function liveSummary(session: SessionSummary, parentId?: string): LiveSummary {
   const { id, agentId, projectPath, title, status, createdAt, updatedAt, permissionCount } = session
   const scratch = session.scratch === true
   return {
@@ -195,6 +196,7 @@ export function liveSummary(session: SessionSummary): LiveSummary {
     ...(session.pinScope === 'project' && { pinScope: session.pinScope }),
     archivedAt: session.archivedAt,
     child: session.parentId != null,
+    ...(parentId !== undefined && { parentId }),
     background: hasActiveBackgroundWork(session) || session.workPending === true,
     ...(session.attention != null && { unread: session.attention === 'unread' }),
     ...(scratch && { scratch: true as const }),

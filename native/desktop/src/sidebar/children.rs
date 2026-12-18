@@ -1,0 +1,312 @@
+//! Single-pass O(N) visible parent/child hierarchy indexing for the sidebar.
+//! Only links visible sessions within the same project/scratch scope and
+//! breaks any cycle back to reachable top-level rows.
+
+use std::collections::HashMap;
+
+use super::{rows, session_is_running};
+use crate::Session;
+
+/// Safety cap for nested rendering depth so malformed deep chains stay legible on narrow sidebars.
+pub(super) const MAX_TREE_DEPTH: usize = 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DescendantStats {
+    pub total_children: usize,
+    pub waiting: usize,
+    pub running: usize,
+    pub unread: usize,
+    pub has_draft: bool,
+}
+
+impl DescendantStats {
+    pub(super) fn has_active(self) -> bool {
+        self.waiting > 0 || self.running > 0
+    }
+}
+
+/// Resolves a parent sidebar row's expanded state, matching `sidebar-collapsed.ts`.
+/// Explicit user collapse/expand (`Some`) always wins; otherwise auto-expands when
+/// any descendant is active or currently selected.
+pub(super) fn resolve_parent_expansion(
+    has_children: bool,
+    user_expanded: Option<bool>,
+    child_active: bool,
+    child_selected: bool,
+) -> bool {
+    if !has_children {
+        return false;
+    }
+    match user_expanded {
+        Some(explicit) => explicit,
+        None => child_active || child_selected,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SessionHierarchy {
+    parent_of: HashMap<usize, usize>,
+    children_of: HashMap<usize, Vec<usize>>,
+    rollup: HashMap<usize, DescendantStats>,
+}
+
+impl SessionHierarchy {
+    pub(super) fn build(sessions: &[Session], visible_ids: &[usize]) -> Self {
+        let mut key_to_idx: HashMap<&str, usize> = HashMap::with_capacity(visible_ids.len());
+        for &id in visible_ids {
+            if let Some(key) = sessions[id].live.session_key() {
+                key_to_idx.insert(key, id);
+            }
+        }
+
+        let mut tentative: HashMap<usize, usize> = HashMap::new();
+        for &id in visible_ids {
+            let child = &sessions[id];
+            if rows::globally_pinned(child) {
+                continue;
+            }
+            let Some(parent_key) = child.live.parent_key() else {
+                continue;
+            };
+            let Some(&parent_idx) = key_to_idx.get(parent_key) else {
+                continue;
+            };
+            if parent_idx == id {
+                continue;
+            }
+            let parent = &sessions[parent_idx];
+            if parent.project != child.project
+                || parent.live.is_scratch() != child.live.is_scratch()
+            {
+                continue;
+            }
+            tentative.insert(id, parent_idx);
+        }
+
+        if tentative.is_empty() {
+            return Self::default();
+        }
+
+        // Break every cycle so cyclic nodes remain reachable as top-level rows.
+        // 0 = unvisited, 1 = visiting, 2 = clean.
+        let mut state: HashMap<usize, u8> = HashMap::with_capacity(tentative.len());
+        let mut cyclic: Vec<usize> = Vec::new();
+        let keys: Vec<usize> = tentative.keys().copied().collect();
+        for start in keys {
+            if state.get(&start).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut cursor = start;
+            loop {
+                match state.get(&cursor).copied().unwrap_or(0) {
+                    1 => {
+                        if let Some(pos) = path.iter().position(|&node| node == cursor) {
+                            cyclic.extend_from_slice(&path[pos..]);
+                        }
+                        break;
+                    }
+                    2 => break,
+                    _ => {
+                        state.insert(cursor, 1);
+                        path.push(cursor);
+                        let Some(&next) = tentative.get(&cursor) else {
+                            break;
+                        };
+                        cursor = next;
+                    }
+                }
+            }
+            for node in path {
+                state.insert(node, 2);
+            }
+        }
+        for node in cyclic {
+            tentative.remove(&node);
+        }
+
+        let mut children_of: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &id in visible_ids {
+            if let Some(&parent) = tentative.get(&id) {
+                children_of.entry(parent).or_default().push(id);
+            }
+        }
+
+        let mut hierarchy = Self {
+            parent_of: tentative,
+            children_of,
+            rollup: HashMap::new(),
+        };
+        let parents: Vec<usize> = hierarchy.children_of.keys().copied().collect();
+        for parent in parents {
+            hierarchy.compute_rollup(parent, sessions);
+        }
+        hierarchy
+    }
+
+    fn compute_rollup(&mut self, id: usize, sessions: &[Session]) -> DescendantStats {
+        if let Some(&cached) = self.rollup.get(&id) {
+            return cached;
+        }
+        let Some(children) = self.children_of.get(&id).cloned() else {
+            return DescendantStats::default();
+        };
+        let mut stats = DescendantStats::default();
+        for child_id in children {
+            let child = &sessions[child_id];
+            let child_running = !child.waiting && session_is_running(child);
+            stats.total_children += 1;
+            stats.waiting += usize::from(child.waiting);
+            stats.running += usize::from(child_running);
+            stats.unread += usize::from(child.unread);
+            stats.has_draft |= !child.draft.trim().is_empty();
+
+            let sub = self.compute_rollup(child_id, sessions);
+            stats.total_children += sub.total_children;
+            stats.waiting += sub.waiting;
+            stats.running += sub.running;
+            stats.unread += sub.unread;
+            stats.has_draft |= sub.has_draft;
+        }
+        self.rollup.insert(id, stats);
+        stats
+    }
+
+    pub(super) fn is_nested(&self, id: usize) -> bool {
+        self.parent_of.contains_key(&id)
+    }
+
+    pub(super) fn parent_of(&self, id: usize) -> Option<usize> {
+        self.parent_of.get(&id).copied()
+    }
+
+    pub(super) fn root_of(&self, mut id: usize) -> usize {
+        while let Some(&parent) = self.parent_of.get(&id) {
+            id = parent;
+        }
+        id
+    }
+
+    pub(super) fn ancestors_of(&self, mut id: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        while let Some(&parent) = self.parent_of.get(&id) {
+            out.push(parent);
+            id = parent;
+        }
+        out
+    }
+
+    pub(super) fn children_of(&self, id: usize) -> &[usize] {
+        self.children_of.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn stats_of(&self, id: usize) -> DescendantStats {
+        self.rollup.get(&id).copied().unwrap_or_default()
+    }
+
+    pub(super) fn contains_descendant(&self, ancestor: usize, mut target: usize) -> bool {
+        while let Some(&parent) = self.parent_of.get(&target) {
+            if parent == ancestor {
+                return true;
+            }
+            target = parent;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{FAKE_AGENT, Message};
+
+    fn live_row(project: &str, key: &str, parent: Option<&str>, scratch: bool) -> Session {
+        let mut session = Session::new(
+            project.into(),
+            key,
+            FAKE_AGENT,
+            vec![Message::User("hi".into())],
+        );
+        session.live.bind_test_hierarchy(key, parent, scratch);
+        session
+    }
+
+    #[test]
+    fn builds_tree_rolls_up_activity_and_keeps_orphans_and_cross_project_reachable() {
+        let mut sessions = vec![
+            live_row("/a", "p", None, false),
+            live_row("/a", "c1", Some("p"), false),
+            live_row("/a", "gc", Some("c1"), false),
+            live_row("/b", "cross", Some("p"), false),
+            live_row("/a", "orphan", Some("missing-parent"), false),
+            live_row("", "scratch-child", Some("p"), true),
+        ];
+        sessions[1].unread = true;
+        sessions[2].running = true;
+        sessions[2].draft = "unsent".into();
+
+        let visible: Vec<usize> = (0..sessions.len()).collect();
+        let tree = SessionHierarchy::build(&sessions, &visible);
+
+        assert!(!tree.is_nested(0));
+        assert_eq!(tree.parent_of(1), Some(0));
+        assert_eq!(tree.parent_of(2), Some(1));
+        assert_eq!(tree.root_of(2), 0);
+        assert_eq!(tree.ancestors_of(2), vec![1, 0]);
+        assert!(tree.contains_descendant(0, 2));
+        assert!(!tree.contains_descendant(1, 0));
+
+        // Cross-project, missing-parent, and cross-scratch children stay reachable at top level.
+        assert!(!tree.is_nested(3));
+        assert!(!tree.is_nested(4));
+        assert!(!tree.is_nested(5));
+
+        let stats = tree.stats_of(0);
+        assert_eq!(tree.children_of(0).len(), 1);
+        assert_eq!(stats.total_children, 2);
+        assert_eq!(stats.running, 1);
+        assert_eq!(stats.unread, 1);
+        assert!(stats.has_draft);
+        assert!(stats.has_active());
+    }
+
+    #[test]
+    fn cycles_and_self_loops_break_safely_without_dropping_or_duplicating_rows() {
+        let sessions = vec![
+            live_row("/a", "self", Some("self"), false),
+            live_row("/a", "cyc-a", Some("cyc-b"), false),
+            live_row("/a", "cyc-b", Some("cyc-a"), false),
+            live_row("/a", "child-of-cycle", Some("cyc-a"), false),
+        ];
+        let visible: Vec<usize> = (0..sessions.len()).collect();
+        let tree = SessionHierarchy::build(&sessions, &visible);
+
+        assert!(!tree.is_nested(0));
+        assert!(!tree.is_nested(1));
+        assert!(!tree.is_nested(2));
+        // Non-cycle descendant attaches safely to the now-top-level cycle member.
+        assert_eq!(tree.parent_of(3), Some(1));
+        assert_eq!(tree.root_of(3), 1);
+    }
+
+    #[test]
+    fn pinned_parent_nests_children_and_expansion_respects_user_toggle() {
+        let mut sessions = vec![
+            live_row("/a", "pinned-parent", None, false),
+            live_row("/a", "sub", Some("pinned-parent"), false),
+        ];
+        sessions[0].pinned = true;
+        let visible = vec![0, 1];
+        let tree = SessionHierarchy::build(&sessions, &visible);
+        assert_eq!(tree.parent_of(1), Some(0));
+        assert_eq!(tree.root_of(1), 0);
+
+        assert!(!resolve_parent_expansion(false, None, true, true));
+        assert!(!resolve_parent_expansion(true, None, false, false));
+        assert!(resolve_parent_expansion(true, None, true, false));
+        assert!(resolve_parent_expansion(true, None, false, true));
+        // Explicit user collapse overrides auto-expand; explicit expand stays open when idle.
+        assert!(!resolve_parent_expansion(true, Some(false), true, true));
+        assert!(resolve_parent_expansion(true, Some(true), false, false));
+    }
+}

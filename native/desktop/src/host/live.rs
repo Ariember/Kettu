@@ -102,6 +102,8 @@ pub(super) struct Summary {
     #[serde(default)]
     child: bool,
     #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
     background: bool,
     #[serde(default)]
     scratch: bool,
@@ -198,6 +200,7 @@ pub(crate) struct Slot {
     created_at: i64,
     scratch: bool,
     child: bool,
+    parent_id: Option<String>,
     summary_busy: bool,
     unlisted: bool,
     change: Option<sessions::Pending>,
@@ -278,6 +281,9 @@ impl Session {
         if agent_changed {
             self.live.clear_options();
         }
+        let parent_id = summary
+            .parent_id
+            .filter(|pid| !pid.is_empty() && pid.as_str() != summary.id.as_str());
         self.agent = mark(&summary.agent_id);
         self.live.agent_id = summary.agent_id;
         self.live.preview = None;
@@ -287,7 +293,12 @@ impl Session {
         self.live.created_at = summary.created_at;
         self.live.scratch = summary.scratch;
         self.live.unlisted = false;
-        self.live.child = summary.child;
+        self.live.parent_id = if summary.archived_at.is_some() {
+            None
+        } else {
+            parent_id
+        };
+        self.live.child = summary.child || self.live.parent_id.is_some();
         self.live.summary_busy = summary.background
             || summary.permission_count > 0
             || matches!(

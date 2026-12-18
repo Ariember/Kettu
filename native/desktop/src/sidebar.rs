@@ -1,10 +1,11 @@
 mod archives;
+mod children;
 mod peek;
 pub(crate) mod plan_ring;
 pub(crate) mod projects;
 mod rows;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::{
@@ -28,6 +29,7 @@ const ROW_H: f32 = 30.0;
 const ROW_RADIUS: f32 = 8.0;
 const ROW_PAD: f32 = 6.0;
 const INDENT_PAD: f32 = 30.0;
+const NESTED_STEP: f32 = 14.0;
 const HOST_MARK: &str = if cfg!(target_os = "macos") {
     "AppleMark"
 } else if cfg!(target_os = "linux") {
@@ -161,6 +163,21 @@ impl FolderStats {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeBranch {
+    Middle,
+    Last,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RowTree {
+    depth: usize,
+    branch: Option<TreeBranch>,
+    child_count: usize,
+    expanded: bool,
+    rolled_up: Option<children::DescendantStats>,
+}
+
 pub(crate) struct SidebarState {
     pub(crate) peek: peek::Peek,
     pub(crate) scroll_handle: ScrollHandle,
@@ -172,12 +189,14 @@ pub(crate) struct SidebarState {
     pub(crate) collapsed_projects: HashSet<String>,
     pub(crate) pinned_projects: Vec<String>,
     pub(crate) expanded_all_rows: HashSet<String>,
+    pub(crate) expanded_parents: HashMap<String, bool>,
     pub(crate) title_sorted_projects: HashSet<String>,
     pub(crate) projects: projects::SidebarProjectsState,
     pub(crate) host_name: String,
     hovered: Option<HoveredItem>,
     popup: Option<SidebarPopup>,
     pending_scroll_active: Cell<bool>,
+    hierarchy: RefCell<children::SessionHierarchy>,
     pub(super) kept_plan_card: RefCell<Option<plan_ring::RingCardRef>>,
     pub(super) plan_ring_hovered: bool,
 }
@@ -202,12 +221,14 @@ impl Default for SidebarState {
             collapsed_projects: HashSet::new(),
             pinned_projects: Vec::new(),
             expanded_all_rows: HashSet::new(),
+            expanded_parents: HashMap::new(),
             title_sorted_projects: HashSet::new(),
             projects: projects::SidebarProjectsState::default(),
             host_name,
             hovered: None,
             popup: None,
             pending_scroll_active: Cell::new(false),
+            hierarchy: RefCell::new(children::SessionHierarchy::default()),
             kept_plan_card: RefCell::new(None),
             plan_ring_hovered: false,
         }
@@ -242,6 +263,11 @@ impl SidebarState {
         if !self.collapsed_projects.remove(project) {
             self.collapsed_projects.insert(project.to_string());
         }
+    }
+
+    fn toggle_parent_expanded(&mut self, session_key: &str, currently_expanded: bool) {
+        self.expanded_parents
+            .insert(session_key.to_owned(), !currently_expanded);
     }
 
     fn is_project_pinned(&self, project: &str) -> bool {
@@ -766,6 +792,8 @@ impl Workbench {
         let m = Metrics::new(window.scale_factor());
 
         let (real_indices, total_stats, approvals) = rows::visible_rows(&self.sessions);
+        *self.sidebar.hierarchy.borrow_mut() =
+            children::SessionHierarchy::build(&self.sessions, &real_indices);
         let overview_waiting = overview_badge_count(
             self.live.is_some(),
             approvals,
@@ -1351,8 +1379,15 @@ impl Workbench {
                     self.live.is_none(),
                 ));
             }
-            for &idx in &pinned_sessions {
-                pinned_stats.record(&self.sessions[idx]);
+            {
+                let hierarchy = self.sidebar.hierarchy.borrow();
+                for &idx in &pinned_sessions {
+                    pinned_stats.record(&self.sessions[idx]);
+                    let ds = hierarchy.stats_of(idx);
+                    pinned_stats.waiting += ds.waiting;
+                    pinned_stats.running += ds.running;
+                    pinned_stats.unread += ds.unread;
+                }
             }
 
             scroller = scroller.child(
@@ -1477,12 +1512,22 @@ impl Workbench {
                         cx,
                     );
                 }
+                let hierarchy = self.sidebar.hierarchy.borrow();
                 for &idx in &pinned_sessions {
-                    let is_active = active_real_chat_idx == Some(idx);
-                    self.record_row_scroll(is_active, *child_ix);
-                    *child_ix += 1;
-                    scroller = scroller.child(
-                        self.render_session_row(idx, "pinned", false, None, is_active, m, cx),
+                    let child_mode = self.session_sort_for_project(&self.sessions[idx].project);
+                    scroller = self.append_session_tree(
+                        scroller,
+                        idx,
+                        "pinned",
+                        false,
+                        0,
+                        None,
+                        child_mode,
+                        active_real_chat_idx,
+                        &hierarchy,
+                        m,
+                        child_ix,
+                        cx,
                     );
                 }
             }
@@ -1710,6 +1755,95 @@ impl Workbench {
         scroller
     }
 
+    fn session_sort_for_project(&self, project_key: &str) -> SessionSortMode {
+        if self.live.is_some() {
+            self.sidebar
+                .projects
+                .meta
+                .session_sort_of(project_key)
+                .to_sidebar_mode()
+        } else if self.sidebar.title_sorted_projects.contains(project_key) {
+            SessionSortMode::Title
+        } else {
+            SessionSortMode::Activity
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_session_tree(
+        &self,
+        mut scroller: Stateful<Div>,
+        idx: usize,
+        scope: &'static str,
+        indent: bool,
+        depth: usize,
+        branch: Option<TreeBranch>,
+        child_sort_mode: SessionSortMode,
+        active_real_chat_idx: Option<usize>,
+        hierarchy: &children::SessionHierarchy,
+        m: Metrics,
+        child_ix: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut kids = hierarchy.children_of(idx).to_vec();
+        let has_children = !kids.is_empty();
+        if has_children {
+            rows::sort_rows(&mut kids, &self.sessions, child_sort_mode, self.demo);
+        }
+        let stats = hierarchy.stats_of(idx);
+        let child_selected =
+            active_real_chat_idx.is_some_and(|active| hierarchy.contains_descendant(idx, active));
+        let user_expanded = self.sessions[idx]
+            .live
+            .session_key()
+            .and_then(|key| self.sidebar.expanded_parents.get(key).copied());
+        let expanded = children::resolve_parent_expansion(
+            has_children,
+            user_expanded,
+            stats.has_active(),
+            child_selected,
+        );
+
+        let is_active = active_real_chat_idx == Some(idx);
+        self.record_row_scroll(is_active, *child_ix);
+        *child_ix += 1;
+        let tree = RowTree {
+            depth,
+            branch,
+            child_count: stats.total_children,
+            expanded,
+            rolled_up: (has_children && !expanded).then_some(stats),
+        };
+        scroller = scroller
+            .child(self.render_session_row(idx, scope, indent, None, is_active, tree, m, cx));
+
+        if expanded {
+            let last = kids.len().saturating_sub(1);
+            for (pos, child_id) in kids.into_iter().enumerate() {
+                let child_branch = if pos == last {
+                    TreeBranch::Last
+                } else {
+                    TreeBranch::Middle
+                };
+                scroller = self.append_session_tree(
+                    scroller,
+                    child_id,
+                    scope,
+                    indent,
+                    depth + 1,
+                    Some(child_branch),
+                    child_sort_mode,
+                    active_real_chat_idx,
+                    hierarchy,
+                    m,
+                    child_ix,
+                    cx,
+                );
+            }
+        }
+        scroller
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn append_project_folder(
         &self,
@@ -1724,6 +1858,7 @@ impl Workbench {
     ) -> Stateful<Div> {
         let t = self.theme;
         let chip = t.c("shell-chip");
+        let hierarchy = self.sidebar.hierarchy.borrow();
         let open = !self.sidebar.collapsed_projects.contains(project_key);
         let hovered =
             matches!(&self.sidebar.hovered, Some(HoveredItem::Project(p)) if p == project_key);
@@ -1738,20 +1873,13 @@ impl Workbench {
         let mut folder_sessions: Vec<usize> = real_indices
             .iter()
             .copied()
-            .filter(|&i| rows::in_folder(&self.sessions[i], project_key, include_pinned))
+            .filter(|&i| {
+                rows::in_folder(&self.sessions[i], project_key, include_pinned)
+                    && !hierarchy.is_nested(i)
+            })
             .collect();
 
-        let mode = if self.live.is_some() {
-            self.sidebar
-                .projects
-                .meta
-                .session_sort_of(project_key)
-                .to_sidebar_mode()
-        } else if self.sidebar.title_sorted_projects.contains(project_key) {
-            SessionSortMode::Title
-        } else {
-            SessionSortMode::Activity
-        };
+        let mode = self.session_sort_for_project(project_key);
         rows::sort_rows(&mut folder_sessions, &self.sessions, mode, self.demo);
 
         let stats = self.project_folder_stats(project_key, real_indices, include_pinned);
@@ -1909,16 +2037,37 @@ impl Workbench {
             let all_shown = self.sidebar.expanded_all_rows.contains(project_key);
             let total = folder_sessions.len();
             if !all_shown && total > rows::ROWS_SHOWN {
-                rows::limit_rows(&mut folder_sessions, &self.sessions, active_real_chat_idx);
+                rows::limit_rows_keeping(
+                    &mut folder_sessions,
+                    &self.sessions,
+                    active_real_chat_idx,
+                    |id| {
+                        active_real_chat_idx
+                            .is_some_and(|active| hierarchy.contains_descendant(id, active))
+                            || {
+                                let ds = hierarchy.stats_of(id);
+                                ds.has_active() || ds.has_draft
+                            }
+                    },
+                );
             }
             let hidden = total - folder_sessions.len();
 
             for idx in folder_sessions {
-                let is_active = active_real_chat_idx == Some(idx);
-                self.record_row_scroll(is_active, *child_ix);
-                *child_ix += 1;
-                scroller = scroller
-                    .child(self.render_session_row(idx, "project", true, None, is_active, m, cx));
+                scroller = self.append_session_tree(
+                    scroller,
+                    idx,
+                    "project",
+                    true,
+                    0,
+                    None,
+                    mode,
+                    active_real_chat_idx,
+                    &hierarchy,
+                    m,
+                    child_ix,
+                    cx,
+                );
             }
 
             if hidden > 0 || (all_shown && total > rows::ROWS_SHOWN) {
@@ -1969,6 +2118,7 @@ impl Workbench {
         indent: bool,
         subtitle: Option<String>,
         active: bool,
+        tree: RowTree,
         m: Metrics,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2008,7 +2158,24 @@ impl Workbench {
             icon(agent, 14., mark_fg).into_any_element()
         };
 
-        let indicator: Option<AnyElement> = if sess.waiting {
+        let rolled = tree.rolled_up.unwrap_or_default();
+        let effective_waiting = sess.waiting || rolled.waiting > 0;
+        let effective_running = (!sess.waiting && is_running) || rolled.running > 0;
+        let effective_unread = sess.unread || rolled.unread > 0;
+
+        let indicator: Option<AnyElement> = if effective_waiting && effective_running {
+            Some(
+                row()
+                    .gap(px(4.))
+                    .flex_shrink_0()
+                    .child(render_waiting_dot(t))
+                    .child(render_turn_dots(
+                        SharedString::from(format!("sess-dots:{scope}:{index}")),
+                        t,
+                    ))
+                    .into_any_element(),
+            )
+        } else if effective_waiting {
             Some(
                 row()
                     .size(px(16.))
@@ -2017,32 +2184,64 @@ impl Workbench {
                     .child(render_waiting_dot(t))
                     .into_any_element(),
             )
-        } else if is_running {
+        } else if effective_running {
             Some(render_turn_dots(
                 SharedString::from(format!("sess-dots:{scope}:{index}")),
                 t,
             ))
-        } else if sess.unread {
+        } else if effective_unread {
             Some(render_unread_dot(t).into_any_element())
         } else {
             None
         };
 
         let renaming = self.overlay == Some(Overlay::Rename(index, false));
+        let has_children = tree.child_count > 0;
+        let use_inline_toggle = has_children && (!indent || tree.depth > 0);
+        let use_gutter_toggle = has_children && !use_inline_toggle;
+        let show_collapsed_count = use_gutter_toggle && !tree.expanded;
+        let toggle_key = has_children
+            .then(|| sess.live.session_key().map(str::to_owned))
+            .flatten();
+        let key_for_kbd = toggle_key.clone();
+        let key_for_toggle = toggle_key;
+        let toggle_expanded = tree.expanded;
+        let toggle_label = if tree.expanded {
+            t.tr("Collapse child sessions", "收起子会话")
+        } else {
+            t.tr("Expand child sessions", "展开子会话")
+        };
+        let toggle_arrow = if tree.expanded {
+            "ArrowDown01Icon"
+        } else {
+            "ArrowRight01Icon"
+        };
+
+        let base_pl = if indent { INDENT_PAD } else { ROW_PAD };
+        let visual_depth = tree.depth.min(children::MAX_TREE_DEPTH);
+        let row_pl = base_pl + NESTED_STEP * visual_depth as f32;
+        let connector_left = (visual_depth > 0)
+            .then(|| m.snap(base_pl + NESTED_STEP * (visual_depth - 1) as f32 + 7.0));
+        let connector_color = t.c("border-default");
+
         let menu_anchor = std::rc::Rc::new(Cell::new(None));
         let anchor = menu_anchor.clone();
         let has_sub = subtitle.is_some();
-        let has_end = progress.is_some() || has_branch || indicator.is_some();
+        let has_end =
+            progress.is_some() || has_branch || show_collapsed_count || indicator.is_some();
 
         row()
             .id(SharedString::from(format!("sess-row:{scope}:{index}")))
+            .when(tree.branch.is_some() || use_gutter_toggle, |el| {
+                el.relative()
+            })
             .w_full()
             .mt(m.nav_gap)
             .when(!has_sub, |el| el.h(m.row_h))
             .when(has_sub, |el| {
                 el.min_h(m.snap(44.0)).py(m.snap(5.0)).items_start()
             })
-            .pl(if indent { m.indent_pad } else { m.row_pad })
+            .pl(m.snap(row_pl))
             .pr(m.row_pad)
             .rounded(px(ROW_RADIUS))
             .flex_shrink_0()
@@ -2062,6 +2261,60 @@ impl Workbench {
                     this.session_menu(index, window, cx);
                 }),
             )
+            .when_some(tree.branch.zip(connector_left), |el, (branch, left)| {
+                let line_w = px(1.0 / m.scale);
+                let mid_y = m.snap(ROW_H * 0.5);
+                el.child(
+                    div()
+                        .absolute()
+                        .left(left)
+                        .top(px(0.))
+                        .when(branch == TreeBranch::Middle, |v| v.bottom(px(-2.)))
+                        .when(branch == TreeBranch::Last, |v| v.h(mid_y))
+                        .w(line_w)
+                        .bg(connector_color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(left)
+                        .top(mid_y)
+                        .w(m.snap(NESTED_STEP - 9.0))
+                        .h(line_w)
+                        .bg(connector_color),
+                )
+            })
+            .when(use_gutter_toggle, |el| {
+                let key = key_for_toggle.clone();
+                el.child(
+                    row()
+                        .id(SharedString::from(format!("sess-toggle:{scope}:{index}")))
+                        .role(Role::Button)
+                        .aria_label(toggle_label)
+                        .aria_expanded(tree.expanded)
+                        .tooltip(move |window, cx| Tooltip::new(toggle_label).build(window, cx))
+                        .absolute()
+                        .left(m.snap(INDENT_PAD - 19.0))
+                        .top(m.snap((ROW_H - 18.0) * 0.5))
+                        .size(px(18.))
+                        .rounded(px(5.))
+                        .justify_center()
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                        .hover(move |s| s.bg(chip))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.sidebar.close_popups();
+                            if let Some(key) = key.as_deref() {
+                                this.sidebar.toggle_parent_expanded(key, toggle_expanded);
+                                cx.notify();
+                            }
+                        }))
+                        .child(icon(toggle_arrow, 12., t.c("shell-faint"))),
+                )
+            })
             .child(
                 col()
                     .on_children_prepainted(move |bounds, _, _| {
@@ -2076,26 +2329,50 @@ impl Workbench {
                         d.role(Role::Button)
                             .aria_label(title.clone())
                             .aria_selected(active)
-                            .when(sess.waiting, |el| {
+                            .when(has_children, |el| el.aria_expanded(tree.expanded))
+                            .when(effective_waiting, |el| {
                                 el.aria_description(t.tr("Waiting for you", "等待你处理"))
                             })
-                            .when(!sess.waiting && is_running, |el| {
+                            .when(!effective_waiting && effective_running, |el| {
                                 el.aria_description(t.tr("Running", "运行中"))
                             })
-                            .when(!is_live && sess.unread, |el| {
-                                el.aria_description(t.tr("Unread", "未读"))
-                            })
+                            .when(
+                                !effective_waiting && !effective_running && effective_unread,
+                                |el| el.aria_description(t.tr("Unread", "未读")),
+                            )
                             .on_drag(crate::split::SessionDrag(index), self.session_drag(index))
                             .on_key_down(cx.listener(
                                 move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                                    if !ev.is_held
-                                        && (crate::keys::matches_binding(
-                                            &ev.keystroke,
-                                            "Shift+F10",
-                                        ) || matches!(
+                                    if ev.is_held {
+                                        return;
+                                    }
+                                    if has_children
+                                        && ev.keystroke.modifiers == gpui::Modifiers::default()
+                                        && let Some(key) = key_for_kbd.as_deref()
+                                    {
+                                        match ev.keystroke.key.as_str() {
+                                            "right" | "arrowright" if !toggle_expanded => {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                                this.sidebar.toggle_parent_expanded(key, false);
+                                                cx.notify();
+                                                return;
+                                            }
+                                            "left" | "arrowleft" if toggle_expanded => {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                                this.sidebar.toggle_parent_expanded(key, true);
+                                                cx.notify();
+                                                return;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    if crate::keys::matches_binding(&ev.keystroke, "Shift+F10")
+                                        || matches!(
                                             ev.keystroke.key.as_str(),
                                             "contextmenu" | "menu" | "apps"
-                                        ))
+                                        )
                                     {
                                         window.prevent_default();
                                         cx.stop_propagation();
@@ -2162,6 +2439,42 @@ impl Workbench {
                         )
                     }),
             )
+            .when(use_inline_toggle && !renaming, |el| {
+                let key = key_for_toggle.clone();
+                el.child(
+                    row()
+                        .id(SharedString::from(format!(
+                            "sess-inline-toggle:{scope}:{index}"
+                        )))
+                        .role(Role::Button)
+                        .aria_label(toggle_label)
+                        .aria_expanded(tree.expanded)
+                        .tooltip(move |window, cx| Tooltip::new(toggle_label).build(window, cx))
+                        .ml(px(4.))
+                        .h(px(18.))
+                        .px(px(5.))
+                        .gap(px(2.))
+                        .rounded(px(5.))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                        .text_size(px(11.))
+                        .text_color(t.c("shell-faint"))
+                        .hover(move |s| s.bg(chip).text_color(t.c("shell-ink")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.sidebar.close_popups();
+                            if let Some(key) = key.as_deref() {
+                                this.sidebar.toggle_parent_expanded(key, toggle_expanded);
+                                cx.notify();
+                            }
+                        }))
+                        .child(tree.child_count.to_string())
+                        .child(icon(toggle_arrow, 11., t.c("shell-faint"))),
+                )
+            })
             .when(hovered, |el| {
                 let (pin_glyph, pin_label) = if is_pinned {
                     ("PinOffIcon", t.tr("Unpin", "取消置顶"))
@@ -2241,6 +2554,15 @@ impl Workbench {
                                     .justify_center()
                                     .flex_shrink_0()
                                     .child(icon("GitPullRequestIcon", 13.5, t.c("success"))),
+                            )
+                        })
+                        .when(show_collapsed_count, |end| {
+                            end.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("shell-faint"))
+                                    .child(tree.child_count.to_string()),
                             )
                         })
                         .when_some(indicator, |end, mark| end.child(mark)),
@@ -2417,8 +2739,20 @@ impl Workbench {
             *child_ix += 1;
             any_prior = true;
 
+            let hierarchy = self.sidebar.hierarchy.borrow();
             for &idx in list {
-                let proj_label = project_display_name(&self.sessions[idx].project, t).to_string();
+                let proj_label = project_display_name(&self.sessions[idx].project, t);
+                let subtitle = match hierarchy.parent_of(idx) {
+                    Some(parent_idx) => {
+                        let parent_title = self.sessions[parent_idx].title.trim();
+                        if parent_title.is_empty() {
+                            proj_label.to_string()
+                        } else {
+                            format!("{proj_label} · {parent_title}")
+                        }
+                    }
+                    None => proj_label.to_string(),
+                };
                 let is_active = active_real_chat_idx == Some(idx);
                 self.record_row_scroll(is_active, *child_ix);
                 *child_ix += 1;
@@ -2426,8 +2760,9 @@ impl Workbench {
                     idx,
                     "activity",
                     false,
-                    Some(proj_label),
+                    Some(subtitle),
                     is_active,
+                    RowTree::default(),
                     m,
                     cx,
                 ));
@@ -2442,12 +2777,17 @@ impl Workbench {
         real_indices: &[usize],
         include_pinned: bool,
     ) -> FolderStats {
+        let hierarchy = self.sidebar.hierarchy.borrow();
         let mut stats = FolderStats::default();
         for &idx in real_indices {
             let s = &self.sessions[idx];
-            if rows::in_folder(s, project_key, include_pinned) {
-                stats.record(s);
+            if !rows::in_folder(s, project_key, include_pinned) {
+                continue;
             }
+            if !include_pinned && rows::globally_pinned(&self.sessions[hierarchy.root_of(idx)]) {
+                continue;
+            }
+            stats.record(s);
         }
         stats
     }
@@ -3129,9 +3469,17 @@ impl Workbench {
             return;
         }
         let proj = sess.project.clone();
+        let (real_indices, _, _) = rows::visible_rows(&self.sessions);
+        let hierarchy = children::SessionHierarchy::build(&self.sessions, &real_indices);
+        let root = hierarchy.root_of(self.active);
+        for ancestor in hierarchy.ancestors_of(self.active) {
+            if let Some(key) = self.sessions[ancestor].live.session_key() {
+                self.sidebar.expanded_parents.insert(key.to_owned(), true);
+            }
+        }
         self.hide_archives();
         self.sidebar.activity_view = false;
-        if rows::globally_pinned(&self.sessions[self.active]) || self.project_is_pinned(&proj) {
+        if rows::globally_pinned(&self.sessions[root]) || self.project_is_pinned(&proj) {
             self.sidebar.pinned_collapsed = false;
         }
         if let Some(gid) = self

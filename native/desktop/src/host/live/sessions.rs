@@ -226,6 +226,27 @@ impl Slot {
         !self.child
     }
 
+    pub(crate) fn parent_key(&self) -> Option<&str> {
+        self.parent_id.as_deref()
+    }
+
+    pub(crate) fn is_scratch(&self) -> bool {
+        self.scratch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_test_hierarchy(
+        &mut self,
+        key: &str,
+        parent_id: Option<&str>,
+        scratch: bool,
+    ) {
+        self.key = Some(key.to_owned());
+        self.parent_id = parent_id.map(str::to_owned);
+        self.child = parent_id.is_some();
+        self.scratch = scratch;
+    }
+
     pub(crate) fn is_unlisted(&self) -> bool {
         self.unlisted
     }
@@ -665,6 +686,52 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn parent_session(&self, id: usize) -> Option<usize> {
+        let live = self.live.as_ref()?;
+        let child = self.sessions.get(id)?;
+        if !child.session_available() || child.is_draft() {
+            return None;
+        }
+        let parent_key = child.live.parent_key()?;
+        let &parent_id = live.rows.get(parent_key)?;
+        let parent = self.sessions.get(parent_id)?;
+        if parent_id == id
+            || !parent.session_available()
+            || parent.is_draft()
+            || parent.project != child.project
+            || parent.live.is_scratch() != child.live.is_scratch()
+        {
+            return None;
+        }
+        // Reject cyclic ancestor chains so navigation never loops.
+        let mut seen = HashSet::from([id]);
+        let mut cursor = parent_id;
+        loop {
+            if !seen.insert(cursor) {
+                return None;
+            }
+            let current = self.sessions.get(cursor)?;
+            let Some(next_key) = current.live.parent_key() else {
+                break;
+            };
+            let Some(&next_id) = live.rows.get(next_key) else {
+                break;
+            };
+            let Some(next) = self.sessions.get(next_id) else {
+                break;
+            };
+            if !next.session_available()
+                || next.is_draft()
+                || next.project != current.project
+                || next.live.is_scratch() != current.live.is_scratch()
+            {
+                break;
+            }
+            cursor = next_id;
+        }
+        Some(parent_id)
+    }
+
     pub(crate) fn disconnect_sessions(&mut self) {
         if let Some(live) = &mut self.live {
             live.archives = Archives {
@@ -776,14 +843,23 @@ impl Workbench {
     }
 
     fn mark_session_missing(&mut self, id: usize) {
+        let removed_key = self.sessions[id].live.key.clone();
         let row = &mut self.sessions[id];
         row.live.unlisted = true;
         row.live.error = Some("not_found".into());
         row.live.handle = None;
+        row.live.parent_id = None;
         row.live.change = None;
         row.live.permissions = 0;
         row.running = false;
         row.waiting = false;
+        if let Some(key) = removed_key.as_deref() {
+            for other in &mut self.sessions {
+                if other.live.parent_id.as_deref() == Some(key) {
+                    other.live.parent_id = None;
+                }
+            }
+        }
         self.live
             .as_mut()
             .unwrap()
@@ -920,12 +996,37 @@ impl Workbench {
         if token == 0 {
             if id == 0
                 && let Ok(data) = result
-                && data["event"] == "removed"
-                && let Some(key) = data["key"].as_str()
-                && let Some(&index) = live.rows.get(key)
             {
-                self.mark_session_missing(index);
-                self.leave_removed_session(index, window, cx);
+                if data["event"] == "removed"
+                    && let Some(key) = data["key"].as_str()
+                    && let Some(&index) = live.rows.get(key)
+                {
+                    self.mark_session_missing(index);
+                    self.leave_removed_session(index, window, cx);
+                } else if data["event"] == "children"
+                    && let Ok(summaries) =
+                        serde_json::from_value::<Vec<Summary>>(data["sessions"].clone())
+                {
+                    let mut changed = false;
+                    for summary in summaries {
+                        let Some(&index) = self
+                            .live
+                            .as_ref()
+                            .and_then(|live| live.rows.get(&summary.id))
+                        else {
+                            continue;
+                        };
+                        if self
+                            .apply_saved_session_update(index, summary, false, window, cx)
+                            .is_ok()
+                        {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }
             }
             return;
         }
@@ -1418,6 +1519,25 @@ mod tests {
         // Disconnected rows without a handle must never match a summary push.
         row.live.disconnect();
         assert!(!row.owns_handoff_summary(&summary(json!({"agentId": "codex", "handle": null}))));
+
+        // Parent link preserves child status, ignores self-reference, and clears on archive.
+        let mut child_row = saved();
+        child_row.apply_summary(
+            summary(json!({"id": "child", "parentId": "saved", "child": true})),
+            "Untitled",
+        );
+        assert_eq!(child_row.live.parent_key(), Some("saved"));
+        assert!(!child_row.live.can_pin() && !child_row.live.can_fork());
+        child_row.apply_summary(
+            summary(json!({"id": "child", "parentId": "child", "child": true})),
+            "Untitled",
+        );
+        assert_eq!(child_row.live.parent_key(), None);
+        child_row.apply_summary(
+            summary(json!({"id": "child", "parentId": "saved", "child": true, "archivedAt": 9})),
+            "Untitled",
+        );
+        assert_eq!(child_row.live.parent_key(), None);
     }
 
     #[test]

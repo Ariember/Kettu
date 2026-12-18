@@ -256,6 +256,7 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   const [{ handle }, second, sub] = catalog
   assert.equal(second.pinnedAt, 1)
   assert.equal(sub.child, true)
+  assert.equal(sub.parentId, 'other')
   assert.equal(typeof handle, 'string')
   assert.notEqual(handle, saved.id)
   assert.notEqual(handle, second.handle)
@@ -886,6 +887,155 @@ export async function verifyLiveSessions(LiveClient, PortError) {
     summary: { ...child, agentId: 'unknown-agent-id' },
   })
   assert.deepEqual(frames.shift().data, { event: 'removed', key: 'child' })
+  await client.close()
+
+  // Hierarchy projection: resolves deep child-before-parent, strips hidden/cross-project/cyclic parents.
+  const grandchildFirst = {
+    ...saved,
+    id: 'grandchild-first',
+    agentId: 'codex',
+    parentId: 'child-first',
+  }
+  const childFirst = { ...saved, id: 'child-first', agentId: 'codex', parentId: 'parent-later' }
+  const parentLater = { ...saved, id: 'parent-later', agentId: 'codex', parentId: null }
+  const hiddenParentChild = { ...saved, id: 'child-hidden', agentId: 'codex', parentId: hidden }
+  const crossProjectChild = {
+    ...saved,
+    id: 'child-cross',
+    agentId: 'codex',
+    projectPath: unrelated.path,
+    parentId: 'parent-later',
+  }
+  const cycleA = { ...saved, id: 'cycle-a', agentId: 'codex', parentId: 'cycle-b' }
+  const cycleB = { ...saved, id: 'cycle-b', agentId: 'codex', parentId: 'cycle-c' }
+  const cycleC = { ...saved, id: 'cycle-c', agentId: 'codex', parentId: 'cycle-a' }
+  const cycleDescendant = { ...saved, id: 'cycle-child', agentId: 'codex', parentId: 'cycle-a' }
+  records.splice(
+    0,
+    records.length,
+    grandchildFirst,
+    childFirst,
+    parentLater,
+    hiddenParentChild,
+    crossProjectChild,
+    cycleDescendant,
+    cycleA,
+    cycleB,
+    cycleC,
+  )
+  projects = [project, unrelated]
+  frames.length = 0
+  const treeCatalog = await connect()
+  const byId = new Map(treeCatalog.map((row) => [row.id, row]))
+  assert.equal(byId.get('grandchild-first').child, true)
+  assert.equal(byId.get('grandchild-first').parentId, 'child-first')
+  assert.equal(byId.get('child-first').child, true)
+  assert.equal(byId.get('child-first').parentId, 'parent-later')
+  assert.equal(byId.get('child-hidden').child, true)
+  assert.equal('parentId' in byId.get('child-hidden'), false)
+  assert.equal(byId.get('child-cross').child, true)
+  assert.equal('parentId' in byId.get('child-cross'), false)
+  // 3-node cycle breaks symmetrically regardless of arrival order, while non-cycle child attaches cleanly.
+  assert.equal('parentId' in byId.get('cycle-a'), false)
+  assert.equal('parentId' in byId.get('cycle-b'), false)
+  assert.equal('parentId' in byId.get('cycle-c'), false)
+  assert.equal(byId.get('cycle-child').parentId, 'cycle-a')
+  // Removing the parent emits removed and clears parentId on subsequent child updates without hiding it.
+  client.receive({ type: 'session.removed', sessionId: 'parent-later' })
+  assert.deepEqual(frames.shift().data, { event: 'removed', key: 'parent-later' })
+  client.receive({ type: 'session.summary', summary: { ...childFirst, title: 'Still reachable' } })
+  const orphanUpdate = frames.shift()
+  assert.equal(orphanUpdate.op, 'summary')
+  assert.equal(orphanUpdate.session.id, 'child-first')
+  assert.equal(orphanUpdate.session.child, true)
+  assert.equal('parentId' in orphanUpdate.session, false)
+  await client.close()
+
+  // Incremental parent-after-child: parent starts archived (absent from catalog), child starts unlinked;
+  // restoring parent locally or via host summary notifies changed child links without duplicates.
+  const lateParent = {
+    ...saved,
+    id: 'late-parent',
+    agentId: 'codex',
+    parentId: null,
+    archivedAt: 12,
+  }
+  const waitingChild = {
+    ...saved,
+    id: 'waiting-child',
+    agentId: 'codex',
+    parentId: 'late-parent',
+    archivedAt: null,
+  }
+  records.splice(0, records.length, lateParent, waitingChild)
+  projects = [project]
+  archivedPage = undefined
+  broadcast = false
+  frames.length = 0
+  const incrementalCatalog = await connect()
+  assert.deepEqual(
+    incrementalCatalog.map((row) => [row.id, row.child, row.parentId]),
+    [['waiting-child', true, undefined]],
+  )
+  const archivedParents = (await invoke({ action: 'list', page: 0 }, 0)).data
+  assert.deepEqual(
+    archivedParents.sessions.map((row) => row.id),
+    ['late-parent'],
+  )
+  frames.length = 0
+  const restoredParent = (
+    await invoke({ action: 'restore', handle: archivedParents.sessions[0].handle }, 3)
+  ).data
+  assert.equal(restoredParent.session.id, 'late-parent')
+  assert.equal(restoredParent.session.archivedAt, null)
+  const linkEvent = frames.shift()
+  assert.equal(linkEvent.op, 'service')
+  assert.equal(linkEvent.service, 'sessions')
+  assert.equal(linkEvent.token, 0)
+  assert.equal(linkEvent.data.event, 'children')
+  assert.deepEqual(
+    linkEvent.data.sessions.map((row) => [row.id, row.child, row.parentId]),
+    [['waiting-child', true, 'late-parent']],
+  )
+  assert.equal(frames.length, 0)
+
+  // Remote archive clears child parentId via children event; remote unarchive restores it once.
+  client.receive({
+    type: 'session.summary',
+    summary: { ...lateParent, archivedAt: 20 },
+  })
+  const unlinkEvent = frames.shift()
+  assert.equal(unlinkEvent.data.event, 'children')
+  assert.equal(unlinkEvent.data.sessions[0].id, 'waiting-child')
+  assert.equal(unlinkEvent.data.sessions[0].child, true)
+  assert.equal('parentId' in unlinkEvent.data.sessions[0], false)
+  const archivedSummary = frames.shift()
+  assert.equal(archivedSummary.op, 'summary')
+  assert.equal(archivedSummary.session.id, 'late-parent')
+  assert.equal(archivedSummary.session.archivedAt, 20)
+
+  client.receive({
+    type: 'session.summary',
+    summary: { ...lateParent, archivedAt: null },
+  })
+  const relinkEvent = frames.shift()
+  assert.equal(relinkEvent.data.event, 'children')
+  assert.equal(relinkEvent.data.sessions[0].id, 'waiting-child')
+  assert.equal(relinkEvent.data.sessions[0].parentId, 'late-parent')
+  const relinkParentSummary = frames.shift()
+  assert.equal(relinkParentSummary.op, 'summary')
+  assert.equal(relinkParentSummary.session.id, 'late-parent')
+  assert.equal(relinkParentSummary.session.archivedAt, null)
+
+  // Unchanged follow-up summary on parent must not emit duplicate children events.
+  client.receive({
+    type: 'session.summary',
+    summary: { ...lateParent, archivedAt: null, title: 'Renamed parent' },
+  })
+  const renamedSummary = frames.shift()
+  assert.equal(renamedSummary.op, 'summary')
+  assert.equal(renamedSummary.session.title, 'Renamed parent')
+  assert.equal(frames.length, 0)
   await client.close()
 }
 

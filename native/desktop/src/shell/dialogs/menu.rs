@@ -28,6 +28,7 @@ enum Command {
     ForkSame,
     Handoff,
     NewSession,
+    ShowInParent,
     Split,
     Right,
     Below,
@@ -108,6 +109,7 @@ struct Placement {
     visible: bool,
     has_older: bool,
     sending: bool,
+    parent_session: Option<usize>,
     change_blocked: Option<&'static str>,
     can_split: [bool; 2],
 }
@@ -132,6 +134,7 @@ impl Menu {
                 visible: app.page == Page::Chat && shown,
                 has_older: app.host.as_ref().is_some_and(|host| host.has_more(id)),
                 sending: app.host.as_ref().is_some_and(|host| host.sending(id)),
+                parent_session: app.parent_session(id),
                 change_blocked: app.session_change_blocker(id),
                 can_split: [false, true]
                     .map(|below| !shown && app.can_open_session_in_split(id, below, window)),
@@ -267,6 +270,14 @@ impl Menu {
             None,
         )
         .disabled(copy_disabled);
+        let show_in_parent = place.parent_session.map(|_| {
+            Item::new(
+                ShowInParent,
+                "ArrowTurnBackwardIcon",
+                t.tr("Show in parent", "在父会话中显示"),
+                None,
+            )
+        });
         let mut items = Vec::new();
         if in_header {
             items.extend([rename, regenerate, pin, fork]);
@@ -274,7 +285,7 @@ impl Menu {
                 items.push(same);
             }
             items.push(handoff);
-            items.extend([
+            items.push(
                 Item::new(
                     Terminal,
                     "ComputerTerminal01Icon",
@@ -282,8 +293,13 @@ impl Menu {
                     Some("Ctrl+`"),
                 )
                 .separated(),
-                copy.separated(),
-            ]);
+            );
+            if let Some(parent_item) = show_in_parent {
+                items.push(parent_item.separated());
+                items.push(copy);
+            } else {
+                items.push(copy.separated());
+            }
         } else {
             let read_label = if session.unread {
                 t.tr("Mark as read", "标为已读")
@@ -326,6 +342,12 @@ impl Menu {
                     )
                     .separated(),
                 );
+                if let Some(parent_item) = show_in_parent {
+                    items.push(parent_item);
+                }
+                items.push(copy);
+            } else if let Some(parent_item) = show_in_parent {
+                items.push(parent_item.separated());
                 items.push(copy);
             } else {
                 items.push(copy.separated());
@@ -553,6 +575,14 @@ impl Workbench {
             Command::NewSession | Command::Leave => {
                 let project = self.sessions[id].project.clone();
                 self.new_session(Some(project), window, cx);
+            }
+            Command::ShowInParent => {
+                if let Some(parent_id) = self.parent_session(id) {
+                    self.open_session(parent_id, window, cx);
+                    self.locate_active_session(cx);
+                } else {
+                    self.dismiss(window, cx);
+                }
             }
             Command::Terminal => {
                 self.focus_split(id, window, cx);
@@ -1093,5 +1123,19 @@ mod tests {
             "复制到当前工作树"
         );
         assert_eq!(find(&wt_header, Command::ForkSame).unwrap().disabled, None);
+        assert!(find(&wt_header, Command::ShowInParent).is_none());
+
+        let child_menu = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                is_live: true,
+                parent_session: Some(0),
+                ..Default::default()
+            },
+        );
+        let parent_item = find(&child_menu, Command::ShowInParent).unwrap();
+        assert_eq!(parent_item.title, "在父会话中显示");
+        assert_eq!(parent_item.disabled, None);
     }
 }

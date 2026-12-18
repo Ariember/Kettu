@@ -250,9 +250,19 @@ pub(super) fn sort_activity(ids: &mut [usize], sessions: &[Session], demo: bool)
     }
 }
 
+#[cfg(test)]
+fn limit_rows(ids: &mut Vec<usize>, sessions: &[Session], active: Option<usize>) {
+    limit_rows_keeping(ids, sessions, active, |_| false);
+}
+
 /// Match sidebar-drafts.ts::limitSidebarRows / keepInSight. Limiting a
 /// folder must never put a request, active run, visible chat or draft out of reach.
-pub(super) fn limit_rows(ids: &mut Vec<usize>, sessions: &[Session], active: Option<usize>) {
+pub(super) fn limit_rows_keeping(
+    ids: &mut Vec<usize>,
+    sessions: &[Session],
+    active: Option<usize>,
+    keep: impl Fn(usize) -> bool,
+) {
     let mut position = 0;
     ids.retain(|&id| {
         let session = &sessions[id];
@@ -262,6 +272,7 @@ pub(super) fn limit_rows(ids: &mut Vec<usize>, sessions: &[Session], active: Opt
             || session.waiting
             || session_is_running(session)
             || !session.draft.trim().is_empty()
+            || keep(id)
     });
 }
 
@@ -421,6 +432,10 @@ mod tests {
         let mut ids: Vec<_> = (0..sessions.len()).collect();
         limit_rows(&mut ids, &sessions, Some(10));
         assert_eq!(ids, [0, 1, 2, 3, 4, 6, 7, 8, 10]);
+
+        let mut kept: Vec<_> = (0..sessions.len()).collect();
+        limit_rows_keeping(&mut kept, &sessions, None, |id| id == 9);
+        assert_eq!(kept, [0, 1, 2, 3, 4, 6, 7, 8, 9]);
     }
 
     #[test]
