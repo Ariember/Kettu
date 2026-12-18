@@ -16,8 +16,15 @@ import { fileURLToPath, pathToFileURL, URL } from 'node:url'
 import { verifyLiveAgents } from './live-agents.test.mjs'
 import { verifyLiveClient } from './live-client.test.mjs'
 import { verifyLiveAccount } from './live-account.test.mjs'
+import { verifyLiveAttachments } from './live-attachments.test.mjs'
 import { verifyLiveFiles } from './live-files.test.mjs'
 import { verifyLiveGit } from './live-git.test.mjs'
+import { verifyLiveOptions } from './live-options.test.mjs'
+import { verifyLivePanels } from './live-panels.test.mjs'
+import { verifyLivePermissions } from './live-permissions.test.mjs'
+import { verifyLiveProjects } from './live-projects.test.mjs'
+import { verifyLiveSearch } from './live-search.test.mjs'
+import { verifyLiveSessions } from './live-sessions.test.mjs'
 import { verifyLiveSettings } from './live-settings.test.mjs'
 import { verifyLiveTerminal } from './live-terminal.test.mjs'
 import { verifyLiveUsage } from './live-usage.test.mjs'
@@ -2665,6 +2672,13 @@ try {
   await verifyLiveAgents(live.LiveAgents ?? live.default?.LiveAgents)
   await verifyLiveClient(live.LiveClient ?? live.default?.LiveClient)
   const services = { ...live.default, ...live }
+  await verifyLiveAttachments(services.LiveClient)
+  await verifyLiveOptions(services.LiveClient)
+  await verifyLivePanels(services.LiveClient)
+  await verifyLivePermissions(services.LiveClient)
+  await verifyLiveProjects(services.LiveClient)
+  await verifyLiveSearch(services.SearchService)
+  await verifyLiveSessions(services.LiveClient)
   await verifyLiveSettings(services.LiveSettings, services.LiveClient)
   await verifyLiveUsage(services.UsageService)
   await verifyLiveAccount(services.AccountService)

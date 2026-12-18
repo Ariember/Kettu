@@ -2,12 +2,76 @@
 //! split panes and the host all keep their original session IDs.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
 use super::{FolderStats, SessionSortMode, session_is_running};
-use crate::Session;
+use crate::{Session, host::live::Live};
 
 // src/shared/sidebar-reveal.ts::SIDEBAR_ROWS_SHOWN
 pub(super) const ROWS_SHOWN: usize = 5;
+
+pub(super) struct ProjectRows<'a> {
+    pub pinned_projects: Vec<&'a str>,
+    pub unpinned_projects: Vec<&'a str>,
+    pub pinned_sessions: Vec<usize>,
+}
+
+pub(super) fn globally_pinned(session: &Session) -> bool {
+    session.pinned && session.live.project_pinned_at.is_none()
+}
+
+pub(super) fn in_folder(session: &Session, path: &str, include_pinned: bool) -> bool {
+    session.project == path && (include_pinned || !globally_pinned(session))
+}
+
+/// Live projects exist independently of their sessions. A global session pin
+/// stays in Pinned even when its project moves there too.
+pub(super) fn project_rows<'a>(
+    live: Option<&'a Live>,
+    local_pins: &'a [String],
+    sessions: &'a [Session],
+    ids: &[usize],
+) -> ProjectRows<'a> {
+    let mut seen = HashSet::new();
+    let mut pinned = Vec::new();
+    let mut unpinned_projects = Vec::new();
+    let mut pinned_sessions = Vec::new();
+    if let Some(live) = live {
+        for project in &live.projects {
+            let path = project.path.as_str();
+            seen.insert(path);
+            if let Some(at) = project.pinned_at() {
+                pinned.push((at, path));
+            } else {
+                unpinned_projects.push(path);
+            }
+        }
+    }
+    for &id in ids {
+        let session = &sessions[id];
+        let local_pin = live.is_none() && local_pins.contains(&session.project);
+        if globally_pinned(session) && !local_pin {
+            pinned_sessions.push(id);
+        } else if seen.insert(session.project.as_str()) && !local_pin {
+            unpinned_projects.push(session.project.as_str());
+        }
+    }
+    let pinned_projects = if live.is_some() {
+        pinned.sort_unstable();
+        pinned.into_iter().map(|(_, path)| path).collect()
+    } else {
+        local_pins
+            .iter()
+            .map(String::as_str)
+            .filter(|path| seen.contains(path))
+            .collect()
+    };
+    ProjectRows {
+        pinned_projects,
+        unpinned_projects,
+        pinned_sessions,
+    }
+}
 
 /// Folders and Activity count sessions. The Overview badge counts requests.
 pub(super) fn visible_rows(sessions: &[Session]) -> (Vec<usize>, FolderStats, usize) {
@@ -15,7 +79,7 @@ pub(super) fn visible_rows(sessions: &[Session]) -> (Vec<usize>, FolderStats, us
     let mut stats = FolderStats::default();
     let mut approvals = 0;
     for (id, session) in sessions.iter().enumerate() {
-        if session.archived || session.is_draft() {
+        if !session.session_available() || session.is_draft() {
             continue;
         }
         ids.push(id);
@@ -68,6 +132,17 @@ pub(super) fn sort_rows(
         }
         SessionSortMode::Activity => {}
     }
+    if ids
+        .iter()
+        .any(|&id| sessions[id].live.project_pinned_at.is_some())
+    {
+        // Stable sort leaves the selected order intact below project-scoped pins.
+        ids.sort_by_key(|&id| {
+            let slot = &sessions[id].live;
+            let at = slot.project_pinned_at;
+            (at.is_none(), at, at.and(slot.session_key()))
+        });
+    }
 }
 
 /// Activity keeps the status buckets separate. Their tie-breaker is the
@@ -119,6 +194,71 @@ mod tests {
             detail: String::new(),
             approved,
         }
+    }
+
+    #[test]
+    fn empty_live_projects_use_the_host_pin_order_without_local_pins() {
+        let mut live = Live::default();
+        for (path, at) in [
+            ("/z", Some(9)),
+            ("/ordinary", None),
+            ("/earliest", Some(0)),
+            ("/a", Some(9)),
+        ] {
+            live.projects.push(
+                serde_json::from_value(serde_json::json!({
+                    "path":path, "name":path, "missing":at == Some(0), "pinnedAt":at
+                }))
+                .unwrap(),
+            );
+        }
+        let local = ["/ordinary".into()];
+        let rows = project_rows(Some(&live), &local, &[], &[]);
+        assert_eq!(rows.pinned_projects, ["/earliest", "/a", "/z"]);
+        assert_eq!(rows.unpinned_projects, ["/ordinary"]);
+        assert!(rows.pinned_sessions.is_empty());
+    }
+
+    #[test]
+    fn global_and_project_session_pins_keep_their_scope_when_the_folder_moves() {
+        let mut sessions = [
+            chat("Global", 1, None),
+            chat("Active", 9, None),
+            chat("Earlier pin", 2, None),
+            chat("Later pin", 3, None),
+        ];
+        for s in &mut sessions {
+            s.project = "/a".into();
+        }
+        sessions[0].pinned = true;
+        for (id, at) in [(2, 4), (3, 5)] {
+            sessions[id].pinned = true;
+            sessions[id].live.project_pinned_at = Some(at);
+        }
+        let mut live = Live::default();
+        for at in [Some(8), None] {
+            live.projects = serde_json::from_value(serde_json::json!([
+                {"path":"/a","name":"A","missing":false,"pinnedAt":at}
+            ]))
+            .unwrap();
+            let ids = [0, 1, 2, 3];
+            let rows = project_rows(Some(&live), &[], &sessions, &ids);
+            assert_eq!(rows.pinned_projects.is_empty(), at.is_none());
+            assert_eq!(rows.unpinned_projects.is_empty(), at.is_some());
+            assert_eq!(rows.pinned_sessions, [0]);
+            let mut folder: Vec<_> = ids
+                .into_iter()
+                .filter(|&id| in_folder(&sessions[id], "/a", false))
+                .collect();
+            for mode in [SessionSortMode::Activity, SessionSortMode::Title] {
+                sort_rows(&mut folder, &sessions, mode, false);
+                assert_eq!(folder, [2, 3, 1]);
+            }
+        }
+        let local = ["/a".into()];
+        let rows = project_rows(None, &local, &sessions, &[0, 1]);
+        assert_eq!(rows.pinned_projects, ["/a"]);
+        assert!(rows.pinned_sessions.is_empty());
     }
 
     #[test]

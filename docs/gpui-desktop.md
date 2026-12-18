@@ -2,26 +2,28 @@
 
 Migration plan for the `rust` branch · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md)
 
-The [GPUI](https://github.com/zed-industries/gpui) workbench runs local agents and restores conversations in an independent development profile. In `--live`, users can also inspect usage, manage preferences and their Kettu account, edit files, review Git changes and run a terminal. Keep Electron available for daily work and visual comparison. The side browser remains separate.
+The [GPUI](https://github.com/zed-industries/gpui) desktop runs local agents and restores conversations in an independent profile. It can run from [an unpacked desktop folder](../native/desktop/README.md#package-the-desktop) with a bundled Node host. Users can inspect usage, manage preferences and their Kettu account, edit files, review Git changes and run a terminal. Keep Electron available for recovery and visual comparison. The first native release excludes the side browser.
 
 ## Current preview
 
 The [native workbench](../native/desktop/README.md) includes the sidebar, composer, Markdown conversation, tool and permission cards, split panes, side chat, settings and right-hand panels. Choose the entry point according to the data you need.
 
-| Command                          | What it runs                                                   | Session data                        |
-| -------------------------------- | -------------------------------------------------------------- | ----------------------------------- |
-| `pnpm dev:gpui --empty --zh`     | Native new-session screen                                      | In-memory preview                   |
-| `pnpm dev:gpui --test-host --zh` | Native client and the TypeScript test host with the fake agent | Temporary test directory            |
-| `pnpm dev:gpui --live --zh`      | Native client and the local TypeScript agent host              | Persistent GPUI development profile |
-| `pnpm dev`                       | Electron development client with the existing services         | Electron development profile        |
+| Command                          | What it runs                                                   | Session data                         |
+| -------------------------------- | -------------------------------------------------------------- | ------------------------------------ |
+| `pnpm dev:gpui --empty --zh`     | Native new-session screen                                      | In-memory preview                    |
+| `pnpm dev:gpui --test-host --zh` | Native client and the TypeScript test host with the fake agent | Temporary test directory             |
+| `pnpm dev:gpui --live --zh`      | Native client and the local TypeScript agent host              | Persistent GPUI development profile  |
+| `pnpm desktop --zh`              | Release client connected to the local host from this checkout  | Persistent GPUI development profile  |
+| `pnpm package:gpui`              | Build an unpacked desktop with its own runtime                 | Opens the GPUI profile on connection |
+| `pnpm dev`                       | Electron development client with the existing services         | Electron development profile         |
 
-The [Rust transport](../native/desktop/src/host/transport.rs) selects a fixed Node entry point for each host mode. The [test adapter](../native/desktop/preview/test-host.ts) calls [`startTestHost`](../src/agent-host/testing/harness.ts) with a fixture agent and project. The [live entry point](../native/desktop/preview/run-live.mjs) builds the [local service](../native/desktop/preview/live-service.ts) and its workers from this checkout. Both use private standard input and output. Neither starts the remote daemon.
+The [Rust transport](../native/desktop/src/host/transport.rs) selects a fixed Node entry point for each host mode. The [test adapter](../native/desktop/preview/test-host.ts) calls [`startTestHost`](../src/agent-host/testing/harness.ts) with a fixture agent and project. The [development entry point](../native/desktop/preview/run-live.mjs) builds the [local service](../native/desktop/preview/live-service.ts) and its workers from this checkout. The [packaged client](../native/desktop/package.mjs) uses only the executable and prebuilt entry under its adjacent `runtime` directory. A missing runtime is a connection error. All three use private standard input and output. None starts the remote daemon.
 
 The [verification guide](../native/desktop/README.md#verify) separates protocol tests, visual scenarios and checks that start real services. The Windows visual matrix covers 14 scenarios, including four service layouts with fixed data. It exercises both themes and languages, wide and narrow windows, a 120 KiB reply and 1,002 messages across 16 history pages. Live sign-in and pixel-level comparisons with Electron require separate checks.
 
 ## Next milestone for local services
 
-Start with [a local project and an authenticated CLI](../native/desktop/README.md#work-with-a-local-agent). The first integration covers text conversations, agent options, streaming, permission cards, cancellation, queue operations and recovery. The existing backend and embedded browser remain unchanged. The demo and `--test-host` remain isolated.
+Start with [a local project and an authenticated CLI](../native/desktop/README.md#work-with-a-local-agent). The packaged app shows a connection choice at launch. `--live` connects immediately. The existing backend and embedded browser remain unchanged. The demo and `--test-host` remain isolated.
 
 ### Connection and ownership
 
@@ -34,8 +36,13 @@ Start with [a local project and an authenticated CLI](../native/desktop/README.m
 The [service adapter](../native/desktop/preview/live-services.ts) and [GPUI dispatcher](../native/desktop/src/host/services.rs) share the session pipe. A service request carries a row ID, a service name and a nonzero request number. Zero identifies a subscription event. Project operations require a path in the host catalog. The user can [open a project and use its tools](../native/desktop/README.md#desktop-services) before sending a message.
 
 - The host validates preferences against the shared settings schema and writes the supported fields to the GPUI profile. A failed save rolls back changes to the running host. The account adapter owns browser sign-in and token storage. The usage view reads totals and activity from the host.
+- [Project pins](../native/desktop/preview/live-projects.ts) are independent of session pins. The adapter reads the catalog before the change and confirms the stored value afterwards. Typing `@` in a draft uses the selected project’s file list, even when the Files pane is closed.
 - File saves carry the version seen by the editor. A conflicting save keeps the local draft. Git checks the working tree again before a confirmed commit or branch switch. A turn review shows the patch the agent reported, while the Git panel reads the current checkout.
 - Each terminal belongs to a project and a desktop row. The host checks the session binding and terminal ID before forwarding input. Terminal requests are ordered per row so another session can continue independently.
+- [Attachments](../native/desktop/preview/live-attachments.ts) are checked again before a prompt or queue request. The host creates the actual attachment references. The native composer retains the original selections until acceptance and recovers them on failure.
+- [Permission cards](../native/desktop/src/host/review.rs) bind answers to the displayed request. Changing a command, option, question or field mapping invalidates an old answer, even when the request ID stays the same. The adapter validates option IDs and answer positions again before responding. [Session options](../native/desktop/preview/live-options.ts) use the current host configuration. Changing permission mode requires confirmation.
+- [History search](../native/desktop/preview/live-search.ts) queries the existing host index across visible sessions. The client loads up to four earlier pages to find an exact entry, using a per-session hash instead of matching snippets. [Session management](../native/desktop/preview/live-sessions.ts) verifies identity and checks for pending work before archiving. Restoring a conversation requires a fresh subscription.
+- Side questions, context and request summaries share the active subscription. Late replies from an earlier subscription are discarded. The [request summary](../native/desktop/preview/requests.ts) carries counts and timing for up to 50 recent requests. Raw provider logs and tool inputs stay in the host.
 
 ### First working session
 
@@ -50,6 +57,7 @@ The [service adapter](../native/desktop/preview/live-services.ts) and [GPUI disp
 - With a test account, check browser sign-in, cancellation, refresh and sign-out. Confirm that local CLI availability remains separate from Kettu account status.
 - In a disposable project, select a real agent and model. Ask about a file with known contents and verify the answer and tool output. Send a follow-up that depends on the first turn.
 - Deny a proposed edit and check that the file is unchanged. Approve a separate edit and verify its contents on disk. Cancel a running turn, then send another message.
+- Check model and effort options in an open session, send a side question, then inspect the request summary. Rename and pin the session, search for a message, reopen it after a restart, archive and restore it.
 - Switch between two sessions while one is streaming. Restart the native app, reopen the saved conversation and continue it without lost, duplicated or misrouted messages.
 - Exercise missing authentication, a busy profile and a dropped host connection. Confirm visible errors, safe recovery and no automatic replay of an uncertain request. Rerun the isolated checks independently of live credentials.
 
@@ -75,7 +83,9 @@ Use the [light](../assets/workbench-light.webp) and [dark](../assets/workbench-d
 - Use a variable-height list for the conversation. Keep the visible message anchored when loading older pages or resizing. Update the active Markdown block as text arrives, and invalidate earlier blocks when a later definition changes their meaning. Preserve text selection, copying, keyboard navigation and follow-at-bottom behavior.
 - Move focus between the composer, address bar and a form on the page during Chinese input. Check candidate placement and composition cancellation. Enter must confirm the composition without sending the message.
 
-### Keep the browser inside the right pane
+### Deferred side browser
+
+This section describes a later integration. The local desktop build and its acceptance checks do not depend on an embedded browser.
 
 Today the [browser pane](../src/renderer/src/features/browser/browser-pane.tsx) reports bounds to [Electron's browser views](../src/main/browser/views.ts). GPUI should own the same rectangle and the controls around it. Replace the Electron view binding while keeping the [browser state and commands](../src/shared/browser.ts). The existing [native messaging bridge](../native/browser-host/README.md) connects extensions to Kettu. It does not render pages.
 
@@ -90,15 +100,14 @@ If texture integration is too costly, test windowed CEF in the same pane. A nati
 
 ## Checks before replacing Electron
 
-Compare release builds on the same machine with the same display settings. Run each [fake agent scenario](../tools/fake-agent/options.ts) with the browser closed and with a live page visible. Repeat each run and keep the inputs and traces with the results.
+Compare release builds on the same machine with the same display settings. Run each [fake agent scenario](../tools/fake-agent/options.ts) with the side browser closed. Repeat each run and keep the inputs and traces with the results.
 
-| Workload                                                         | Observe                                                                                                                    |
-| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `long-stream` while typing and scrolling                         | p95 time from input to visible text, frame intervals, missed frames and time from patch arrival to display                 |
-| `large-history` while switching sessions and loading older pages | Time to the first usable frame, scroll position, selection and memory after repeated switches                              |
-| `tool-storm` and `parallel-permissions` in split panes           | Time to display a prompt, answer it and cancel a turn, with no lost or reordered updates                                   |
-| A moving page during resize and takeover                         | Flicker, clipping, stale frames, lost pointer capture, input reaching the wrong tab and clicks passing through the overlay |
+| Workload                                                         | Observe                                                                                                    |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `long-stream` while typing and scrolling                         | p95 time from input to visible text, frame intervals, missed frames and time from patch arrival to display |
+| `large-history` while switching sessions and loading older pages | Time to the first usable frame, scroll position, selection and memory after repeated switches              |
+| `tool-storm` and `parallel-permissions` in split panes           | Time to display a prompt, answer it and cancel a turn, with no lost or reordered updates                   |
 
-Before switching the default client, verify that typing and scrolling improve consistently over Electron and the visual, accessibility, input and browser checks pass. Record cold start, total process memory and package size separately. Bundling Chromium and a Node host may offset savings elsewhere.
+Before switching the default client, verify that typing and scrolling improve consistently over Electron and the visual, accessibility and input checks pass. Record cold start, total process memory including the Node host, and package size separately. Repeat the comparison with a moving page when work on the side browser resumes.
 
 Check the editor, terminal processes, persisted settings, auxiliary windows, notifications, packaging, updates and recovery on all three platforms. Keep the existing data format and an Electron launch path until users can switch back without losing work.

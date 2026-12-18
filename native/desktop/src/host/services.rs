@@ -12,6 +12,10 @@ enum Service {
     Account,
     Files,
     Git,
+    Options,
+    Projects,
+    Search,
+    Sessions,
     Settings,
     Terminal,
     Usage,
@@ -79,6 +83,10 @@ impl Workbench {
             Service::Account => self.receive_account(id, token, result, window, cx),
             Service::Files => self.receive_files(id, token, result, window, cx),
             Service::Git => self.receive_git(id, token, result, window, cx),
+            Service::Options => self.receive_options(id, token, result, window, cx),
+            Service::Projects => self.receive_projects(id, token, result, cx),
+            Service::Search => self.receive_search(id, token, result, window, cx),
+            Service::Sessions => self.receive_sessions(id, token, result, window, cx),
             Service::Settings => self.receive_settings(id, token, result, window, cx),
             Service::Terminal => self.receive_terminal(id, token, result, window, cx),
             Service::Usage => self.receive_usage(id, token, result, window, cx),
@@ -87,6 +95,10 @@ impl Workbench {
     }
 
     pub(super) fn disconnect_services(&mut self) {
+        self.disconnect_search();
+        self.disconnect_options();
+        self.disconnect_projects();
+        self.disconnect_sessions();
         self.live_settings.disconnected();
         self.live_account = Default::default();
         self.live_git = Default::default();

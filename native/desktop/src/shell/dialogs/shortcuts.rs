@@ -47,10 +47,13 @@ fn key_caps(keys: &str) -> Vec<String> {
     caps
 }
 
-fn groups(settings: &Settings, t: Theme, query: &str) -> [Vec<Shortcut>; 4] {
+fn groups(settings: &Settings, t: Theme, query: &str, live: bool) -> [Vec<Shortcut>; 4] {
     let filter = query.trim().to_lowercase();
     let mut groups: [Vec<_>; 4] = Default::default();
     let mut add = |group: usize, action: &str, keys: &str| {
+        if live && !crate::settings::live_shortcut(action) {
+            return;
+        }
         let title = label(t, action);
         let caps = key_caps(keys);
         if filter.is_empty()
@@ -241,7 +244,12 @@ impl Workbench {
         let scroll = window.use_state(cx, |_, _| gpui::ScrollHandle::new());
         let scroll = scroll.read(cx).clone();
         let (_, column_width) = columns(width - crate::ui::SCROLLBAR_WIDTH);
-        let mut groups = groups(&self.settings, t, &self.query.read(cx).value());
+        let mut groups = groups(
+            &self.settings,
+            t,
+            &self.query.read(cx).value(),
+            self.live.is_some(),
+        );
         let mut rows = row()
             .items_start()
             .flex_wrap()
@@ -436,29 +444,38 @@ mod tests {
             caps.join(" ").to_lowercase(),
             caps.join("+"),
         ] {
-            let results = groups(&settings, t, &filter);
+            let results = groups(&settings, t, &filter, false);
             assert_eq!(results[0].len(), 1);
             assert_eq!(results[0][0].title, "新会话");
             assert_eq!(results[0][0].caps, caps);
         }
         assert!(
-            groups(&settings, t, "absent shortcut")
+            groups(&settings, t, "absent shortcut", false)
                 .iter()
                 .all(Vec::is_empty)
         );
     }
 
     #[test]
+    fn live_shortcut_help_has_no_swarm_actions() {
+        let settings = Settings::default();
+        let t = sample_theme(false);
+        let live = groups(&settings, t, "", true);
+        assert!(live[1].iter().all(|s| s.title != label(t, "toggleSwarm")));
+        assert!(live[3].iter().any(|s| s.title == label(t, "sideChat")));
+    }
+
+    #[test]
     fn running_send_and_alternate_keys_follow_the_composer_settings() {
         let t = sample_theme(false);
         let mut settings = Settings::default();
-        let default = groups(&settings, t, "");
+        let default = groups(&settings, t, "", false);
         assert_eq!(default[3][0].caps, ["↵"]);
         assert_eq!(default[3][1].title, "Send now while running");
         assert_eq!(default[3][1].caps, key_caps("Mod+Enter"));
         settings.send_with_enter = false;
         settings.queue_while_running = false;
-        let modified = groups(&settings, t, "");
+        let modified = groups(&settings, t, "", false);
         assert_eq!(modified[3][0].caps, key_caps("Mod+Enter"));
         assert_eq!(modified[3][1].title, "Queue while running");
         assert_eq!(modified[3][1].caps, key_caps("Mod+Shift+Enter"));

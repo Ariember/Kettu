@@ -1,21 +1,41 @@
 //! The textarea keeps focus. Painting, keyboard movement and acceptance all use
 //! the same filtered rows, including when the query narrows to one or no files.
-use gpui::{App, Context, FontWeight, Role, ScrollHandle, Window, div, prelude::*, px};
+mod live;
+
+use gpui::{
+    App, Context, FontWeight, Role, ScrollHandle, SharedString, Window, div, prelude::*, px,
+};
 
 use super::{
     ComposerMenu, SLASH_COMMANDS, SlashSpec, Workbench, active_mention_query, active_slash_query,
 };
 use crate::ui::{col, icon, row, scrollbar};
+use live::Feedback;
+
+pub(super) struct MentionTarget {
+    session: usize,
+    project: String,
+    workspace: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Accept<'a> {
+    Enter,
+    Tab,
+    Click(usize, &'a str),
+}
 
 #[derive(Default)]
 pub(super) struct Highlight {
     index: usize,
     scroll: ScrollHandle,
+    revision: u64,
 }
 
 impl Highlight {
     fn reset(&mut self) {
         self.index = 0;
+        self.revision = self.revision.wrapping_add(1);
         self.scroll.scroll_to_top_of_item(0);
     }
 
@@ -38,7 +58,26 @@ impl Highlight {
 
 enum Choice {
     Slash(&'static SlashSpec),
-    File { path: String, scope: String },
+    File {
+        path: SharedString,
+        scope: SharedString,
+    },
+}
+
+#[derive(Default)]
+struct Choices {
+    rows: Vec<Choice>,
+    feedback: Option<Feedback>,
+}
+
+impl Choices {
+    fn selection(&self, highlighted: usize, accept: Accept<'_>) -> Option<&Choice> {
+        match accept {
+            Accept::Enter | Accept::Tab => self.rows.get(highlighted),
+            // The same row can acquire a different meaning after a refresh.
+            Accept::Click(index, name) => self.rows.get(index).filter(|row| row.name() == name),
+        }
+    }
 }
 
 impl Choice {
@@ -64,8 +103,21 @@ fn file_rows(query: &str, files: Vec<(String, String)>) -> Vec<Choice> {
     files
         .into_iter()
         .filter(|(path, _)| path.to_lowercase().contains(&query))
-        .map(|(path, scope)| Choice::File { path, scope })
+        .map(|(path, scope)| Choice::File {
+            path: path.into(),
+            scope: scope.into(),
+        })
         .collect()
+}
+
+fn replace_mention(text: &str, path: &str) -> Option<String> {
+    let (at, _) = active_mention_query(text)?;
+    Some(format!("{}@{path} ", &text[..at]))
+}
+
+// Inline completion replaces only the last token in committed text.
+fn can_complete(composing: bool, selection: std::ops::Range<usize>, end: usize) -> bool {
+    !composing && selection == (end..end)
 }
 
 impl Workbench {
@@ -78,11 +130,20 @@ impl Workbench {
         }
     }
 
-    pub(super) fn sync_inline_trigger_menu(&mut self, text: &str) {
+    pub(super) fn sync_inline_trigger_menu(
+        &mut self,
+        text: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if active_slash_query(text).is_some() {
             self.composer.open_menu = Some(ComposerMenu::Slash);
-        } else if active_mention_query(text).is_some() {
+        } else if let Some((_, query)) = active_mention_query(text) {
             self.composer.open_menu = Some(ComposerMenu::Mention);
+            if self.live.is_some() {
+                // A keyboard choice can arrive before the next paint.
+                self.prepare_mention_list(query, false, window, cx);
+            }
         } else {
             self.dismiss_inline_menu();
             return;
@@ -90,15 +151,25 @@ impl Workbench {
         self.composer.highlight.reset();
     }
 
-    fn inline_choices(&self, text: &str) -> Vec<Choice> {
-        match self.composer.open_menu {
+    fn inline_choices(&self, text: &str) -> Choices {
+        let rows = match self.composer.open_menu {
             Some(ComposerMenu::Slash) => {
                 active_slash_query(text).map(slash_rows).unwrap_or_default()
             }
-            Some(ComposerMenu::Mention) => active_mention_query(text)
-                .map(|(_, query)| file_rows(query, self.mention_candidates()))
-                .unwrap_or_default(),
+            Some(ComposerMenu::Mention) => {
+                let Some((_, query)) = active_mention_query(text) else {
+                    return Choices::default();
+                };
+                if self.live.is_some() {
+                    return self.live_mention_choices(query);
+                }
+                file_rows(query, self.preview_mention_candidates())
+            }
             _ => Vec::new(),
+        };
+        Choices {
+            rows,
+            feedback: None,
         }
     }
 
@@ -106,20 +177,20 @@ impl Workbench {
         if !matches!(
             self.composer.open_menu,
             Some(ComposerMenu::Slash | ComposerMenu::Mention)
-        ) || self.composer.is_composing(cx)
-        {
+        ) {
             return false;
         }
-        // These triggers currently complete the last token. Never replace text
-        // from an old popup after the user moved the caret or selected a range.
         let input = self.composer.input.read(cx);
-        let end = input.text().len();
-        input.selected_range() == (end..end)
+        can_complete(
+            input.is_composing(),
+            input.selected_range(),
+            input.text().len(),
+        )
     }
 
     pub(super) fn step_inline(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) {
         if self.composer.editor_focused(window, cx) && self.inline_open(cx) {
-            let count = self.inline_choices(&self.composer.value(cx)).len();
+            let count = self.inline_choices(&self.composer.value(cx)).rows.len();
             if self.composer.highlight.step(count, down) {
                 cx.stop_propagation();
                 cx.notify();
@@ -129,32 +200,33 @@ impl Workbench {
 
     pub(super) fn accept_inline(
         &mut self,
-        clicked: Option<(usize, &str)>,
+        accept: Accept<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.inline_open(cx) {
+        if !self.composer.editor_focused(window, cx) || !self.inline_open(cx) {
             return false;
         }
         let text = self.composer.value(cx);
         let choices = self.inline_choices(&text);
-        let index = clicked.map_or(self.composer.highlight.index, |(idx, _)| idx);
-        let Some(choice) = choices.get(index) else {
+        let Some(choice) = choices.selection(self.composer.highlight.index, accept) else {
+            if matches!(accept, Accept::Enter)
+                && let Some(feedback) = choices.feedback
+            {
+                if feedback.retryable() {
+                    self.retry_live_mentions(window, cx);
+                }
+                return feedback.blocks_submit();
+            }
             return false;
         };
-        // A click can arrive after a new query changed the meaning of this row.
-        if clicked.is_some_and(|(_, name)| name != choice.name()) {
-            return false;
-        }
         match choice {
             Choice::Slash(spec) => self.apply_slash_command(spec.command, window, cx),
             Choice::File { path, .. } => {
-                let Some((at, _)) = active_mention_query(&text) else {
+                let Some(updated) = replace_mention(&text, path) else {
                     return false;
                 };
-                let prefix = &text[..at];
-                self.composer
-                    .set_value(format!("{prefix}@{path} "), window, cx);
+                self.composer.set_value(updated, window, cx);
                 self.composer.focus(window, cx);
                 cx.notify();
             }
@@ -195,7 +267,39 @@ impl Workbench {
                 .text_color(t.c("text-tertiary"))
                 .child(heading),
         );
-        if choices.is_empty() {
+        let revision = self.composer.highlight.revision;
+        if let Some(feedback) = choices.feedback {
+            let label = feedback.label(t);
+            let status = div()
+                .id("composer-mention-status")
+                .px(px(8.))
+                .py(px(6.))
+                .text_size(px(12.))
+                .text_color(t.c(if feedback.error() {
+                    "danger"
+                } else {
+                    "text-tertiary"
+                }))
+                .aria_label(label)
+                .child(label)
+                .when(!feedback.retryable(), |d| d.role(Role::Status))
+                .when(feedback.retryable(), |d| {
+                    d.role(Role::Button)
+                        .cursor_pointer()
+                        .rounded(px(8.))
+                        .hover(|s| s.bg(t.c("bg-hover")))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                            window.prevent_default()
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.composer.highlight.revision == revision {
+                                this.retry_live_mentions(window, cx);
+                            }
+                        }))
+                });
+            panel = panel.child(status);
+        }
+        if choices.rows.is_empty() && choices.feedback.is_none_or(Feedback::partial) {
             panel = panel.child(
                 div()
                     .px(px(8.))
@@ -204,7 +308,7 @@ impl Workbench {
                     .text_color(t.c("text-tertiary"))
                     .child(empty),
             );
-        } else {
+        } else if !choices.rows.is_empty() {
             let highlight = &self.composer.highlight;
             let active = self.active;
             let mut list = col()
@@ -215,7 +319,7 @@ impl Workbench {
                 .max_h(px(if slash { 280. } else { 340. }))
                 .overflow_y_scroll()
                 .track_scroll(&highlight.scroll);
-            for (idx, choice) in choices.into_iter().enumerate() {
+            for (idx, choice) in choices.rows.into_iter().enumerate() {
                 let selected = idx == highlight.index;
                 let name = choice.name().to_owned();
                 let line = row();
@@ -233,10 +337,12 @@ impl Workbench {
                     .justify_between()
                     .cursor_pointer()
                     .when(selected, |d| d.bg(t.c("bg-hover")).aria_active_descendant())
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    .on_mouse_move(cx.listener(move |this, _, window, cx| {
                         if this.active == active
                             && this.composer.open_menu == Some(kind)
-                            && !this.composer.is_composing(cx)
+                            && this.composer.highlight.revision == revision
+                            && this.composer.editor_focused(window, cx)
+                            && this.inline_open(cx)
                             && this.composer.highlight.index != idx
                         {
                             this.composer.highlight.index = idx;
@@ -247,8 +353,11 @@ impl Workbench {
                         window.prevent_default()
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.active == active && this.composer.open_menu == Some(kind) {
-                            this.accept_inline(Some((idx, &name)), window, cx);
+                        if this.active == active
+                            && this.composer.open_menu == Some(kind)
+                            && this.composer.highlight.revision == revision
+                        {
+                            this.accept_inline(Accept::Click(idx, &name), window, cx);
                         }
                     }));
                 let line = match choice {
@@ -287,6 +396,7 @@ impl Workbench {
                         ),
                     Choice::File { path, scope } => line
                         .h(px(30.))
+                        .aria_description(scope.clone())
                         .child(
                             row()
                                 .gap(px(7.))
@@ -297,6 +407,8 @@ impl Workbench {
                         )
                         .child(
                             div()
+                                .max_w(px(100.))
+                                .truncate()
                                 .text_size(px(11.))
                                 .text_color(t.c("text-tertiary"))
                                 .child(scope),
@@ -323,6 +435,7 @@ impl Workbench {
     #[cfg(feature = "visual-tests")]
     pub(crate) fn highlighted_completion(&self, cx: &App) -> Option<String> {
         self.inline_choices(&self.composer.value(cx))
+            .rows
             .get(self.composer.highlight.index)
             .map(|choice| choice.name().to_owned())
     }
@@ -365,5 +478,52 @@ mod tests {
         highlight.reset();
         assert!(!highlight.step(0, false));
         assert!(!highlight.step(0, true));
+    }
+
+    #[test]
+    fn only_the_last_committed_mention_is_replaced() {
+        assert_eq!(
+            replace_mention("检查 @old.rs\n再看 ＠说", "src/说明 文件.md").as_deref(),
+            Some("检查 @old.rs\n再看 @src/说明 文件.md ")
+        );
+        assert_eq!(replace_mention("@", "lib.rs").as_deref(), Some("@lib.rs "));
+        assert_eq!(replace_mention("mail@example.org", "lib.rs"), None);
+        assert_eq!(replace_mention("mail＠example.org", "lib.rs"), None);
+        assert_eq!(replace_mention("@old.rs next", "lib.rs"), None);
+    }
+
+    #[test]
+    fn preedit_moved_caret_and_selection_never_accept_a_completion() {
+        let end = "检查 @文件".len();
+        assert!(!can_complete(true, end..end, end));
+        assert!(!can_complete(false, 0..0, end));
+        assert!(!can_complete(false, 0..end, end));
+        assert!(can_complete(false, end..end, end));
+    }
+
+    #[test]
+    fn keyboard_and_pointer_share_rows_but_stale_clicks_are_ignored() {
+        let choices = Choices {
+            rows: file_rows(
+                "src",
+                vec![
+                    ("src/a.rs".into(), "repo".into()),
+                    ("src/b.rs".into(), "repo".into()),
+                ],
+            ),
+            ..Choices::default()
+        };
+        for accept in [Accept::Enter, Accept::Tab, Accept::Click(1, "src/b.rs")] {
+            assert_eq!(choices.selection(1, accept).unwrap().name(), "src/b.rs");
+        }
+        assert_eq!(
+            choices
+                .selection(1, Accept::Click(0, "src/a.rs"))
+                .unwrap()
+                .name(),
+            "src/a.rs"
+        );
+        assert!(choices.selection(1, Accept::Click(0, "old.rs")).is_none());
+        assert!(choices.selection(0, Accept::Click(2, "src/a.rs")).is_none());
     }
 }

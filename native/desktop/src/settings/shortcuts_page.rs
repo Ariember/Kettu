@@ -119,11 +119,14 @@ impl ShortcutsState {
             && matches!(self.error, Some(ShortcutError::Conflict(Conflict::Builtin(id))) if id == action)
     }
 
-    fn customized_count(&self) -> usize {
+    fn customized_count(&self, live: bool) -> usize {
         self.bindings
             .iter()
             .zip(SHORTCUT_DEFS)
-            .filter(|(binding, def)| !combos_equivalent(binding, def.default_combo))
+            .filter(|(binding, def)| {
+                (!live || super::live_shortcut(def.row_id))
+                    && !combos_equivalent(binding, def.default_combo)
+            })
             .count()
     }
 
@@ -155,10 +158,14 @@ impl ShortcutsState {
         cx.notify();
     }
 
-    fn reset_all(&mut self) {
+    fn reset_all(&mut self, live: bool) {
         // The global hotkey is independent of the app shortcut overrides.
         self.cancel_recording();
-        self.bindings = SHORTCUT_DEFS.map(|def| def.default_combo.to_owned());
+        for (binding, def) in self.bindings.iter_mut().zip(SHORTCUT_DEFS) {
+            if !live || super::live_shortcut(def.row_id) {
+                *binding = def.default_combo.to_owned();
+            }
+        }
     }
 
     fn reset_one(&mut self, target: RecordingTarget) {
@@ -455,7 +462,8 @@ pub(crate) fn render_shortcuts_page(
                 }
             });
     }
-    let count = state.customized_count();
+    let live = this.live.is_some();
+    let count = state.customized_count(live);
     let reset_label = t.tr("Reset all", "全部恢复默认");
     let reset = if count == 0 {
         row()
@@ -477,7 +485,7 @@ pub(crate) fn render_shortcuts_page(
             None,
             cx,
             |this, _, cx| {
-                this.settings.shortcuts.reset_all();
+                this.settings.shortcuts.reset_all(this.live.is_some());
                 cx.notify();
             },
         )
@@ -497,22 +505,23 @@ pub(crate) fn render_shortcuts_page(
         ),
     };
 
-    let (global, warning) = recorder(
+    let mut root = col().child(page_header(
         t,
-        state,
-        RecordingTarget::GlobalToggle,
-        &handles[SHORTCUT_COUNT],
-        cx,
-    );
-    let mut root = col()
-        .child(page_header(
+        t.tr("Shortcuts", "快捷键"),
+        t.tr(
+            "Customize keyboard shortcuts for frequent actions.",
+            "自定义高频核心操作的快捷键。",
+        ),
+    ));
+    if !live {
+        let (global, warning) = recorder(
             t,
-            t.tr("Shortcuts", "快捷键"),
-            t.tr(
-                "Customize keyboard shortcuts for frequent actions.",
-                "自定义高频核心操作的快捷键。",
-            ),
-        ))
+            state,
+            RecordingTarget::GlobalToggle,
+            &handles[SHORTCUT_COUNT],
+            cx,
+        );
+        root = root
         .child(first_group_head(
             t,
             t.tr("Global", "全局"),
@@ -534,8 +543,15 @@ pub(crate) fn render_shortcuts_page(
                 "在任意应用中将 Kettu 主窗口呼出到最前，窗口已聚焦时再次按下可快速隐藏。",
             )),
             global,
-        )).children(warning))
-        .child(group_head(t, ShortcutGroup::General.title(t), None, Some(reset), Some(&guide)));
+        )).children(warning));
+    }
+    root = root.child(group_head(
+        t,
+        ShortcutGroup::General.title(t),
+        None,
+        Some(reset),
+        Some(&guide),
+    ));
 
     for &group in ShortcutGroup::ALL {
         if group != ShortcutGroup::General {
@@ -546,7 +562,7 @@ pub(crate) fn render_shortcuts_page(
         for (index, def) in SHORTCUT_DEFS
             .iter()
             .enumerate()
-            .filter(|(_, def)| def.group == group)
+            .filter(|(_, def)| def.group == group && (!live || super::live_shortcut(def.row_id)))
         {
             let target = RecordingTarget::Item(index);
             let (control, warning) = recorder(t, state, target, &handles[index], cx);
@@ -864,7 +880,7 @@ mod tests {
         state.record(&replacement);
         assert!(matches_binding(&replacement, &state.bindings[index]));
         assert!(!matches_binding(&primary("n"), &state.bindings[index]));
-        assert_eq!(state.customized_count(), 1);
+        assert_eq!(state.customized_count(false), 1);
         assert_eq!(state.recording, None);
         assert_eq!(state.error, None);
     }
@@ -944,16 +960,16 @@ mod tests {
         assert_eq!(state.bindings[first], "F8");
         state.recording = Some(RecordingTarget::Item(second));
         state.record(&primary("n"));
-        assert_eq!(state.customized_count(), 2);
+        assert_eq!(state.customized_count(false), 2);
         state.reset_one(RecordingTarget::Item(first));
         assert_eq!(state.bindings[first], "Mod+N");
-        assert_eq!(state.customized_count(), 1);
+        assert_eq!(state.customized_count(false), 1);
         assert_eq!(
             state.find_conflict(RecordingTarget::Item(first), &state.bindings[first]),
             Some(Conflict::Custom(second))
         );
-        state.reset_all();
-        assert_eq!(state.customized_count(), 0);
+        state.reset_all(false);
+        assert_eq!(state.customized_count(false), 0);
         assert_eq!(state.bindings[second], "Mod+O");
         assert_eq!(state.global_toggle(), Some("Mod+F8"));
         state.reset_one(RecordingTarget::GlobalToggle);

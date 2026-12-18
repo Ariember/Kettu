@@ -220,7 +220,7 @@ fn strip_inline_markdown(s: &str) -> String {
     collapse_whitespace(&out)
 }
 
-fn collapse_whitespace(s: &str) -> String {
+pub(super) fn collapse_whitespace(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = true;
     for ch in s.chars() {

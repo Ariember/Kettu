@@ -103,6 +103,8 @@ struct Placement {
     shown: bool,
     visible: bool,
     has_older: bool,
+    sending: bool,
+    change_blocked: Option<&'static str>,
     can_split: [bool; 2],
 }
 
@@ -124,6 +126,8 @@ impl Menu {
                 shown,
                 visible: app.page == Page::Chat && shown,
                 has_older: app.host.as_ref().is_some_and(|host| host.has_more(id)),
+                sending: app.host.as_ref().is_some_and(|host| host.sending(id)),
+                change_blocked: app.session_change_blocker(id),
                 can_split: [false, true]
                     .map(|below| !shown && app.can_open_session_in_split(id, below, window)),
             },
@@ -143,7 +147,8 @@ impl Menu {
             "PencilEdit02Icon",
             t.tr("Rename…", "重命名…"),
             Some("R"),
-        );
+        )
+        .disabled(place.change_blocked);
         let regenerate = Item::new(
             Regenerate,
             "SparklesIcon",
@@ -155,7 +160,13 @@ impl Menu {
             Item::new(Pin, "PinOffIcon", t.tr("Unpin", "取消置顶"), Some("P"))
         } else {
             Item::new(Pin, "PinIcon", t.tr("Pin", "置顶"), Some("P"))
-        };
+        }
+        .disabled(place.change_blocked.or_else(|| {
+            (!session.live.can_pin()).then_some(t.tr(
+                "Only top-level sessions can be pinned.",
+                "只能置顶顶层会话。",
+            ))
+        }));
         let copy = Item::new(
             CopyId,
             "Copy01Icon",
@@ -250,10 +261,9 @@ impl Menu {
         }
         items.push(
             Item::new(Archive, "Archive01Icon", t.tr("Archive", "归档"), Some("A")).disabled(
-                (running || session.queue.has_messages()).then_some(t.tr(
-                    "Finish the turn and clear the queue before archiving.",
-                    "请先结束当前轮次并清空队列再归档。",
-                )),
+                place
+                    .change_blocked
+                    .or_else(|| session.archive_blocker(place.sending, t)),
             ),
         );
         items.push(
@@ -409,10 +419,7 @@ impl Workbench {
         match command {
             Command::Rename => self.rename_session(id, in_header, window, cx),
             Command::Pin => {
-                session.pinned = !session.pinned;
-                if session.pinned {
-                    self.sidebar.pinned_collapsed = false;
-                }
+                self.toggle_session_pin(id, cx);
                 self.dismiss(window, cx);
             }
             Command::Read => {
@@ -787,6 +794,34 @@ mod tests {
             );
             assert!(header.items.iter().any(|i| i.command == Command::Terminal));
         }
+    }
+
+    #[test]
+    fn pending_changes_disable_management_shortcuts_but_sending_only_blocks_archive() {
+        let t = sample_theme(true);
+        let session = Session::blank(String::new(), t);
+        let saving = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                change_blocked: Some("Saving"),
+                ..Default::default()
+            },
+        );
+        for key in ["a", "p", "r"] {
+            assert_eq!(command(&saving, key), None);
+        }
+        let sending = Menu::for_session(
+            &session,
+            t,
+            Placement {
+                sending: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(command(&sending, "a"), None);
+        assert_eq!(command(&sending, "r"), Some(Command::Rename));
+        assert_eq!(command(&sending, "p"), Some(Command::Pin));
     }
 
     #[test]

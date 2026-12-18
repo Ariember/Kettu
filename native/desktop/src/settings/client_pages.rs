@@ -1344,6 +1344,9 @@ fn render_sidebar_page_pills(this: &Workbench, cx: &mut Context<Workbench>) -> D
 
     let mut wrap = row().flex_wrap().gap(px(6.));
     for (idx, label) in labels.into_iter().enumerate() {
+        if this.live.is_some() && !crate::sidebar::SIDEBAR_PAGES[idx].available_in_live() {
+            continue;
+        }
         let on = this.settings.sidebar_pages[idx];
         wrap = wrap.child(
             row()

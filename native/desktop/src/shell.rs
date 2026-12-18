@@ -464,7 +464,14 @@ impl Workbench {
                     .min_w_0()
                     .text_size(px(t.ui - 1.))
                     .text_color(t.c(if failed { "danger" } else { "text-secondary" }))
-                    .child(div().truncate().child(status))
+                    .child(
+                        div()
+                            .id("local-service-label")
+                            .role(gpui::Role::Status)
+                            .aria_label(status)
+                            .truncate()
+                            .child(status),
+                    )
                     .when(failed, |d| {
                         if let Some(epoch) = session.failed_turn_epoch() {
                             let label = t.tr("Retry failed turn", "重试失败的任务");

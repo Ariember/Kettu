@@ -1,8 +1,10 @@
 // Only these operations cross the local desktop pipe. No generic host RPC.
 import { platform } from 'node:process'
-import type { Project, SessionSummary } from '@shared/agent-host'
+import { hasActiveBackgroundWork, type Project, type SessionSummary } from '@shared/agent-host'
 import { isAbsolutePath } from '../../../src/agent-host/paths'
 import type { LiveAgent } from './live-agents'
+import type { SideRequest } from './side'
+import { parseAttachments, type LiveMessage } from './live-attachments'
 import {
   parseAdapterObject,
   parseEntryId,
@@ -14,10 +16,21 @@ import {
   type SafeErrorCode,
 } from './protocol'
 
-type SessionOp =
-  'prompt' | 'cancel' | 'page' | 'choose' | 'queue' | 'unqueue' | 'sendnow' | 'resume'
+type SessionOp = 'cancel' | 'page' | 'choose' | 'unqueue' | 'sendnow' | 'resume'
+export type PanelRequest = SideRequest | Extract<AdapterRequest, { op: 'requests' | 'context' }>
 
-const services = ['usage', 'settings', 'account', 'files', 'git', 'terminal'] as const
+const services = [
+  'usage',
+  'settings',
+  'account',
+  'files',
+  'git',
+  'terminal',
+  'projects',
+  'sessions',
+  'search',
+  'options',
+] as const
 export type ServiceName = (typeof services)[number]
 
 export type ServiceRequest = {
@@ -30,13 +43,15 @@ export type ServiceRequest = {
 
 export type LiveRequest =
   | ServiceRequest
+  | PanelRequest
   | Extract<AdapterRequest, { op: SessionOp }>
+  | (Extract<AdapterRequest, { op: 'prompt' | 'queue' }> & LiveMessage)
   | { op: 'addproject'; id: number; path: string }
   | { op: 'checkagent'; id: number; token: number; project: string; agent: string }
   | { op: 'open'; id: number; epoch: number; session: string }
   | { op: 'detach'; id: number; epoch: number }
   | { op: 'retry'; id: number; epoch: number }
-  | {
+  | (LiveMessage & {
       op: 'create'
       id: number
       epoch: number
@@ -44,10 +59,9 @@ export type LiveRequest =
       agent: string
       model?: string
       mode?: string
-      text: string
-    }
+    })
 
-type LiveProject = Pick<Project, 'path' | 'name' | 'missing'>
+type LiveProject = Pick<Project, 'path' | 'name' | 'missing' | 'pinnedAt'> & { handle?: string }
 type LiveSummary = Pick<
   SessionSummary,
   | 'id'
@@ -58,7 +72,10 @@ type LiveSummary = Pick<
   | 'createdAt'
   | 'updatedAt'
   | 'permissionCount'
->
+  | 'pinnedAt'
+  | 'pinScope'
+  | 'archivedAt'
+> & { child: boolean; background: boolean; handle?: string }
 
 export type LiveResponse =
   | (Omit<ServiceRequest, 'data'> & { v: 1 } & ({ data: unknown } | { error: SafeErrorCode }))
@@ -78,19 +95,36 @@ export type LiveResponse =
       epoch?: number
       entry?: string
     }
-  | (Extract<AdapterResponse, { op: 'thread' }> & { epoch: number })
-  | Extract<AdapterResponse, { op: 'error' | 'queued' | 'removed' }>
+  | (Extract<AdapterResponse, { op: 'thread' | 'side' | 'sideack' | 'context' | 'requests' }> & {
+      epoch: number
+    })
+  | (Extract<AdapterResponse, { op: 'queued' }> & { entry?: string })
+  | Extract<AdapterResponse, { op: 'error' | 'removed' }>
 
-export function liveProject({ path, name, missing }: Project): LiveProject {
-  return { path, name, missing }
+export function liveProject({ path, name, missing, pinnedAt, handle }: LiveProject): LiveProject {
+  return { path, name, missing, ...(pinnedAt !== undefined && { pinnedAt, handle }) }
 }
 
 export function liveSummary(session: SessionSummary): LiveSummary {
   const { id, agentId, projectPath, title, status, createdAt, updatedAt, permissionCount } = session
-  return { id, agentId, projectPath, title, status, createdAt, updatedAt, permissionCount }
+  return {
+    id,
+    agentId,
+    projectPath,
+    title,
+    status,
+    createdAt,
+    updatedAt,
+    permissionCount,
+    pinnedAt: session.pinnedAt,
+    ...(session.pinScope === 'project' && { pinScope: session.pinScope }),
+    archivedAt: session.archivedAt,
+    child: session.parentId != null,
+    background: hasActiveBackgroundWork(session) || session.workPending === true,
+  }
 }
 
-function projectPath(value: unknown): string {
+export function projectPath(value: unknown): string {
   if (
     typeof value !== 'string' ||
     value.length > 32_768 ||
@@ -111,6 +145,17 @@ function numberKey(value: unknown): number {
   const key = parseU32(value)
   if (key === undefined) throw new PreviewError('invalid_token')
   return key
+}
+
+function liveMessage(id: number, data: Record<string, unknown>): LiveMessage {
+  const attachments =
+    data.attachments === undefined ? undefined : parseAttachments(data.attachments)
+  if (attachments && data.text === '') return { text: '', attachments }
+  const prompt = parseAdapterObject({ v: 1, id, op: 'prompt', text: data.text })
+  if (!prompt.ok) throw new PreviewError(prompt.error)
+  if (prompt.request.op !== 'prompt' || /[\ud800-\udfff]/u.test(prompt.request.text))
+    throw new PreviewError('invalid_request')
+  return { text: prompt.request.text, ...(attachments && { attachments }) }
 }
 
 export function parseLiveRequest(line: string): LiveRequest {
@@ -162,11 +207,7 @@ export function parseLiveRequest(line: string): LiveRequest {
       fields('epoch')
       return { op, id, epoch: numberKey(data.epoch) }
     case 'create': {
-      fields('epoch', 'project', 'agent', 'model', 'mode', 'text')
-      const prompt = parseAdapterObject({ v, id, op: 'prompt', text: data.text })
-      if (!prompt.ok) throw new PreviewError(prompt.error)
-      if (prompt.request.op !== 'prompt' || /[\ud800-\udfff]/u.test(prompt.request.text))
-        throw new PreviewError('invalid_request')
+      fields('epoch', 'project', 'agent', 'model', 'mode', 'text', 'attachments')
       return {
         op,
         id,
@@ -175,19 +216,29 @@ export function parseLiveRequest(line: string): LiveRequest {
         agent: identifier(data.agent),
         ...(data.model === undefined ? {} : { model: identifier(data.model) }),
         ...(data.mode === undefined ? {} : { mode: identifier(data.mode) }),
-        text: prompt.request.text,
+        ...liveMessage(id, data),
       }
     }
+    case 'prompt':
+      fields('text', 'attachments')
+      return { v, op, id, ...liveMessage(id, data) }
+    case 'queue': {
+      fields('text', 'now', 'token', 'attachments')
+      const token = numberKey(data.token)
+      if (typeof data.now !== 'boolean') throw new PreviewError('invalid_now')
+      return { v, op, id, token, now: data.now, ...liveMessage(id, data) }
+    }
     default: {
-      const parsed = parseAdapterObject(data)
+      const parsed = parseAdapterObject(data, op === 'choose')
       if (!parsed.ok) throw new PreviewError(parsed.error)
       const req = parsed.request
       switch (req.op) {
-        case 'prompt':
-        case 'queue':
-          fields(...(req.op === 'queue' ? ['text', 'now', 'token'] : ['text']))
-          if (/[\ud800-\udfff]/u.test(req.text)) throw new PreviewError('invalid_request')
-          return req
+        case 'sideask':
+        case 'sidestop':
+        case 'sideunqueue':
+        case 'sideclear':
+        case 'context':
+        case 'requests':
         case 'choose':
           return req
         case 'page':

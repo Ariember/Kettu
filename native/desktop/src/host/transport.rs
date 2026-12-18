@@ -1,10 +1,12 @@
 //! Only opt-in clients start a child process. Project paths, agent choices and
 //! prompts travel on the private pipe, never on the command line.
-use async_channel::{Receiver, Sender, bounded};
+use async_channel::{Receiver, Sender, WeakReceiver, WeakSender, bounded};
 use std::{
+    cell::RefCell,
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
@@ -13,6 +15,8 @@ use super::{CommandLine, Response, VERSION};
 
 pub(super) type Event = Result<Response, &'static str>;
 const MAX_FRAME: u64 = 16 * 1024 * 1024;
+const LIVE_SHUTDOWN: Duration = Duration::from_secs(10);
+const REAP_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy)]
 pub(super) enum Target {
@@ -21,42 +25,65 @@ pub(super) enum Target {
 }
 
 impl Target {
-    fn command(self) -> Command {
-        let mut node = Command::new("node");
+    fn command(self) -> Result<Command, &'static str> {
+        let mut node = if cfg!(feature = "bundled-host") {
+            let path = std::env::current_exe().map_err(|_| "missing_runtime")?;
+            self.bundled_command(path.parent().ok_or("missing_runtime")?)?
+        } else {
+            let mut node = Command::new("node");
+            node.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+            node.arg(match self {
+                Self::Test => "native/desktop/preview/run.mjs",
+                Self::Live { .. } => "native/desktop/preview/run-live.mjs",
+            });
+            node
+        };
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             node.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
-        node.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        match self {
-            Self::Test => {
-                node.arg("native/desktop/preview/run.mjs");
-            }
-            Self::Live { zh } => {
-                node.arg("native/desktop/preview/run-live.mjs")
-                    .arg(if zh { "zh-CN" } else { "en" })
-                    .stderr(Stdio::null());
-            }
+        node.stdin(Stdio::piped()).stdout(Stdio::piped());
+        if let Self::Live { zh } = self {
+            node.arg(if zh { "zh-CN" } else { "en" })
+                .stderr(Stdio::null());
         }
-        node
+        Ok(node)
+    }
+
+    fn bundled_command(self, root: &Path) -> Result<Command, &'static str> {
+        if matches!(self, Self::Test) {
+            return Err("unsupported_op");
+        }
+        // Do not search the launch directory, PATH or a development checkout.
+        let runtime = root.join("runtime");
+        let node = runtime.join(if cfg!(windows) { "node.exe" } else { "node" });
+        let entry = runtime.join("desktop.cjs");
+        if !node.is_file() || !entry.is_file() {
+            return Err("missing_runtime");
+        }
+        let mut cmd = Command::new(node);
+        cmd.current_dir(runtime)
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH")
+            .arg("--no-global-search-paths")
+            .arg(entry);
+        Ok(cmd)
     }
 
     fn shutdown_timeout(self) -> Duration {
         // The persistent host must also flush its thread store and stop real agents.
-        Duration::from_secs(match self {
-            Self::Test => 3,
-            Self::Live { .. } => 10,
-        })
+        match self {
+            Self::Test => Duration::from_secs(3),
+            Self::Live { .. } => LIVE_SHUTDOWN,
+        }
     }
 }
 
 pub(super) struct Connection {
     pub commands: Sender<CommandLine>,
     pub events: Receiver<Event>,
-    pub exited: Receiver<()>,
+    pub exited: Receiver<Result<(), &'static str>>,
 }
 
 impl Connection {
@@ -67,35 +94,88 @@ impl Connection {
     }
 }
 
+// The last window may be gone before GPUI runs its short quit callbacks.
+// Keep only weak pipe ends so a reconnect can still drop the old connection.
+#[derive(Clone, Default)]
+pub(crate) struct Shutdown(Rc<RefCell<Vec<PendingHost>>>);
+
+struct PendingHost {
+    commands: WeakSender<CommandLine>,
+    events: WeakReceiver<Event>,
+    exited: Receiver<Result<(), &'static str>>,
+}
+
+impl Shutdown {
+    pub(super) fn track(&self, host: &Connection) {
+        let mut pending = self.0.borrow_mut();
+        pending.retain(|item| !item.exited.is_closed());
+        pending.push(PendingHost {
+            commands: host.commands.downgrade(),
+            events: host.events.downgrade(),
+            exited: host.exited.clone(),
+        });
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(super) fn stop_isolated(&self, host: &Connection) -> Receiver<Result<(), &'static str>> {
+        // The workspace check awaits this result before deleting its profile.
+        // Leave exactly one consumer for each worker's exit status.
+        self.0
+            .borrow_mut()
+            .retain(|item| !item.exited.same_channel(&host.exited));
+        host.close();
+        host.exited.clone()
+    }
+
+    /// Called after the UI loop exits. Close all pipes first so independent
+    /// hosts can flush their stores concurrently before the launcher returns.
+    pub(crate) fn finish(&self) -> Result<(), &'static str> {
+        let pending = self.0.take();
+        for host in &pending {
+            if let Some(commands) = host.commands.upgrade() {
+                commands.close();
+            }
+            if let Some(events) = host.events.upgrade() {
+                events.close();
+            }
+        }
+        // The transport enforces the child deadline. Allow one more second
+        // to reap a terminated child and join its reader, even on a stuck pipe.
+        let deadline = Instant::now() + LIVE_SHUTDOWN + Duration::from_secs(1);
+        while pending.iter().any(|host| !host.exited.is_closed()) {
+            if Instant::now() >= deadline {
+                return Err("Timed out waiting for the agent host to exit");
+            }
+            thread::sleep(REAP_INTERVAL);
+        }
+        for host in pending {
+            host.exited
+                .try_recv()
+                .map_err(|_| "Agent host worker stopped unexpectedly")??;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn connect(target: Target) -> Connection {
-    connect_command(target, target.command())
+    connect_command(target, None)
 }
 
 #[cfg(feature = "visual-tests")]
 pub(super) fn isolated(profile: &Path, zh: bool) -> Connection {
-    let target = Target::Live { zh };
-    let mut node = target.command();
-    node.env("KETTU_GPUI_DATA_DIR", profile);
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            node.env_remove(key);
-        }
-    }
-    connect_command(target, node)
+    connect_command(Target::Live { zh }, Some(profile.to_owned()))
 }
 
-fn connect_command(target: Target, command: Command) -> Connection {
+fn connect_command(target: Target, profile: Option<PathBuf>) -> Connection {
     let (commands, requests) = bounded(32);
     let (responses, events) = bounded(64);
     let (done, exited) = bounded(1);
     thread::spawn(move || {
-        if let Err(error) = serve(target, command, &requests, &responses) {
+        let result = serve(target, profile, &requests, &responses);
+        if let Err(error) = result {
             fail(&requests, &responses, error);
         }
+        let _ = done.try_send(result);
         done.close();
     });
     Connection {
@@ -138,36 +218,64 @@ fn write_frame(output: &mut impl Write, request: &CommandLine) -> io::Result<()>
     output.flush()
 }
 
+fn read_responses(
+    input: &mut impl BufRead,
+    pending: &Receiver<CommandLine>,
+    tx: &Sender<Event>,
+) -> Result<(), &'static str> {
+    let mut line = Vec::new();
+    while !pending.is_closed() {
+        match read_frame(input, &mut line) {
+            Ok(frame) => {
+                if tx.send_blocking(Ok(frame)).is_err() {
+                    pending.close();
+                    break;
+                }
+            }
+            Err(error) => {
+                fail(pending, tx, error);
+                break;
+            }
+        }
+    }
+    // The host may still flush its initial catalog or a final event after
+    // stdin closes. Keep stdout open until EOF without decoding or queueing
+    // any more events. The writer thread enforces the child exit deadline.
+    io::copy(input, &mut io::sink()).map_err(|_| "Failed to drain agent host output")?;
+    Ok(())
+}
+
 fn serve(
     target: Target,
-    mut command: Command,
+    profile: Option<PathBuf>,
     requests: &Receiver<CommandLine>,
     responses: &Sender<Event>,
 ) -> Result<(), &'static str> {
-    let mut child = command
-        .spawn()
-        .map_err(|_| "Could not start the Node agent host")?;
+    let mut command = target.command()?;
+    if let Some(profile) = profile {
+        command.env("KETTU_GPUI_DATA_DIR", profile);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                command.env_remove(key);
+            }
+        }
+    }
+    let mut child = command.spawn().map_err(|_| {
+        if cfg!(feature = "bundled-host") {
+            "missing_runtime"
+        } else {
+            "Could not start the Node agent host"
+        }
+    })?;
     let mut input = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut output = BufWriter::new(child.stdin.take().expect("piped stdin"));
     let pending = requests.clone();
     let tx = responses.clone();
-    let reader = thread::spawn(move || {
-        let mut line = Vec::new();
-        while !pending.is_closed() {
-            match read_frame(&mut input, &mut line) {
-                Ok(frame) => {
-                    if tx.send_blocking(Ok(frame)).is_err() {
-                        pending.close();
-                        break;
-                    }
-                }
-                Err(error) => {
-                    fail(&pending, &tx, error);
-                    break;
-                }
-            }
-        }
-    });
+    let reader = thread::spawn(move || read_responses(&mut input, &pending, &tx));
     while let Ok(request) = requests.recv_blocking() {
         // Closing a channel leaves queued commands readable. Never send these
         // into a session after closing or on a partially failed connection.
@@ -183,26 +291,128 @@ fn serve(
     // instead of letting BufWriter retry during drop.
     drop(output.into_parts());
     let end = Instant::now() + target.shutdown_timeout();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(20)),
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < end => thread::sleep(REAP_INTERVAL),
             _ => {
                 let _ = child.kill();
-                child.wait().map_err(|_| "Could not stop agent host")?;
-                break;
+                break child.wait().map_err(|_| "Could not stop agent host")?;
             }
         }
-    }
+    };
     reader
         .join()
-        .map_err(|_| "Agent host reader stopped unexpectedly")
+        .map_err(|_| "Agent host reader stopped unexpectedly")??;
+    if !status.success() {
+        return Err("Agent host did not exit cleanly");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::{Request, Update};
+
+    struct Worker {
+        requests: Receiver<CommandLine>,
+        responses: Sender<Event>,
+        done: Sender<Result<(), &'static str>>,
+    }
+
+    #[test]
+    fn shutdown_drains_output_even_when_the_last_frame_cannot_reach_the_window() {
+        for close_before_read in [false, true] {
+            let (commands, pending) = bounded(1);
+            let (tx, events) = bounded(1);
+            events.close();
+            if close_before_read {
+                commands.close();
+            }
+            let mut input = &b"{\"v\":1,\"op\":\"ready\"}\nremaining output"[..];
+            read_responses(&mut input, &pending, &tx).unwrap();
+            assert!(input.is_empty());
+            assert!(commands.is_closed() && events.is_empty());
+        }
+    }
+
+    fn tracked_host(shutdown: &Shutdown) -> (Connection, Worker) {
+        let (commands, requests) = bounded(1);
+        let (responses, events) = bounded(1);
+        let (done, exited) = bounded(1);
+        let host = Connection {
+            commands,
+            events,
+            exited,
+        };
+        shutdown.track(&host);
+        (
+            host,
+            Worker {
+                requests,
+                responses,
+                done,
+            },
+        )
+    }
+
+    #[test]
+    fn shutdown_closes_all_pipes_before_waiting_for_each_host() {
+        let shutdown = Shutdown::default();
+        let (first, a) = tracked_host(&shutdown);
+        let (second, b) = tracked_host(&shutdown);
+        let worker = thread::spawn(move || {
+            // Neither worker finishes until both have received EOF.
+            assert!(a.requests.recv_blocking().is_err());
+            assert!(b.requests.recv_blocking().is_err());
+            a.done.try_send(Ok(())).unwrap();
+            b.done.try_send(Err("cleanup failed")).unwrap();
+            (a.responses, b.responses)
+        });
+        assert_eq!(shutdown.finish(), Err("cleanup failed"));
+        let (a, b) = worker.join().unwrap();
+        assert!(a.is_closed() && b.is_closed());
+        assert!(first.commands.is_closed() && second.commands.is_closed());
+    }
+
+    #[test]
+    fn tracking_allows_drop_and_forgets_a_failed_host_after_reconnect() {
+        let shutdown = Shutdown::default();
+        let (old, worker) = tracked_host(&shutdown);
+        drop(old);
+        assert!(worker.requests.is_closed() && worker.responses.is_closed());
+        worker.done.try_send(Err("previous failure")).unwrap();
+        drop(worker);
+        let (_new, live) = tracked_host(&shutdown);
+        live.done.try_send(Ok(())).unwrap();
+        drop(live);
+        shutdown.finish().unwrap();
+    }
+
+    #[test]
+    fn a_missing_worker_result_is_not_a_clean_exit() {
+        let shutdown = Shutdown::default();
+        let (_host, worker) = tracked_host(&shutdown);
+        drop(worker);
+        assert_eq!(
+            shutdown.finish(),
+            Err("Agent host worker stopped unexpectedly")
+        );
+    }
+
+    #[cfg(feature = "visual-tests")]
+    #[test]
+    fn the_isolated_workspace_owns_its_exit_result() {
+        let shutdown = Shutdown::default();
+        let (host, worker) = tracked_host(&shutdown);
+        let exited = shutdown.stop_isolated(&host);
+        assert!(worker.requests.is_closed() && worker.responses.is_closed());
+        worker.done.try_send(Ok(())).unwrap();
+        drop(worker);
+        exited.try_recv().unwrap().unwrap();
+        shutdown.finish().unwrap();
+    }
 
     #[test]
     fn requires_the_protocol_version_and_a_complete_frame() {
@@ -240,6 +450,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "bundled-host"))]
     fn only_live_launches_the_real_host_with_a_known_locale() {
         for (target, args) in [
             (Target::Test, vec!["native/desktop/preview/run.mjs"]),
@@ -252,10 +463,39 @@ mod tests {
                 vec!["native/desktop/preview/run-live.mjs", "en"],
             ),
         ] {
-            let command = target.command();
+            let command = target.command().unwrap();
             assert_eq!(command.get_program(), "node");
             assert_eq!(command.get_args().collect::<Vec<_>>(), args);
         }
+    }
+
+    #[test]
+    fn packaged_launch_requires_the_adjacent_host_and_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Kettu 工作台");
+        let runtime = root.join("runtime");
+        let target = Target::Live { zh: true };
+        assert_eq!(
+            target.bundled_command(&root).unwrap_err(),
+            "missing_runtime"
+        );
+        std::fs::create_dir_all(&runtime).unwrap();
+        let node = runtime.join(if cfg!(windows) { "node.exe" } else { "node" });
+        std::fs::write(&node, []).unwrap();
+        assert_eq!(
+            target.bundled_command(&root).unwrap_err(),
+            "missing_runtime"
+        );
+        let entry = runtime.join("desktop.cjs");
+        std::fs::write(&entry, []).unwrap();
+        let cmd = target.bundled_command(&root).unwrap();
+        assert_eq!(cmd.get_program(), node);
+        assert_eq!(cmd.get_current_dir(), Some(runtime.as_path()));
+        assert_eq!(cmd.get_args().last(), Some(entry.as_os_str()));
+        assert_eq!(
+            Target::Test.bundled_command(&root).unwrap_err(),
+            "unsupported_op"
+        );
     }
 
     #[test]

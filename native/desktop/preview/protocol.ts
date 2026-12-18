@@ -1,13 +1,18 @@
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { hunksOfDiff, structuredDiffToPatch } from '@shared/diff-hunks'
 import { PortRequestError } from '@shared/port-rpc'
+import { FORM_FIELDS, FORM_KEY_CHARS } from '../../../src/agent-host/elicitation'
 import type {
   AnyToolContent,
   DiffHunk,
+  FormField,
   PendingPermission,
+  PendingQuestion,
   PermissionKind,
   PermissionOption,
+  QuestionAnswer,
   QueuedPrompt,
   SessionStatus,
   SessionView,
@@ -41,6 +46,9 @@ export type SafeErrorCode =
   | 'invalid_allow'
   | 'invalid_permission_request'
   | 'invalid_permission_option'
+  | 'invalid_permission_note'
+  | 'invalid_permission_answers'
+  | 'invalid_permission_form'
   | 'invalid_now'
   | 'invalid_token'
   | 'invalid_turn'
@@ -117,12 +125,20 @@ export function toSafeErrorCode(error: unknown, fallback: SafeErrorCode): SafeEr
   return fallback
 }
 
+// Live replies include a fingerprint of the card the user actually saw.
+// The isolated test adapter keeps its v1 shape.
+export type PermissionChoice = { request: string; binding?: string } & (
+  | { option: string; note?: string; answers?: never; fields?: never }
+  | { answers: QuestionAnswer[]; option?: never; note?: never; fields?: never }
+  | { option: string; fields: QuestionAnswer[]; note?: never; answers?: never }
+)
+
 export type AdapterRequest =
   | SideRequest
   | { v: 1; op: 'prompt'; id: number; text: string }
   | { v: 1; op: 'cancel'; id: number }
   | { v: 1; op: 'permission'; id: number; entry: string; allow: boolean }
-  | { v: 1; op: 'choose'; id: number; entry: string; request: string; option: string }
+  | ({ v: 1; op: 'choose'; id: number; entry: string } & PermissionChoice)
   | { v: 1; op: 'page'; id: number }
   | { v: 1; op: 'watch'; id: number }
   | { v: 1; op: 'requests'; id: number; token: number }
@@ -139,6 +155,16 @@ type WirePermissionOption = Pick<
   'id' | 'name' | 'kind' | 'description' | 'preferred' | 'note'
 >
 
+type WireQuestion = PendingQuestion & {
+  field?: {
+    type:
+      FormField['type'] | 'integer' | NonNullable<Extract<FormField, { type: 'text' }>['format']>
+    required: boolean
+    min?: string
+    max?: string
+  }
+}
+
 interface WireToolInfo {
   kind: ToolEntry['toolKind']
   status: ToolEntry['status']
@@ -146,7 +172,7 @@ interface WireToolInfo {
   changes: WireFileChange[]
 }
 
-export type WireMessage =
+export type WireMessage = { anchor?: string } & (
   | { kind: 'user' | 'assistant'; text: string }
   | { kind: 'tool'; title: string; body: string; info?: WireToolInfo }
   | {
@@ -157,16 +183,24 @@ export type WireMessage =
       approved: boolean | null
       request?: string
       options?: WirePermissionOption[]
+      binding?: string
+      quickActions?: true
+      questions?: WireQuestion[]
+      form?: string
+      answered?: number
+      submitted?: boolean
       risk?: PendingPermission['risk']
       question?: string
       unsupported?: boolean
       result?: PermissionKind | 'cancelled' | 'withdrawn'
       answer?: string
     }
+)
 
 export interface WireQueueItem {
   entry: string
   text: string
+  editable?: true
 }
 
 export type AdapterResponse =
@@ -218,6 +252,53 @@ const MAX_U32 = 0xffff_ffff
 
 const ALLOWED_REQUEST_KEYS = new Set(['v', 'op', 'id', 'text', 'entry', 'allow', 'now', 'token'])
 const CHOOSE_REQUEST_KEYS = new Set(['v', 'op', 'id', 'entry', 'request', 'option'])
+const LIVE_CHOOSE_KEYS = new Set([...CHOOSE_REQUEST_KEYS, 'binding', 'note', 'answers', 'fields'])
+const MAX_QUESTIONS = 20
+const MAX_CHOICES = 100
+const MAX_ANSWER_CHARS = 10_000
+const MAX_NOTE_CHARS = 4_000
+
+function permissionText(value: unknown, limit: number): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= limit &&
+    value.trim().length > 0 &&
+    !/[\0\ud800-\udfff]/u.test(value)
+  )
+}
+
+function permissionId(value: unknown): string | undefined {
+  const id = parseEntryId(value)
+  return id && !/[\ud800-\udfff]/u.test(id) ? id : undefined
+}
+
+function parseAnswers(value: unknown, limit: number): QuestionAnswer[] | undefined {
+  if (!Array.isArray(value) || value.length > limit) return
+  const answers: QuestionAnswer[] = []
+  const seen = new Set<number>()
+  for (const item of value as unknown[]) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return
+    if (Object.keys(item).some((k) => !['question', 'choices', 'text'].includes(k))) return
+    const record = item as Record<string, unknown>
+    const question = parseU32(record.question)
+    const { choices, text } = record
+    if (
+      question === undefined ||
+      question >= limit ||
+      seen.has(question) ||
+      !Array.isArray(choices) ||
+      choices.length > MAX_CHOICES ||
+      choices.some((i: unknown) => parseU32(i) === undefined) ||
+      new Set(choices).size !== choices.length ||
+      (text !== undefined && !permissionText(text, MAX_ANSWER_CHARS)) ||
+      (!choices.length && text === undefined)
+    )
+      return
+    seen.add(question)
+    answers.push({ question, choices, ...(text === undefined ? {} : { text }) })
+  }
+  return answers
+}
 
 export function parseSessionIndex(value: unknown): number | undefined {
   if (
@@ -268,7 +349,7 @@ export function parseAdapterRequest(line: string): ParseOutcome {
   return parseAdapterObject(raw)
 }
 
-export function parseAdapterObject(raw: unknown): ParseOutcome {
+export function parseAdapterObject(raw: unknown, liveChoice = false): ParseOutcome {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { ok: false, error: 'invalid_request' }
   }
@@ -379,7 +460,8 @@ export function parseAdapterObject(raw: unknown): ParseOutcome {
     return fail('unsupported_op')
   }
 
-  const allowed = op === 'choose' ? CHOOSE_REQUEST_KEYS : ALLOWED_REQUEST_KEYS
+  const allowed =
+    op === 'choose' ? (liveChoice ? LIVE_CHOOSE_KEYS : CHOOSE_REQUEST_KEYS) : ALLOWED_REQUEST_KEYS
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
       return fail('unexpected_field')
@@ -414,13 +496,42 @@ export function parseAdapterObject(raw: unknown): ParseOutcome {
       return { ok: true, request: { v: 1, op: 'cancel', id } }
     }
     case 'choose': {
-      const entry = parseEntryId(record.entry)
+      const entry = permissionId(record.entry)
       if (entry === undefined) return fail('invalid_entry')
-      const request = parseEntryId(record.request)
+      const request = permissionId(record.request)
       if (request === undefined) return fail('invalid_permission_request')
-      const option = parseEntryId(record.option)
+      const { binding, note } = record
+      if (binding !== undefined && (typeof binding !== 'string' || !/^[a-f0-9]{64}$/.test(binding)))
+        return fail('invalid_permission_request')
+      const base = {
+        v: 1 as const,
+        op: 'choose' as const,
+        id,
+        entry,
+        request,
+        ...(binding === undefined ? {} : { binding }),
+      }
+      if (record.answers !== undefined) {
+        if (record.option !== undefined || note !== undefined || record.fields !== undefined)
+          return fail('unexpected_field')
+        const answers = parseAnswers(record.answers, MAX_QUESTIONS)
+        if (!answers) return fail('invalid_permission_answers')
+        return { ok: true, request: { ...base, answers } }
+      }
+      const option = permissionId(record.option)
       if (option === undefined) return fail('invalid_permission_option')
-      return { ok: true, request: { v: 1, op, id, entry, request, option } }
+      if (record.fields !== undefined) {
+        if (note !== undefined) return fail('unexpected_field')
+        const fields = parseAnswers(record.fields, FORM_FIELDS)
+        if (!fields) return fail('invalid_permission_form')
+        return { ok: true, request: { ...base, option, fields } }
+      }
+      if (note !== undefined && !permissionText(note, MAX_NOTE_CHARS))
+        return fail('invalid_permission_note')
+      return {
+        ok: true,
+        request: { ...base, option, ...(note === undefined ? {} : { note: note.trim() }) },
+      }
     }
     case 'permission': {
       if (!isAbsent(record.text) || !isAbsent(record.now) || !isAbsent(record.token)) {
@@ -717,9 +828,11 @@ const PERMISSION_KINDS = new Set<PermissionKind>([
 
 export function supportedPermissionOption(option: PermissionOption): boolean {
   return (
+    !!option &&
     PERMISSION_KINDS.has(option.kind) &&
-    parseEntryId(option.id) !== undefined &&
+    permissionId(option.id) !== undefined &&
     typeof option.name === 'string' &&
+    !!option.name.trim() &&
     (option.description === undefined || typeof option.description === 'string') &&
     (option.preferred === undefined || typeof option.preferred === 'boolean') &&
     (option.note === undefined || typeof option.note === 'boolean')
@@ -730,8 +843,8 @@ export function supportedPermissionOption(option: PermissionOption): boolean {
 export function acceptsPermissionChoice(entry: ToolEntry): boolean {
   return (
     entry.permission !== null &&
-    parseEntryId(entry.id) !== undefined &&
-    parseEntryId(entry.permission.requestId) !== undefined &&
+    permissionId(entry.id) !== undefined &&
+    permissionId(entry.permission.requestId) !== undefined &&
     entry.permission.questions === undefined &&
     entry.permission.elicitation === undefined &&
     entry.elicitation === undefined
@@ -751,40 +864,251 @@ function wireOption(option: PermissionOption): WirePermissionOption {
   }
 }
 
-function permissionMessage(entry: ToolEntry, projectPath: string | null): WireMessage {
+// Do not copy a provider's extra fields, form defaults or machine values to GPUI.
+function wireQuestions(questions: PendingQuestion[]): WireQuestion[] | undefined {
+  if (!Array.isArray(questions) || !questions.length || questions.length > MAX_QUESTIONS) return
+  const result: WireQuestion[] = []
+  for (const item of questions) {
+    if (!item) return
+    const { header, question, options, multiSelect, allowsText, secret } = item
+    if (
+      typeof header !== 'string' ||
+      typeof question !== 'string' ||
+      !(header.trim() || question.trim()) ||
+      typeof multiSelect !== 'boolean' ||
+      typeof allowsText !== 'boolean' ||
+      typeof secret !== 'boolean' ||
+      !Array.isArray(options) ||
+      (!options.length && !allowsText) ||
+      options.some(
+        (o) =>
+          !o ||
+          typeof o.label !== 'string' ||
+          !o.label.trim() ||
+          (o.description !== undefined && typeof o.description !== 'string'),
+      )
+    )
+      return
+    result.push({
+      header,
+      question,
+      multiSelect,
+      allowsText,
+      secret,
+      options: options.map(({ label, description }) => ({
+        label,
+        ...(description === undefined ? {} : { description }),
+      })),
+    })
+  }
+  return result
+}
+
+function wireFields(fields: FormField[]): WireQuestion[] | undefined {
+  if (!Array.isArray(fields) || fields.length > FORM_FIELDS) return
+  const result: WireQuestion[] = []
+  const keys = new Set<string>()
+  for (const item of fields) {
+    if (
+      !item ||
+      !permissionText(item.key, FORM_KEY_CHARS) ||
+      keys.has(item.key) ||
+      typeof item.title !== 'string' ||
+      !item.title.trim() ||
+      typeof item.required !== 'boolean' ||
+      (item.description !== undefined && typeof item.description !== 'string')
+    )
+      return
+    keys.add(item.key)
+    const field: NonNullable<WireQuestion['field']> = { type: item.type, required: item.required }
+    let options: PendingQuestion['options'] = []
+    let min: number | undefined
+    let max: number | undefined
+    switch (item.type) {
+      case 'text':
+        if (item.format !== undefined) {
+          if (!['email', 'uri', 'date', 'date-time'].includes(item.format)) return
+          field.type = item.format
+        }
+        min = item.minLength
+        max = item.maxLength
+        break
+      case 'number':
+        if (typeof item.integer !== 'boolean') return
+        if (item.integer) field.type = 'integer'
+        min = item.minimum
+        max = item.maximum
+        break
+      case 'boolean':
+        options = [{ label: 'true' }, { label: 'false' }]
+        break
+      case 'choice':
+      case 'choices':
+        if (
+          !Array.isArray(item.choices) ||
+          !item.choices.length ||
+          item.choices.some(
+            (o) =>
+              !o ||
+              typeof o.value !== 'string' ||
+              typeof o.label !== 'string' ||
+              !o.label.trim() ||
+              o.value.length > (item.type === 'choice' ? MAX_ANSWER_CHARS : 1_000),
+          ) ||
+          new Set(item.choices.map((o) => o.value)).size !== item.choices.length
+        )
+          return
+        options = item.choices.map(({ label }) => ({ label }))
+        if (item.type === 'choices') {
+          min = item.minItems
+          max = item.maxItems
+        }
+        break
+      default:
+        return
+    }
+    if (min !== undefined) field.min = String(min)
+    if (max !== undefined) field.max = String(max)
+    result.push({
+      header: item.title,
+      question: item.description ?? '',
+      options,
+      multiSelect: item.type === 'choices',
+      allowsText: item.type === 'number' || item.type === 'text',
+      secret: false,
+      field,
+    })
+  }
+  return result
+}
+
+type PermissionMessage = Extract<WireMessage, { kind: 'permission' }>
+
+function permissionMessage(
+  entry: ToolEntry,
+  projectPath: string | null,
+  liveSession?: string,
+): PermissionMessage {
+  const pending = entry.permission
+  const result = entry.permissionResult
+  const ask = pending?.questions
+  const elicitation = pending?.elicitation
+  const structured =
+    ask !== undefined || elicitation !== undefined || entry.elicitation !== undefined
+  const plan = pending?.plan
+  // Raw tool input can include the whole original schema or private answers.
+  const answered = result && typeof result === 'object' && (result.questions || result.fields)
+  const detail =
+    liveSession && (structured || answered || plan || entry.question !== undefined)
+      ? [
+          !structured && entry.question,
+          pending?.reason,
+          plan?.markdown,
+          elicitation?.kind === 'form' && elicitation.message,
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      : formatPermissionDetail(entry, projectPath)
   const base = {
     kind: 'permission' as const,
     entry: entry.id,
     title: entry.title,
-    detail: formatPermissionDetail(entry, projectPath),
-    ...(entry.question ? { question: entry.question } : {}),
+    detail,
+    ...(entry.question !== undefined ? { question: entry.question } : {}),
   }
-  const pending = entry.permission
   if (pending) {
     const risky = pending.risky ?? (entry.toolKind === 'execute' || entry.toolKind === 'delete')
-    const options = pending.options.filter(supportedPermissionOption).map(wireOption)
-    const unsupported = !acceptsPermissionChoice(entry) || !options.some((option) => !option.note)
-    return {
+    const options = Array.isArray(pending.options)
+      ? pending.options.filter(supportedPermissionOption).map(wireOption)
+      : []
+    const card: PermissionMessage = {
       ...base,
       approved: null,
       request: pending.requestId,
       options,
       risk: pending.risk ?? (risky ? 'risky' : 'safe'),
-      ...(unsupported ? { unsupported: true } : {}),
     }
+    if (!liveSession) {
+      if (!acceptsPermissionChoice(entry) || !options.some((o) => !o.note)) card.unsupported = true
+      return card
+    }
+    if (
+      !permissionId(entry.id) ||
+      !permissionId(pending.requestId) ||
+      result !== null ||
+      !Array.isArray(pending.options) ||
+      (plan && structured)
+    )
+      return { ...card, unsupported: true, options: [] }
+    if (ask !== undefined) {
+      // The fallback options answer only the first question on older clients.
+      card.options = []
+      const questions = wireQuestions(ask)
+      if (!questions || elicitation !== undefined || entry.elicitation !== undefined)
+        return { ...card, unsupported: true }
+      card.questions = questions
+    } else {
+      if (
+        !options.length ||
+        options.length !== pending.options.length ||
+        new Set(options.map((o) => o.id)).size !== options.length
+      )
+        return { ...card, unsupported: true, options: [] }
+      if (structured) {
+        const questions = elicitation?.kind === 'form' && wireFields(elicitation.fields)
+        if (
+          !questions ||
+          !permissionText(elicitation.server, MAX_ANSWER_CHARS) ||
+          typeof elicitation.message !== 'string' ||
+          (entry.elicitation !== undefined &&
+            (entry.elicitation.kind !== 'form' ||
+              entry.elicitation.server !== elicitation.server)) ||
+          options.filter((o) => o.kind === 'allow_once').length !== 1 ||
+          options.filter((o) => o.kind === 'reject_once').length > 1 ||
+          options.some((o) => o.note || !['allow_once', 'reject_once'].includes(o.kind))
+        )
+          return { ...card, unsupported: true, options: [] }
+        card.form = elicitation.server
+        card.questions = questions
+      }
+    }
+    if (!structured && !plan && entry.question === undefined && !options.some((o) => o.note))
+      card.quickActions = true
+    // An updated command can reuse a request id before the window has repainted.
+    // Include hidden field mappings, never defaults or other provider metadata.
+    const mapping =
+      elicitation?.kind === 'form'
+        ? elicitation.fields.map((f) => [
+            f.key,
+            f.type === 'choice' || f.type === 'choices' ? f.choices.map((o) => o.value) : null,
+          ])
+        : null
+    card.binding = createHash('sha256')
+      .update(JSON.stringify([liveSession, card, mapping]))
+      .digest('hex')
+    return card
   }
-  const result = entry.permissionResult
   if (!result) throw new PreviewError('permission_not_pending')
   if (result === 'cancelled' || result === 'withdrawn') return { ...base, approved: false, result }
   return {
     ...base,
     approved: result.kind === 'allow_once' || result.kind === 'allow_always',
     result: result.kind,
-    ...(result.name !== undefined ? { answer: result.name } : {}),
+    ...(liveSession && result.questions
+      ? { answered: result.questions.filter((q) => q.answered).length }
+      : liveSession && result.fields
+        ? { submitted: true }
+        : result.name !== undefined
+          ? { answer: result.name }
+          : {}),
   }
 }
 
-function mapEntryUncached(entry: ThreadEntry, projectPath: string | null): WireMessage | null {
+function mapEntryUncached(
+  entry: ThreadEntry,
+  projectPath: string | null,
+  liveSession?: string,
+): WireMessage | null {
   switch (entry.kind) {
     case 'user': {
       if (entry.approval) return null
@@ -797,7 +1121,7 @@ function mapEntryUncached(entry: ThreadEntry, projectPath: string | null): WireM
         : null
     case 'tool': {
       if (entry.permission !== null || entry.permissionResult !== null) {
-        return permissionMessage(entry, projectPath)
+        return permissionMessage(entry, projectPath, liveSession)
       }
       return {
         kind: 'tool',
@@ -840,23 +1164,55 @@ function mapEntryUncached(entry: ThreadEntry, projectPath: string | null): WireM
   }
 }
 
+// Positions shift when pages are prepended and some entries are omitted from
+// the view. Use the same opaque identifier in both search and thread updates.
+export function messageAnchor(sessionId: string, entryId: string): string {
+  return createHash('sha256')
+    .update(JSON.stringify([sessionId, entryId]))
+    .digest('hex')
+}
+
 /**
  * Memoizes `ThreadEntry -> WireMessage` by object identity (`applyPatches` preserves untouched
  * `ThreadEntry` references), keeping 1,000-entry streaming diffs O(changed entries).
  */
 export class MessageMapper {
   private readonly cache = new WeakMap<ThreadEntry, WireMessage | null>()
+  private readonly permissionSessions = new WeakMap<ToolEntry, string>()
 
-  constructor(private readonly projectPath: string | null = null) {}
+  constructor(
+    private readonly projectPath: string | null = null,
+    private readonly live = false,
+  ) {}
+
+  private anchored<T extends WireMessage | null>(message: T, session: string, id: string): T {
+    if (message && this.live) message.anchor = messageAnchor(session, id)
+    return message
+  }
+
+  permission(entry: ToolEntry, sessionId: string): PermissionMessage {
+    const card = permissionMessage(entry, this.projectPath, this.live ? sessionId : undefined)
+    return this.anchored(card, sessionId, entry.id)
+  }
 
   mapThread(state: ThreadState): WireMessage[] {
     const messages: WireMessage[] = []
     for (const id of state.order) {
       const entry = state.byId[id]
       if (!entry) continue
+      if (
+        this.live &&
+        entry.kind === 'tool' &&
+        entry.permission &&
+        this.permissionSessions.get(entry) !== state.session.id
+      ) {
+        this.cache.delete(entry)
+        this.permissionSessions.set(entry, state.session.id)
+      }
       let mapped = this.cache.get(entry)
       if (mapped === undefined) {
-        mapped = mapEntryUncached(entry, this.projectPath)
+        mapped = mapEntryUncached(entry, this.projectPath, this.live ? state.session.id : undefined)
+        if (this.live) this.anchored(mapped, state.session.id, entry.id)
         this.cache.set(entry, mapped)
       }
       if (mapped !== null) messages.push(mapped)
@@ -883,7 +1239,7 @@ function sameOptions(a?: WirePermissionOption[], b?: WirePermissionOption[]): bo
 
 export function sameWireMessage(a: WireMessage, b: WireMessage): boolean {
   if (a === b) return true
-  if (a.kind !== b.kind) return false
+  if (a.kind !== b.kind || a.anchor !== b.anchor) return false
   switch (a.kind) {
     case 'user':
     case 'assistant':
@@ -906,6 +1262,12 @@ export function sameWireMessage(a: WireMessage, b: WireMessage): boolean {
         a.request === other.request &&
         a.risk === other.risk &&
         a.question === other.question &&
+        a.binding === other.binding &&
+        a.quickActions === other.quickActions &&
+        a.form === other.form &&
+        a.answered === other.answered &&
+        a.submitted === other.submitted &&
+        isDeepStrictEqual(a.questions, other.questions) &&
         a.unsupported === other.unsupported &&
         a.result === other.result &&
         a.answer === other.answer &&
@@ -915,12 +1277,25 @@ export function sameWireMessage(a: WireMessage, b: WireMessage): boolean {
   }
 }
 
-export function mapSessionQueue(queue: readonly QueuedPrompt[]): WireQueueItem[] {
+export function mapSessionQueue(queue: readonly QueuedPrompt[], live = false): WireQueueItem[] {
   const items: WireQueueItem[] = []
   for (const item of queue) {
     if (item.approval) continue
     const text = userText(item.content) || item.comments?.text || ''
-    items.push({ entry: item.id, text })
+    // After a restart only a plain user message can be reconstructed from
+    // the label. References, comments and sender metadata would be lost.
+    const editable =
+      live &&
+      !item.from &&
+      !item.device &&
+      !item.channel &&
+      !item.kettu &&
+      !item.comments &&
+      item.content.length === 1 &&
+      item.content[0]!.type === 'text' &&
+      text.length > 0 &&
+      text.length <= MAX_PROMPT_CHARS
+    items.push({ entry: item.id, text, ...(editable && { editable: true as const }) })
   }
   return items
 }
@@ -929,7 +1304,12 @@ export function sameWireQueue(a: readonly WireQueueItem[], b: readonly WireQueue
   if (a === b) return true
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {
-    if (a[i]!.entry !== b[i]!.entry || a[i]!.text !== b[i]!.text) return false
+    if (
+      a[i]!.entry !== b[i]!.entry ||
+      a[i]!.text !== b[i]!.text ||
+      a[i]!.editable !== b[i]!.editable
+    )
+      return false
   }
   return true
 }

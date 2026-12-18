@@ -2,6 +2,16 @@ use gpui::{Context, KeyDownEvent, Keystroke, Modifiers, Window};
 
 use crate::{Page, Pane, Workbench, actions::Overlay, search::Mode, settings::SHORTCUT_DEFS};
 
+/// GPUI on Windows drops control characters from key_char. Its IME heuristic
+/// then reports plain Enter and Tab as preedit. Text fields must also check
+/// their own marked range before handling either key.
+pub(crate) fn is_ime_preedit(stroke: &Keystroke) -> bool {
+    if cfg!(windows) && matches!(stroke.key.as_str(), "enter" | "tab") {
+        return false;
+    }
+    stroke.is_ime_in_progress()
+}
+
 pub(crate) fn matches_binding(stroke: &Keystroke, binding: &str) -> bool {
     let mut parts = binding.split('+');
     let Some(key) = parts.next_back() else {
@@ -251,7 +261,10 @@ impl Workbench {
             let Some((definition, _)) = SHORTCUT_DEFS
                 .iter()
                 .zip(&self.settings.shortcuts.bindings)
-                .find(|(_, combo)| matches_binding(stroke, combo))
+                .find(|(def, combo)| {
+                    (self.live.is_none() || crate::settings::live_shortcut(def.row_id))
+                        && matches_binding(stroke, combo)
+                })
             else {
                 return;
             };
@@ -298,6 +311,26 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_without_a_committed_character_stays_with_the_ime() {
+        let mut stroke = Keystroke::parse("n").unwrap();
+        stroke.key_char = None;
+        assert!(is_ime_preedit(&stroke));
+        stroke.key_char = Some("n".into());
+        assert!(!is_ime_preedit(&stroke));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_enter_and_tab_work_without_character_input() {
+        for key in ["enter", "shift-enter", "tab", "shift-tab"] {
+            let mut stroke = Keystroke::parse(key).unwrap();
+            stroke.key_char = None;
+            assert!(!is_ime_preedit(&stroke), "{key}");
+        }
+    }
+
     #[test]
     fn exact_modifiers_and_shifted_brackets() {
         assert!(matches_binding(

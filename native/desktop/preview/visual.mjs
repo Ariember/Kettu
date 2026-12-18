@@ -81,15 +81,25 @@ for (const [name, flags] of runs) {
   requireFrames('initial')
   if (isolated) {
     requireFrames(
+      'welcome-local',
       'preferences',
+      'shortcuts',
       'account',
       'developer',
       'usage-settings',
+      'about',
       'usage',
+      'tools',
       'tree',
       'editor',
       'changes',
       'shell',
+      'search',
+      'options',
+      'side',
+      'requests',
+      'questions',
+      'answers',
     )
   } else if (flags.includes('--test-host')) {
     const metrics = JSON.parse(readFileSync(resolve(dir, 'metrics.json'), 'utf8'))

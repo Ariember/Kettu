@@ -1,4 +1,8 @@
 //! Project-scoped live Files state. Nothing in this module accesses the filesystem.
+mod mentions;
+
+pub(crate) use mentions::Matches;
+
 use gpui::{Entity, SharedString, Subscription, UniformListScrollHandle};
 use gpui_component::input::EditorState;
 use serde::Deserialize;
@@ -27,6 +31,8 @@ impl State {
 #[derive(Default)]
 pub(crate) struct Workspace {
     pub tree: Option<Tree>,
+    // Files delivers change events to the session that last listed this project.
+    watch_session: Option<usize>,
     pub tree_error: Option<Failure>,
     pub folder_errors: HashMap<String, Failure>,
     pub pending: HashMap<u32, Pending>,
@@ -153,6 +159,7 @@ pub(crate) fn inside(path: &str, parent: &str) -> bool {
 impl Workspace {
     pub fn reset_tree(&mut self) {
         self.tree = None;
+        self.watch_session = None;
         self.visible = None;
         self.tree_error = None;
         self.folder_errors.clear();
@@ -195,6 +202,9 @@ impl Workspace {
         let pending = self.pending.get(&token)?;
         if pending.id != id || pending.project != project {
             return None;
+        }
+        if matches!(pending.action, Action::List) {
+            self.watch_session = Some(id);
         }
         self.pending.remove(&token).map(|p| p.action)
     }
@@ -283,6 +293,7 @@ pub(crate) struct Tree {
     pub lazy: BTreeSet<String>,
     pub truncated: bool,
     names: Vec<(String, Entry)>,
+    mentions: Option<Matches>,
 }
 
 fn parent(path: &str) -> &str {

@@ -5,11 +5,13 @@ pub(crate) mod review;
 mod services;
 mod transport;
 
+pub(crate) use transport::Shutdown;
+
 use gpui::{Context, Window};
 use review::{Review, ReviewState};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 
@@ -67,7 +69,8 @@ pub(crate) enum Request {
         model: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
-        text: String,
+        #[serde(flatten)]
+        text: crate::composer::Submission,
     },
     Watch,
     Context,
@@ -100,10 +103,12 @@ pub(crate) enum Request {
         token: u32,
     },
     Prompt {
-        text: String,
+        #[serde(flatten)]
+        text: crate::composer::Submission,
     },
     Queue {
-        text: String,
+        #[serde(flatten)]
+        text: crate::composer::Submission,
         now: bool,
         token: u32,
     },
@@ -117,7 +122,10 @@ pub(crate) enum Request {
     Choose {
         entry: String,
         request: String,
-        option: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        binding: Option<String>,
+        #[serde(flatten)]
+        reply: review::Reply,
     },
     Cancel,
     Page,
@@ -167,10 +175,12 @@ enum Update {
     },
     Side {
         id: usize,
+        epoch: Option<u32>,
         chat: crate::sidechat::Chat,
     },
     SideAck {
         id: usize,
+        epoch: Option<u32>,
         token: u32,
         ok: bool,
     },
@@ -182,10 +192,12 @@ enum Update {
     },
     Context {
         id: usize,
+        epoch: Option<u32>,
         failed: bool,
     },
     Requests {
         id: usize,
+        epoch: Option<u32>,
         token: u32,
         page: Option<crate::requests::RequestPage>,
     },
@@ -198,6 +210,7 @@ enum Update {
     Queued {
         id: usize,
         token: u32,
+        entry: Option<String>,
     },
     Removed {
         id: usize,
@@ -207,7 +220,7 @@ enum Update {
         id: usize,
         epoch: Option<u32>,
         from: usize,
-        messages: Vec<WireMessage>,
+        messages: Vec<WireRow>,
         #[serde(default)]
         info: Option<Box<crate::session::HostInfo>>,
         running: bool,
@@ -215,6 +228,13 @@ enum Update {
         queue: Vec<crate::queue::Item>,
         paused: bool,
     },
+}
+
+#[derive(Deserialize)]
+struct WireRow {
+    anchor: Option<Box<str>>,
+    #[serde(flatten)]
+    message: WireMessage,
 }
 
 #[derive(Deserialize)]
@@ -248,12 +268,13 @@ pub(crate) struct Host {
 
 #[derive(Default)]
 struct RemoteSession {
+    anchors: Vec<Option<Box<str>>>,
     permissions: BTreeMap<usize, String>,
     reviews: BTreeMap<usize, Arc<Review>>,
-    selection: Option<ReviewState>,
-    answering: HashSet<String>,
+    selections: HashMap<String, ReviewState>,
+    answering: HashMap<String, String>,
     more: bool,
-    prompt: Option<String>,
+    prompt: Option<crate::composer::Submission>,
 }
 
 struct ThreadChange {
@@ -262,6 +283,16 @@ struct ThreadChange {
 }
 
 impl RemoteSession {
+    fn map_rows(&mut self, from: usize, rows: Vec<WireRow>) -> Vec<WireMessage> {
+        self.anchors.truncate(from);
+        rows.into_iter()
+            .map(|row| {
+                self.anchors.push(row.anchor);
+                row.message
+            })
+            .collect()
+    }
+
     fn replace(
         &mut self,
         session: &mut Session,
@@ -297,7 +328,15 @@ impl RemoteSession {
                     if approved.is_none() {
                         self.permissions.insert(from + offset, review.entry.clone());
                     }
-                    self.reviews.insert(from + offset, Arc::from(review));
+                    let index = from + offset;
+                    let prior = prior_reviews.get(&index).filter(|old| {
+                        old.as_ref() == review.as_ref()
+                            && matches!(session.messages.get(index),
+                                Some(Message::Permission { title: t, detail: d, approved: a })
+                                if *t == title && *d == detail && *a == approved)
+                    });
+                    self.reviews
+                        .insert(index, prior.cloned().unwrap_or_else(|| Arc::from(review)));
                     Message::Permission {
                         title,
                         detail,
@@ -362,12 +401,16 @@ impl RemoteSession {
                     *expanded = *open;
                 }
             }
-            if next.iter().any(|msg| matches!(msg, Message::User(_)))
+            // Live prompts have explicit receipts. A page or an older user
+            // entry arriving before that receipt cannot acknowledge a send.
+            if session.live.session_key().is_none()
+                && next.iter().any(|msg| matches!(msg, Message::User(_)))
                 && let Some(prompt) = self.prompt.take()
                 && old == 0
             {
                 session.started_at = Some(time::OffsetDateTime::now_utc());
                 session.title = prompt
+                    .text
                     .lines()
                     .next()
                     .unwrap_or_default()
@@ -405,13 +448,17 @@ impl RemoteSession {
         }
         session.running = running;
         session.waiting = !self.permissions.is_empty();
-        if let Some(selection) = &self.selection
-            && !self.reviews.values().any(|r| selection.matches(r))
-        {
-            self.selection = None;
-        }
-        self.answering
-            .retain(|entry| self.permissions.values().any(|v| v == entry));
+        self.selections.retain(|_, state| {
+            self.permissions
+                .keys()
+                .any(|i| self.reviews.get(i).is_some_and(|r| state.matches(r)))
+        });
+        self.answering.retain(|entry, request| {
+            self.permissions.iter().any(|(i, key)| {
+                key == entry
+                    && self.reviews.get(i).and_then(|r| r.request.as_ref()) == Some(request)
+            })
+        });
         self.more = more;
         Ok(ThreadChange {
             from: changed_from,
@@ -435,7 +482,7 @@ impl Host {
                     exited,
                 },
                 sessions: HashMap::new(),
-                ready: true,
+                ready: false,
             },
             requests,
         )
@@ -444,8 +491,22 @@ impl Host {
     pub(crate) fn has_more(&self, id: usize) -> bool {
         self.sessions.get(&id).is_some_and(|session| session.more)
     }
+
+    pub(crate) fn message_index(&self, id: usize, anchor: &str) -> Option<usize> {
+        self.sessions
+            .get(&id)?
+            .anchors
+            .iter()
+            .position(|key| key.as_deref() == Some(anchor))
+    }
     pub(crate) fn pending_prompt(&self, id: usize) -> Option<String> {
-        self.sessions.get(&id)?.prompt.clone()
+        Some(self.sessions.get(&id)?.prompt.as_ref()?.displayed())
+    }
+
+    pub(crate) fn sending(&self, id: usize) -> bool {
+        self.sessions
+            .get(&id)
+            .is_some_and(|state| state.prompt.is_some())
     }
 
     pub(crate) fn disconnected(&self) -> bool {
@@ -456,12 +517,26 @@ impl Host {
         session
             .permissions
             .get(&index)
-            .filter(|entry| !session.answering.contains(*entry))
+            .filter(|entry| !session.answering.contains_key(*entry))
             .cloned()
     }
 }
 
 impl Workbench {
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn fixture_update(
+        &mut self,
+        data: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.host.as_ref().unwrap();
+        assert!(host.connection.exited.is_closed() && !host.disconnected());
+        let update = serde_json::from_value(data).expect("invalid visual fixture");
+        self.apply_update(update, window, cx)
+            .expect("unhandled visual fixture");
+    }
+
     pub(crate) fn has_older_page(&self) -> bool {
         self.host.as_ref().is_some_and(|h| h.has_more(self.active))
     }
@@ -471,6 +546,12 @@ impl Workbench {
             live.error = None;
             if self.sessions[self.active].is_draft() {
                 self.sessions[self.active].agent = live::mark("");
+            }
+            #[cfg(feature = "visual-tests")]
+            if let Some(profile) = &live.isolated_profile {
+                let connection = transport::isolated(profile, self.theme.zh);
+                self.bind_host(connection, window, cx);
+                return;
             }
         } else {
             self.sessions[self.active].agent = crate::session::FAKE_AGENT;
@@ -484,27 +565,22 @@ impl Workbench {
     }
 
     #[cfg(feature = "visual-tests")]
-    pub(crate) fn connect_isolated_host(
+    pub(crate) fn prepare_isolated_host(
         &mut self,
         profile: &tempfile::TempDir,
-        window: &Window,
         cx: &mut Context<Self>,
     ) {
         assert!(self.host.is_none() && self.live.is_none() && !self.demo);
-        self.live = Some(live::Live::default());
+        self.live.get_or_insert_default().isolated_profile = Some(profile.path().to_owned());
         self.sessions[self.active].agent = live::mark("");
-        self.bind_host(
-            transport::isolated(profile.path(), self.theme.zh),
-            window,
-            cx,
-        );
+        self.onboarding = Some(Default::default());
+        cx.notify();
     }
 
     #[cfg(feature = "visual-tests")]
-    pub(crate) fn stop_isolated_host(&self) -> async_channel::Receiver<()> {
-        let connection = &self.host.as_ref().unwrap().connection;
-        connection.close();
-        connection.exited.clone()
+    pub(crate) fn stop_isolated_host(&self) -> async_channel::Receiver<Result<(), &'static str>> {
+        self.shutdown
+            .stop_isolated(&self.host.as_ref().unwrap().connection)
     }
 
     fn bind_host(
@@ -513,20 +589,7 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.host.is_none() {
-            cx.on_app_quit(|this, _| {
-                let exited = this.host.as_ref().map(|host| {
-                    host.connection.close();
-                    host.connection.exited.clone()
-                });
-                async move {
-                    if let Some(exited) = exited {
-                        let _ = exited.recv().await;
-                    }
-                }
-            })
-            .detach();
-        }
+        self.shutdown.track(&connection);
         let events = connection.events.clone();
         self.host = Some(Host {
             connection,
@@ -565,14 +628,9 @@ impl Workbench {
                                     live.error.get_or_insert_with(|| reason.to_owned());
                                 }
                                 for id in 0..this.sessions.len() {
-                                    let queue = &mut this.sessions[id].queue;
-                                    let mut recovering = std::mem::take(&mut queue.pending)
-                                        .into_values()
-                                        .collect::<Vec<_>>();
-                                    recovering
-                                        .extend(std::mem::take(&mut queue.editing).into_values());
-                                    if !recovering.is_empty() {
-                                        this.return_draft(id, recovering.join("\n"), window, cx);
+                                    let recovering = this.sessions[id].queue.interrupted();
+                                    for message in recovering.into_iter().rev() {
+                                        this.return_submission(id, message, window, cx);
                                     }
                                     this.sessions[id].stash.discard_interrupted();
                                     this.restore_prompt(id, window, cx);
@@ -609,7 +667,7 @@ impl Workbench {
             return;
         };
         self.sessions[id].running = false;
-        self.return_draft(id, draft, window, cx);
+        self.return_submission(id, draft, window, cx);
     }
 
     fn apply_update(
@@ -618,6 +676,23 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
+        if self.live.is_some() {
+            match &update {
+                Update::Side { id, epoch, .. }
+                | Update::SideAck { id, epoch, .. }
+                | Update::Context { id, epoch, .. }
+                | Update::Requests { id, epoch, .. } => {
+                    let row = self.sessions.get(*id).ok_or("invalid_session_id")?;
+                    if !row.live.accepts_panel(*epoch) {
+                        return Ok(());
+                    }
+                }
+                Update::Records { .. } | Update::WorkingDiff { .. } => {
+                    return Err("unsupported_version");
+                }
+                _ => {}
+            }
+        }
         let Some(host) = &mut self.host else {
             return Err("Unexpected test host response");
         };
@@ -635,26 +710,28 @@ impl Workbench {
             Update::WorkingDiff { id, token, result } => {
                 self.receive_working_diff(id, token, result);
             }
-            Update::Side { id, chat } => {
+            Update::Side { id, chat, .. } => {
                 let session = self
                     .sessions
                     .get_mut(id)
                     .ok_or("Unknown side chat session")?;
                 session.side_chat.chat = chat;
             }
-            Update::SideAck { id, token, ok } => {
+            Update::SideAck { id, token, ok, .. } => {
                 if !host.sessions.contains_key(&id) || id >= self.sessions.len() {
                     return Err("Unknown side chat operation");
                 }
                 self.side_ack(id, token, ok, window, cx);
             }
-            Update::Context { id, failed } => {
+            Update::Context { id, failed, .. } => {
                 self.sessions
                     .get_mut(id)
                     .ok_or("Unknown test host session")?
                     .finish_context_read(failed);
             }
-            Update::Requests { id, token, page } => {
+            Update::Requests {
+                id, token, page, ..
+            } => {
                 if self.requests.receive(id, token, page) {
                     self.reload_raw(cx);
                 }
@@ -681,13 +758,13 @@ impl Workbench {
                         .get_mut(id)
                         .ok_or("Unknown test host session")?;
                     if let Some(token) = token {
-                        if let Some(text) = session.queue.pending.remove(&token) {
-                            self.return_draft(id, text, window, cx);
+                        if let Some(message) = session.queue.pending.remove(&token) {
+                            self.return_submission(id, message, window, cx);
                         }
                     } else if let Some(entry) = entry {
                         session.queue.editing.remove(&entry);
                         if let Some(state) = host.sessions.get_mut(&id) {
-                            state.answering.remove(&entry);
+                            state.review_failed(&entry, session);
                         }
                     } else {
                         session.stash.discard_interrupted();
@@ -701,20 +778,20 @@ impl Workbench {
                     cx,
                 );
             }
-            Update::Queued { id, token } => {
+            Update::Queued { id, token, entry } => {
                 let session = self
                     .sessions
                     .get_mut(id)
                     .ok_or("Unknown test host session")?;
-                session.queue.pending.remove(&token);
+                session.queue.accept(token, entry);
             }
             Update::Removed { id, entry } => {
                 let session = self
                     .sessions
                     .get_mut(id)
                     .ok_or("Unknown test host session")?;
-                if let Some(text) = session.queue.editing.remove(&entry) {
-                    self.return_draft(id, text, window, cx);
+                if let Some(message) = session.queue.editing.remove(&entry) {
+                    self.return_submission(id, message, window, cx);
                 }
             }
             Update::Thread {
@@ -745,6 +822,7 @@ impl Workbench {
                     .get_mut(&id)
                     .ok_or("Unwatched test host session")?;
                 let finished = session.running && !running;
+                let messages = state.map_rows(from, messages);
                 let change = state.replace(session, from, messages, running, more)?;
                 session.live.permissions = state.permissions.len();
                 if let Some(info) = info {
@@ -759,6 +837,9 @@ impl Workbench {
                     self.finish_interruption(id, window, cx);
                 }
                 self.update_request_panel(id, cx);
+                if self.live.is_some() {
+                    self.search_thread_loaded(id, from, cx);
+                }
                 if self.live.is_some() && self.page == Page::Overview && !self.sessions[id].waiting
                 {
                     self.sync_live_sessions(cx);
@@ -770,11 +851,12 @@ impl Workbench {
     }
 
     pub(crate) fn load_context(&mut self, cx: &mut Context<Self>) {
-        // The isolated agent reads context on an idle fork. The host owns the
-        // freshness window and pushes loading, categories and errors as patches.
+        // The host owns the freshness window and pushes categories as patches.
         let session = &self.sessions[self.active];
         if self.host.is_none()
-            || self.live.is_some()
+            || (self.live.is_some()
+                && (!session.live.current()
+                    || session.host_info.status != Some(live::Status::Ready)))
             || session.running
             || session.reading_context
             || session.host_info.context_size.is_none()
@@ -826,9 +908,10 @@ impl Workbench {
             );
             return false;
         }
-        if let Request::Prompt { text } | Request::Queue { text, .. } | Request::Create { text, .. } =
-            &request
-            && text.encode_utf16().count() > MAX_PROMPT_UNITS
+        if let Request::Prompt { text: message }
+        | Request::Queue { text: message, .. }
+        | Request::Create { text: message, .. } = &request
+            && message.text.encode_utf16().count() > MAX_PROMPT_UNITS
         {
             self.notice(
                 t.tr("Message exceeds the host limit.", "消息超过主机长度限制。"),
@@ -846,7 +929,7 @@ impl Workbench {
             None
         };
         let answering = match &request {
-            Request::Choose { entry, .. } => Some(entry.clone()),
+            Request::Choose { entry, request, .. } => Some((entry.clone(), request.clone())),
             _ => None,
         };
         if host
@@ -872,8 +955,8 @@ impl Workbench {
         if let Some(epoch) = creating {
             self.sessions[id].live.begin_creation(epoch);
         }
-        if let Some(entry) = answering {
-            state.answering.insert(entry);
+        if let Some((entry, request)) = answering {
+            state.answering.insert(entry, request);
         }
         if let Some(text) = prompt {
             state.prompt = Some(text);
@@ -970,7 +1053,8 @@ mod tests {
             Update::SideAck {
                 id: 2,
                 token: 8,
-                ok: false
+                ok: false,
+                epoch: None,
             }
         ));
     }
@@ -985,6 +1069,24 @@ mod tests {
             detail: "test.rs".into(),
             approved,
         }
+    }
+
+    #[test]
+    fn history_anchors_distinguish_duplicates_and_follow_suffix_replacements() {
+        let (mut state, _) = thread();
+        let row = |key: &str| {
+            serde_json::from_value(serde_json::json!({
+                "kind": "assistant", "anchor": key, "text": "Same reply"
+            }))
+            .unwrap()
+        };
+        let _ = state.map_rows(0, vec![row("one"), row("two")]);
+        let _ = state.map_rows(1, vec![row("three")]);
+        assert_eq!(state.anchors[0].as_deref(), Some("one"));
+        assert_eq!(state.anchors[1].as_deref(), Some("three"));
+        let _ = state.map_rows(0, vec![row("earlier"), row("one"), row("three")]);
+        assert_eq!(state.anchors[1].as_deref(), Some("one"));
+        assert_eq!(state.anchors[2].as_deref(), Some("three"));
     }
 
     #[test]

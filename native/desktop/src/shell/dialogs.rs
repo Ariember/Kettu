@@ -96,7 +96,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let invalid = !valid_title(&self.query.read(cx).value());
+        let value = self.query.read(cx).value();
+        let invalid =
+            !valid_title(&value) || (self.live.is_some() && value.chars().any(char::is_control));
         row()
             .id("rename-session")
             .min_w_0()
@@ -156,7 +158,8 @@ impl Workbench {
         if input.is_composing() {
             return false;
         }
-        if !update_title(&mut self.sessions[id], &input.value()) {
+        let value = input.value();
+        if !valid_title(&value) {
             self.notice(
                 self.theme.tr(
                     "Session titles can contain up to 200 characters.",
@@ -165,6 +168,23 @@ impl Workbench {
                 cx,
             );
             return false;
+        }
+        if self.live.is_some() {
+            if value.chars().any(char::is_control) {
+                self.notice(
+                    self.theme.tr(
+                        "Use a single line without control characters.",
+                        "会话标题应为单行文本，不能包含控制字符。",
+                    ),
+                    cx,
+                );
+                return false;
+            }
+            if !self.rename_live_session(id, &value, cx) {
+                return false;
+            }
+        } else {
+            update_title(&mut self.sessions[id], &value);
         }
         if restore_focus {
             self.dismiss(window, cx);

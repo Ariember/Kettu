@@ -14,6 +14,7 @@ use gpui_component::{
 use crate::{
     Page, Pane, Workbench,
     session::Message,
+    sidechat::Route as SideRoute,
     ui::{Theme, col, icon, row},
 };
 
@@ -27,15 +28,6 @@ enum SessionOrigin {
     DemoExample,
     /// Empty or local in-memory preview with no agent host connected.
     LocalIsolated,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SideRoute {
-    Claude,
-    Codex,
-    Fork,
-    Hidden,
-    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,31 +301,33 @@ fn effective_route_note(
                 .is_some_and(|eff| eff != SideEffort::High)
             || override_cfg.fast.is_some());
 
-    if claude_forked || route == SideRoute::Fork {
-        t.tr(
+    route_note(
+        if claude_forked {
+            SideRoute::Fork
+        } else {
+            route
+        },
+        t,
+    )
+    .to_owned()
+}
+
+fn route_note(route: SideRoute, t: Theme) -> &'static str {
+    match route {
+        SideRoute::Fork => t.tr(
             "Not in the conversation · temporary fork, removed after",
             "不进对话 · 临时副本，用完即删",
-        )
-        .to_string()
-    } else {
-        match route {
-            SideRoute::Claude => t
-                .tr("Not in the conversation · no tools", "不进对话 · 不用工具")
-                .to_string(),
-            SideRoute::Codex => t
-                .tr(
-                    "Not in the conversation · read only, no approvals",
-                    "不进对话 · 只读，不问授权",
-                )
-                .to_string(),
-            SideRoute::Hidden => t
-                .tr(
-                    "Not in the conversation · temporary session, removed after",
-                    "不进对话 · 临时会话，用完即删",
-                )
-                .to_string(),
-            SideRoute::Fork | SideRoute::None => unreachable!(),
-        }
+        ),
+        SideRoute::Claude => t.tr("Not in the conversation · no tools", "不进对话 · 不用工具"),
+        SideRoute::Codex => t.tr(
+            "Not in the conversation · read only, no approvals",
+            "不进对话 · 只读，不问授权",
+        ),
+        SideRoute::Hidden => t.tr(
+            "Not in the conversation · temporary session, removed after",
+            "不进对话 · 临时会话，用完即删",
+        ),
+        SideRoute::None => t.tr("Side chat unavailable", "侧聊暂不可用"),
     }
 }
 

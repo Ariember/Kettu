@@ -1,18 +1,24 @@
 import { clearTimeout, setTimeout } from 'node:timers'
 import type { AgentStatus, HostMethod, HostParams, HostResult } from '@shared/agent-host'
-import { isFullAccessMode } from '@shared/agents'
+import { harnessOf, isAgentId, isFullAccessMode } from '@shared/agents'
 import {
   applyPatches,
   coalescePatches,
   prependEntries,
   threadFromSnapshot,
   UnknownEntryError,
+  type FormField,
+  type FormValues,
   type OlderPage,
   type Patch,
   type PatchBatch,
+  type QuestionAnswer,
   type SessionSnapshot,
+  type SessionView,
   type ThreadState,
 } from '@shared/thread'
+import { checkedValues } from '../../../src/agent-host/elicitation'
+import { checkAnswers } from '../../../src/agent-host/question-answers'
 import {
   acceptsPermissionChoice,
   diffThreadMessages,
@@ -21,21 +27,31 @@ import {
   mapSessionQueue,
   MessageMapper,
   PreviewError,
+  sameWireMessage,
   supportedPermissionOption,
   toSafeErrorCode,
   type AdapterRequest,
   type AdapterResponse,
+  type PermissionChoice,
   type SentThreadSnapshot,
 } from './protocol'
 import { modeLabel } from './live-agents'
 import { NO_RECORDS, RecordReads, type WireRecords } from './records'
-import { SideChannel, type SideRequest } from './side'
+import { canReadSession, SideChannel, type SideRequest } from './side'
 import { PreviewPlan } from './usage'
 import { workingDiff, workingKey, type WorkingProject, type WireWorkingDiff } from './working'
 
 export interface HostRequester {
   request<M extends HostMethod>(method: M, params: HostParams<M>): Promise<HostResult<M>>
 }
+
+export type ActiveOptions = Readonly<
+  Pick<SessionView, 'id' | 'agentId' | 'origin' | 'projectPath' | 'createdAt' | 'status'> & {
+    config: Readonly<SessionView['config']>
+    heldOutside: boolean
+    switchingProvider: boolean
+  }
+>
 
 export interface ReplicaManagerOptions {
   port: HostRequester
@@ -91,9 +107,37 @@ function isUrgentBatch(batch: PatchBatch): boolean {
   return batch.patches.some(isUrgentPatch)
 }
 
-type PermissionChoice = Pick<Extract<AdapterRequest, { op: 'choose' }>, 'request' | 'option'>
+// Resolve field and option indexes only against the bound host schema. The
+// desktop cannot supply arbitrary keys, raw enum values or nested objects.
+function formValues(fields: FormField[], answers: QuestionAnswer[]): FormValues {
+  const pairs = answers.map(({ question, choices, text }): [string, FormValues[string]] => {
+    const field = fields[question]!
+    switch (field.type) {
+      case 'boolean':
+        return [field.key, choices[0] === 0]
+      case 'choice':
+        return [field.key, field.choices[choices[0]!]!.value]
+      case 'choices':
+        return [field.key, choices.map((i) => field.choices[i]!.value)]
+      case 'number': {
+        const value = Number(text)
+        if (
+          !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text!.trim()) ||
+          !Number.isFinite(value) ||
+          (Number.isInteger(value) && !Number.isSafeInteger(value))
+        )
+          throw new PreviewError('invalid_permission_form')
+        return [field.key, value]
+      }
+      case 'text':
+        return [field.key, text!]
+    }
+  })
+  return checkedValues(fields, Object.fromEntries(pairs))
+}
 
 interface SessionSlot {
+  readonly permissionReplies: Map<string, string>
   readonly id: number
   readonly sessionId: string
   gen: number
@@ -122,7 +166,7 @@ export class ReplicaManager {
   private readonly live: boolean
   private readonly mapper: MessageMapper
   private readonly working: WorkingProject | undefined
-  private readonly plan = new PreviewPlan()
+  private readonly plans = new Map<string, PreviewPlan>()
   private readonly emit: (response: AdapterResponse) => void
   private readonly batchWindowMs: number
   private readonly maxCoalescedPatches: number
@@ -135,7 +179,7 @@ export class ReplicaManager {
   constructor(options: ReplicaManagerOptions) {
     this.port = options.port
     this.live = options.live === true
-    this.mapper = new MessageMapper(options.projectPath)
+    this.mapper = new MessageMapper(options.projectPath, this.live)
     this.working = options.working?.project === options.projectPath ? options.working : undefined
     this.emit = options.emit
     this.batchWindowMs = options.batchWindowMs ?? DEFAULT_BATCH_WINDOW_MS
@@ -143,7 +187,16 @@ export class ReplicaManager {
   }
 
   receiveAgentStatus(status: AgentStatus, initial = false): void {
-    if (this.closed || !this.plan.update(status, initial)) return
+    if (this.closed) return
+    if (
+      this.live
+        ? !isAgentId(status.id) || harnessOf(status.id) === 'fake-agent'
+        : status.id !== 'fake-agent'
+    )
+      return
+    const plan = this.plans.get(status.id) ?? new PreviewPlan(status.id)
+    this.plans.set(status.id, plan)
+    if (!plan.update(status, initial)) return
     for (const slot of this.slotsById.values()) {
       if (slot.state?.session.agentId === status.id) this.scheduleFlush(slot)
     }
@@ -155,6 +208,28 @@ export class ReplicaManager {
 
   sessionIdOf(id: number): string | undefined {
     return this.slotsById.get(id)?.sessionId
+  }
+
+  activeOptions(id: number): ActiveOptions | undefined {
+    const slot = this.slotsById.get(id)
+    if (!this.live || this.closed || !slot || slot.suppressEmit || !slot.lastSent) return
+    // A queued config patch may remove a choice or expose a gap before the next paint.
+    this.applyIncomingLiveBatches(slot)
+    if (slot.snapshotInFlight || slot.pendingOverflowed || slot.pendingBeforeSnapshot.length) return
+    const session = slot.state?.session
+    if (!session || session.id !== slot.sessionId) return
+    const { agentId, origin, projectPath, createdAt, status, config } = session
+    return {
+      id: session.id,
+      agentId,
+      origin,
+      projectPath,
+      createdAt,
+      status,
+      config,
+      heldOutside: session.heldOutside === true,
+      switchingProvider: session.pendingProvider != null,
+    }
   }
 
   canRetry(id: number): boolean {
@@ -182,6 +257,7 @@ export class ReplicaManager {
       await this.detachSlot(existing)
     }
     const slot: SessionSlot = {
+      permissionReplies: new Map(),
       id,
       sessionId,
       gen: ++this.nextGen,
@@ -197,7 +273,7 @@ export class ReplicaManager {
       contextInFlight: false,
       records: new RecordReads(),
       workingReads: new Set(),
-      side: new SideChannel(),
+      side: new SideChannel(this.live),
       flushTimer: null,
       forceFullEmit: true,
       suppressEmit: options.suppressInitialEmit === true,
@@ -424,9 +500,10 @@ export class ReplicaManager {
       !slot ||
       slot.snapshotInFlight ||
       slot.suppressEmit ||
-      session?.agentId !== 'fake-agent' ||
+      !session ||
+      session.id !== slot.sessionId ||
+      !canReadSession(session, this.live) ||
       session.status !== 'ready' ||
-      session.origin === 'subagent' ||
       session.usage?.pending
     ) {
       return 'failed'
@@ -487,8 +564,12 @@ export class ReplicaManager {
   }
 
   /** Error frames may correlate a known card, never an arbitrary id from stdin. */
-  hasPermissionEntry(id: number, entryId: string): boolean {
+  hasPermissionEntry(id: number, entryId: string, request?: string): boolean {
     const entry = this.slotsById.get(id)?.state?.byId[entryId]
+    if (request !== undefined)
+      return (
+        entry?.kind === 'tool' && entry.id === entryId && entry.permission?.requestId === request
+      )
     return entry?.kind === 'tool' && (entry.permission !== null || entry.permissionResult !== null)
   }
 
@@ -513,13 +594,85 @@ export class ReplicaManager {
       throw new PreviewError('snapshot_failed')
     }
     const entry = slot.state?.byId[entryId]
-    if (!entry || entry.kind !== 'tool' || entry.permission === null) {
+    if (!entry || entry.id !== entryId || entry.kind !== 'tool' || entry.permission === null) {
       throw new PreviewError('permission_not_pending')
     }
     const { requestId, options } = entry.permission
     if (typeof choice !== 'boolean' && choice.request !== requestId) {
       throw new PreviewError('permission_request_mismatch')
     }
+    if (this.live) {
+      if (
+        typeof choice === 'boolean' ||
+        slot.suppressEmit ||
+        slot.state?.session.id !== slot.sessionId ||
+        this.slotsBySessionId.get(slot.sessionId) !== slot
+      )
+        throw new PreviewError('permission_request_mismatch')
+      const card = this.mapper.permission(entry, slot.sessionId)
+      if (card.unsupported) throw new PreviewError('permission_unsupported')
+      const painted = slot.lastSent?.messages.filter(
+        (m) => m.kind === 'permission' && m.request === requestId,
+      )
+      if (
+        painted?.length !== 1 ||
+        !sameWireMessage(painted[0]!, card) ||
+        !card.binding ||
+        card.binding !== choice.binding
+      )
+        throw new PreviewError('permission_request_mismatch')
+      if (slot.permissionReplies.has(requestId))
+        throw new PreviewError('permission_already_answered')
+      const params: HostParams<'permissions.respond'> = { sessionId: slot.sessionId, requestId }
+      const { questions, elicitation } = entry.permission
+      if (questions) {
+        if (!choice.answers || choice.option !== undefined || choice.note !== undefined)
+          throw new PreviewError('invalid_permission_answers')
+        try {
+          checkAnswers(questions, choice.answers)
+        } catch {
+          throw new PreviewError('invalid_permission_answers')
+        }
+        params.answers = choice.answers
+      } else {
+        const picked = card.options?.find((o) => o.id === choice.option)
+        if (!picked || choice.answers !== undefined)
+          throw new PreviewError('permission_option_missing')
+        if (elicitation?.kind === 'form' && picked.kind === 'allow_once') {
+          if (!choice.fields || choice.note !== undefined || !card.questions)
+            throw new PreviewError('invalid_permission_form')
+          try {
+            checkAnswers(card.questions, choice.fields)
+            params.values = formValues(elicitation.fields, choice.fields)
+          } catch {
+            throw new PreviewError('invalid_permission_form')
+          }
+        } else {
+          if (choice.fields !== undefined) throw new PreviewError('invalid_permission_form')
+          if (choice.note !== undefined && !picked.note)
+            throw new PreviewError('invalid_permission_note')
+          params.optionId = picked.id
+          if (choice.note !== undefined) params.note = choice.note
+        }
+      }
+      // A second click can reach the adapter before the settling patch does.
+      slot.permissionReplies.set(requestId, entryId)
+      try {
+        await this.port.request('permissions.respond', params)
+      } catch (error) {
+        slot.permissionReplies.delete(requestId)
+        throw error
+      }
+      return
+    }
+    if (
+      typeof choice !== 'boolean' &&
+      (choice.note !== undefined ||
+        choice.fields !== undefined ||
+        choice.answers !== undefined ||
+        choice.binding !== undefined)
+    )
+      throw new PreviewError('permission_unsupported')
     if (!acceptsPermissionChoice(entry)) throw new PreviewError('permission_unsupported')
     const picked =
       typeof choice === 'boolean'
@@ -801,13 +954,21 @@ export class ReplicaManager {
 
     const nextSnapshot: SentThreadSnapshot = {
       messages: this.mapper.mapThread(slot.state),
-      info: displayInfo(slot.state.session, this.plan.forSession(slot.state.session)),
+      info: displayInfo(
+        slot.state.session,
+        this.plans.get(slot.state.session.agentId)?.forSession(slot.state.session),
+      ),
       running: isRunningStatus(slot.state.session.status),
       more: slot.older !== null,
-      queue: mapSessionQueue(slot.state.session.queue),
+      queue: mapSessionQueue(slot.state.session.queue, this.live),
       paused: slot.state.session.queuePaused,
     }
     if (this.live) {
+      for (const [request, id] of slot.permissionReplies) {
+        const entry = slot.state.byId[id]
+        if (entry?.kind !== 'tool' || entry.permission?.requestId !== request)
+          slot.permissionReplies.delete(request)
+      }
       const { status, config } = slot.state.session
       const mode = config.find((option) => option.category === 'mode' && option.type === 'select')
       nextSnapshot.info.status = status
@@ -837,7 +998,6 @@ export class ReplicaManager {
       })
     }
 
-    if (this.live) return
     // A side-only patch changes no main messages. Conversely a forced replay of
     // the main thread (watch / page) must not replay an unchanged side history.
     const chat = slot.side.changed(

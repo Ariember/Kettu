@@ -9,6 +9,7 @@ use gpui::{
 
 use crate::{
     Workbench,
+    settings::LanguagePref,
     ui::{Theme, col, icon, row},
 };
 
@@ -35,14 +36,6 @@ enum Step {
 enum Choice {
     Account,
     SelfHosted,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum LangMode {
-    #[default]
-    System,
-    En,
-    ZhCn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,7 +181,7 @@ pub(crate) struct Onboarding {
     prev_scene_self_hosted: bool,
     choice_seq: u64,
     step_seq: u64,
-    lang_mode: LangMode,
+    lang_mode: LanguagePref,
     lang_open: bool,
     system_zh: Option<bool>,
     sign_in_notice: bool,
@@ -209,7 +202,7 @@ impl Default for Onboarding {
             prev_scene_self_hosted: false,
             choice_seq: 0,
             step_seq: 0,
-            lang_mode: LangMode::System,
+            lang_mode: LanguagePref::System,
             lang_open: false,
             system_zh: None,
             sign_in_notice: false,
@@ -238,7 +231,12 @@ impl Workbench {
             return div().into_any_element();
         };
         if ob.system_zh.is_none() {
-            ob.system_zh = Some(t.zh);
+            if self.live.is_some() {
+                ob.lang_mode = self.settings.language;
+                ob.system_zh = Some(Theme::system(cx).zh);
+            } else {
+                ob.system_zh = Some(t.zh);
+            }
         }
         let focus = ob
             .focus_handle
@@ -357,7 +355,7 @@ impl Workbench {
 
     fn select_onboarding_language(
         &mut self,
-        mode: LangMode,
+        mode: LanguagePref,
         keep_open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -375,15 +373,14 @@ impl Workbench {
             if !keep_open {
                 ob.needs_focus = true;
             }
-            match mode {
-                LangMode::System => sys_zh,
-                LangMode::En => false,
-                LangMode::ZhCn => true,
-            }
+            mode.is_zh(sys_zh)
         };
         if self.theme.zh != target_zh {
             self.theme.zh = target_zh;
             self.apply_theme(window, cx);
+        }
+        if self.live.is_some() {
+            self.live_settings.select_welcome_language(mode);
         }
         cx.notify();
     }
@@ -455,7 +452,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.is_ime_in_progress() {
+        if crate::keys::is_ime_preedit(&event.keystroke) {
             return;
         }
         let Some(ob) = self.onboarding.as_ref() else {
@@ -481,17 +478,17 @@ impl Workbench {
                 }
                 "up" | "arrowup" => {
                     let prev = match lang_mode {
-                        LangMode::System => LangMode::ZhCn,
-                        LangMode::En => LangMode::System,
-                        LangMode::ZhCn => LangMode::En,
+                        LanguagePref::System => LanguagePref::Chinese,
+                        LanguagePref::English => LanguagePref::System,
+                        LanguagePref::Chinese => LanguagePref::English,
                     };
                     self.select_onboarding_language(prev, true, window, cx);
                 }
                 "down" | "arrowdown" => {
                     let next = match lang_mode {
-                        LangMode::System => LangMode::En,
-                        LangMode::En => LangMode::ZhCn,
-                        LangMode::ZhCn => LangMode::System,
+                        LanguagePref::System => LanguagePref::English,
+                        LanguagePref::English => LanguagePref::Chinese,
+                        LanguagePref::Chinese => LanguagePref::System,
                     };
                     self.select_onboarding_language(next, true, window, cx);
                 }
@@ -503,7 +500,7 @@ impl Workbench {
         match step {
             Step::Welcome => {
                 if key == "enter" {
-                    self.set_onboarding_step(Step::Choose, cx);
+                    self.start_from_welcome(window, cx);
                 }
             }
             Step::Choose => match key {
@@ -581,10 +578,25 @@ impl Workbench {
 
     // ---- Step 1: Welcome
 
+    fn start_from_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding.is_none() {
+            return;
+        }
+        if self.live.is_some() {
+            self.finish_onboarding(window, cx);
+            if self.host.is_none() {
+                self.connect_host(window, cx);
+            }
+        } else {
+            self.set_onboarding_step(Step::Choose, cx);
+        }
+    }
+
     fn render_welcome_step(&self, width: f32, height: f32, cx: &Context<Self>) -> AnyElement {
         let t = self.theme;
+        let local = self.live.is_some();
         let ob = self.onboarding.as_ref();
-        let lang_mode = ob.map_or(LangMode::System, |o| o.lang_mode);
+        let lang_mode = ob.map_or(LanguagePref::System, |o| o.lang_mode);
         let lang_open = ob.is_some_and(|o| o.lang_open);
         let sys_zh = ob.and_then(|o| o.system_zh).unwrap_or(t.zh);
 
@@ -602,10 +614,15 @@ impl Workbench {
                     .text_size(px(t.prose))
                     .line_height(relative(1.55))
                     .text_color(t.c("shell-row"))
-                    .child(t.tr(
+                    .child(if local {
+                        t.tr(
+                            "Open a project, chat with your installed coding agents and review changes in one workbench.",
+                            "打开项目，使用本机已安装的编码智能体，随时查看文件和代码改动。",
+                        )
+                    } else { t.tr(
                         "A beautiful home for the coding agents you already use: Claude Code, Codex, OpenCode and Pi, side by side.",
                         "你已经在用的编码智能体的家：Claude Code、Codex、OpenCode 和 Pi 并排在一个窗口里。",
-                    )),
+                    ) }),
             )
             .child(
                 row()
@@ -613,22 +630,25 @@ impl Workbench {
                     .mt(px(26.))
                     .child(primary_lg_button(
                         "kob-welcome-start",
-                        t.tr("Get started", "开始"),
+                        if local { t.tr("Connect to this computer", "连接本机工作台") } else { t.tr("Get started", "开始") },
                         Some("ArrowRight01Icon"),
                         true,
                         true,
                         t,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_onboarding_step(Step::Choose, cx);
+                        cx.listener(|this, _, window, cx| {
+                            this.start_from_welcome(window, cx);
                         }),
                     )),
             )
             .child(fine_line(
                 "SecurityCheckIcon",
-                t.tr(
+                if local { t.tr(
+                    "Uses local CLI sign-ins. Sessions are saved separately from Electron.",
+                    "沿用本机命令行登录，会话与 Electron 版分开保存。",
+                ) } else { t.tr(
                     "Free and open source. Your work stays on this computer.",
                     "免费、开源，你的工作留在这台电脑上",
-                ),
+                ) },
                 t,
             ));
 
@@ -650,7 +670,7 @@ impl Workbench {
     fn render_language_overlay(&self, width: f32, cx: &Context<Self>) -> AnyElement {
         let t = self.theme;
         let ob = self.onboarding.as_ref();
-        let lang_mode = ob.map_or(LangMode::System, |o| o.lang_mode);
+        let lang_mode = ob.map_or(LanguagePref::System, |o| o.lang_mode);
         let sys_zh = ob.and_then(|o| o.system_zh).unwrap_or(t.zh);
         let narrow = width <= NARROW_W;
         let menu_left = if narrow {
@@ -665,7 +685,7 @@ impl Workbench {
             t.tr("System (English)", "跟随系统（English）").into()
         };
 
-        let item = |id: &'static str, mode: LangMode, lead: AnyElement, label: SharedString| {
+        let item = |id: &'static str, mode: LanguagePref, lead: AnyElement, label: SharedString| {
             let active = lang_mode == mode;
             row()
                 .id(id)
@@ -735,7 +755,7 @@ impl Workbench {
                     .shadow(popover_shadow(t))
                     .child(item(
                         "kob-lang-system",
-                        LangMode::System,
+                        LanguagePref::System,
                         div()
                             .size(px(16.))
                             .flex()
@@ -747,13 +767,13 @@ impl Workbench {
                     ))
                     .child(item(
                         "kob-lang-en",
-                        LangMode::En,
+                        LanguagePref::English,
                         flag_badge(false, t),
                         "English".into(),
                     ))
                     .child(item(
                         "kob-lang-zh",
-                        LangMode::ZhCn,
+                        LanguagePref::Chinese,
                         flag_badge(true, t),
                         "简体中文".into(),
                     )),
@@ -1864,6 +1884,8 @@ fn primary_lg_button(
     let pad_r = if trailing_icon.is_some() { 8.5 } else { 11.0 };
     let btn = row()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .h(px(36.))
         .pl(px(11.))
         .pr(px(pad_r))
@@ -1978,14 +2000,14 @@ fn back_button(
 }
 
 fn language_select_trigger(
-    mode: LangMode,
+    mode: LanguagePref,
     sys_zh: bool,
     open: bool,
     t: Theme,
     cx: &Context<Workbench>,
 ) -> AnyElement {
     let (lead, label): (AnyElement, SharedString) = match mode {
-        LangMode::System => {
+        LanguagePref::System => {
             let text = if sys_zh {
                 t.tr("System (简体中文)", "跟随系统（简体中文）")
             } else {
@@ -2011,8 +2033,8 @@ fn language_select_trigger(
                 text.into(),
             )
         }
-        LangMode::En => (flag_badge(false, t), "English".into()),
-        LangMode::ZhCn => (flag_badge(true, t), "简体中文".into()),
+        LanguagePref::English => (flag_badge(false, t), "English".into()),
+        LanguagePref::Chinese => (flag_badge(true, t), "简体中文".into()),
     };
 
     row()

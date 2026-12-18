@@ -1,6 +1,6 @@
 use super::{
-    SessionOrigin, SideOverride, SideRoute, SideSessionState, card_ring_shadow,
-    clean_quote_excerpt, context_tool_button, effective_route_note,
+    Channels, SideSessionState, card_ring_shadow, clean_quote_excerpt, context_tool_button,
+    route_note,
 };
 use crate::{
     Page, Pane, Workbench,
@@ -9,7 +9,7 @@ use crate::{
     ui::{Theme, col, icon, row, test_target},
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, Entity, EntityInputHandler as _, FontWeight,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, EntityInputHandler as _, FontWeight,
     ScrollHandle, SharedString, Stateful, Window, div, prelude::*, px,
 };
 use gpui_component::{
@@ -30,6 +30,37 @@ pub(super) struct Live {
 impl Live {
     pub(super) fn edited(&mut self) {
         self.submitted = false;
+    }
+
+    fn has_pending_draft(&self) -> bool {
+        self.editing.as_ref().is_some_and(queued_has_content)
+            || self.restored.as_ref().is_some_and(queued_has_content)
+    }
+}
+
+fn queued_has_content(item: &Queued) -> bool {
+    !item.question.trim().is_empty()
+        || item
+            .quote
+            .as_deref()
+            .is_some_and(|quote| !quote.trim().is_empty())
+}
+
+fn side_draft_has_content(text: &str, quote: Option<&str>, live: &Live) -> bool {
+    !text.trim().is_empty()
+        || quote.is_some_and(|quote| !quote.trim().is_empty())
+        || live.has_pending_draft()
+}
+
+impl Channels {
+    pub(crate) fn has_unsent_draft(&self, cx: &App, available: impl Fn(usize) -> bool) -> bool {
+        self.side_sessions.iter().any(|(&id, side)| {
+            if !available(id) {
+                return false;
+            }
+            let text = side.input.read(cx).value();
+            side_draft_has_content(&text, side.quote.as_deref(), &side.live)
+        })
     }
 }
 
@@ -170,7 +201,7 @@ fn action(
         .when(show, |b| b.child(label))
 }
 
-fn empty(route: Route, unavailable: Option<&'static str>, t: Theme) -> Div {
+fn empty(agent: &'static str, route: Route, unavailable: Option<&'static str>, t: Theme) -> Div {
     let mut body = col()
         .flex_none()
         .my_auto()
@@ -183,19 +214,37 @@ fn empty(route: Route, unavailable: Option<&'static str>, t: Theme) -> Div {
                 .text_size(px(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.c("text-primary"))
-                .child(icon(FAKE_AGENT, 16., t.c("text-primary")))
-                .child(t.tr("Ask Fake agent", "问 Fake agent 一句")),
+                .child(icon(agent, 16., t.c("text-primary")))
+                .child(t.tr("Ask a side question", "发起侧聊")),
         );
     let lines = if let Some(reason) = unavailable {
         vec![
             reason,
             t.tr("You can keep drafting here.", "可以继续在这里起草问题。"),
         ]
+    } else if matches!(route, Route::Claude | Route::Codex) {
+        vec![
+            if route == Route::Claude {
+                t.tr(
+                    "Claude can see the conversation, including the current turn.",
+                    "Claude 可以看到主会话，包括正在进行的这一轮。",
+                )
+            } else {
+                t.tr(
+                    "Codex uses a temporary copy through the last completed turn.",
+                    "Codex 使用截至上一轮结束时的临时会话副本。",
+                )
+            },
+            t.tr(
+                "Questions and answers stay separate from the main conversation.",
+                "侧聊的问答不会写入主会话。",
+            ),
+        ]
     } else if route == Route::Fork {
         vec![
             t.tr(
-                "Fake agent forks this session to answer, and Kettu removes the fork after",
-                "Fake agent 把这个会话复制一份来答，Kettu 答完就删掉这份副本",
+                "The agent answers in a temporary copy of this session.",
+                "智能体使用此会话的临时副本回答问题。",
             ),
             t.tr(
                 "Sees the whole conversation so far. A tool call still running may be missing",
@@ -212,7 +261,7 @@ fn empty(route: Route, unavailable: Option<&'static str>, t: Theme) -> Div {
         ]
     } else {
         vec![
-            t.tr("Kettu opens a temporary session for Fake agent and removes it after the answer", "Kettu 开一个用完即删的临时会话，让 Fake agent 来答"),
+            t.tr("The agent answers in a temporary session.", "智能体在临时会话中回答问题。"),
             t.tr("It gets the whole conversation when it fits the model’s window, else the first request and the latest turns", "放得下模型的窗口就带上全部对话，放不下带第一条请求和最近的几轮"),
             t.tr("The temporary session has its own prompt cache", "临时会话和主会话不共用缓存"),
             t.tr("Does not interrupt it, and nothing enters the conversation", "不打断它，问答也不进对话"),
@@ -261,6 +310,7 @@ fn composer(
     side: &SideSessionState,
     width: f32,
     height: f32,
+    agent: &'static str,
     model: String,
     effort: Option<String>,
     enabled: bool,
@@ -320,23 +370,25 @@ fn composer(
                 },
             ));
     let tip = t.tr(
-        "Side chat follows the session settings. These controls are read-only in this preview.",
-        "侧聊跟随主会话设置，当前预览中无法更改。",
+        "Side chat follows the main conversation’s settings.",
+        "侧聊沿用主会话设置。",
     );
     let controls = row()
         .w_full()
         .min_w_0()
         .gap(px(4.))
-        .child(context_tool_button(
-            "side-images",
-            "Image01Icon",
-            t.tr(
-                "Images are unavailable in this preview.",
-                "此预览暂不支持图片。",
-            ),
-            true,
-            t,
-        ))
+        .when(agent == FAKE_AGENT, |d| {
+            d.child(context_tool_button(
+                "side-images",
+                "Image01Icon",
+                t.tr(
+                    "Images are unavailable in this preview.",
+                    "此预览暂不支持图片。",
+                ),
+                true,
+                t,
+            ))
+        })
         .child(
             row()
                 .id("side-model-fixed")
@@ -345,7 +397,7 @@ fn composer(
                 .opacity(0.76)
                 .min_w_0()
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                .child(icon(FAKE_AGENT, 14., t.c("text-secondary")))
+                .child(icon(agent, 14., t.c("text-secondary")))
                 .child(
                     div()
                         .min_w_0()
@@ -355,7 +407,9 @@ fn composer(
                         .font_weight(FontWeight::MEDIUM)
                         .child(model),
                 )
-                .child(icon("ArrowDown01Icon", 10., t.c("text-tertiary"))),
+                .when(agent == FAKE_AGENT, |el| {
+                    el.child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
+                }),
         )
         .when_some(effort.filter(|_| width >= 318.), |d, label| {
             d.child(
@@ -376,10 +430,12 @@ fn composer(
                             .text_color(t.c("text-secondary"))
                             .child(label),
                     )
-                    .child(icon("ArrowDown01Icon", 10., t.c("text-tertiary"))),
+                    .when(agent == FAKE_AGENT, |el| {
+                        el.child(icon("ArrowDown01Icon", 10., t.c("text-tertiary")))
+                    }),
             )
         })
-        .when(width >= 400., |d| {
+        .when(agent == FAKE_AGENT && width >= 400., |d| {
             d.child(
                 row()
                     .id("side-fast-fixed")
@@ -1012,7 +1068,7 @@ impl Workbench {
             .overflow_y_scroll()
             .track_scroll(scroll);
         if chat.entries.is_empty() {
-            body = body.child(empty(chat.route, unavailable, t));
+            body = body.child(empty(session.agent, chat.route, unavailable, t));
         } else {
             let mut history = col().w_full().flex_none().mt_auto().gap(px(20.));
             if chat.omitted > 0 {
@@ -1037,20 +1093,7 @@ impl Workbench {
         let latest = latest_answer(&session.messages);
         let can_quote = latest.is_some() && latest != side.quote;
         let can_clear = enabled && (!chat.entries.is_empty() || !chat.queue.is_empty());
-        let note = unavailable.map(str::to_owned).unwrap_or_else(|| {
-            effective_route_note(
-                FAKE_AGENT,
-                SessionOrigin::FakeHost,
-                if chat.route == Route::Fork {
-                    SideRoute::Fork
-                } else {
-                    SideRoute::Hidden
-                },
-                SideOverride::default(),
-                FAKE_AGENT,
-                t,
-            )
-        });
+        let note = unavailable.unwrap_or_else(|| route_note(chat.route, t));
         let mut header = row()
             .w_full()
             .h(px(32.))
@@ -1068,8 +1111,8 @@ impl Workbench {
                     .truncate()
                     .text_size(px(12.))
                     .text_color(t.c("text-tertiary"))
-                    .child(note.clone())
-                    .tooltip(move |window, cx| Tooltip::new(note.clone()).build(window, cx)),
+                    .child(note)
+                    .tooltip(move |window, cx| Tooltip::new(note).build(window, cx)),
             )
             .child(
                 test_target(row(), "side-quote").child(
@@ -1174,6 +1217,7 @@ impl Workbench {
             side,
             width,
             height,
+            session.agent,
             model,
             session
                 .host_info
@@ -1318,5 +1362,42 @@ mod tests {
         assert_eq!(elapsed_label(0, true), "0.1 秒");
         assert_eq!(elapsed_label(1250, false), "1.3s");
         assert_eq!(elapsed_label(11550, false), "12s");
+    }
+
+    #[test]
+    fn side_draft_detection_covers_text_quotes_and_pending_restores() {
+        let mut live = Live {
+            submitted: true,
+            ..Live::default()
+        };
+        assert!(!side_draft_has_content("", None, &live));
+        assert!(!side_draft_has_content(" \n\t ", Some("   "), &live));
+        assert!(side_draft_has_content("question", None, &live));
+        assert!(side_draft_has_content("", Some("quoted passage"), &live));
+
+        let blank = Queued {
+            id: "q0".into(),
+            question: "  ".into(),
+            quote: Some("\n".into()),
+        };
+        live.editing = Some(blank.clone());
+        live.restored = Some(blank);
+        assert!(!side_draft_has_content("", None, &live));
+
+        live.editing = Some(Queued {
+            id: "q1".into(),
+            question: "re-edit".into(),
+            quote: None,
+        });
+        live.restored = None;
+        assert!(side_draft_has_content("", None, &live));
+
+        live.editing = None;
+        live.restored = Some(Queued {
+            id: "q2".into(),
+            question: " ".into(),
+            quote: Some("kept quote".into()),
+        });
+        assert!(side_draft_has_content("", None, &live));
     }
 }

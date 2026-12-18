@@ -1,6 +1,13 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-changed=../../package.json");
+    let package: serde_json::Value =
+        serde_json::from_slice(&fs::read("../../package.json").expect("Kettu package manifest"))
+            .expect("Invalid package.json");
+    let version = package["version"].as_str().expect("Kettu version");
+    assert!(!version.trim().is_empty() && !version.contains(['\r', '\n']));
+    println!("cargo:rustc-env=KETTU_APP_VERSION={version}");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=kettu.rc");
         println!("cargo:rerun-if-changed=../../build/icon.ico");

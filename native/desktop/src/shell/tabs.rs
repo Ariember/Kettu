@@ -220,7 +220,7 @@ impl Workbench {
             cx.notify();
             return false;
         }
-        if event.keystroke.is_ime_in_progress() || event.keystroke.modifiers.modified() {
+        if crate::keys::is_ime_preedit(&event.keystroke) || event.keystroke.modifiers.modified() {
             return false;
         }
         let actions = self.tab_actions(menu);

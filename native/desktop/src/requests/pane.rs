@@ -1,5 +1,5 @@
-//! ACP reports turns rather than model calls. Only the bounded, display-safe
-//! projection from the host belongs here, including in accessibility labels.
+//! Only the bounded, display-safe projection from the host belongs here,
+//! including in accessibility labels.
 mod json;
 
 use super::{Part, Row};
@@ -29,6 +29,7 @@ pub(super) fn content(
 ) -> AnyElement {
     let t = app.theme;
     let data = &app.requests;
+    let local = app.live.is_some();
     let mut root = col()
         .w(px(width.max(0.)))
         .h(px(height.max(0.)))
@@ -61,7 +62,13 @@ pub(super) fn content(
         }
     } else {
         let count = data.rows.len();
-        let summary = if t.zh {
+        let summary = if local {
+            if t.zh {
+                format!("最近的请求 · {count} 条")
+            } else {
+                format!("Recent requests · {count}")
+            }
+        } else if t.zh {
             format!("{count} 轮 · Kettu 这次启动以来的消息")
         } else {
             let noun = if count == 1 { "turn" } else { "turns" };
@@ -83,20 +90,28 @@ pub(super) fn content(
                     .p(px(4.))
                     .child(icon("Alert02Icon", 14., t.c("danger")))
                     .child(div().flex_1().min_w_0().child(t.tr(
-                        "Refresh failed. Showing the last available turns.",
-                        "刷新失败，显示上次读到的轮次。",
+                        "Refresh failed. Showing the last available records.",
+                        "刷新失败，显示上次读到的记录。",
                     )))
                     .child(retry(t, cx)),
             );
         }
         body = body
-            .child(note(t))
-            .child(totals(&data.rows, width, app.settings.usage_token_unit, t))
+            .child(note(t, local))
+            .child(totals(
+                &data.rows,
+                width,
+                app.settings.usage_token_unit,
+                t,
+                local,
+            ))
             .when(data.more, |body| {
-                body.child(div().px(px(6.)).pb(px(8.)).child(t.tr(
-                    "Only the latest page of turns is shown.",
-                    "这里只显示最近一页的轮次。",
-                )))
+                body.child(
+                    div()
+                        .px(px(6.))
+                        .pb(px(8.))
+                        .child(t.tr("Only the latest page is shown.", "这里只显示最近一页。")),
+                )
             })
             .child(table(app, width, gutter, cx));
     }
@@ -154,8 +169,8 @@ fn empty(failed: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
             "Alert02Icon",
             t.tr("Couldn't read the requests", "读不到请求"),
             t.tr(
-                "Kettu couldn’t load messages for this session.",
-                "无法加载这个会话的消息。",
+                "The agent’s request log is unavailable or could not be read.",
+                "此智能体未提供请求记录，或记录暂时无法读取。",
             ),
         )
     } else {
@@ -232,16 +247,19 @@ fn inset(edge: Hsla) -> Vec<BoxShadow> {
     ]
 }
 
-fn note(t: Theme) -> Div {
+fn note(t: Theme, local: bool) -> Div {
     row().items_start().gap(px(8.)).mx(px(2.)).mt(px(2.)).mb(px(12.))
         .px(px(10.5)).py(px(9.)).rounded(px(12.))
         .bg(t.c("bg-subtle")).border(px(0.5)).border_color(t.c("border-subtle"))
         .text_color(t.c("text-secondary"))
         .child(icon("InformationCircleIcon", 14., t.c("text-tertiary")).mt(px(2.)))
-        .child(div().flex_1().min_w_0().child(t.tr(
+        .child(div().flex_1().min_w_0().child(if local { t.tr(
+            "Counts come from the agent’s log. Some agents report one record per turn. Raw messages and tool inputs stay private.",
+            "统计来自智能体日志，部分智能体仅按轮次记录。此处不显示消息原文和工具输入。",
+        ) } else { t.tr(
             "This agent speaks ACP, which reports each turn rather than each request to the model, and rarely any tokens. Kettu shows the messages it exchanged since it started. Earlier turns are not kept.",
             "这个智能体走 ACP，只报每一轮，不报每次请求，也很少报 token。这里是 Kettu 这次启动以来和它收发的消息，更早的轮没有留下。",
-        )))
+        ) }))
 }
 
 fn card(t: Theme) -> Div {
@@ -252,14 +270,21 @@ fn card(t: Theme) -> Div {
         .shadow(elevated_card_shadow(t, t.c("border-subtle")))
 }
 
-fn totals(rows: &[Row], width: f32, unit: TokenUnit, t: Theme) -> Div {
+fn totals(rows: &[Row], width: f32, unit: TokenUnit, t: Theme, local: bool) -> Div {
     let sum = |f: fn(&Row) -> u64| rows.iter().map(f).fold(0u64, u64::saturating_add);
     let mut used = rows.iter().filter_map(Row::token_total);
     let total = used
         .next()
         .map(|first| used.fold(first, u64::saturating_add));
     let cells = [
-        (t.tr("Turns", "轮"), exact(rows.len() as u64)),
+        (
+            if local {
+                t.tr("Requests", "请求")
+            } else {
+                t.tr("Turns", "轮")
+            },
+            exact(rows.len() as u64),
+        ),
         (t.tr("Messages", "消息"), exact(sum(|r| r.records))),
         (t.tr("Tools", "工具"), exact(sum(|r| r.tools))),
         (
@@ -414,7 +439,11 @@ fn table(app: &Workbench, width: f32, gutter: f32, cx: &mut Context<Workbench>) 
                 .line_height(px(16.))
                 .child(div().w(px(14.)).flex_none())
                 .child(div().w(px(56.)).flex_none())
-                .child(div().flex_1().min_w_0().child(t.tr("Turn", "轮"))),
+                .child(div().flex_1().min_w_0().child(if app.live.is_some() {
+                    t.tr("Model", "模型")
+                } else {
+                    t.tr("Turn", "轮")
+                })),
             [
                 t.tr("Sent", "发出").into(),
                 t.tr("Updates", "更新").into(),
@@ -431,7 +460,9 @@ fn table(app: &Workbench, width: f32, gutter: f32, cx: &mut Context<Workbench>) 
         let live = request.status == "running" && app.sessions[session].running;
         let failed = request.status == "failed";
         let id = request.id.clone();
-        let prompt = if request.prompt.is_empty() {
+        let prompt = if request.prompt.is_empty() && app.live.is_some() {
+            t.tr("Not reported", "未提供").to_owned()
+        } else if request.prompt.is_empty() {
             t.tr("Earlier turn", "更早的一轮").to_owned()
         } else {
             request.prompt.clone()
@@ -649,12 +680,17 @@ fn request_detail(request: &Row, width: f32, app: &Workbench, cx: &mut Context<W
             groups = groups.children(parts.iter().map(|part| group(part, glyph, t)));
         }
     }
-    let raw = section(
-        t.tr("Raw", "原文").to_owned(),
-        t.tr("JSON-RPC as Kettu exchanged it", "Kettu 收发的 JSON-RPC"),
-        t,
-    )
-    .child(json::block(app, cx));
+    body = body.child(groups);
+    if app.live.is_none() {
+        body = body.child(
+            section(
+                t.tr("Raw", "原文").to_owned(),
+                t.tr("JSON-RPC as Kettu exchanged it", "Kettu 收发的 JSON-RPC"),
+                t,
+            )
+            .child(json::block(app, cx)),
+        );
+    }
     test_target(col(), "request-detail")
         .w_full()
         .min_w_0()
@@ -663,7 +699,7 @@ fn request_detail(request: &Row, width: f32, app: &Workbench, cx: &mut Context<W
         .pr(px(2.))
         .pt(px(2.))
         .pb(px(8.))
-        .child(body.child(groups).child(raw))
+        .child(body)
 }
 
 fn token_split(request: &Row, total: u64, width: f32, t: Theme) -> Div {
@@ -780,6 +816,16 @@ fn section(title: String, meta: &'static str, t: Theme) -> Div {
 }
 
 fn group(part: &Part, glyph: &'static str, t: Theme) -> Div {
+    let label = match part.label.as_str() {
+        "prompt" => t.tr("Prompt", "提示词"),
+        "tool-result" => t.tr("Tool result", "工具结果"),
+        "attachment" => t.tr("Attachment", "附件"),
+        "thinking" => t.tr("Reasoning", "推理"),
+        "text" => t.tr("Text", "文本"),
+        "tool-call" => t.tr("Tool call", "工具调用"),
+        "other" => t.tr("Other", "其他"),
+        other => other,
+    };
     row()
         .min_w_0()
         .gap(px(8.))
@@ -801,7 +847,7 @@ fn group(part: &Part, glyph: &'static str, t: Theme) -> Div {
                 } else {
                     t.c("text-primary")
                 })
-                .child(part.label.clone()),
+                .child(label.to_owned()),
         )
         .child(
             div()

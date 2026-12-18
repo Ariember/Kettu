@@ -22,11 +22,11 @@ export async function initTestRepository(project) {
   await run('branch', 'second')
 }
 
-export async function verifyWorkspace({ project, desktop, read, step }) {
+export async function verifyWorkspace({ project, projectHandle, desktop, read, step }) {
   let token = 0
   const events = []
-  async function call(service, data, expectedError) {
-    const req = { v: 1, op: 'service', service, id: 9, token: ++token, data }
+  async function call(service, data, expectedError, id = 9) {
+    const req = { v: 1, op: 'service', service, id, token: ++token, data }
     desktop.stdin.write(JSON.stringify(req) + '\n')
     for (;;) {
       const frame = await read()
@@ -37,7 +37,7 @@ export async function verifyWorkspace({ project, desktop, read, step }) {
       }
       assert.equal(frame.token, req.token)
       assert.equal(frame.service, service)
-      assert.equal(frame.id, 9)
+      assert.equal(frame.id, id)
       assert.equal(frame.error, expectedError)
       return frame.data
     }
@@ -45,6 +45,20 @@ export async function verifyWorkspace({ project, desktop, read, step }) {
   const file = (action, params, error) => call('files', { project, action, ...params }, error)
   const git = (action, params) => call('git', { project, action, ...params })
   const term = (action, params) => call('terminal', { project, action, ...params })
+  step('pin, unpin and re-pin the new project')
+  assert.ok(projectHandle)
+  for (const pinned of [true, false, true]) {
+    const change = await call(
+      'projects',
+      { action: 'pin', handle: projectHandle, pinned },
+      undefined,
+      0,
+    )
+    assert.equal(change.project.path, project)
+    assert.equal(change.project.handle, projectHandle)
+    if (pinned) assert.equal(typeof change.project.pinnedAt, 'number')
+    else assert.equal(change.project.pinnedAt, null)
+  }
   step('settings read and write')
   const settings = await call('settings', { action: 'get' })
   assert.equal(settings.usage.fromComputer, false)

@@ -34,7 +34,7 @@ impl Pane {
     pub(crate) fn available_in_live(self) -> bool {
         !matches!(
             self,
-            Self::SideChat | Self::Swarm | Self::Requests | Self::Diff
+            Self::Swarm | Self::Diff | Self::Artifacts | Self::Deck
         )
     }
 }
@@ -72,6 +72,9 @@ impl Item {
     }
 
     fn label(self, t: Theme) -> &'static str {
+        if self.id == "surface-open-project" {
+            return t.tr("Open project…", "打开项目…");
+        }
         match self.tab {
             Some(tab) => tab.label(t),
             None => match self.id {
@@ -110,7 +113,11 @@ impl Availability {
         push("surface-terminal", Some(Pane::Terminal), Some("T"), project);
         push("surface-browser", None, None, Some(Unsupported));
         push("surface-devices", None, None, first.or(Some(Unsupported)));
-        push("surface-files", Some(Pane::Files), Some("F"), project);
+        if self.live && !self.project {
+            push("surface-open-project", Some(Pane::Files), Some("F"), None);
+        } else {
+            push("surface-files", Some(Pane::Files), Some("F"), project);
+        }
         push("surface-git", Some(Pane::Git), Some("G"), project);
         push(
             "surface-board",
@@ -134,11 +141,9 @@ impl Availability {
             push("surface-deck", Some(Pane::Deck), None, None);
         }
         if self.live {
-            for item in &mut items {
-                if item.tab.is_some_and(|tab| !tab.available_in_live()) {
-                    item.off = Some(Unsupported);
-                }
-            }
+            // Keep the native picker limited to working tools. The preview's
+            // disabled page and device rows have no live panel behind them.
+            items.retain(|item| item.tab.is_some_and(Pane::available_in_live));
         }
         items
     }
@@ -232,6 +237,10 @@ impl Workbench {
         }
         self.focus.focus(window, cx);
         match tab {
+            Pane::Files if self.live.is_some() && self.sessions[self.active].project.is_empty() => {
+                self.layout.tabs_menu = false;
+                self.prompt_open_project(window, cx);
+            }
             Pane::Requests => self.open_request_panel(window, cx),
             Pane::Terminal => self.new_terminal_tab(cx),
             _ => self.activate_tab(tab, window, cx),
@@ -625,7 +634,7 @@ mod tests {
     };
 
     #[test]
-    fn live_picker_skips_unavailable_host_actions_even_after_the_first_message() {
+    fn live_picker_supports_session_tools_after_the_first_message() {
         let items = Availability {
             live: true,
             project: true,
@@ -636,10 +645,27 @@ mod tests {
         .items();
         for tab in [Pane::SideChat, Pane::Requests] {
             let item = items.iter().find(|i| i.tab == Some(tab)).unwrap();
-            assert_eq!(item.off, Some(Unavailable::Unsupported));
-            assert_eq!(selection(&items, Some(tab), "enter"), None);
+            assert_eq!(item.off, None);
+            assert_eq!(selection(&items, Some(tab), "enter"), Some(tab));
         }
-        assert_eq!(selection(&items, None, "r"), None);
+        assert_eq!(selection(&items, None, "r"), Some(Pane::Requests));
+        assert!(items.iter().all(|item| item.tab.is_some()));
+        assert_eq!(selection(&items, None, "a"), None);
+        assert!(!Pane::Artifacts.available_in_live());
+        assert!(!Pane::Swarm.available_in_live());
+        assert!(!Pane::Diff.available_in_live());
+        let draft = Availability {
+            live: true,
+            requests: true,
+            ..EMPTY
+        }
+        .items();
+        for tab in [Pane::SideChat, Pane::Requests] {
+            assert_eq!(selection(&draft, Some(tab), "enter"), None);
+        }
+        assert_eq!(selection(&draft, None, "home"), Some(Pane::Files));
+        assert!(draft.iter().any(|item| item.id == "surface-open-project"));
+        assert!(!items.iter().any(|item| item.id == "surface-open-project"));
         assert_eq!(selection(&items, None, "f"), Some(Pane::Files));
     }
 

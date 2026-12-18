@@ -14,6 +14,8 @@ pub(crate) enum Route {
     None,
     Hidden,
     Fork,
+    Claude,
+    Codex,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -137,6 +139,23 @@ impl Blocked {
 impl State {
     pub(crate) fn pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(crate) fn has_pending_draft(&self) -> bool {
+        matches!(
+            self.pending.as_ref().map(|pending| &pending.command),
+            Some(Command::Ask { question, quote })
+                if !question.trim().is_empty()
+                    || quote.as_deref().is_some_and(|q| !q.trim().is_empty())
+        )
+    }
+
+    pub(crate) fn detached(&mut self) {
+        // The next replica owns a new queue and undo history. Acknowledge no
+        // old command, and leave the user's editor and sequence number intact.
+        self.pending = None;
+        self.can_undo = false;
+        self.chat = Chat::default();
     }
 
     pub(crate) fn disconnected(&mut self) {
@@ -402,5 +421,30 @@ mod tests {
             state.begin(ask("not available")),
             Err(Blocked::Unavailable)
         ));
+    }
+
+    #[test]
+    fn pending_draft_only_reports_unacknowledged_side_questions() {
+        let mut state = available();
+        assert!(!state.has_pending_draft());
+
+        state.chat.entries.push(response(Status::Answering));
+        state.begin(Command::Stop).unwrap();
+        assert!(!state.has_pending_draft());
+        state.finish(1, true);
+
+        state.begin(Command::Clear { undo: false }).unwrap();
+        assert!(!state.has_pending_draft());
+        state.finish(2, true);
+
+        state.begin(ask("follow up")).unwrap();
+        assert!(state.has_pending_draft());
+        state.finish(3, true);
+        assert!(!state.has_pending_draft());
+
+        state.begin(ask("interrupted")).unwrap();
+        assert!(state.has_pending_draft());
+        state.detached();
+        assert!(!state.has_pending_draft());
     }
 }

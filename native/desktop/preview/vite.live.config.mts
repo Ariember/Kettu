@@ -1,15 +1,20 @@
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
-import { csstreeInlineData } from '../../../tools/build/csstree-inline-data'
-import { pageRuntime } from '../../../tools/build/page-runtime'
-import { ssh2PureJs } from '../../../tools/build/ssh2-pure-js'
+import { csstreeInlineData } from '../../../tools/build/csstree-inline-data.ts'
+import { pageRuntime } from '../../../tools/build/page-runtime.ts'
+import { ssh2PureJs } from '../../../tools/build/ssh2-pure-js.ts'
+import {
+  agentMarkNotice,
+  standaloneThirdPartyNotices,
+} from '../../../tools/build/third-party-notices.ts'
 
 const root = fileURLToPath(new URL('../../..', import.meta.url))
 const source = (file: string): string => resolve(root, 'src/agent-host', file)
 
 export default defineConfig(({ mode }) => {
-  const entry = mode === 'service-check' ? 'live-service' : 'live-host'
+  const packaged = mode === 'desktop'
+  const entry = packaged ? 'desktop' : mode === 'service-check' ? 'live-service' : 'live-host'
   return {
     root,
     envDir: false,
@@ -36,6 +41,20 @@ export default defineConfig(({ mode }) => {
       ssh2PureJs(),
       csstreeInlineData(),
       pageRuntime(resolve(root, 'src/shared/artifact-runtime/runtime.ts')),
+      packaged &&
+        standaloneThirdPartyNotices(
+          root,
+          [
+            'node-pty',
+            '@fontsource-variable/inter',
+            '@fontsource-variable/manrope',
+            '@fontsource-variable/jetbrains-mono',
+            '@fontsource-variable/source-serif-4',
+            '@hugeicons/core-free-icons',
+            'country-flag-icons',
+          ],
+          [agentMarkNotice(root)],
+        ),
     ],
     build: {
       ssr: true,

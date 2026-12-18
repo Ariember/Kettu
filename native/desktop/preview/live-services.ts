@@ -5,7 +5,11 @@ import type { Locale } from '@shared/locale'
 import { AccountService } from './live-account'
 import { FilesService } from './live-files'
 import { GitService } from './live-git'
+import { OptionsService } from './live-options'
+import { ProjectsService, type ProjectDirectory } from './live-projects'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
+import { SearchService } from './live-search'
+import { SessionsService } from './live-sessions'
 import { SettingsService, type LiveSettings } from './live-settings'
 import { TerminalService } from './live-terminal'
 import { UsageService } from './live-usage'
@@ -19,7 +23,12 @@ export interface DesktopRuntime {
 
 interface Bindings {
   port: HostRequester
+  sessionDirectory: import('./live-sessions').SessionDirectory
+  projectForPin: ProjectDirectory['forPin']
+  restoredProject(session: string): Promise<import('@shared/agent-host').Project | undefined>
   listed(session: string): boolean
+  activeOptions(id: number, epoch: number): import('./replica').ActiveOptions | undefined
+  draftOptions(id: number): Pick<import('./live-agents').LiveAgents, 'draftEffort'> | undefined
   project(path: unknown): string
   session(id: number): string
 }
@@ -71,6 +80,14 @@ export class LiveServices {
         return new TerminalService(context)
       case 'usage':
         return new UsageService(context)
+      case 'search':
+        return new SearchService(context)
+      case 'options':
+        return new OptionsService(context)
+      case 'projects':
+        return new ProjectsService(context)
+      case 'sessions':
+        return new SessionsService(context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings)

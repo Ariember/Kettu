@@ -1,6 +1,7 @@
-// The isolated host owns side-chat execution, history, cancellation and undo. Only
+// The host owns side-chat execution, history, cancellation and undo. Only
 // the text, queue handles and route needed by the native pane leave the adapter.
 import { isDeepStrictEqual } from 'node:util'
+import { harnessOf, isAgentId } from '@shared/agents'
 import { redactLogText } from '@shared/log/process-log'
 import type { SessionView, SideChatEntry, SideChatView } from '@shared/thread'
 import type { HostRequester } from './replica'
@@ -29,7 +30,7 @@ interface Answer extends Question {
 }
 
 export interface WireSideChat {
-  route: 'hidden' | 'fork' | 'none'
+  route: SideChatView['route']
   entries: Answer[]
   queue: Question[]
   omitted: number
@@ -65,10 +66,10 @@ function question(item: Question): Question | null {
   }
 }
 
-function answer(item: SideChatEntry): Answer | null {
+function answer(item: SideChatEntry, agent: SessionView['agentId']): Answer | null {
   const { status } = item
   if (
-    item.agentId !== 'fake-agent' ||
+    item.agentId !== agent ||
     (status !== 'answering' &&
       status !== 'answered' &&
       status !== 'stopped' &&
@@ -93,21 +94,33 @@ function answer(item: SideChatEntry): Answer | null {
   return result
 }
 
-function sideOf(session: SessionView): SideChatView | undefined {
-  return session.agentId === 'fake-agent' && session.origin !== 'subagent'
-    ? session.sideChat
-    : undefined
+export function canReadSession(session: SessionView, live: boolean): boolean {
+  return live
+    ? session.origin === 'user' &&
+        isAgentId(session.agentId) &&
+        harnessOf(session.agentId) !== 'fake-agent'
+    : session.agentId === 'fake-agent' && session.origin !== 'subagent'
 }
 
-export function displaySideChat(session: SessionView): WireSideChat {
-  const side = sideOf(session)
-  const route = side?.route === 'fork' || side?.route === 'hidden' ? side.route : 'none'
+function sideOf(session: SessionView, live: boolean): SideChatView | undefined {
+  return canReadSession(session, live) ? session.sideChat : undefined
+}
+
+function routeOf(side: SideChatView | undefined, live: boolean): WireSideChat['route'] {
+  if (side?.route === 'fork' || side?.route === 'hidden') return side.route
+  if (live && (side?.route === 'codex' || side?.route === 'claude')) return side.route
+  return 'none'
+}
+
+export function displaySideChat(session: SessionView, live = false): WireSideChat {
+  const side = sideOf(session, live)
+  const route = routeOf(side, live)
   const entries: Answer[] = []
   const queue: Question[] = []
   if (!side) return { route, entries, queue, omitted: 0 }
   let remaining = HISTORY_UNITS
   for (const item of side.entries.slice(-HISTORY).reverse()) {
-    const entry = answer(item)
+    const entry = answer(item, session.agentId)
     if (!entry) continue
     remaining -=
       entry.id.length + entry.question.length + (entry.quote?.length ?? 0) + entry.answer.length
@@ -115,7 +128,7 @@ export function displaySideChat(session: SessionView): WireSideChat {
     entries.push(entry)
   }
   for (const item of side.queue?.slice(0, QUEUE) ?? []) {
-    if (item.agentId != null && item.agentId !== 'fake-agent') continue
+    if (item.agentId != null && item.agentId !== session.agentId) continue
     const pending = question(item)
     if (pending) queue.push(pending)
   }
@@ -126,6 +139,8 @@ export function displaySideChat(session: SessionView): WireSideChat {
 // Owned by one replica generation. Independent of the main prompt/permission queue,
 // but side operations themselves must run in order (notably clear followed by undo).
 export class SideChannel {
+  constructor(private readonly live = false) {}
+
   private source: SideChatView | undefined
   private last: WireSideChat | undefined
   private tail: Promise<void> = Promise.resolve()
@@ -133,11 +148,11 @@ export class SideChannel {
   private canUndo = false
 
   changed(session: SessionView, hasMessages: boolean): WireSideChat | null {
-    const source = hasMessages ? sideOf(session) : undefined
+    const source = hasMessages ? sideOf(session, this.live) : undefined
     if (source === this.source) return null
     this.source = source
     const next = source
-      ? displaySideChat(session)
+      ? displaySideChat(session, this.live)
       : { route: 'none' as const, entries: [], queue: [], omitted: 0 }
     if (isDeepStrictEqual(this.last, next)) return null
     this.last = next
@@ -158,14 +173,14 @@ export class SideChannel {
       .then(async () => {
         const view = current() ? session() : undefined
         if (!view) return false
-        const chat = sideOf(view)
-        if (!chat || (chat.route !== 'fork' && chat.route !== 'hidden')) return false
+        const chat = sideOf(view, this.live)
+        if (!chat || routeOf(chat, this.live) === 'none') return false
         const sessionId = view.id
         switch (request.op) {
           case 'sideask': {
             // A borrowed answer agent could otherwise become the fallback if the
             // primary route changed between the patch and the host operation.
-            if (chat.answerAgent != null && chat.answerAgent !== 'fake-agent') return false
+            if (chat.answerAgent != null && chat.answerAgent !== view.agentId) return false
             const result = await port.request('sessions.sideAsk', {
               sessionId,
               question: request.question,

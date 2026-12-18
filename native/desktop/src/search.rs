@@ -1,6 +1,7 @@
 mod find;
 mod global;
 mod index;
+mod live;
 mod outline;
 
 use gpui::{AnyElement, Context, Entity, KeyDownEvent, Subscription, Window, prelude::*};
@@ -26,6 +27,8 @@ pub(crate) struct Search {
     last_zh: Option<bool>,
     index: IndexStore,
     global: GlobalState,
+    history: live::History,
+    reveal: Option<live::Reveal>,
     find: FindState,
     outline: OutlineState,
 }
@@ -41,6 +44,7 @@ impl Workbench {
                     if matches!(event, InputEvent::Change) {
                         this.finder.global.selected = 0;
                         this.finder.global.invalidate();
+                        this.finder.history = Default::default();
                         cx.notify();
                     }
                 },
@@ -88,10 +92,17 @@ impl Workbench {
             self.finder.last_zh = Some(zh);
             let t = self.theme;
             if let Some(inp) = self.finder.global_input.clone() {
-                let ph = t.tr(
-                    "Search sessions, Bots, tasks and more",
-                    "搜索会话、Bot、需求、产物等",
-                );
+                let ph = if self.live.is_some() {
+                    t.tr(
+                        "Search sessions and local history",
+                        "搜索会话和本机历史消息",
+                    )
+                } else {
+                    t.tr(
+                        "Search sessions, Bots, tasks and more",
+                        "搜索会话、Bot、需求、产物等",
+                    )
+                };
                 inp.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
             }
             if let Some(inp) = self.finder.find_input.clone() {
@@ -115,6 +126,8 @@ impl Workbench {
 
     pub(crate) fn begin_search(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_finder_inputs(window, cx);
+        self.finder.history = Default::default();
+        self.finder.reveal = None;
         self.sidebar.close_popups();
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
@@ -277,6 +290,7 @@ impl Workbench {
                     });
                     self.finder.global.selected = 0;
                     self.finder.global.invalidate();
+                    self.finder.history = Default::default();
                     cx.notify();
                 } else {
                     self.dismiss(window, cx);
@@ -353,8 +367,9 @@ impl Workbench {
                 let dir = if m.shift { -1 } else { 1 };
                 match mode {
                     Mode::Global => {
-                        let next = self.finder.global.scope.step(dir);
-                        self.finder.global.set_scope(next);
+                        let live = self.live.is_some();
+                        let next = self.finder.global.scope.step(dir, live);
+                        self.finder.global.set_scope(next, live);
                         cx.notify();
                     }
                     Mode::Find => self.step_find(dir, true, window, cx),

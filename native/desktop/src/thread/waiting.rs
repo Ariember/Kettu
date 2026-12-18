@@ -9,7 +9,6 @@ use crate::{
 use gpui::{AnyElement, Context, Div, KeyDownEvent, Window, canvas, div, prelude::*};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-#[derive(Clone, PartialEq, Eq)]
 struct Target {
     session: usize,
     index: usize,
@@ -19,6 +18,18 @@ struct Target {
 }
 
 impl Target {
+    fn matches(&self, other: &Self) -> bool {
+        self.session == other.session
+            && self.index == other.index
+            && self.choice == other.choice
+            && self.expanded == other.expanded
+            && match (&self.review, &other.review) {
+                (None, None) => true,
+                (Some(old), Some(current)) => Arc::ptr_eq(old, current),
+                _ => false,
+            }
+    }
+
     fn new(session: usize, index: usize, card: Option<Card<'_>>) -> Self {
         Self {
             session,
@@ -90,7 +101,7 @@ impl Workbench {
             || !self.sessions[id].waiting
             || !self.composer.editor_focused(window, cx)
             || self.composer.has_pending_input(cx)
-            || stroke.is_ime_in_progress()
+            || crate::keys::is_ime_preedit(stroke)
         {
             return false;
         }
@@ -102,7 +113,14 @@ impl Workbench {
         };
         let card = self.host.as_ref().and_then(|h| h.review_card(id, index));
         let target = Target::new(id, index, card);
-        if self.thread.waiting.0.borrow().as_ref() != Some(&target) {
+        if !self
+            .thread
+            .waiting
+            .0
+            .borrow()
+            .as_ref()
+            .is_some_and(|painted| painted.matches(&target))
+        {
             self.sessions[id].reveal(index);
             cx.notify();
             return true;
@@ -114,7 +132,7 @@ impl Workbench {
         }
         if target.expanded {
             if reject && let Some(review) = &target.review {
-                self.change_choice(id, index, review, None, cx);
+                self.change_choice(id, index, review, None, window, cx);
             }
             return true;
         }

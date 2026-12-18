@@ -25,6 +25,10 @@ use controls::{RowState, card, empty_state_card, ghost_btn, page_header};
 pub(crate) use shortcuts_page::{SHORTCUT_DEFS, combo_to_caps};
 use shortcuts_page::{ShortcutsState, render_shortcuts_page};
 
+pub(crate) fn live_shortcut(action: &str) -> bool {
+    !matches!(action, "toggleWindow" | "toggleSwarm")
+}
+
 pub(crate) const fn host_os_mark() -> &'static str {
     if cfg!(target_os = "macos") {
         "AppleMark"
@@ -51,7 +55,7 @@ impl LanguagePref {
         sys_locale::get_locale().is_some_and(|s| s.to_ascii_lowercase().starts_with("zh"))
     }
 
-    fn is_zh(self, system_zh: bool) -> bool {
+    pub(crate) fn is_zh(self, system_zh: bool) -> bool {
         match self {
             Self::System => system_zh,
             Self::English => false,
@@ -675,7 +679,7 @@ impl Workbench {
         let query_str = search_input.read(cx).value().to_string();
         self.settings.search_text.clone_from(&query_str);
         let searching = !query_str.trim().is_empty();
-        let results = search_catalog(&query_str);
+        let results = search_catalog(&query_str, self.live.is_some());
 
         let current = self.settings.section;
         let focus = window.use_state(cx, |_, cx| {
@@ -717,7 +721,11 @@ impl Workbench {
             cx,
         );
 
-        let page_content = if self.live.is_some() && !self.live_settings.loaded() {
+        // Offline diagnostics must remain accessible when the host cannot start.
+        let page_content = if self.live.is_some()
+            && !self.live_settings.loaded()
+            && (searching || current != SectionId::About)
+        {
             local::connection(self, cx)
         } else if searching {
             self.render_search_results_page(&query_str, &results, &search_input, cx)
@@ -810,7 +818,7 @@ impl Workbench {
                         || key.modifiers.alt
                         || key.modifiers.platform
                         || this.settings.shortcuts.recording.is_some()
-                        || key.is_ime_in_progress()
+                        || crate::keys::is_ime_preedit(key)
                         || this.settings.is_composing(window, cx)
                     {
                         return;
@@ -1136,7 +1144,7 @@ impl Workbench {
                                 )
                                 .child(icon("Tick02Icon", 13., t.c("control-on"))),
                         )
-                        .child(
+                        .when(self.live.is_none(), |el| el.child(
                             row()
                                 .id("host-opt-add-remote")
                                 .role(gpui::Role::Button)
@@ -1166,7 +1174,7 @@ impl Workbench {
                                         .text_color(t.c("shell-muted"))
                                         .child(t.tr("Add computer…", "添加电脑…")),
                                 ),
-                        ),
+                        )),
                 )
             });
 
@@ -1241,6 +1249,11 @@ impl Workbench {
         search: &SidebarSearch<'_>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        if self.live.is_some() && !sec.available_in_live() {
+            // ScrollHandle and the tab order share stable child indices.
+            // Reserve the index without creating a visible or focusable row.
+            return div().id(("settings-hidden", sec.index())).h(px(0.));
+        }
         let t = self.theme;
         let searching = search.searching;
         let hit_count = search.results.per_section[sec.index()];
@@ -1263,17 +1276,24 @@ impl Workbench {
             })
             .flex_shrink_0()
             .mt(px(gap))
-            .when(sec == APP_SECTIONS[0], |s| {
-                s.mt(px(12.)).relative().child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(-6.))
-                        .h(px(0.5))
-                        .bg(t.c("border-subtle")),
-                )
-            })
+            .when(
+                sec == if self.live.is_some() {
+                    SectionId::About
+                } else {
+                    APP_SECTIONS[0]
+                },
+                |s| {
+                    s.mt(px(12.)).relative().child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(px(-6.))
+                            .h(px(0.5))
+                            .bg(t.c("border-subtle")),
+                    )
+                },
+            )
             .cursor_pointer()
             .h(px(height))
             .px(px(6.))
@@ -1573,6 +1593,40 @@ mod tests {
         assert_eq!((wide.left, wide.width), (110., 1060.));
         assert_eq!((wide.top, wide.height), (56., 708.));
         assert_eq!((wide.nav_width, wide.content_width), (236., 814.));
+    }
+
+    #[test]
+    fn live_search_excludes_unavailable_sections_and_browser_engine_controls() {
+        for query in ["global hotkey", "toggleSwarm"] {
+            assert!(!search_catalog(query, false).hits.is_empty());
+            assert!(
+                search_catalog(query, true)
+                    .hits
+                    .iter()
+                    .all(|hit| { !matches!(hit.row_id, "shortcut-global-toggle" | "toggleSwarm") })
+            );
+        }
+        for query in ["Remote", "WebView", "Updates", "代理", "usage", "设置"] {
+            let results = search_catalog(query, true);
+            assert!(
+                results
+                    .hits
+                    .iter()
+                    .all(|row| row.section.available_in_live() && row.row_id != "browser-engine")
+            );
+        }
+        assert!(
+            search_catalog("WebView", false)
+                .hits
+                .iter()
+                .any(|row| row.row_id == "browser-engine")
+        );
+        assert!(
+            search_catalog("许可证", true)
+                .hits
+                .iter()
+                .any(|row| row.section == SectionId::About)
+        );
     }
 
     #[test]

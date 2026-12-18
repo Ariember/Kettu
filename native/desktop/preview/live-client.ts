@@ -1,27 +1,35 @@
 import { realpath, stat } from 'node:fs/promises'
-import type { HostEvent, Project, SessionSummary } from '@shared/agent-host'
+import type { HostEvent, SessionSummary } from '@shared/agent-host'
 import { LiveAgents } from './live-agents'
+import { sendLiveMessage } from './live-attachments'
+import { ProjectDirectory } from './live-projects'
 import {
   liveProject,
-  liveSummary,
   parseLiveRequest,
   type LiveRequest,
   type LiveResponse,
+  type PanelRequest,
 } from './live-protocol'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import { ReplicaManager, type HostRequester } from './replica'
+import { liveRequestsPage } from './requests'
+import { isSideOp } from './side'
 import { LiveServices, type DesktopRuntime } from './live-services'
+import { SessionDirectory, userSession } from './live-sessions'
 
 export { LiveAgents }
 export { AccountService } from './live-account'
 export { FilesService } from './live-files'
 export { GitService } from './live-git'
+export { OptionsService } from './live-options'
+export { SearchService } from './live-search'
+export { SessionsService } from './live-sessions'
 export { LiveSettings } from './live-settings'
 export { TerminalService } from './live-terminal'
 export { UsageService } from './live-usage'
 
-const fallback: Record<LiveRequest['op'], SafeErrorCode> = {
-  service: 'request_failed',
+type Command = Exclude<LiveRequest, PanelRequest | { op: 'service' }>
+const fallback: Record<Command['op'], SafeErrorCode> = {
   addproject: 'project_add_failed',
   checkagent: 'agent_check_failed',
   create: 'create_failed',
@@ -39,9 +47,11 @@ const fallback: Record<LiveRequest['op'], SafeErrorCode> = {
 }
 
 function listed(s: SessionSummary): boolean {
-  return (
-    s.origin === 'user' && !s.prepared && !s.archivedAt && !s.scratch && s.agentId !== 'fake-agent'
-  )
+  return userSession(s) && s.archivedAt == null
+}
+
+function panelRequest(req: LiveRequest): req is PanelRequest {
+  return isSideOp(req.op) || req.op === 'context' || req.op === 'requests'
 }
 
 // A desktop row never changes host identity in this connection. Only visible rows
@@ -50,11 +60,14 @@ export class LiveClient {
   private readonly drafts = new Map<number, LiveAgents>()
   private readonly replicas: ReplicaManager
   private readonly services: LiveServices
-  private readonly projects = new Map<string, Project>()
-  private readonly sessions = new Set<string>()
+  private readonly projects = new ProjectDirectory()
+  private readonly sessions = new SessionDirectory(
+    (id) => this.pending.has(id) || this.drafts.has(id),
+  )
   private readonly bindings = new Map<number, string>()
   private readonly epochs = new Map<number, number>()
   private readonly pending = new Map<number, Promise<void>>()
+  private readonly panels = new Set<Promise<void>>()
   private closing = false
 
   constructor(
@@ -65,14 +78,33 @@ export class LiveClient {
     this.services = new LiveServices(
       {
         port,
+        sessionDirectory: this.sessions,
+        projectForPin: (handle) => (this.closing ? undefined : this.projects.forPin(handle)),
+        restoredProject: async (session) => {
+          const row = this.sessions.get(session)
+          if (!row || row.archivedAt != null) throw new PreviewError('session_closed')
+          const known = this.projects.get(row.projectPath)
+          if (known && !known.missing) return known
+          // Unarchiving can re-register a project. Only the exact active root returned by
+          // the host may be added to the existing project allowlist.
+          const projects = await this.port.request('projects.list', undefined)
+          const project = projects.find((p) => p.path === row.projectPath && p.archivedAt == null)
+          const current = this.sessions.get(session)
+          if (!project || current?.handle !== row.handle || current.archivedAt != null) return
+          return this.projects.track(project)
+        },
         listed: (session) => this.sessions.has(session),
+        activeOptions: (id, epoch) =>
+          this.epochs.get(id) === epoch ? this.replicas.activeOptions(id) : undefined,
+        draftOptions: (id) =>
+          this.bindings.has(id) || this.pending.has(id) ? undefined : this.drafts.get(id),
         project: (path) => {
           if (typeof path !== 'string') throw new PreviewError('invalid_path')
           return this.project(path)
         },
         session: (id) => {
           const key = this.bindings.get(id)
-          if (!key) throw new PreviewError('session_not_started')
+          if (!key || !this.sessions.has(key)) throw new PreviewError('session_not_started')
           return key
         },
       },
@@ -84,13 +116,21 @@ export class LiveClient {
       projectPath: null,
       live: true,
       emit: (frame) => {
-        if (this.closing || (frame.op !== 'thread' && frame.op !== 'error')) return
+        if (this.closing || (frame.op !== 'thread' && frame.op !== 'side' && frame.op !== 'error'))
+          return
         const id = frame.id
         if (id === undefined) return
         const epoch = this.epochs.get(id)
-        if (epoch === undefined) return
-        if (frame.op === 'thread') this.emit({ ...frame, epoch })
-        else this.emit({ v: 1, op: 'failure', action: 'snapshot', id, error: frame.error, epoch })
+        const key = this.bindings.get(id)
+        const summary = key && this.sessions.get(key)
+        if (epoch === undefined || !summary || summary.archivedAt != null) return
+        if (frame.op === 'side') {
+          this.emit({ ...frame, epoch })
+        } else if (frame.op === 'thread') {
+          // User titles live in the host index. Thread snapshots carry only the agent's title.
+          const info = frame.info && { ...frame.info, title: summary.title }
+          this.emit({ ...frame, info, epoch })
+        } else this.emit({ v: 1, op: 'failure', action: 'snapshot', id, error: frame.error, epoch })
       },
     })
   }
@@ -99,18 +139,14 @@ export class LiveClient {
     const [projects, sessions, agents] = await Promise.all([
       this.port.request('projects.list', undefined),
       this.port.request('sessions.list', { excludeArchived: true }),
-      new LiveAgents(this.port).list(),
+      new LiveAgents(this.port).list((status) => this.replicas.receiveAgentStatus(status, true)),
     ])
-    for (const project of projects) {
-      if (!project.archivedAt) this.projects.set(project.path, project)
-    }
     const visible = sessions.filter(listed)
-    for (const session of visible) this.sessions.add(session.id)
     this.emit({
       v: 1,
       op: 'catalog',
-      projects: [...this.projects.values()].map(liveProject),
-      sessions: visible.map(liveSummary),
+      projects: this.projects.catalog(projects),
+      sessions: visible.map((session) => this.sessions.track(session)),
       agents,
     })
   }
@@ -118,12 +154,23 @@ export class LiveClient {
   receive(event: HostEvent): void {
     if (this.closing) return
     this.services.receive(event)
+    if (event.type === 'agent.status') this.replicas.receiveAgentStatus(event.status)
     if (event.type === 'session.patches') this.replicas.receivePatchBatch(event.batch)
-    if (event.type === 'session.summary' && this.sessions.has(event.summary.id)) {
+    if (event.type === 'session.summary' && this.sessions.matches(event.summary)) {
       // A new session is indexed only by its create response. This avoids a
       // duplicate row when the first summary beats the RPC response.
-      if (listed(event.summary))
-        this.emit({ v: 1, op: 'summary', session: liveSummary(event.summary) })
+      this.emit({ v: 1, op: 'summary', session: this.sessions.track(event.summary) })
+    } else if (event.type === 'session.removed' || event.type === 'session.summary') {
+      const key = event.type === 'session.removed' ? event.sessionId : event.summary.id
+      if (this.sessions.remove(key))
+        this.emit({
+          v: 1,
+          op: 'service',
+          service: 'sessions',
+          id: 0,
+          token: 0,
+          data: { event: 'removed', key },
+        })
     }
   }
 
@@ -142,6 +189,12 @@ export class LiveClient {
       this.services.process(req)
       return
     }
+    // A provider log read or a side answer must never hold up the main turn's Stop.
+    if (panelRequest(req)) {
+      const task = this.panel(req).finally(() => this.panels.delete(task))
+      this.panels.add(task)
+      return
+    }
     // Waiting for a model list or a snapshot must not block another row's Stop.
     const prior = this.pending.get(req.id) ?? Promise.resolve()
     const task = prior
@@ -156,7 +209,10 @@ export class LiveClient {
           error: toSafeErrorCode(error, fallback[req.op]),
           ...('epoch' in req ? { epoch: req.epoch } : {}),
           ...('token' in req ? { token: req.token } : {}),
-          ...('entry' in req ? { entry: req.entry } : {}),
+          ...('entry' in req &&
+          (req.op !== 'choose' || this.replicas.hasPermissionEntry(req.id, req.entry, req.request))
+            ? { entry: req.entry }
+            : {}),
         })
       })
       .finally(() => {
@@ -173,11 +229,8 @@ export class LiveClient {
 
   private async open(id: number, epoch: number, session: string): Promise<void> {
     if (!this.sessions.has(session)) throw new PreviewError('not_found')
-    if (this.bindings.get(id) !== session) {
-      if (this.bindings.has(id) || [...this.bindings.values()].includes(session))
-        throw new PreviewError('invalid_session_id')
-      this.bindings.set(id, session)
-    }
+    this.sessions.bind(id, session)
+    this.bindings.set(id, session)
     if (this.replicas.hasSession(id)) await this.replicas.detach(id)
     this.epochs.set(id, epoch)
     try {
@@ -190,15 +243,56 @@ export class LiveClient {
     }
   }
 
-  private async dispatch(req: Exclude<LiveRequest, { op: 'service' }>): Promise<void> {
+  private async panel(req: PanelRequest): Promise<void> {
+    const { id } = req
+    const epoch = this.epochs.get(id)
+    const sessionId = this.replicas.sessionIdOf(id)
+    if (epoch === undefined || !sessionId || !this.sessions.has(sessionId)) {
+      this.emit({
+        v: 1,
+        op: 'failure',
+        action: req.op,
+        error: 'session_not_started',
+        id,
+        ...('token' in req ? { token: req.token } : {}),
+      })
+      return
+    }
+    const current = () =>
+      !this.closing && this.epochs.get(id) === epoch && this.sessions.has(sessionId)
+    const header = { v: 1, id, epoch } as const
+    try {
+      this.sessions.checkRow(id, req.op)
+      if (req.op === 'context') {
+        const result = await this.replicas.readContext(id)
+        if (current() && result !== 'ignored')
+          this.emit({ ...header, op: 'context', failed: result === 'failed' })
+      } else if (req.op === 'requests') {
+        const page = await this.port.request('sessions.modelRequests', { sessionId })
+        if (current())
+          this.emit({ ...header, op: 'requests', token: req.token, page: liveRequestsPage(page) })
+      } else {
+        const ok = await this.replicas.sideCommand(req, () => !current())
+        if (current() && ok !== null) this.emit({ ...header, op: 'sideack', token: req.token, ok })
+      }
+    } catch {
+      if (!current()) return
+      if (req.op === 'context') this.emit({ ...header, op: 'context', failed: true })
+      else if (req.op === 'requests')
+        this.emit({ ...header, op: 'requests', token: req.token, page: null })
+      else this.emit({ ...header, op: 'sideack', token: req.token, ok: false })
+    }
+  }
+
+  private async dispatch(req: Command): Promise<void> {
     if (this.closing) return
     const { id } = req
+    this.sessions.checkRow(id, req.op)
     switch (req.op) {
       case 'addproject': {
         const path = await realpath(req.path)
         if (!(await stat(path)).isDirectory()) throw new PreviewError('invalid_path')
-        const project = await this.port.request('projects.add', { path })
-        this.projects.set(project.path, project)
+        const project = this.projects.track(await this.port.request('projects.add', { path }))
         this.emit({ v: 1, op: 'project', id, project: liveProject(project) })
         return
       }
@@ -220,13 +314,18 @@ export class LiveClient {
           req.model,
           req.mode,
         )
-        const session = await this.port.request('sessions.create', {
-          ...options,
-          prompt: [{ type: 'text', text: req.text }],
-        })
-        this.sessions.add(session.id)
+        const session = await sendLiveMessage(
+          this.port,
+          req,
+          () => this.project(req.project),
+          (prompt) => {
+            if (this.closing) throw new PreviewError('session_closed')
+            return this.port.request('sessions.create', { ...options, prompt })
+          },
+        )
+        const summary = this.sessions.track(session)
         this.drafts.delete(id)
-        this.emit({ v: 1, op: 'created', id, session: liveSummary(session) })
+        this.emit({ v: 1, op: 'created', id, session: summary })
         // Creation accepted the prompt. A failed subscription can only be
         // recovered by opening this session, never by repeating the prompt.
         try {
@@ -259,11 +358,17 @@ export class LiveClient {
 
     const sessionId = this.replicas.sessionIdOf(id)
     if (!sessionId || !this.epochs.has(id)) throw new PreviewError('session_not_started')
+    const attachmentProject = () => {
+      const session = this.sessions.get(sessionId)
+      if (!session || !this.sessions.has(sessionId)) throw new PreviewError('session_closed')
+      return this.project(session.projectPath)
+    }
     switch (req.op) {
       case 'prompt':
-        await this.port.request('sessions.prompt', {
-          sessionId,
-          content: [{ type: 'text', text: req.text }],
+        await sendLiveMessage(this.port, req, attachmentProject, (content) => {
+          if (this.closing || !this.sessions.has(sessionId))
+            throw new PreviewError('session_closed')
+          return this.port.request('sessions.prompt', { sessionId, content })
         })
         this.emit({ v: 1, op: 'accepted', id })
         return
@@ -274,11 +379,18 @@ export class LiveClient {
       case 'page':
         return this.replicas.loadOlderPage(id)
       case 'queue': {
-        const { itemId } = await this.port.request('sessions.queue', {
-          sessionId,
-          content: [{ type: 'text', text: req.text }],
+        const { itemId } = await sendLiveMessage(this.port, req, attachmentProject, (content) => {
+          if (this.closing || !this.sessions.has(sessionId))
+            throw new PreviewError('session_closed')
+          return this.port.request('sessions.queue', { sessionId, content })
         })
-        this.emit({ v: 1, op: 'queued', id, token: req.token })
+        this.emit({
+          v: 1,
+          op: 'queued',
+          id,
+          token: req.token,
+          ...(itemId !== null && { entry: itemId }),
+        })
         if (req.now && itemId !== null) {
           try {
             await this.port.request('sessions.sendNow', { sessionId, itemId })
@@ -295,7 +407,13 @@ export class LiveClient {
         return
       }
       case 'unqueue':
-        await this.port.request('sessions.unqueue', { sessionId, itemId: req.entry })
+        // The host's removal window owns cleanup of the old attachment copies.
+        // Editing resubmits the local selection, never a retained attachment id.
+        await this.port.request('sessions.unqueue', {
+          sessionId,
+          itemId: req.entry,
+          holdForUndo: true,
+        })
         this.emit({ v: 1, op: 'removed', id, entry: req.entry })
         return
       case 'sendnow':
@@ -306,7 +424,7 @@ export class LiveClient {
   }
 
   async drain(): Promise<void> {
-    await Promise.all([...this.pending.values(), this.services.drain()])
+    await Promise.all([...this.pending.values(), ...this.panels, this.services.drain()])
   }
 
   async close(): Promise<void> {

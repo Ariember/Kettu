@@ -18,6 +18,15 @@ pub(crate) enum Overlay {
     Shortcuts,
 }
 
+impl Page {
+    pub(crate) fn available_in_live(self) -> bool {
+        matches!(
+            self,
+            Self::Chat | Self::Overview | Self::Usage | Self::Settings
+        )
+    }
+}
+
 impl Workbench {
     fn place(&self) -> Place {
         Place {
@@ -80,6 +89,10 @@ impl Workbench {
     }
 
     pub(crate) fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.is_some() && !page.available_in_live() {
+            self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
+            return;
+        }
         if page == Page::Settings {
             if self.overlay != Some(Overlay::Settings) {
                 self.history.push(self.place());
@@ -134,7 +147,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions.get(index).is_some_and(|s| !s.archived) {
+        if self
+            .sessions
+            .get(index)
+            .is_some_and(Session::session_available)
+        {
             self.visit(
                 Place {
                     page: Page::Chat,
@@ -272,21 +289,15 @@ impl Workbench {
     }
 
     pub(crate) fn archive(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live.is_some() {
-            self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
+        let sending = self.host.as_ref().is_some_and(|host| host.sending(index));
+        if let Some(reason) = self.sessions[index].archive_blocker(sending, self.theme) {
+            self.notice(reason, cx);
             return;
         }
-        if self.sessions[index].running
-            || self.sessions[index].waiting
-            || self.sessions[index].queue.has_messages()
-        {
-            self.notice(
-                self.theme.tr(
-                    "Finish the turn and clear the queue before archiving.",
-                    "请先结束当前轮次并清空队列再归档。",
-                ),
-                cx,
-            );
+        if self.live.is_some() {
+            if self.archive_live_session(index, cx) {
+                self.dismiss(window, cx);
+            }
             return;
         }
         if self.split.contains(index) {
@@ -302,6 +313,49 @@ impl Workbench {
         }
         self.history.remove_session(index);
         self.dismiss(window, cx);
+    }
+
+    pub(crate) fn leave_removed_session(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let place = self.place();
+        if self.split.contains(index) {
+            // Removing a pane is not a new visit. Keep the forward stack and
+            // the page the user navigated to while the host was working.
+            let history = std::mem::take(&mut self.history);
+            self.close_split(index, window, cx);
+            self.history = history;
+        }
+        if self.active == index {
+            if let Some(session) = self.sessions.iter().position(Session::session_available) {
+                self.restore(Place { session, ..place }, window, cx);
+            } else {
+                self.new_session(None, window, cx);
+            }
+        }
+        if self.page != place.page || self.place().settings != place.settings {
+            self.restore(
+                Place {
+                    session: self.active,
+                    ..place
+                },
+                window,
+                cx,
+            );
+        } else if matches!(
+            self.overlay,
+            Some(Overlay::Session(i, _) | Overlay::SessionMore(i, _) | Overlay::Rename(i, _))
+                if i == index
+        ) {
+            self.dismiss(window, cx);
+        }
+        self.history.remove_session(index);
+        self.history.reset_cursor();
+        self.sync_live_sessions(cx);
+        cx.notify();
     }
 
     pub(crate) fn notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
@@ -320,13 +374,23 @@ impl Workbench {
 
     pub(crate) fn submit(
         &mut self,
-        text: String,
+        message: crate::composer::Submission,
         now: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let id = self.active;
-        if text.trim().is_empty() {
+        if message.text.trim().is_empty() && !message.has_files() {
+            return false;
+        }
+        if message.has_files() && (self.live.is_none() || self.host.is_none()) {
+            self.notice(
+                self.theme.tr(
+                    "Reconnect to local services before sending attachments.",
+                    "请先重新连接本机服务，再发送附件。",
+                ),
+                cx,
+            );
             return false;
         }
         if let Some(reason) = self.live_reason(id) {
@@ -345,17 +409,20 @@ impl Workbench {
             );
             return false;
         }
-        if self.sessions[id].running || self.sessions[id].queue.has_messages() {
-            if !self.enqueue(text, now, cx) {
+        if self.sessions[id].running
+            || self.sessions[id].queue.has_messages()
+            || (self.live.is_some() && self.host.as_ref().is_some_and(|host| host.sending(id)))
+        {
+            if !self.enqueue(message, now, cx) {
                 return false;
             }
         } else if self.host.is_some() {
-            if !self.send_host(Request::Prompt { text }, cx) {
+            if !self.send_host(Request::Prompt { text: message }, cx) {
                 return false;
             }
             self.sessions[id].running = true;
         } else {
-            self.start_preview(id, text, cx);
+            self.start_preview(id, message.text, cx);
         }
         self.sessions[id].draft.clear();
         self.composer.set_value(String::new(), window, cx);

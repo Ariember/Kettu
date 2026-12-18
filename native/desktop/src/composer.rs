@@ -1,3 +1,5 @@
+mod attachments;
+pub(crate) use attachments::Submission;
 mod completions;
 mod live;
 mod panes;
@@ -296,6 +298,7 @@ enum AttachmentKind {
     File,
     Folder,
     Image,
+    Selected(attachments::Selection),
     Text { content: String },
     Artifact,
 }
@@ -315,6 +318,8 @@ struct SessionComposerState {
     launch_mode: LaunchMode,
     model_override: Option<usize>,
     attachments: Vec<Attachment>,
+    selecting: Option<u64>,
+    returned: std::collections::VecDeque<attachments::ReturnedDraft>,
     dismissed_suggestion: Option<String>,
 }
 
@@ -330,6 +335,8 @@ impl SessionComposerState {
         if !enabled
             || !input_empty
             || !self.attachments.is_empty()
+            || self.selecting.is_some()
+            || !self.returned.is_empty()
             || session.messages.is_empty()
             || session.archived
             || session.running
@@ -495,11 +502,11 @@ fn active_slash_query(text: &str) -> Option<&str> {
 }
 
 fn active_mention_query(text: &str) -> Option<(usize, &str)> {
-    let at = text.rfind('@')?;
+    let (at, sign) = text.rmatch_indices(['@', '＠']).next()?;
     if at > 0 && !text[..at].chars().next_back()?.is_whitespace() {
         return None;
     }
-    let tail = &text[at + 1..];
+    let tail = &text[at + sign.len()..];
     (!tail.contains(char::is_whitespace)).then_some((at, tail))
 }
 
@@ -681,9 +688,11 @@ pub(crate) struct Composer {
     wf_pref_review: bool,
     wf_pref_parallel: bool,
     next_attachment_id: u64,
+    attachment_copies: Vec<std::sync::Weak<[u8]>>,
     pub(crate) open_menu: Option<ComposerMenu>,
     usage: usage::State,
     highlight: completions::Highlight,
+    mention_target: Option<completions::MentionTarget>,
     dismissed_at: Option<(ComposerMenu, Point<Pixels>)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -706,7 +715,7 @@ impl Composer {
                     if !input.read(cx).is_composing() {
                         this.composer.committed = input.read(cx).text().clone();
                         let text = this.composer.committed.to_string();
-                        this.sync_inline_trigger_menu(&text);
+                        this.sync_inline_trigger_menu(&text, window, cx);
                     }
                     cx.notify();
                 }
@@ -748,9 +757,11 @@ impl Composer {
             wf_pref_review: true,
             wf_pref_parallel: true,
             next_attachment_id: 1,
+            attachment_copies: Vec::new(),
             open_menu: None,
             usage: usage::State::default(),
             highlight: completions::Highlight::default(),
+            mention_target: None,
             dismissed_at: None,
             _subscriptions: vec![input_sub, wf_search_sub],
         }
@@ -795,6 +806,7 @@ impl Composer {
         self.is_composing(cx)
             || self.input.read(cx).text().len() > 0
             || !self.drafts.current.attachments.is_empty()
+            || self.drafts.current.selecting.is_some()
             || self.open_menu.is_some()
     }
 
@@ -829,8 +841,18 @@ impl Composer {
 
     pub(crate) fn switch_session(&mut self, from: usize, to: usize) {
         self.open_menu = None;
+        self.mention_target = None;
         self.dismissed_at = None;
         self.drafts.switch(from, to);
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn has_selected_file(&self, path: &str) -> bool {
+        self.drafts.current.attachments.iter().any(|attachment| {
+            attachment
+                .selection()
+                .is_some_and(|item| !item.folder() && item.location() == path)
+        })
     }
 
     fn alloc_attachment_id(&mut self) -> u64 {
@@ -961,7 +983,7 @@ impl Workbench {
         out
     }
 
-    fn mention_candidates(&self) -> Vec<(String, String)> {
+    fn preview_mention_candidates(&self) -> Vec<(String, String)> {
         let project = self
             .sessions
             .get(self.active)
@@ -1005,6 +1027,13 @@ impl Workbench {
         if self.composer.dismissed_at.take() == Some((kind, pos)) {
             return;
         }
+        if self.live.is_some()
+            && matches!(kind, ComposerMenu::Model | ComposerMenu::Permission)
+            && self.composer.open_menu != Some(kind)
+            && !self.is_new_session()
+        {
+            self.load_options(cx);
+        }
         if kind == ComposerMenu::Context {
             self.composer.usage.show_details = false;
             if self.composer.open_menu != Some(kind) {
@@ -1025,6 +1054,7 @@ impl Workbench {
         self.composer.open_menu = None;
         match command {
             "/clear" => {
+                self.composer.drafts.current.selecting = None;
                 self.composer.drafts.current.attachments.clear();
                 self.composer.set_value(String::new(), window, cx);
                 self.notice(t.tr("Draft cleared", "已清空当前草稿"), cx);
@@ -1060,6 +1090,9 @@ impl Workbench {
     }
 
     fn insert_trigger_sign(&mut self, sign: char, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.is_composing(cx) {
+            return;
+        }
         self.composer.open_menu = None;
         let current = self.composer.value(cx);
         let needs_space = !current.is_empty() && !current.ends_with(char::is_whitespace);
@@ -1068,17 +1101,27 @@ impl Workbench {
         } else {
             sign.to_string()
         };
-        self.composer.input.update(cx, |state, cx| {
+        self.composer.committed = self.composer.input.update(cx, |state, cx| {
             state.insert(insertion, window, cx);
             state.focus(window, cx);
+            state.text().clone()
         });
         let updated = self.composer.value(cx);
-        self.sync_inline_trigger_menu(&updated);
+        self.sync_inline_trigger_menu(&updated, window, cx);
         cx.notify();
     }
 
-    fn attach_paths(&mut self, index: usize, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn attach_paths(
+        &mut self,
+        index: usize,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
+            return;
+        }
+        if self.live.is_some() {
+            self.select_attachments(index, attachments::Input::Paths(paths), cx);
             return;
         }
         let background = cx.background_executor().clone();
@@ -1185,12 +1228,7 @@ impl Workbench {
                 _ = cx.update(|_, cx| {
                     this.update(cx, |this, cx| {
                         if let Some(path) = raw_folder.to_str() {
-                            this.send_host(
-                                crate::host::Request::AddProject {
-                                    path: path.to_owned(),
-                                },
-                                cx,
-                            );
+                            this.open_live_project(path, cx);
                         } else {
                             this.notice(crate::host::live::label("invalid_path", this.theme), cx);
                         }
@@ -1360,7 +1398,7 @@ impl Workbench {
     fn handle_clipboard_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let t = self.theme;
         let mut external_paths = Vec::new();
-        let mut image_bytes = Vec::new();
+        let mut images = Vec::new();
 
         for entry in item.entries() {
             match entry {
@@ -1368,7 +1406,7 @@ impl Workbench {
                     external_paths.extend(paths.paths().iter().cloned());
                 }
                 ClipboardEntry::Image(image) => {
-                    image_bytes.push(image.bytes.len() as u64);
+                    images.push(image);
                 }
                 ClipboardEntry::String(_) => {}
             }
@@ -1379,8 +1417,13 @@ impl Workbench {
             return true;
         }
 
-        if !image_bytes.is_empty() {
-            for len in image_bytes {
+        if !images.is_empty() {
+            if self.live.is_some() {
+                self.paste_images(&images, cx);
+                return true;
+            }
+            for image in images {
+                let len = image.bytes.len() as u64;
                 if self.composer.drafts.current.attachments.len() >= ATTACHMENT_LIMIT {
                     self.notice(
                         t.tr(
@@ -1514,11 +1557,7 @@ impl Workbench {
         if self.sessions.get(self.active).is_none() {
             return;
         }
-        if let Some(reason) = host_attachment_notice(
-            t,
-            self.host.is_some(),
-            &self.composer.drafts.current.attachments,
-        ) {
+        if let Some(reason) = self.attachment_notice(&self.composer.drafts.current, self.active) {
             self.notice(reason, cx);
             return;
         }
@@ -1529,40 +1568,27 @@ impl Workbench {
             return;
         }
 
-        let mut parts = Vec::new();
-        if !trimmed.is_empty() {
-            parts.push(trimmed.to_owned());
-        }
-
-        for item in &self.composer.drafts.current.attachments {
-            match &item.kind {
-                AttachmentKind::Text { content } => parts.push(content.clone()),
-                AttachmentKind::Artifact => {
-                    parts.push(format!("[{}: {}]", t.tr("Artifact", "产物"), item.name));
-                }
-                AttachmentKind::Folder => {
-                    parts.push(format!("[{}: {}]", t.tr("Folder", "文件夹"), item.name));
-                }
-                AttachmentKind::Image | AttachmentKind::File => {
-                    parts.push(format!(
-                        "[{}: {} ({})]",
-                        t.tr("Attached", "附件"),
-                        item.name,
-                        item.detail
-                    ));
-                }
+        let message = match Submission::compose(
+            &raw,
+            &self.composer.drafts.current.attachments,
+            self.live.is_some(),
+            t,
+        ) {
+            Ok(message) => message,
+            Err(reason) => {
+                self.notice(reason, cx);
+                return;
             }
-        }
-
-        let wire = parts.join("\n\n");
+        };
+        let displayed = message.displayed();
         let waiting = self.sessions[self.active].waiting;
         if self.submit(
-            wire.clone(),
+            message,
             send_immediately(waiting, self.settings.queue_while_running, alternate),
             window,
             cx,
         ) {
-            self.track_composed_text(wire, raw);
+            self.track_composed_text(displayed, raw);
             self.composer.drafts.current.dismissed_suggestion = None;
             self.composer.drafts.current.attachments.clear();
             self.composer.open_menu = None;
@@ -1626,7 +1652,8 @@ impl Workbench {
 
     fn render_add_popover(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let full = self.composer.drafts.current.attachments.len() >= ATTACHMENT_LIMIT;
+        let full = self.composer.drafts.current.attachments.len() >= ATTACHMENT_LIMIT
+            || self.composer.drafts.current.selecting.is_some();
         let mod_u = if cfg!(target_os = "macos") {
             "⌘U"
         } else {
@@ -1664,7 +1691,11 @@ impl Workbench {
                 menu_item(
                     "composer-add-folder",
                     "FolderAddIcon",
-                    t.tr("Add a folder…", "添加文件夹…"),
+                    if self.live.is_some() {
+                        t.tr("Add a project folder…", "添加项目内文件夹…")
+                    } else {
+                        t.tr("Add a folder…", "添加文件夹…")
+                    },
                     None,
                     !full,
                     t,
@@ -2353,17 +2384,29 @@ impl Workbench {
                 .children(items.iter().map(|att| {
                     let id = att.id;
                     let tile_icon = match &att.kind {
+                        AttachmentKind::Selected(item) if item.folder() => {
+                            icon("FolderMark", 16., t.c("project-folder-body"))
+                        }
+                        AttachmentKind::Selected(item) if item.image() => {
+                            icon("Image01Icon", 15., t.c("text-secondary"))
+                        }
                         AttachmentKind::Folder => {
                             icon("FolderMark", 16., t.c("project-folder-body"))
                         }
                         AttachmentKind::Image => icon("Image01Icon", 15., t.c("text-secondary")),
                         AttachmentKind::Artifact => icon("StackStarIcon", 15., t.c("brand-claude")),
-                        AttachmentKind::File | AttachmentKind::Text { .. } => {
+                        AttachmentKind::File
+                        | AttachmentKind::Selected(_)
+                        | AttachmentKind::Text { .. } => {
                             icon("File02Icon", 15., t.c("text-secondary"))
                         }
                     };
                     let is_text = matches!(att.kind, AttachmentKind::Text { .. });
                     let is_artifact = matches!(att.kind, AttachmentKind::Artifact);
+                    let location = match &att.kind {
+                        AttachmentKind::Selected(item) => Some(item.location().to_owned()),
+                        _ => None,
+                    };
 
                     row()
                         .id(("composer-att-tile", id))
@@ -2375,32 +2418,38 @@ impl Workbench {
                         .rounded(px(12.))
                         .bg(t.c("bg-subtle"))
                         .shadow(inset_ring(t.c("border-subtle")))
-                        .cursor_pointer()
                         .hover(|s| s.bg(t.c("bg-hover")))
-                        .when(focused, |d| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                if is_text {
-                                    let attachments = &mut this.composer.drafts.current.attachments;
-                                    let Some(i) = attachments.iter().position(|a| a.id == id)
-                                    else {
-                                        return;
-                                    };
-                                    let AttachmentKind::Text { content } =
-                                        attachments.remove(i).kind
-                                    else {
-                                        return;
-                                    };
-                                    this.composer.input.update(cx, |state, cx| {
-                                        state.insert(content, window, cx);
-                                        state.focus(window, cx);
-                                    });
-                                    cx.notify();
-                                } else if is_artifact {
-                                    this.show_pane(Some(Pane::Deck), cx);
-                                } else {
-                                    this.show_pane(Some(Pane::Files), cx);
-                                }
-                            }))
+                        .when(focused && location.is_none(), |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if is_text {
+                                        let attachments =
+                                            &mut this.composer.drafts.current.attachments;
+                                        let Some(i) = attachments.iter().position(|a| a.id == id)
+                                        else {
+                                            return;
+                                        };
+                                        let AttachmentKind::Text { content } =
+                                            attachments.remove(i).kind
+                                        else {
+                                            return;
+                                        };
+                                        this.composer.input.update(cx, |state, cx| {
+                                            state.insert(content, window, cx);
+                                            state.focus(window, cx);
+                                        });
+                                        cx.notify();
+                                    } else if is_artifact {
+                                        this.show_pane(Some(Pane::Deck), cx);
+                                    } else {
+                                        this.show_pane(Some(Pane::Files), cx);
+                                    }
+                                }))
+                        })
+                        .when_some(location, |d, path| {
+                            d.aria_label(path.clone()).tooltip(move |window, cx| {
+                                Tooltip::new(path.clone()).build(window, cx)
+                            })
                         })
                         .child(tile_icon)
                         .child(
@@ -2681,6 +2730,10 @@ impl Workbench {
         let focused = self.active == index;
         // Cancelling a preedit need not emit InputEvent::Change.
         self.flush_returned_draft(index, window, cx);
+        if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Mention)
+        {
+            self.prepare_live_mentions(window, cx);
+        }
         let session = &self.sessions[index];
         let context = usage::Tray::for_session(session, self.settings.usage_composer_pills);
         if focused && context.is_none() && self.composer.open_menu == Some(ComposerMenu::Context) {
@@ -2726,6 +2779,15 @@ impl Workbench {
             } else {
                 t.tr("Describe a task…", "描述一个任务…").into()
             }
+        } else if waiting
+            && self
+                .host
+                .as_ref()
+                .and_then(|h| h.first_pending_form(index))
+                .is_some()
+        {
+            t.tr("Answer in the form above", "请在上方表单中回答")
+                .into()
         } else {
             reply_placeholder(t, waiting, running, self.settings.queue_while_running).into()
         };
@@ -2762,6 +2824,7 @@ impl Workbench {
             in_workflow
                 .then(|| self.render_workflow_cap(index, width, cx))
                 .flatten(),
+            self.attachment_status(index, state, cx),
             self.stash_tray(index, !has_content, cx),
             self.queue_tray(index, width, cx),
         ];
@@ -2871,7 +2934,8 @@ impl Workbench {
                 .host_info
                 .effort
                 .as_deref()
-                .filter(|x| !x.trim().is_empty());
+                .filter(|x| !x.trim().is_empty())
+                .or_else(|| session.draft_effort());
             let mode = mode.or_else(|| session.live.checked.as_ref()?.label(true));
             (mode.unwrap_or(t.tr("Host permissions", "主机权限")), level)
         } else {
@@ -2925,7 +2989,7 @@ impl Workbench {
             let blocked = self
                 .live_reason(index)
                 .map(|reason| crate::host::live::label(reason, t))
-                .or_else(|| host_attachment_notice(t, self.host.is_some(), &state.attachments));
+                .or_else(|| self.attachment_notice(state, index));
             let can_send = has_content && (!waiting || running) && !composing && blocked.is_none();
             let send_label = if running
                 && !send_immediately(waiting, self.settings.queue_while_running, false)
@@ -3232,7 +3296,7 @@ impl Workbench {
                     });
                 }
                 if waiting {
-                    description.push(t.tr("Waiting for your approval", "等待你的授权"));
+                    description.push(self.waiting_label(index));
                 } else if running {
                     description.push(t.tr("Running", "运行中"));
                 }
@@ -3296,7 +3360,7 @@ impl Workbench {
                     } else if !action.secondary
                         && !action.shift
                         && this.composer.editor_focused(window, cx)
-                        && this.accept_inline(None, window, cx)
+                        && this.accept_inline(completions::Accept::Enter, window, cx)
                     {
                         cx.stop_propagation();
                     }
@@ -3316,7 +3380,7 @@ impl Workbench {
                 .capture_action(cx.listener(move |this, _: &IndentInline, window, cx| {
                     if this.composer.editor_focused(window, cx)
                         && !this.composer.is_composing(cx)
-                        && (this.accept_inline(None, window, cx)
+                        && (this.accept_inline(completions::Accept::Tab, window, cx)
                             || this.take_suggestion(index, None, window, cx))
                     {
                         cx.stop_propagation();
@@ -3788,6 +3852,7 @@ mod tests {
         session.queue.items.push(crate::queue::Item {
             entry: "1".into(),
             text: "queued".into(),
+            editable: true,
         });
         assert!(!visible(&session, &state));
         session.queue.items.clear();

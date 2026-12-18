@@ -86,6 +86,7 @@ enum Scene {
     History,
     Permissions,
     Host,
+    Local,
     Live,
 }
 
@@ -109,7 +110,11 @@ impl Options {
             height: 820.,
             dark: None,
             zh: None,
-            scene: Scene::Workbench,
+            scene: if cfg!(feature = "bundled-host") {
+                Scene::Local
+            } else {
+                Scene::Workbench
+            },
             reduced: false,
             #[cfg(feature = "visual-tests")]
             capture: None,
@@ -126,10 +131,11 @@ impl Options {
                     | "--history"
                     | "--permissions"
                     | "--test-host"
+                    | "--local"
                     | "--live"
             ) {
-                if scene_selected && (result.scene == Scene::Live || arg == "--live") {
-                    return Err("Use --live on its own, without another starting scene.".into());
+                if scene_selected {
+                    return Err("Choose only one starting scene.".into());
                 }
                 scene_selected = true;
             }
@@ -143,7 +149,11 @@ impl Options {
                 "--welcome" => result.scene = Scene::Welcome,
                 "--history" => result.scene = Scene::History,
                 "--permissions" => result.scene = Scene::Permissions,
+                "--test-host" if cfg!(feature = "bundled-host") => {
+                    return Err("The test host is only available in a development build.".into());
+                }
                 "--test-host" => result.scene = Scene::Host,
+                "--local" => result.scene = Scene::Local,
                 "--live" => result.scene = Scene::Live,
                 "--reduce-motion" => result.reduced = true,
                 "--size" => {
@@ -174,7 +184,7 @@ impl Options {
             }
         }
         #[cfg(feature = "visual-tests")]
-        if result.scene == Scene::Live && result.capture.is_some() {
+        if matches!(result.scene, Scene::Live | Scene::Local) && result.capture.is_some() {
             return Err("Live sessions cannot be captured by the preview test suites.".into());
         }
         #[cfg(feature = "visual-tests")]
@@ -228,6 +238,7 @@ struct Workbench {
     toast: Option<String>,
     toast_timer: Option<Task<()>>,
     host: Option<host::Host>,
+    shutdown: host::Shutdown,
     live: Option<host::live::Live>,
     live_account: account_live::State,
     live_files: files_live::State,
@@ -239,9 +250,15 @@ struct Workbench {
 }
 
 impl Workbench {
-    fn new(options: &Options, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        options: &Options,
+        theme: Theme,
+        shutdown: host::Shutdown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (mut sessions, active) = match options.scene {
-            Scene::Empty | Scene::Welcome | Scene::Host | Scene::Live => {
+            Scene::Empty | Scene::Welcome | Scene::Host | Scene::Local | Scene::Live => {
                 (vec![Session::blank(String::new(), theme)], 0)
             }
             Scene::Workbench => (session::examples(theme), 2),
@@ -282,7 +299,8 @@ impl Workbench {
         .detach();
 
         let composer = composer::Composer::new(window, cx);
-        let onboarding = (options.scene == Scene::Welcome).then(onboarding::Onboarding::default);
+        let onboarding = matches!(options.scene, Scene::Welcome | Scene::Local)
+            .then(onboarding::Onboarding::default);
         if onboarding.is_some() {
             focus.focus(window, cx);
         } else {
@@ -342,7 +360,9 @@ impl Workbench {
             toast: None,
             toast_timer: None,
             host: None,
-            live: (options.scene == Scene::Live).then(host::live::Live::default),
+            shutdown,
+            live: matches!(options.scene, Scene::Live | Scene::Local)
+                .then(host::live::Live::default),
             live_account: Default::default(),
             live_files: Default::default(),
             live_git: Default::default(),
@@ -351,7 +371,7 @@ impl Workbench {
             live_usage: Default::default(),
             next_queue_token: 0,
         };
-        if app.onboarding.is_some() {
+        if options.scene == Scene::Welcome {
             app.scan_commands(cx);
         }
         if app.live.is_some() {
@@ -400,16 +420,33 @@ fn main() -> ExitCode {
         }
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [flag] if matches!(flag.as_str(), "--version" | "-V")) {
+        let build = if cfg!(feature = "bundled-host") {
+            "standalone"
+        } else {
+            "development"
+        };
+        println!("Kettu GPUI {} ({build})", env!("KETTU_APP_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
         println!(
-            "Kettu GPUI desktop\n\n  --demo (default) | --empty | --welcome | --history | --permissions | --test-host | --live\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n\n--live runs real local agents in a persistent GPUI development profile.\n--test-host uses a temporary project and the fake agent. Both require Node and development dependencies."
+            "Kettu GPUI desktop {}\n\n  --local | --live | --demo | --empty | --welcome | --history | --permissions\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n  --version           Print the app version and build type.\n\n--local asks before connecting. --live connects immediately to local agents in a separate GPUI profile.",
+            env!("KETTU_APP_VERSION")
         );
+        if cfg!(feature = "bundled-host") {
+            println!("The packaged app defaults to --local and includes its own Node runtime.");
+        } else {
+            println!(
+                "Development builds default to --demo. --test-host uses a temporary project and the fake agent. Hosts require Node and development dependencies."
+            );
+        }
         #[cfg(feature = "visual-tests")]
         println!(
-            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-services DIR Capture service controls with --empty and isolated data."
+            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
         );
         return ExitCode::SUCCESS;
     }
@@ -422,6 +459,8 @@ fn main() -> ExitCode {
     };
     let result = Rc::new(Cell::new(ExitCode::SUCCESS));
     let exit = result.clone();
+    let shutdown = host::Shutdown::default();
+    let hosts = shutdown.clone();
     gpui_platform::application()
         .with_assets(ui::Assets)
         .run(move |cx: &mut App| {
@@ -479,7 +518,7 @@ fn main() -> ExitCode {
             #[cfg(feature = "visual-tests")]
             let test_exit = exit.clone();
             let opening = cx.open_window(window_options, move |window, cx| {
-                let view = cx.new(|cx| Workbench::new(&options, theme, window, cx));
+                let view = cx.new(|cx| Workbench::new(&options, theme, hosts, window, cx));
                 #[cfg(feature = "visual-tests")]
                 if let Some(path) = options.capture {
                     visual_tests::capture(path, &view, options.suite, window, cx, test_exit);
@@ -497,6 +536,10 @@ fn main() -> ExitCode {
             })
             .detach();
         });
+    if let Err(reason) = shutdown.finish() {
+        eprintln!("{reason}");
+        return ExitCode::FAILURE;
+    }
     result.get()
 }
 
@@ -507,12 +550,21 @@ mod tests {
     #[test]
     fn startup_validates_size_and_keeps_local_data_isolated() {
         let parse = |values: &str| Options::parse(values.split_whitespace().map(str::to_owned));
-        assert_eq!(parse("").unwrap().scene, Scene::Workbench);
+        if cfg!(feature = "bundled-host") {
+            assert_eq!(parse("").unwrap().scene, Scene::Local);
+            assert!(parse("--test-host").is_err());
+        } else {
+            assert_eq!(parse("").unwrap().scene, Scene::Workbench);
+            assert_eq!(parse("--test-host").unwrap().scene, Scene::Host);
+        }
         assert_eq!(
             parse("--empty --zh --size 640x600").unwrap().scene,
             Scene::Empty
         );
-        assert_eq!(parse("--test-host").unwrap().scene, Scene::Host);
+        assert_eq!(parse("--local --en").unwrap().scene, Scene::Local);
+        assert!(parse("--local --demo").is_err());
+        assert!(parse("--welcome --local").is_err());
+        assert!(parse("--local --capture frames").is_err());
         assert_eq!(parse("--live --zh").unwrap().scene, Scene::Live);
         assert!(parse("--test-host --live").is_err());
         assert!(parse("--live --empty").is_err());
@@ -529,12 +581,12 @@ mod tests {
         #[cfg(not(feature = "visual-tests"))]
         assert!(parse("--empty --capture-services frames").is_err());
         assert!(parse("--capture-uia frames").is_err());
-        #[cfg(feature = "visual-tests")]
+        #[cfg(all(feature = "visual-tests", not(feature = "bundled-host")))]
         assert_eq!(
             parse("--test-host --capture-uia frames").unwrap().suite,
             visual_tests::Suite::Accessibility
         );
-        #[cfg(not(feature = "visual-tests"))]
+        #[cfg(any(not(feature = "visual-tests"), feature = "bundled-host"))]
         assert!(parse("--test-host --capture-uia frames").is_err());
         for line in [
             "--size",

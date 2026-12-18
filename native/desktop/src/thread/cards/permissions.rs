@@ -1,9 +1,41 @@
+use super::CardContext;
 use crate::{
     Workbench,
-    host::review::Card,
+    host::review::{Card, FieldKind, FormAction, FormTarget, Outcome, Question},
+    keys::matches_binding,
     ui::{Theme, col, icon, row},
 };
-use gpui::{Context, Div, FontWeight, MouseButton, Role, div, prelude::*, px};
+use gpui::{Context, Div, Entity, FontWeight, MouseButton, Role, div, prelude::*, px};
+use gpui_component::input::{Input, InputState};
+
+fn editor(input: &Entity<InputState>, label: String, focused: bool, t: Theme) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        // Leave character input to the platform. Only isolate thread shortcuts.
+        .on_key_down(|event, _, cx| {
+            let key = &event.keystroke;
+            if key.is_ime_in_progress() {
+                return;
+            }
+            if matches!(key.key.as_str(), "pageup" | "pagedown" | "escape")
+                || ["Mod+A", "Mod+C", "Mod+Home", "Mod+End"]
+                    .iter()
+                    .any(|binding| matches_binding(key, binding))
+            {
+                cx.stop_propagation();
+            }
+        })
+        .child(
+            Input::new(input)
+                .aria_label(label)
+                .disabled(!focused)
+                .w_full()
+                .text_size(px(t.ui))
+                .text_color(t.c("text-primary")),
+        )
+}
 
 pub(super) fn options(
     card: Card<'_>,
@@ -15,11 +47,14 @@ pub(super) fn options(
 ) -> Div {
     let mut body = col().w_full().min_w_0().gap(px(4.)).px(px(14.)).pb(px(8.));
     let review = card.review;
-    if !review.can_answer() || !review.options.iter().any(|opt| opt.selectable()) {
-        return body.text_color(t.c("thread-muted")).text_size(px(t.ui-1.)).child(t.tr(
-            "This request needs a response the preview cannot send. Stop the turn to dismiss it.",
-            "当前预览不支持此请求所需的答复方式。可停止本轮对话以关闭请求。"
-        ));
+    if !review.can_answer() || !review.options.iter().any(|opt| review.selectable(opt)) {
+        return body
+            .text_color(t.c("thread-muted"))
+            .text_size(px(t.ui - 1.))
+            .child(t.tr(
+                "This request cannot be answered here. Stop the turn to dismiss it.",
+                "此处暂不支持这项请求。可停止本轮对话以关闭请求。",
+            ));
     }
     if card.sending {
         return body
@@ -46,7 +81,7 @@ pub(super) fn options(
             .aria_label(header.clone())
             .aria_expanded(card.expanded)
             .min_w_0()
-            .h(px(28.))
+            .min_h(px(28.))
             .rounded(px(6.))
             .px(px(6.))
             .gap(px(6.))
@@ -59,10 +94,10 @@ pub(super) fn options(
                 t.c("thread-muted")
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 if focused {
-                    this.change_choice(session, index, &target, None, cx);
+                    this.change_choice(session, index, &target, None, window, cx);
                 }
             }))
             .child(icon(
@@ -74,20 +109,61 @@ pub(super) fn options(
                 13.,
                 t.c("thread-muted"),
             ))
-            .child(div().min_w_0().flex_1().truncate().child(header)),
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .when(review.binding.is_none(), |s| s.truncate())
+                    .child(header),
+            ),
     );
     if !card.expanded {
+        if review.binding.is_some()
+            && let Some(description) = selected.and_then(|o| o.description.as_ref())
+        {
+            body = body.child(
+                div()
+                    .px(px(6.))
+                    .text_color(t.c("thread-muted"))
+                    .child(description.clone()),
+            );
+        }
+        if let Some(input) = card.note() {
+            body = body.child(editor(
+                input,
+                t.tr("Optional note", "可选备注").into(),
+                focused,
+                t,
+            ));
+        }
         return body;
     }
     for (n, option) in review.options.iter().enumerate() {
-        let available = option.selectable();
+        let available = review.selectable(option);
         let is_selected = card.selected == Some(n);
         let target = review.clone();
-        let description = if option.note {
-            Some(t.tr("Requires a note", "需要填写备注").to_owned())
-        } else {
-            option.description.clone()
-        };
+        let mut hints = Vec::new();
+        if let Some(description) = &option.description {
+            hints.push(description.as_str());
+        }
+        if review.binding.is_some() {
+            match option.kind {
+                Outcome::AllowAlways => hints.push(t.tr("Always allow", "始终允许")),
+                Outcome::RejectAlways => hints.push(t.tr("Always deny", "始终拒绝")),
+                _ => {}
+            }
+        }
+        if option.preferred && review.binding.is_some() {
+            hints.push(t.tr("Suggested", "建议选项"));
+        }
+        if option.note {
+            hints.push(if available {
+                t.tr("Optional note", "可附备注")
+            } else {
+                t.tr("Requires a note", "需要填写备注")
+            });
+        }
+        let description = (!hints.is_empty()).then(|| hints.join(" · "));
         body = body.child(
             row()
                 .id(("review-choice", n))
@@ -105,10 +181,10 @@ pub(super) fn options(
                     s.cursor_pointer().hover(|s| s.bg(t.c("bg-hover")))
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     if focused && available {
-                        this.change_choice(session, index, &target, Some(n), cx);
+                        this.change_choice(session, index, &target, Some(n), window, cx);
                     }
                 }))
                 .child(
@@ -153,4 +229,372 @@ pub(super) fn options(
         );
     }
     body
+}
+
+struct Controls {
+    target: FormTarget,
+    focused: bool,
+    t: Theme,
+}
+
+impl Controls {
+    fn button(
+        &self,
+        id: (&'static str, usize),
+        label: String,
+        action: FormAction,
+        selected: bool,
+        cx: &mut Context<Workbench>,
+    ) -> gpui::Stateful<Div> {
+        let t = self.t;
+        let target = self.target.clone();
+        let focused = self.focused;
+        let submit = matches!(action, FormAction::Submit);
+        let decline = matches!(action, FormAction::Decline);
+        let fg = if submit {
+            "primary-foreground"
+        } else if decline {
+            "danger"
+        } else {
+            "text-primary"
+        };
+        let button = row();
+        #[cfg(feature = "visual-tests")]
+        let button = button.on_children_prepainted(move |bounds, _, _| {
+            if focused && let Some(label) = bounds.last() {
+                crate::visual_tests::record_form_control(id, label.center());
+            }
+        });
+        button
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .min_w_0()
+            .max_w_full()
+            .min_h(px(30.))
+            .px(px(9.))
+            .py(px(5.))
+            .gap(px(7.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(t.c(if selected {
+                "control-on"
+            } else {
+                "border-subtle"
+            }))
+            .bg(t.c(if selected {
+                "control-on-tint"
+            } else if submit {
+                "primary-from"
+            } else {
+                "bg-surface"
+            }))
+            .text_color(t.c(fg))
+            .text_size(px(t.ui))
+            .line_height(px(18.))
+            .when(focused, |s| {
+                s.focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.border_color(t.c("focus")))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(t.c(if submit {
+                            "primary-hover-from"
+                        } else {
+                            "bg-hover"
+                        }))
+                    })
+                    .active(|s| s.opacity(0.88))
+            })
+            .when(!focused, |s| s.opacity(0.65))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if focused && ev.click_count() <= 1 {
+                    this.edit_review_form(&target, action, window, cx);
+                }
+            }))
+            .when(selected, |s| {
+                s.child(icon("Tick02Icon", 14., t.c("control-on")))
+            })
+            .child(div().min_w_0().child(label))
+    }
+}
+
+fn hint(q: &Question, t: Theme) -> String {
+    let Some(field) = q.field.as_ref() else {
+        return if q.secret {
+            t.tr("Private answer · hidden in review", "私密回答 · 核对时隐藏")
+        } else if q.options.is_empty() {
+            t.tr("Write an answer or skip", "填写回答或跳过")
+        } else if q.multi_select {
+            t.tr("Select one or more", "可多选")
+        } else {
+            t.tr("Select one", "单选")
+        }
+        .to_owned();
+    };
+    let kind = match field.kind {
+        FieldKind::Text => t.tr("Text", "文本"),
+        FieldKind::Email => t.tr("Email address", "电子邮箱"),
+        FieldKind::Uri => t.tr("Web address", "网址"),
+        FieldKind::Date => t.tr("Date (YYYY-MM-DD)", "日期 (YYYY-MM-DD)"),
+        FieldKind::DateTime => t.tr("Date and time with offset", "带时区的日期和时间"),
+        FieldKind::Integer => t.tr("Integer", "整数"),
+        FieldKind::Number => t.tr("Number", "数值"),
+        FieldKind::Boolean | FieldKind::Choice => t.tr("Select one", "单选"),
+        FieldKind::Choices => t.tr("Select one or more", "可多选"),
+    };
+    let required = if field.required {
+        t.tr("Required", "必填")
+    } else {
+        t.tr("Optional", "选填")
+    };
+    let mut hint = format!("{kind} · {required}");
+    if let Some(min) = &field.min {
+        hint.push_str(&format!(" · {} {min}", t.tr("Min", "最小")));
+    }
+    if let Some(max) = &field.max {
+        hint.push_str(&format!(" · {} {max}", t.tr("Max", "最大")));
+    }
+    hint
+}
+
+fn variant(q: &Question, i: usize, t: Theme) -> String {
+    if q.field
+        .as_ref()
+        .is_some_and(|field| field.kind == FieldKind::Boolean)
+    {
+        return if i == 0 {
+            t.tr("Yes", "是")
+        } else {
+            t.tr("No", "否")
+        }
+        .to_owned();
+    }
+    q.options[i].label.clone()
+}
+
+pub(super) fn form(
+    context: CardContext<'_>,
+    card: Card<'_>,
+    detail: &str,
+    agent: &str,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let CardContext {
+        session_ix,
+        msg_ix,
+        focused,
+        t,
+        ..
+    } = context;
+    let review = card.review;
+    let step = card.step();
+    let count = review.questions.len();
+    let controls = Controls {
+        target: FormTarget {
+            session: session_ix,
+            index: msg_ix,
+            review: review.clone(),
+            step,
+        },
+        focused,
+        t,
+    };
+    let mut body = col()
+        .id(("review-form", msg_ix))
+        .w_full()
+        .min_w_0()
+        .gap(px(7.))
+        .p(px(12.))
+        .rounded(px(12.))
+        .bg(t.c("bg-surface"))
+        .shadow(crate::ui::elevated_card_shadow(t, t.c("border-default")))
+        .text_size(px(t.ui))
+        .line_height(px(19.))
+        .text_color(t.c("text-primary"));
+    let title = if let Some(server) = &review.form {
+        format!("{server} · {}", t.tr("Form", "表单"))
+    } else {
+        format!("{agent}{}", t.tr(" asks", " 提问"))
+    };
+    body = body.child(div().font_weight(FontWeight::MEDIUM).child(title));
+    if !detail.trim().is_empty() {
+        body = body.child(
+            div()
+                .text_color(t.c("text-secondary"))
+                .child(detail.to_owned()),
+        );
+    }
+    if card.sending || !review.can_answer() {
+        return div().child(body.child(if card.sending {
+            t.tr("Sending response…", "正在提交答复…")
+        } else {
+            t.tr(
+                "This form cannot be submitted here.",
+                "此处暂不支持提交该表单。",
+            )
+        }));
+    }
+    let mut actions = row()
+        .w_full()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(6.))
+        .pt(px(4.));
+    if review.form_option(false).is_some() {
+        actions = actions.child(controls.button(
+            ("review-decline", step),
+            t.tr("Decline", "拒绝").into(),
+            FormAction::Decline,
+            false,
+            cx,
+        ));
+    }
+    if step > 0 {
+        actions = actions.child(controls.button(
+            ("review-back", step),
+            t.tr("Back", "上一步").into(),
+            FormAction::Go(step - 1),
+            false,
+            cx,
+        ));
+    }
+    if let Some(q) = review.questions.get(step) {
+        let draft = card.draft(step);
+        body = body
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{} / {count}  {}", step + 1, q.header)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("thread-muted"))
+                            .child(hint(q, t)),
+                    ),
+            )
+            .when(!q.question.is_empty(), |s| s.child(q.question.clone()));
+        for (i, option) in q.options.iter().enumerate() {
+            let selected = draft.is_some_and(|d| d.choices.contains(&i));
+            let label = variant(q, i, t);
+            let text = match &option.description {
+                Some(description) => format!("{label}\n{description}"),
+                None => label,
+            };
+            body = body.child(
+                controls
+                    .button(("review-pick", i), text, FormAction::Pick(i), selected, cx)
+                    .w_full(),
+            );
+        }
+        if q.allows_text {
+            if let Some(input) = draft.and_then(|d| d.input.as_ref()) {
+                let label = if q.question.is_empty() {
+                    &q.header
+                } else {
+                    &q.question
+                };
+                body = body.child(editor(input, label.clone(), focused, t));
+            } else {
+                actions = actions.child(controls.button(
+                    ("review-write", step),
+                    t.tr("Write an answer", "自行填写").into(),
+                    FormAction::Write,
+                    false,
+                    cx,
+                ));
+            }
+        }
+        if draft.is_some() {
+            actions = actions.child(controls.button(
+                ("review-clear", step),
+                t.tr("Clear", "清空").into(),
+                FormAction::Clear,
+                false,
+                cx,
+            ));
+        }
+        let next = if step + 1 == count {
+            t.tr("Review answers", "核对回答")
+        } else {
+            t.tr("Next", "下一步")
+        };
+        actions = actions.child(controls.button(
+            ("review-next", step),
+            next.into(),
+            FormAction::Go(step + 1),
+            false,
+            cx,
+        ));
+    } else {
+        let mut answered = 0;
+        let mut required_missing = false;
+        body = body.child(t.tr("Review before sending", "请核对后再提交"));
+        for (i, q) in review.questions.iter().enumerate() {
+            let label = if q.header.is_empty() {
+                &q.question
+            } else {
+                &q.header
+            };
+            let answer = if let Some(draft) = card.draft(i).filter(|d| d.given(cx)) {
+                answered += 1;
+                if q.secret {
+                    t.tr("Private answer", "私密回答").to_owned()
+                } else {
+                    let mut values: Vec<_> =
+                        draft.choices.iter().map(|&j| variant(q, j, t)).collect();
+                    if let Some(input) = &draft.input {
+                        let value = input.read(cx).value();
+                        if !value.trim().is_empty() {
+                            values.push(value.trim().to_owned());
+                        }
+                    }
+                    values.join(t.tr(", ", "、"))
+                }
+            } else if q.required() {
+                required_missing = true;
+                t.tr("Required", "必填").to_owned()
+            } else {
+                t.tr("Skipped", "已跳过").to_owned()
+            };
+            body = body.child(controls.button(
+                ("review-edit", i),
+                format!("{}. {label} · {answer}", i + 1),
+                FormAction::Go(i),
+                false,
+                cx,
+            ));
+        }
+        if required_missing {
+            body = body.child(div().text_color(t.c("danger")).child(t.tr(
+                "Complete the required fields before submitting.",
+                "请填写所有必填项后再提交。",
+            )));
+        } else {
+            let submit = if review.form.is_some() {
+                t.tr("Submit form", "提交表单")
+            } else if answered > 0 {
+                t.tr("Submit answers", "提交回答")
+            } else {
+                t.tr("Skip all questions", "跳过全部问题")
+            };
+            actions = actions.child(controls.button(
+                ("review-submit", step),
+                submit.into(),
+                FormAction::Submit,
+                false,
+                cx,
+            ));
+        }
+    }
+    div().w_full().min_w_0().child(body.child(actions))
 }

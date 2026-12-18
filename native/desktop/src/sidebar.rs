@@ -1,3 +1,4 @@
+mod archives;
 mod peek;
 mod rows;
 use std::cell::Cell;
@@ -33,12 +34,15 @@ const HOST_MARK: &str = if cfg!(target_os = "macos") {
     "WindowsMark"
 };
 
-const BASE_NAV_PAGES: [Page; 5] = [
+// Keep these indices stable: the same order is persisted by the appearance settings.
+pub(crate) const SIDEBAR_PAGES: [Page; 7] = [
     Page::Overview,
     Page::Artifacts,
     Page::Routines,
     Page::Marketplace,
     Page::Usage,
+    Page::RemoteDesktop,
+    Page::Bots,
 ];
 
 fn dp(logical: f32, scale: f32) -> Pixels {
@@ -742,7 +746,7 @@ impl Workbench {
             && self
                 .sessions
                 .get(self.active)
-                .is_none_or(|s| s.archived || s.is_draft());
+                .is_none_or(|s| !s.session_available() || s.is_draft());
         let active_real_chat_idx =
             (self.page == Page::Chat && !active_is_empty_chat).then_some(self.active);
 
@@ -777,18 +781,19 @@ impl Workbench {
                 ),
                 cx.listener(|this, _, window, cx| {
                     this.sidebar.close_popups();
+                    this.hide_archives();
                     this.new_session(None, window, cx);
                 }),
             ),
         );
         child_ix += 1;
 
-        let mut nav_pages: Vec<Page> = BASE_NAV_PAGES.to_vec();
-        if self.demo && self.page == Page::RemoteDesktop && self.settings.sidebar_pages[5] {
-            nav_pages.push(Page::RemoteDesktop);
-        }
-        for (p_idx, nav_page) in nav_pages.into_iter().enumerate() {
-            if !self.settings.sidebar_pages[p_idx] {
+        for (p_idx, nav_page) in SIDEBAR_PAGES.into_iter().enumerate() {
+            if !self.settings.sidebar_pages[p_idx]
+                || (self.live.is_some() && !nav_page.available_in_live())
+                || nav_page == Page::Bots
+                || (nav_page == Page::RemoteDesktop && !(self.demo && self.page == nav_page))
+            {
                 continue;
             }
             let end = self.render_nav_page_end(nav_page, demo_signed_in, approvals);
@@ -802,9 +807,16 @@ impl Workbench {
                 end,
                 cx.listener(move |this, _, window, cx| {
                     this.sidebar.close_popups();
+                    this.hide_archives();
                     this.navigate(nav_page, window, cx);
                 }),
             ));
+            child_ix += 1;
+        }
+
+        let archives = self.live.as_ref().is_some_and(|live| live.archives.visible);
+        if self.live.is_some() {
+            scroller = scroller.child(self.render_archive_toggle(archives, m, cx));
             child_ix += 1;
         }
 
@@ -819,7 +831,9 @@ impl Workbench {
         );
         child_ix += 1;
 
-        scroller = if self.sidebar.activity_view {
+        scroller = if archives {
+            self.append_archives(scroller, m, cx)
+        } else if self.sidebar.activity_view {
             self.append_activity_view(
                 scroller,
                 &real_indices,
@@ -877,7 +891,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let activity_open = self.sidebar.activity_view;
+        let activity_open = self.sidebar.activity_view
+            && !self.live.as_ref().is_some_and(|live| live.archives.visible);
         let hover_bg = t.c("shell-hover");
         let dot_color = if stats.waiting > 0 {
             Some(t.c("attention-dot"))
@@ -923,9 +938,10 @@ impl Workbench {
         )
         .relative()
         .when(activity_open, |el| el.bg(t.c("shell-select")))
-        .on_click(cx.listener(|this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, _, cx| {
             this.sidebar.close_popups();
-            this.sidebar.activity_view = !this.sidebar.activity_view;
+            this.hide_archives();
+            this.sidebar.activity_view = !activity_open;
             cx.notify();
         }))
         .when_some(dot_color, |el, color| {
@@ -1153,8 +1169,7 @@ impl Workbench {
         let t = self.theme;
         let chip = t.c("shell-chip");
 
-        let has_real = !real_indices.is_empty();
-        if self.settings.sidebar_pages[6] {
+        if self.live.is_none() && self.settings.sidebar_pages[6] {
             let bots_active = self.page == Page::Bots;
             let bots_hovered = self.sidebar.hovered == Some(HoveredItem::BotsHead);
             scroller = scroller.child(
@@ -1221,44 +1236,22 @@ impl Workbench {
             *child_ix += 1;
         }
 
-        let mut pinned_sessions: Vec<usize> = real_indices
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let s = &self.sessions[i];
-                s.pinned && !self.sidebar.is_project_pinned(&s.project)
-            })
-            .collect();
+        let rows::ProjectRows {
+            pinned_projects,
+            mut unpinned_projects,
+            mut pinned_sessions,
+        } = rows::project_rows(
+            self.live.as_ref(),
+            &self.sidebar.pinned_projects,
+            &self.sessions,
+            real_indices,
+        );
         rows::sort_rows(
             &mut pinned_sessions,
             &self.sessions,
             self.sidebar.pinned_sort,
             self.demo,
         );
-
-        let mut distinct_projects = self.live.as_ref().map_or_else(Vec::new, |live| {
-            live.projects.iter().map(|p| p.path.clone()).collect()
-        });
-        for &idx in real_indices {
-            let proj = &self.sessions[idx].project;
-            if (self.sidebar.is_project_pinned(proj) || !self.sessions[idx].pinned)
-                && !distinct_projects.iter().any(|p| p == proj)
-            {
-                distinct_projects.push(proj.clone());
-            }
-        }
-
-        let pinned_projects: Vec<String> = self
-            .sidebar
-            .pinned_projects
-            .iter()
-            .filter(|p| distinct_projects.contains(p))
-            .cloned()
-            .collect();
-        let mut unpinned_projects: Vec<String> = distinct_projects
-            .into_iter()
-            .filter(|p| !self.sidebar.is_project_pinned(p))
-            .collect();
 
         if self.sidebar.project_sort == ProjectSortMode::Activity {
             unpinned_projects.sort_by(|a, b| {
@@ -1268,12 +1261,16 @@ impl Workbench {
             });
         }
 
-        if has_real && (!pinned_projects.is_empty() || !pinned_sessions.is_empty()) {
+        if !pinned_projects.is_empty() || !pinned_sessions.is_empty() {
             let pinned_open = !self.sidebar.pinned_collapsed;
             let pinned_hovered = self.sidebar.hovered == Some(HoveredItem::PinnedHead);
             let mut pinned_stats = FolderStats::default();
-            for proj in &pinned_projects {
-                pinned_stats.merge(self.project_folder_stats(proj, real_indices, true));
+            for &proj in &pinned_projects {
+                pinned_stats.merge(self.project_folder_stats(
+                    proj,
+                    real_indices,
+                    self.live.is_none(),
+                ));
             }
             for &idx in &pinned_sessions {
                 pinned_stats.record(&self.sessions[idx]);
@@ -1369,12 +1366,12 @@ impl Workbench {
             *child_ix += 1;
 
             if pinned_open {
-                for proj_key in &pinned_projects {
+                for proj_key in pinned_projects {
                     scroller = self.append_project_folder(
                         scroller,
                         proj_key,
                         real_indices,
-                        true,
+                        self.live.is_none(),
                         active_real_chat_idx,
                         m,
                         child_ix,
@@ -1532,7 +1529,7 @@ impl Workbench {
             );
             *child_ix += 1;
         } else {
-            for proj_key in &unpinned_projects {
+            for proj_key in unpinned_projects {
                 scroller = self.append_project_folder(
                     scroller,
                     proj_key,
@@ -1567,14 +1564,15 @@ impl Workbench {
             matches!(&self.sidebar.hovered, Some(HoveredItem::Project(p)) if p == project_key);
         let menu_open = matches!(&self.sidebar.popup, Some(SidebarPopup::Project { project, .. }) if project == project_key);
         let show_tools = hovered || menu_open;
+        let saving_pin = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.project_pin_pending(project_key));
 
         let mut folder_sessions: Vec<usize> = real_indices
             .iter()
             .copied()
-            .filter(|&i| {
-                let s = &self.sessions[i];
-                s.project == project_key && (include_pinned || !s.pinned)
-            })
+            .filter(|&i| rows::in_folder(&self.sessions[i], project_key, include_pinned))
             .collect();
 
         let mode = if self.sidebar.title_sorted_projects.contains(project_key) {
@@ -1656,6 +1654,10 @@ impl Workbench {
                             render_project_folder_mark(t)
                         })
                         .child(div().min_w_0().truncate().child(display_name))
+                        .when(saving_pin, |el| {
+                            el.child(div().flex_shrink_0().text_color(t.c("shell-faint"))
+                                .child(t.tr("Saving…", "保存中…")))
+                        })
                         .when(!open || show_tools, |el| {
                             let arrow = if open { "ArrowDown01Icon" } else { "ArrowRight01Icon" };
                             el.child(div().ml(px(-4.)).flex_shrink_0().child(icon(arrow, 12.5, t.c("shell-faint"))))
@@ -2012,30 +2014,29 @@ impl Workbench {
                                 },
                             )),
                         )
-                        .child(
-                            icon_btn(
-                                SharedString::from(format!("sess-pin:{scope}:{index}")),
-                                (24., 24.),
-                                6.,
-                                pin_glyph,
-                                14.,
-                                pin_label,
-                                t.c("shell-muted"),
-                                chip,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.sidebar.close_popups();
-                                    if let Some(s) = this.sessions.get_mut(index) {
-                                        s.pinned = !s.pinned;
-                                        if s.pinned {
-                                            this.sidebar.pinned_collapsed = false;
-                                        }
-                                    }
-                                    cx.notify();
-                                },
-                            )),
+                        .when(
+                            sess.live.can_pin() && self.session_change_blocker(index).is_none(),
+                            |actions| {
+                                actions.child(
+                                    icon_btn(
+                                        SharedString::from(format!("sess-pin:{scope}:{index}")),
+                                        (24., 24.),
+                                        6.,
+                                        pin_glyph,
+                                        14.,
+                                        pin_label,
+                                        t.c("shell-muted"),
+                                        chip,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.sidebar.close_popups();
+                                            this.toggle_session_pin(index, cx);
+                                        },
+                                    )),
+                                )
+                            },
                         ),
                 )
             })
@@ -2225,7 +2226,7 @@ impl Workbench {
                                 .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     for s in &mut this.sessions {
-                                        if !s.archived {
+                                        if s.session_available() {
                                             s.unread = false;
                                         }
                                     }
@@ -2266,7 +2267,7 @@ impl Workbench {
         let mut stats = FolderStats::default();
         for &idx in real_indices {
             let s = &self.sessions[idx];
-            if s.project == project_key && (include_pinned || !s.pinned) {
+            if rows::in_folder(s, project_key, include_pinned) {
                 stats.record(s);
             }
         }
@@ -2447,7 +2448,7 @@ impl Workbench {
                         .child(render_plan_rings_glyph(t)),
                 )
             })
-            .child(remote_btn)
+            .when(self.live.is_none(), |el| el.child(remote_btn))
             .child(
                 icon_btn(
                     "sidebar-open-settings",
@@ -2549,7 +2550,7 @@ impl Workbench {
                                             .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.c("shell-muted")).child(count_line)),
                                     ),
                             )
-                            .child(menu_divider(t))
+                            .when(self.live.is_none(), |el| el.child(menu_divider(t))
                             .child(self.render_popup_item(
                                 "host-menu-add",
                                 "Add01Icon",
@@ -2565,7 +2566,7 @@ impl Workbench {
                                         cx,
                                     );
                                 }),
-                            )),
+                            ))),
                     )
             }
             SidebarPopup::Account => {
@@ -2621,7 +2622,7 @@ impl Workbench {
                                             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.c("shell-muted")).child(email)),
                                     ),
                             )
-                            .child(self.render_popup_item(
+                            .when(self.live.is_none(), |el| el.child(self.render_popup_item(
                                 "acc-add-host",
                                 "Add01Icon",
                                 t.tr("Add host…", "添加电脑…"),
@@ -2646,7 +2647,7 @@ impl Workbench {
                                     this.sidebar.close_popups();
                                     this.navigate(Page::RemoteDesktop, window, cx);
                                 }),
-                            ))
+                            )))
                             .child(self.render_popup_item(
                                 "acc-settings",
                                 "Settings01Icon",
@@ -2692,16 +2693,14 @@ impl Workbench {
                     )
             }
             SidebarPopup::Project { project, pos } => {
-                let is_pinned = self.sidebar.is_project_pinned(&project);
+                let pin = self.render_project_pin(&project, cx);
                 let by_title = self.sidebar.title_sorted_projects.contains(&project);
-                let has_unread = self
-                    .sessions
-                    .iter()
-                    .any(|s| !s.archived && !s.is_draft() && s.project == project && s.unread);
+                let has_unread = self.sessions.iter().any(|s| {
+                    s.session_available() && !s.is_draft() && s.project == project && s.unread
+                });
                 let (p_files, p_git, p_terminal) =
                     (project.clone(), project.clone(), project.clone());
-                let (p_new, p_pin, p_sort, p_read) =
-                    (project.clone(), project.clone(), project.clone(), project);
+                let (p_new, p_sort, p_read) = (project.clone(), project.clone(), project);
 
                 anchored()
                     .position(pos)
@@ -2723,21 +2722,7 @@ impl Workbench {
                                     );
                                 }),
                             ))
-                            .child(self.render_popup_item(
-                                "proj-menu-pin",
-                                if is_pinned { "PinOffIcon" } else { "PinIcon" },
-                                if is_pinned {
-                                    t.tr("Unpin project", "取消置顶项目")
-                                } else {
-                                    t.tr("Pin project", "置顶项目")
-                                },
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.sidebar.toggle_project_pinned(&p_pin);
-                                    this.sidebar.close_popups();
-                                    cx.notify();
-                                }),
-                            ))
+                            .children(pin)
                             .child(self.render_popup_item(
                                 "proj-menu-sort",
                                 "ArrowUpDownIcon",
@@ -2791,7 +2776,7 @@ impl Workbench {
                                     None,
                                     cx.listener(move |this, _, _, cx| {
                                         for s in &mut this.sessions {
-                                            if !s.archived && s.project == p_read {
+                                            if s.session_available() && s.project == p_read {
                                                 s.unread = false;
                                             }
                                         }
@@ -2805,6 +2790,67 @@ impl Workbench {
         };
 
         Some(deferred(menu_elem).with_priority(30).into_any_element())
+    }
+
+    fn project_is_pinned(&self, path: &str) -> bool {
+        self.live.as_ref().map_or_else(
+            || self.sidebar.is_project_pinned(path),
+            |live| live.project(path).is_some_and(|p| p.pinned_at().is_some()),
+        )
+    }
+
+    fn render_project_pin(&self, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = self.theme;
+        let target = if let Some(live) = &self.live {
+            let pending = live.project_pin_pending(path);
+            if pending || !self.services_ready() {
+                if !live.project(path)?.supports_pin() {
+                    return None;
+                }
+                let label = if pending {
+                    t.tr("Saving pin…", "正在保存置顶状态…")
+                } else {
+                    t.tr("Connect to pin projects", "连接后可更改项目置顶")
+                };
+                return Some(
+                    row()
+                        .id("proj-menu-pin")
+                        .w_full()
+                        .h(px(30.))
+                        .px(px(8.))
+                        .text_color(t.c("shell-faint"))
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
+            Some(live.project_pin_target(path)?)
+        } else {
+            None
+        };
+        let is_pinned = self.project_is_pinned(path);
+        let project = path.to_owned();
+        Some(
+            self.render_popup_item(
+                "proj-menu-pin",
+                if is_pinned { "PinOffIcon" } else { "PinIcon" },
+                if is_pinned {
+                    t.tr("Unpin project", "取消置顶项目")
+                } else {
+                    t.tr("Pin project", "置顶项目")
+                },
+                None,
+                cx.listener(move |this, _, _, cx| {
+                    this.sidebar.close_popups();
+                    if let Some(target) = &target {
+                        this.change_project_pin(target, cx);
+                    } else if this.live.is_none() {
+                        this.sidebar.toggle_project_pinned(&project);
+                    }
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+        )
     }
 
     fn open_project_pane(
@@ -2869,16 +2915,17 @@ impl Workbench {
             })
     }
 
-    fn locate_active_session(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn locate_active_session(&mut self, cx: &mut Context<Self>) {
         let Some(sess) = self.sessions.get(self.active) else {
             return;
         };
-        if sess.archived || sess.is_draft() {
+        if !sess.session_available() || sess.is_draft() {
             return;
         }
         let proj = sess.project.clone();
+        self.hide_archives();
         self.sidebar.activity_view = false;
-        if sess.pinned || self.sidebar.is_project_pinned(&proj) {
+        if rows::globally_pinned(&self.sessions[self.active]) || self.project_is_pinned(&proj) {
             self.sidebar.pinned_collapsed = false;
         }
         self.sidebar.collapsed_projects.remove(&proj);

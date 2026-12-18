@@ -201,7 +201,14 @@ export async function verifyLiveClient(LiveClient) {
   const [second] = await invoke({ ...open, id: 1, session: 'saved', epoch: 4 })
   assert.equal(second.info.status, 'closed')
   assert.deepEqual(paramsFor('sessions.show').at(-1).sessionIds, ['new', 'saved'])
-  const deny = { op: 'choose', id: 1, entry: 'edit', request: 'review', option: 'deny' }
+  const { binding, quickActions } = second.messages.find((row) => row.entry === 'edit')
+  assert.equal(quickActions, true)
+  assert.match(binding, /^[a-f0-9]{64}$/)
+  const deny = { op: 'choose', id: 1, entry: 'edit', request: 'review', option: 'deny', binding }
+  assert.equal(
+    (await invoke({ ...deny, binding: undefined }))[0].error,
+    'permission_request_mismatch',
+  )
   assert.equal(
     (await invoke({ ...deny, request: 'obsolete' }))[0].error,
     'permission_request_mismatch',

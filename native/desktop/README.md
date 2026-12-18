@@ -2,7 +2,7 @@
 
 This is the native workbench on the local `rust` branch. GPUI draws the window, editor input, conversation, menus, panels and settings.
 
-Use `pnpm dev:gpui --live` for a [local agent session](../../docs/gpui-desktop.md#next-milestone-for-local-services) in a separate development profile. The default workbench still uses samples. `pnpm dev` starts Electron with its own profile.
+Use `pnpm desktop --zh` for a [local agent session](../../docs/gpui-desktop.md#next-milestone-for-local-services) in a separate GPUI profile. Use `pnpm package:gpui` to build a desktop folder that runs outside the checkout. `pnpm dev` still starts Electron with its own profile.
 
 ## Run
 
@@ -10,10 +10,10 @@ Use the repository's Node.js and pnpm environment and install [rustup](https://r
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm dev:gpui --empty --zh --light
+pnpm desktop --zh
 ```
 
-Choose one starting scene. Without a scene the app opens the sample workbench.
+For development use `pnpm dev:gpui` with one of these scenes. The debug client defaults to `--demo`. The packaged client defaults to `--local`.
 
 | Flag            | Starting state                                               |
 | --------------- | ------------------------------------------------------------ |
@@ -23,22 +23,38 @@ Choose one starting scene. Without a scene the app opens the sample workbench.
 | `--history`     | A long conversation                                          |
 | `--permissions` | Pending approvals                                            |
 | `--test-host`   | Temporary sessions on the existing TypeScript test host      |
+| `--local`       | Welcome page with a button to connect to this computer       |
 | `--live`        | Local agents, desktop services and saved GPUI sessions       |
 
 Combine the scene with `--en` or `--zh`, `--light` or `--dark`, `--reduce-motion` and `--size 1280x820`. The minimum window size is 640 × 600 logical pixels. Use `pnpm build:gpui` for a release build. With the default Cargo target directory the Windows binary is `native/desktop/target/release/kettu-desktop.exe`.
+
+## Package the desktop
+
+Run `pnpm package:gpui` on the target computer. On Windows x64 the first build creates `dist/Kettu-GPUI-win32-x64/Kettu.exe`. The command prints the actual path and uses a fresh name if that directory already exists. Copy the entire directory, including `runtime` and the license notices.
+
+Open **Kettu.exe**, choose the language and select **Connect to this computer** or press Enter. The welcome page opens without starting a service. Launch with `--live` to connect immediately. A language selected on the welcome screen is saved in the GPUI profile. `--en` and `--zh` apply to a single launch. `Kettu.exe --version` reports the app version and build type.
+
+The packaged client starts the adjacent Node runtime, prebuilt local adapter and workers. It needs no Electron, development checkout or global Node installation. Git, a shell and the selected agent's CLI must be available on the destination computer for their respective features. The test host remains a development feature.
+
+Packaging uses the current standalone Node executable. If its license is missing beside the executable, packaging fetches the matching version's LICENSE from the Node.js repository. Set `KETTU_NODE_LICENSE` to the matching local license file to build offline.
 
 ## Work with a local agent
 
 Install and sign in to the agent's CLI first. From the repository root run `pnpm dev:gpui --live --zh` for Chinese or `pnpm dev:gpui --live --en` for English. The native client starts a local Node process from this checkout. Startup includes building the adapter and detecting installed agents.
 
-1. Open a local folder from **Projects** or the project picker. The selected directory is the agent's working directory. Use a disposable folder for a first run.
+1. Open a local folder from **Projects** or the project picker. You can choose a folder while the app detects agents. The last folder you choose takes precedence over session restore. If the connection fails, choose it again after reconnecting. The selected directory is the agent's working directory. Pin a project from the sidebar menu to keep it near the top. Project pins and session pins are saved separately.
 2. Choose an agent in the composer and wait for its model list. Select a model and permission mode before sending. The agent can run commands, change files and use your account according to those permissions. Full access can skip approval prompts.
-3. Send a text message. Inspect tool results and grant or deny supported requests on the matching card. Stop cancels the current turn. Switching chats leaves the turn running on the host.
-4. Reopen the same profile and choose the saved session in the sidebar to continue. After a disconnect, reconnect and check the restored history before resending anything. Reconnecting never repeats a prompt. **Retry failed turn** explicitly asks the host to run a failed turn again.
+3. Type `@` to find a project file and Tab to insert its path. To send attachments, add files or a project folder, or paste an image. Inspect tool results and grant or deny requests on the matching card. Review questions and forms before submitting. Stop cancels the current turn. Switching chats leaves the turn running on the host.
+4. Open the model menu to change supported model, reasoning and speed options. Permission changes require confirmation. A queued change takes effect when the host applies it. Use Ctrl+J for a side question on supported agents and **Requests** for recent model and token summaries.
+5. Use Ctrl+K to search saved conversations, including unopened sessions. Rename, pin and archive sessions from the sidebar. **Archived sessions** lists conversations you can restore. Reopen the same profile to continue. After a disconnect, check the restored history before resending anything. Reconnecting never repeats a prompt. **Retry failed turn** explicitly asks the host to run a failed turn again.
 
-The default profile is `Kettu GPUI Dev` inside the platform application data directory, for example `%APPDATA%\Kettu GPUI Dev` on Windows. To isolate a test, set `KETTU_GPUI_DATA_DIR` to an absolute **parent** directory before launch. A second writer is refused. The host owns storage and uses the agent's normal CLI authentication. No Electron session data is imported.
+The default profile is `Kettu GPUI Dev` inside the platform application data directory, for example `%APPDATA%\Kettu GPUI Dev` on Windows. To isolate a test, set `KETTU_GPUI_DATA_DIR` to an absolute **parent** directory before launch. The host owns storage and uses the agent's normal CLI authentication. No Electron session data is imported.
 
-Agent, model and permission selection apply to new sessions. File attachments, permission forms that need a note, workflows, side chats, remote hosts and raw request inspection are outside this adapter. The GPUI capture suites refuse `--live` to keep private conversations out of test output.
+Only one process can write to a profile at a time. After the last window closes, the desktop waits for its local host to stop the agents and release the profile. This can take a few seconds during startup. When switching builds, wait for the previous process to exit before connecting again.
+
+Attachments are limited to 20 items and 20 MiB total per message. Images and copied files have a smaller budget of 3.75 MiB. Folders must be inside the project. A queued message with attachments requires its original draft for editing. After a restart you can still send or remove it. Simple text messages remain editable. Unsent drafts, attachments and side questions are kept in memory. Quitting with a draft prompts for confirmation.
+
+The local client supports notes, questions and structured MCP forms. URL-based authorization, raw provider logs, remote hosts, workflows and the side browser remain outside this adapter. The capture suites refuse `--live` and `--local` to keep private conversations out of test output.
 
 ### Desktop services
 
@@ -86,11 +102,17 @@ From the repository root, run `pnpm test:gpui` for Rust tests, the isolated test
 
 Two opt-in checks start the real Node host. Both use a temporary profile and Git repository, run a shell command and send no agent prompts. They need Git and a working local shell. See the [live acceptance checks](../../docs/gpui-desktop.md#acceptance-checks) for manual checks that use an account.
 
-1. From the repository root, run `node native/desktop/preview/live-service-check.mjs`. It checks startup, agent detection, crash recovery, file conflicts and deletion, Git diffs, commits, branch switching, terminal output and preferences after restart.
-2. On an interactive desktop, run the following from `native/desktop`. It captures only the initial empty window, then connects to the temporary host. It checks signed-out account status and usage, edits a file with keyboard input, saves with the platform shortcut, verifies the bytes on disk, checks Git changes and waits for shell output and cleanup.
+1. From the repository root, run `node native/desktop/preview/live-service-check.mjs`. It checks startup, agent detection, crash recovery, file conflicts and deletion, Git diffs, commits, branch switching, terminal output, project pins and preferences after restart. Add `--package dist/Kettu-GPUI-win32-x64` to check the native executable and run the workspace checks against a relocated copy of the packaged runtime.
+2. On an interactive desktop, run the following from `native/desktop`. It captures only the initial empty window, then dispatches Enter on the welcome screen to connect to the temporary host. It checks signed-out account status, usage, project pins, `@` completion, editor input and save, attachment selection, Git changes and shell output and cleanup.
 
 ```sh
 cargo run --locked --features visual-tests -- --empty --check-services ../../out/gpui-workspace
+```
+
+On an interactive Windows desktop with PowerShell 7.3 or newer, run the packaged window check from the repository root. It copies the desktop to a temporary path with spaces and Chinese characters, verifies the welcome page has no host or profile, sends Enter to that window and checks that the bundled Node service starts and stops with the app. It then reopens the same disposable profile with `--live` and uses Windows UI Automation to confirm the local project picker is ready. It sends no agent prompts.
+
+```powershell
+pwsh -NoProfile -File native/desktop/preview/windows-package.ps1 -Package dist/Kettu-GPUI-win32-x64
 ```
 
 To run the compiler and lint checks from this directory use the pinned toolchain.
@@ -99,6 +121,7 @@ To run the compiler and lint checks from this directory use the pinned toolchain
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --features visual-tests -- -D warnings
+cargo clippy --locked --all-targets --features bundled-host -- -D warnings
 cargo build --locked
 ```
 
@@ -125,4 +148,4 @@ On Windows the ordinary captures open without taking foreground focus. Host benc
 
 The `typedKeyToPaint` measurement starts before a simulated keystroke and ends in the GPUI paint pass containing the updated draft. GPUI's separate `inputToPresent` profiler can have fewer samples when text is committed after dispatch. The approval and cancellation measurements include the host round trip and polling interval. These measurements exclude physical display latency.
 
-A passing run checks interactions and data integrity. Visual parity still requires inspection of the frames, hardware IME composition and candidate placement, assistive technology, platform window controls and behavior on macOS, Windows and Linux. Packaging, updates and migration of a user's live profile remain outside the preview.
+A passing run checks interactions and data integrity. Visual parity still requires inspection of the frames, hardware IME composition and candidate placement, assistive technology, platform window controls and behavior on macOS, Windows and Linux. The unpacked build has no installer, update channel or automatic migration of an Electron profile.

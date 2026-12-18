@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use gpui::{
     AnyElement, BoxShadow, Context, Div, Entity, FontWeight, MouseButton, ScrollHandle,
     SharedString, Window, div, prelude::*, px,
@@ -20,6 +22,7 @@ use super::index::{
     IndexStore, SessionStamp, fold_str, long_enough, marked_text, matches_all_words, query_words,
     snippet_around,
 };
+use super::live::{Notice, listed_key};
 
 const RECENT_LIMIT: usize = 6;
 const ALL_GROUP_LIMIT: usize = 3;
@@ -85,10 +88,31 @@ impl GlobalScope {
         Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
     }
 
-    pub(super) fn step(self, delta: isize) -> Self {
-        let len = Self::ALL.len() as isize;
-        let next = (self.index() as isize + delta).rem_euclid(len) as usize;
-        Self::ALL[next]
+    fn available(live: bool) -> &'static [Self] {
+        if live {
+            &[
+                Self::All,
+                Self::Sessions,
+                Self::Conversations,
+                Self::Projects,
+                Self::Settings,
+            ]
+        } else {
+            &Self::ALL
+        }
+    }
+
+    fn tab_index(self, live: bool) -> usize {
+        Self::available(live)
+            .iter()
+            .position(|&s| s == self)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn step(self, delta: isize, live: bool) -> Self {
+        let tabs = Self::available(live);
+        let next = (self.tab_index(live) as isize + delta).rem_euclid(tabs.len() as isize);
+        tabs[next as usize]
     }
 
     pub(super) fn label(self, t: Theme) -> &'static str {
@@ -250,6 +274,19 @@ impl GlobalAction {
         Self::StarKettu,
     ];
 
+    fn available_live(self) -> bool {
+        matches!(
+            self,
+            Self::NewSession
+                | Self::OpenProject
+                | Self::OpenOverview
+                | Self::OpenUsage
+                | Self::OpenSettings
+                | Self::ShowShortcuts
+                | Self::ToggleSidebar
+        )
+    }
+
     fn label(self, t: Theme) -> &'static str {
         match self {
             Self::NewSession => t.tr("New session", "新建会话"),
@@ -335,6 +372,10 @@ enum GlobalTarget {
         msg_ix: usize,
         archived: bool,
     },
+    History {
+        token: u32,
+        rank: usize,
+    },
     Project(String),
     Artifact {
         session_ix: usize,
@@ -390,6 +431,7 @@ enum FlatBlock {
 #[derive(Clone, PartialEq, Eq)]
 struct SessionMetaStamp {
     msg_stamp: SessionStamp,
+    live_key: Option<String>,
     artifact: Option<ExampleArtifact>,
     archived: bool,
     pinned: bool,
@@ -402,6 +444,8 @@ struct SessionMetaStamp {
 #[derive(Clone, PartialEq, Eq)]
 struct GlobalCacheKey {
     sessions: Vec<SessionMetaStamp>,
+    live: bool,
+    history_token: Option<u32>,
     active_session: usize,
     catalog_revision: u64,
     query: String,
@@ -439,12 +483,22 @@ impl GlobalState {
         self.cache_key = None;
     }
 
-    pub(super) fn set_scope(&mut self, scope: GlobalScope) {
+    pub(super) fn clear_results(&mut self) {
+        self.invalidate();
+        self.selected = 0;
+        self.words.clear();
+        self.counts.fill(0);
+        self.blocks.clear();
+        self.rows.clear();
+        self.archived_hidden_matches = 0;
+    }
+
+    pub(super) fn set_scope(&mut self, scope: GlobalScope, live: bool) {
         if self.scope != scope {
             self.scope = scope;
             self.selected = 0;
             self.cache_key = None;
-            self.scopes_scroll.scroll_to_item(scope.index());
+            self.scopes_scroll.scroll_to_item(scope.tab_index(live));
             self.list_scroll.scroll_to_item(0);
         }
     }
@@ -573,7 +627,7 @@ impl Workbench {
 
     #[cfg(feature = "visual-tests")]
     pub(crate) fn show_workflow_results(&mut self, cx: &mut Context<Self>) {
-        self.finder.global.set_scope(GlobalScope::Workflows);
+        self.finder.global.set_scope(GlobalScope::Workflows, false);
         cx.notify();
     }
 
@@ -595,13 +649,28 @@ impl Workbench {
 
     fn sync_global_results(&mut self, raw_query: &str) {
         let t = self.theme;
+        let live = self.live.is_some();
+        let ready = self.services_ready();
         let trimmed = raw_query.trim().to_owned();
         let session_stamps: Vec<SessionMetaStamp> = self
             .sessions
             .iter()
             .map(|s| SessionMetaStamp {
-                msg_stamp: SessionStamp::of(s),
-                artifact: self.live_example_artifact(s),
+                msg_stamp: if live {
+                    SessionStamp::default()
+                } else {
+                    SessionStamp::of(s)
+                },
+                live_key: if ready {
+                    listed_key(s).map(str::to_owned)
+                } else {
+                    None
+                },
+                artifact: if live {
+                    None
+                } else {
+                    self.live_example_artifact(s)
+                },
                 archived: s.archived,
                 pinned: s.pinned,
                 running: s.running,
@@ -613,8 +682,14 @@ impl Workbench {
 
         let key = GlobalCacheKey {
             sessions: session_stamps,
+            live,
+            history_token: self.finder.history.hits().map(|(token, _)| token),
             active_session: self.active,
-            catalog_revision: self.catalog.search_revision(t),
+            catalog_revision: if live {
+                0
+            } else {
+                self.catalog.search_revision(t)
+            },
             query: trimmed.clone(),
             scope: self.finder.global.scope,
             include_archived: self.finder.global.include_archived,
@@ -632,19 +707,48 @@ impl Workbench {
         let mut candidates: Vec<SearchCandidate> = Vec::new();
         let mut archived_hidden_matches = 0usize;
 
+        // Keep host ranking, but take titles, projects and visibility from the
+        // current catalog even when the session has never had a local replica.
+        let mut history = HashMap::new();
+        if let Some((token, hits)) = self.finder.history.hits() {
+            for (rank, hit) in hits.iter().enumerate() {
+                history.insert(hit.session_id.as_str(), (token, rank, hit));
+            }
+        }
+
         // 1. Sessions & unique Projects
         let mut project_counts: Vec<(String, usize, i64)> = Vec::new();
         for (idx, s) in self.sessions.iter().enumerate() {
-            if s.is_draft() {
+            if s.is_draft() || (live && key.sessions[idx].live_key.is_none()) {
                 continue;
             }
-            let project_label = if s.project.trim().is_empty() {
+            let project_label = if let Some(live) = &self.live {
+                live.project_name(&s.project).to_owned()
+            } else if s.project.trim().is_empty() {
                 t.tr("No project", "无项目").to_owned()
             } else {
                 s.project.clone()
             };
             let title_folded = fold_str(&s.title);
             let hay = fold_str(&format!("{} {}", s.title, project_label));
+
+            if let Some(id) = key.sessions[idx].live_key.as_deref()
+                && let Some(&(token, rank, hit)) = history.get(id)
+            {
+                candidates.push(SearchCandidate {
+                    kind: EntryKind::Conversation,
+                    visual: LeadingVisual::Agent(s.agent),
+                    title: s.title.clone(),
+                    meta: Some(project_label.clone()),
+                    detail: Some(hit.snippet.clone()),
+                    trailing: hit.matches.map(|count| message_badge(count as usize, t)),
+                    shortcut: None,
+                    folded_primary: String::new(),
+                    folded_haystack: String::new(),
+                    recency: -(rank as i64),
+                    target: GlobalTarget::History { token, rank },
+                });
+            }
 
             if s.archived && !include_archived {
                 if !words.is_empty() && matches_all_words(&hay, &words) {
@@ -675,14 +779,17 @@ impl Workbench {
             } else if s.running {
                 trailing_parts.push(t.tr("Running", "运行中").to_owned());
             }
-            let msg_count = s.messages.len();
-            trailing_parts.push(if t.zh {
-                format!("{msg_count} 条")
-            } else if msg_count == 1 {
-                "1 msg".to_owned()
-            } else {
-                format!("{msg_count} msgs")
-            });
+            // Unopened or partially paged replicas have no reliable total.
+            if !live {
+                let msg_count = s.messages.len();
+                trailing_parts.push(if t.zh {
+                    format!("{msg_count} 条")
+                } else if msg_count == 1 {
+                    "1 msg".to_owned()
+                } else {
+                    format!("{msg_count} msgs")
+                });
+            }
 
             let recency = if idx == self.active {
                 50_000
@@ -698,7 +805,7 @@ impl Workbench {
                 title: s.title.clone(),
                 meta: Some(project_label),
                 detail: None,
-                trailing: Some(trailing_parts.join(" · ")),
+                trailing: (!trailing_parts.is_empty()).then(|| trailing_parts.join(" · ")),
                 shortcut: None,
                 folded_primary: title_folded,
                 folded_haystack: hay,
@@ -765,7 +872,7 @@ impl Workbench {
         // In a fresh workspace the built-in templates belong to the marketplace.
         // User-created or edited drafts remain searchable before the first chat.
         for (wf_ix, wf) in self.catalog.workflows.iter().enumerate() {
-            if !workspace_populated && !wf.dirty {
+            if live || (!workspace_populated && !wf.dirty) {
                 continue;
             }
             let name = wf.name(t).to_owned();
@@ -794,7 +901,8 @@ impl Workbench {
             });
         }
 
-        for (r_ix, routine) in self.catalog.routines.iter().enumerate() {
+        let routines: &[_] = if live { &[] } else { &self.catalog.routines };
+        for (r_ix, routine) in routines.iter().enumerate() {
             let name = routine.name(t).to_owned();
             let sched = routine.schedule.display(t);
             let meta = routine.project.clone();
@@ -819,8 +927,8 @@ impl Workbench {
             });
         }
 
-        // 3. On-demand Conversation hits (only scanned when query has >= 2 chars)
-        if long_enough(&words) {
+        // 3. The sample and test-host scenes search their in-memory threads.
+        if !live && long_enough(&words) {
             let conv_hits = collect_conversation_hits(
                 &self.sessions,
                 &words,
@@ -834,6 +942,9 @@ impl Workbench {
 
         // 4. Settings sections (23 sections)
         for (sec_ix, &sec) in ALL_SETTINGS_SECTIONS.iter().enumerate() {
+            if live && !sec.available_in_live() {
+                continue;
+            }
             let title = sec.title(t).to_owned();
             let hay = fold_str(&format!("{title} {}", section_keywords(sec)));
             candidates.push(SearchCandidate {
@@ -853,7 +964,9 @@ impl Workbench {
 
         // The isolated host has no installed remote desktop provider.
         for (act_ix, act) in GlobalAction::ALL.into_iter().enumerate() {
-            if !self.demo && matches!(act, GlobalAction::OpenRemoteDesktop) {
+            if (live && !act.available_live())
+                || (!self.demo && matches!(act, GlobalAction::OpenRemoteDesktop))
+            {
                 continue;
             }
             let title = act.label(t).to_owned();
@@ -1066,16 +1179,33 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let live = self.live.is_some();
+        if live
+            && self.finder.global.cache_key.as_ref().is_none_or(|key| {
+                self.finder.global_input.as_ref().is_none_or(|input| {
+                    let input = input.read(cx);
+                    input.is_composing() || input.value().trim() != key.query
+                })
+            })
+        {
+            return;
+        }
         match target {
             GlobalTarget::SwitchScope(scope) => {
-                self.finder.global.set_scope(scope);
+                self.finder.global.set_scope(scope, live);
                 if let Some(inp) = self.finder.global_input.clone() {
                     inp.update(cx, |s, cx| s.focus(window, cx));
                 }
                 cx.notify();
             }
             GlobalTarget::Session { index, archived } => {
-                if archived {
+                if live
+                    && (!self.services_ready()
+                        || self.sessions.get(index).and_then(listed_key).is_none())
+                {
+                    self.finder.global.invalidate();
+                    self.notice(crate::host::live::label("not_found", self.theme), cx);
+                } else if archived {
                     self.dismiss(window, cx);
                     self.notice(
                         self.theme.tr(
@@ -1088,6 +1218,7 @@ impl Workbench {
                     self.open_session(index, window, cx);
                 }
             }
+            GlobalTarget::History { token, rank } => self.open_history_hit(token, rank, window, cx),
             GlobalTarget::Conversation {
                 session_ix,
                 msg_ix,
@@ -1206,19 +1337,30 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let query_raw = input.read(cx).value().to_string();
-        let trimmed = query_raw.trim().to_owned();
-        self.sync_global_results(&query_raw);
+        let live = self.live.is_some();
+        let query_raw = input.read(cx).value();
+        let trimmed = query_raw.trim();
+        let composing = input.read(cx).is_composing();
+        let notice = self.sync_history_query(trimmed, composing, cx);
+        if notice.is_some_and(Notice::invalid_query) {
+            self.finder.global.clear_results();
+        } else {
+            self.sync_global_results(trimmed);
+        }
 
+        let scope = self.finder.global.scope;
+        let notice = notice.filter(|n| {
+            n.invalid_query() || matches!(scope, GlobalScope::All | GlobalScope::Conversations)
+        });
         let card_w = (w - 32.).clamp(320., 600.);
         let compact = card_w < 480.;
         let left = ((w - card_w) * 0.5).max(16.);
         let top = (h * 0.12).clamp(16., 96.);
-        let max_list_h = (h - 240.).clamp(180., 420.);
+        let notice_h = if notice.is_some() { 40. } else { 0. };
+        let max_list_h = (h - 240. - notice_h).clamp(180., 420.);
 
-        let scope = self.finder.global.scope;
         let include_archived = self.finder.global.include_archived;
-        let show_archived_toggle = scope.supports_archived();
+        let show_archived_toggle = !live && scope.supports_archived();
 
         // 1. Top search bar
         let field = Input::new(input)
@@ -1257,6 +1399,7 @@ impl Workbench {
                             });
                             this.finder.global.selected = 0;
                             this.finder.global.invalidate();
+                            this.finder.history = Default::default();
                             cx.notify();
                         }))
                         .child(icon("CancelCircleIcon", 14., tone(t, 0.27, 0.30))),
@@ -1288,7 +1431,8 @@ impl Workbench {
             .track_scroll(&self.finder.global.scopes_scroll);
 
         let focus_for_scope = input.clone();
-        for (i, sc) in GlobalScope::ALL.into_iter().enumerate() {
+        for &sc in GlobalScope::available(live) {
+            let i = sc.index();
             let active_tab = sc == scope;
             let count = (sc != GlobalScope::All).then(|| self.finder.global.counts[i]);
             let focus_inp = focus_for_scope.clone();
@@ -1313,7 +1457,7 @@ impl Workbench {
                         s.hover(|h| h.text_color(t.c("shell-row")).bg(t.c("bg-hover")))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.finder.global.set_scope(sc);
+                        this.finder.global.set_scope(sc, live);
                         focus_inp.update(cx, |state, cx| state.focus(window, cx));
                         cx.notify();
                     }))
@@ -1402,8 +1546,10 @@ impl Workbench {
             });
 
         // 3. Results list or empty state
-        let list_body: AnyElement = if self.finder.global.rows.is_empty() {
-            self.render_global_empty(&trimmed, input, cx)
+        let list_body: AnyElement = if self.finder.global.rows.is_empty() && notice.is_some() {
+            div().into_any_element()
+        } else if self.finder.global.rows.is_empty() {
+            self.render_global_empty(trimmed, input, cx)
         } else {
             let mut list_col = col()
                 .id("global-search-list")
@@ -1599,6 +1745,46 @@ impl Workbench {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(search_bar)
             .child(scopes_bar)
+            .when_some(notice, |card, status| {
+                let focus = input.clone();
+                let retry = if status == Notice::Indexing {
+                    t.tr("Refresh", "刷新")
+                } else {
+                    t.tr("Retry", "重试")
+                };
+                card.child(
+                    row()
+                        .w_full()
+                        .min_h(px(40.))
+                        .px(px(14.))
+                        .gap(px(8.))
+                        .text_size(px(12.5))
+                        .text_color(t.c("text-secondary"))
+                        .child(div().flex_1().min_w_0().child(status.label(t)))
+                        .when(status.retryable(), |line| {
+                            line.child(
+                                row()
+                                    .id("history-search-retry")
+                                    .role(gpui::Role::Button)
+                                    .aria_label(retry)
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .text_color(t.c("shell-row"))
+                                    .hover(|s| s.bg(t.c("bg-hover")))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.finder.history = Default::default();
+                                        this.finder.global.clear_results();
+                                        focus.update(cx, |input, cx| input.focus(window, cx));
+                                        cx.notify();
+                                    }))
+                                    .child(retry),
+                            )
+                        }),
+                )
+            })
             .child(list_body);
 
         if !compact {
@@ -1690,7 +1876,13 @@ impl Workbench {
         };
 
         let subline: Option<String> = if !trimmed.is_empty() && !short_conv {
-            Some(if scope == GlobalScope::All {
+            Some(if self.live.is_some() && scope == GlobalScope::All {
+                t.tr(
+                    "Searched local sessions, conversations, projects, settings and actions.",
+                    "已搜索本机会话、对话、项目、设置和操作。",
+                )
+                .to_owned()
+            } else if scope == GlobalScope::All {
                 t.tr(
                     "Searched sessions, Bots, tasks, conversations, artifacts, routines, projects, settings and actions.",
                     "搜了会话、Bot、需求、对话、产物、定时任务、项目、设置和操作。",
@@ -1709,7 +1901,8 @@ impl Workbench {
         };
 
         let arch_matches = self.finder.global.archived_hidden_matches;
-        let offer_archived = !self.finder.global.include_archived
+        let offer_archived = self.live.is_none()
+            && !self.finder.global.include_archived
             && scope.supports_archived()
             && !trimmed.is_empty()
             && !short_conv
@@ -1800,6 +1993,16 @@ struct ConversationHitsResult {
     archived_skipped: usize,
 }
 
+fn message_badge(count: usize, t: Theme) -> String {
+    if t.zh {
+        format!("{count} 条消息")
+    } else if count == 1 {
+        "1 message".to_owned()
+    } else {
+        format!("{count} messages")
+    }
+}
+
 fn collect_conversation_hits(
     sessions: &[Session],
     words: &[String],
@@ -1835,13 +2038,7 @@ fn collect_conversation_hits(
         }
 
         let (snippet, _) = snippet_around(&best.plain, words, 0, 82);
-        let msg_badge = if t.zh {
-            format!("{matched_msgs} 条消息")
-        } else if matched_msgs == 1 {
-            "1 message".to_owned()
-        } else {
-            format!("{matched_msgs} messages")
-        };
+        let msg_badge = message_badge(matched_msgs, t);
         let trailing = if session.archived {
             format!("{} · {msg_badge}", t.tr("Archived", "已归档"))
         } else {
@@ -1875,5 +2072,24 @@ fn collect_conversation_hits(
     ConversationHitsResult {
         entries,
         archived_skipped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_tabs_skip_sample_scopes_in_both_directions() {
+        use GlobalScope::*;
+        assert_eq!(Sessions.step(1, true), Conversations);
+        assert_eq!(Conversations.step(-1, true), Sessions);
+        assert_eq!(Conversations.step(1, true), Projects);
+        assert_eq!(Settings.step(1, true), All);
+        assert_eq!(All.step(-1, true), Settings);
+        assert_eq!(Sessions.step(1, false), Bots);
+        assert_eq!(Conversations.step(1, false), Artifacts);
+        assert!(!GlobalAction::OpenRoutines.available_live());
+        assert!(GlobalAction::OpenUsage.available_live());
     }
 }

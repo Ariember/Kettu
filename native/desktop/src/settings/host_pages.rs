@@ -3039,6 +3039,61 @@ pub(crate) fn render_updates_page(this: &mut Workbench, cx: &mut Context<Workben
         )
 }
 
+const KETTU_APP_VERSION: &str = env!("KETTU_APP_VERSION");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceStatus {
+    Connected,
+    Connecting,
+    Disconnected,
+    Error,
+}
+
+impl ServiceStatus {
+    fn current(this: &Workbench) -> Self {
+        if this
+            .live
+            .as_ref()
+            .is_some_and(|state| state.error.is_some())
+        {
+            Self::Error
+        } else if this.host.as_ref().is_none_or(|host| host.disconnected()) {
+            Self::Disconnected
+        } else if this.live_settings.failed {
+            Self::Error
+        } else if this.services_ready() && this.live_settings.loaded() {
+            Self::Connected
+        } else {
+            Self::Connecting
+        }
+    }
+
+    fn label(self, t: crate::ui::Theme) -> &'static str {
+        match self {
+            Self::Connected => t.tr("Connected", "已连接"),
+            Self::Connecting => t.tr("Connecting", "连接中"),
+            Self::Disconnected => t.tr("Disconnected", "已断开"),
+            Self::Error => t.tr("Error", "连接异常"),
+        }
+    }
+}
+
+// No host payloads, paths, user-provided strings or logs on the clipboard.
+fn diagnostics(zh: bool, dark: bool, status: ServiceStatus) -> String {
+    let language = if zh { "zh-CN" } else { "en" };
+    let theme = if dark { "dark" } else { "light" };
+    let service = match status {
+        ServiceStatus::Connected => "connected",
+        ServiceStatus::Connecting => "connecting",
+        ServiceStatus::Disconnected => "disconnected",
+        ServiceStatus::Error => "error",
+    };
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    format!(
+        "Kettu {KETTU_APP_VERSION}\nPlatform: {os}/{arch}\nRuntime: Rust + GPUI\nLanguage: {language}\nTheme: {theme}\nLocal service: {service}"
+    )
+}
+
 pub(crate) fn render_about_page(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let flashed = this.settings.row_state();
@@ -3083,9 +3138,9 @@ pub(crate) fn render_about_page(this: &mut Workbench, cx: &mut Context<Workbench
                                             div()
                                                 .text_size(px(t.ui - 0.5))
                                                 .text_color(t.c("shell-muted"))
-                                                .child(t.tr(
-                                                    "Version 0.1.80 · Native Rust + GPUI Desktop",
-                                                    "版本 0.1.80 · 原生 Rust + GPUI 桌面工作台",
+                                                .child(format!(
+                                                    "{} {KETTU_APP_VERSION} · Rust + GPUI",
+                                                    t.tr("Version", "版本")
                                                 )),
                                         ),
                                 ),
@@ -3097,9 +3152,9 @@ pub(crate) fn render_about_page(this: &mut Workbench, cx: &mut Context<Workbench
                             Some("Copy01Icon"),
                             cx,
                             |this, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    "Kettu 0.1.80 (Rust GPUI)".to_owned(),
-                                ));
+                                cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                                    "Kettu {KETTU_APP_VERSION} (Rust + GPUI)"
+                                )));
                                 let msg = this.theme.tr(
                                     "Copied version string to clipboard.",
                                     "已复制版本号信息到剪贴板。",
@@ -3108,28 +3163,60 @@ pub(crate) fn render_about_page(this: &mut Workbench, cx: &mut Context<Workbench
                             },
                         )),
                 )
-                .child(nav_row(
-                    t,
-                    ("about-jump-updates", false),
-                    Some(icon("RefreshIcon", 16., t.c("shell-muted")).into_any_element()),
-                    (
-                        t.tr("Software updates", "软件更新与发布通道"),
-                        Some(t.tr(
-                            "Manage release channel and update checks.",
-                            "前往「更新」分节查看发布通道与更新状态。",
-                        )),
-                    ),
-                    Some(if this.settings.beta_channel {
-                        "Beta"
-                    } else {
-                        "Stable"
-                    }),
-                    cx,
-                    |this, _, cx| {
-                        this.settings.open_section(SectionId::Updates);
-                        cx.notify();
-                    },
-                ))
+                .child(if this.live.is_some() {
+                    let status = ServiceStatus::current(this);
+                    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+                    setting_row(
+                        t,
+                        "about-diagnostics",
+                        flashed,
+                        false,
+                        t.tr("Local service", "本机服务"),
+                        Some(&format!("{} · {os}/{arch} · Rust + GPUI", status.label(t))),
+                        secondary_btn(
+                            t,
+                            "btn-copy-about-diagnostics",
+                            t.tr("Copy diagnostics", "复制诊断摘要"),
+                            Some("Copy01Icon"),
+                            cx,
+                            |this, _, cx| {
+                                let summary = diagnostics(
+                                    this.theme.zh,
+                                    this.theme.dark,
+                                    ServiceStatus::current(this),
+                                );
+                                cx.write_to_clipboard(ClipboardItem::new_string(summary));
+                                this.notice(this.theme.tr(
+                                    "Copied version, platform, language, theme and service status.",
+                                    "已复制版本、平台、语言、主题和服务状态。",
+                                ), cx);
+                            },
+                        ),
+                    )
+                } else {
+                    nav_row(
+                        t,
+                        ("about-jump-updates", false),
+                        Some(icon("RefreshIcon", 16., t.c("shell-muted")).into_any_element()),
+                        (
+                            t.tr("Software updates", "软件更新与发布通道"),
+                            Some(t.tr(
+                                "Manage release channel and update checks.",
+                                "前往「更新」分节查看发布通道与更新状态。",
+                            )),
+                        ),
+                        Some(if this.settings.beta_channel {
+                            "Beta"
+                        } else {
+                            "Stable"
+                        }),
+                        cx,
+                        |this, _, cx| {
+                            this.settings.open_section(SectionId::Updates);
+                            cx.notify();
+                        },
+                    )
+                })
                 .child(setting_row(
                     t,
                     "about-info",
@@ -3168,4 +3255,29 @@ pub(crate) fn render_about_page(this: &mut Workbench, cx: &mut Context<Workbench
                     ),
                 )),
         )
+}
+
+#[cfg(test)]
+mod about_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_clipboard_only_contains_public_runtime_fields() {
+        let os = std::env::consts::OS;
+        let arch = std::env::consts::ARCH;
+        for (status, code) in [
+            (ServiceStatus::Connected, "connected"),
+            (ServiceStatus::Connecting, "connecting"),
+            (ServiceStatus::Disconnected, "disconnected"),
+            (ServiceStatus::Error, "error"),
+        ] {
+            assert_eq!(
+                diagnostics(true, true, status),
+                format!(
+                    "Kettu {KETTU_APP_VERSION}\nPlatform: {os}/{arch}\nRuntime: Rust + GPUI\nLanguage: zh-CN\nTheme: dark\nLocal service: {code}"
+                )
+            );
+            assert!(diagnostics(false, false, status).contains("\nLanguage: en\nTheme: light\n"));
+        }
+    }
 }

@@ -1,17 +1,15 @@
 //! Live rows keep their host identity across reconnects. A new subscription
 //! must replace the whole replica before the composer or reviews become active.
+pub(crate) mod options;
+mod projects;
+mod sessions;
+
 use super::{Request, Update, review};
 use crate::{Page, Session, Theme, Workbench};
 use gpui::{Context, Window};
+pub(crate) use projects::Project;
 use serde::Deserialize;
 use std::collections::HashMap;
-
-#[derive(Deserialize)]
-pub(crate) struct Project {
-    pub path: String,
-    pub name: String,
-    pub missing: bool,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +95,14 @@ pub(super) struct Summary {
     created_at: i64,
     updated_at: i64,
     permission_count: usize,
+    pinned_at: Option<i64>,
+    pin_scope: Option<String>,
+    archived_at: Option<i64>,
+    handle: Option<String>,
+    #[serde(default)]
+    child: bool,
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Deserialize)]
@@ -111,9 +117,14 @@ pub(super) struct Failure {
 
 #[derive(Default)]
 pub(crate) struct Live {
+    #[cfg(feature = "visual-tests")]
+    pub(super) isolated_profile: Option<std::path::PathBuf>,
     pub projects: Vec<Project>,
+    startup_project: Option<(usize, String)>,
+    project_pins: HashMap<u32, projects::PinTarget>,
     pub agents: Vec<Agent>,
     pub error: Option<String>,
+    pub archives: sessions::Archives,
     rows: HashMap<String, usize>,
     next_token: u32,
 }
@@ -125,10 +136,7 @@ impl Live {
     }
 
     pub fn project_name<'a>(&'a self, path: &'a str) -> &'a str {
-        self.projects
-            .iter()
-            .find(|p| p.path == path)
-            .map_or(path, |p| &p.name)
+        self.project(path).map_or(path, |p| &p.name)
     }
 }
 
@@ -138,10 +146,18 @@ pub(crate) struct Slot {
     pub agent_id: String,
     pub checked: Option<Box<Agent>>,
     pub checking: Option<u32>,
+    options: Option<Box<options::State>>,
     epoch: Option<u32>,
     synced: bool,
     pub error: Option<String>,
     pub permissions: usize,
+    pub(crate) project_pinned_at: Option<i64>,
+    handle: Option<String>,
+    created_at: i64,
+    child: bool,
+    summary_busy: bool,
+    unlisted: bool,
+    change: Option<sessions::Pending>,
 }
 
 impl Slot {
@@ -162,12 +178,18 @@ impl Slot {
         self.synced && self.epoch.is_some() && self.error.is_none()
     }
 
+    pub(super) fn accepts_panel(&self, epoch: Option<u32>) -> bool {
+        self.current() && self.epoch == epoch
+    }
+
     pub(super) fn disconnect(&mut self) {
         self.checked = None;
         self.checking = None;
         self.epoch = None;
         self.synced = false;
         self.error = None;
+        self.handle = None;
+        self.change = None;
     }
 
     pub(super) fn accept(&mut self, epoch: Option<u32>, from: usize) -> Result<bool, &'static str> {
@@ -188,6 +210,9 @@ impl Slot {
 
 impl Session {
     fn needs_live_thread(&self, page: Page, visible_chat: bool) -> bool {
+        if !self.session_available() {
+            return false;
+        }
         match page {
             Page::Chat => visible_chat,
             Page::Overview => self.waiting,
@@ -195,24 +220,40 @@ impl Session {
         }
     }
 
-    fn apply_summary(&mut self, summary: Summary) {
+    fn apply_summary(&mut self, summary: Summary, untitled: &'static str) {
         self.agent = mark(&summary.agent_id);
         self.live.agent_id = summary.agent_id;
         self.live.key = Some(summary.id);
         self.live.checked = None;
+        self.live.handle = summary.handle;
+        self.live.created_at = summary.created_at;
+        self.live.unlisted = false;
+        self.live.child = summary.child;
+        self.live.summary_busy = summary.background
+            || summary.permission_count > 0
+            || matches!(
+                summary.status,
+                Status::Starting | Status::Running | Status::AwaitingPermission
+            );
+        self.pinned = summary.pinned_at.is_some();
+        self.live.project_pinned_at = summary
+            .pinned_at
+            .filter(|_| summary.pin_scope.as_deref() == Some("project"));
+        if self.archived || summary.archived_at.is_some() {
+            self.live.synced = false;
+            self.live.error = None;
+        }
+        self.archived = summary.archived_at.is_some();
         self.project = summary.project_path;
         self.started_at = time::OffsetDateTime::from_unix_timestamp_nanos(
             i128::from(summary.created_at) * 1_000_000,
         )
         .ok();
         self.host_info.updated_at = Some(summary.updated_at);
-        if let Some(title) = summary.title.filter(|s| !s.trim().is_empty()) {
-            if let Some(generated) = &mut self.generated_title {
-                *generated = title;
-            } else {
-                self.title = title;
-            }
-        }
+        self.title = summary
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| untitled.into());
         if !self.live.synced {
             self.live.permissions = summary.permission_count;
             self.waiting = summary.permission_count > 0;
@@ -223,6 +264,7 @@ impl Session {
 
     pub(crate) fn failed_turn_epoch(&self) -> Option<u32> {
         if self.live.current()
+            && !self.live.archiving()
             && matches!(
                 self.host_info.status,
                 Some(Status::Failed | Status::AuthRequired)
@@ -235,6 +277,12 @@ impl Session {
     }
 
     pub(crate) fn live_blocker(&self) -> Option<&str> {
+        if !self.session_available() {
+            return Some("not_found");
+        }
+        if self.live.archiving() {
+            return Some("archiving");
+        }
         if let Some(error) = self.live.error.as_deref() {
             return Some(error);
         }
@@ -275,7 +323,17 @@ impl Workbench {
             .as_ref()
             .is_some_and(|host| host.ready && !host.disconnected())
         {
-            return Some("connecting");
+            return Some(
+                if live
+                    .startup_project
+                    .as_ref()
+                    .is_some_and(|(row, _)| *row == id)
+                {
+                    "connecting_project"
+                } else {
+                    "connecting"
+                },
+            );
         }
         self.sessions.get(id)?.live_blocker()
     }
@@ -350,6 +408,19 @@ impl Workbench {
             | Request::Open { .. }
             | Request::Detach { .. } => return Ok(request),
             Request::Page if self.sessions[id].live.synced => return Ok(request),
+            Request::Context
+            | Request::Requests { .. }
+            | Request::SideAsk { .. }
+            | Request::SideClear { .. }
+            | Request::SideUnqueue { .. }
+            | Request::SideStop { .. } => {
+                let slot = &self.sessions[id].live;
+                return if slot.current() && !slot.archiving() {
+                    Ok(request)
+                } else {
+                    Err("opening".into())
+                };
+            }
             Request::Retry { epoch } if self.sessions[id].failed_turn_epoch() == Some(epoch) => {
                 return Ok(request);
             }
@@ -397,7 +468,7 @@ impl Workbench {
             let Some(key) = slot.key.as_ref() else {
                 continue;
             };
-            if visible && slot.epoch.is_none() && slot.error.is_none() {
+            if visible && slot.epoch.is_none() && slot.error.is_none() && !slot.archiving() {
                 let epoch = self.live.as_mut().unwrap().token();
                 let request = Request::Open {
                     session: key.clone(),
@@ -412,6 +483,8 @@ impl Workbench {
             {
                 self.sessions[id].live.epoch = None;
                 self.sessions[id].live.synced = false;
+                self.sessions[id].finish_context_read(false);
+                self.sessions[id].side_chat.detached();
                 if let Some(state) = self
                     .host
                     .as_mut()
@@ -447,29 +520,20 @@ impl Workbench {
                 if host.ready {
                     return Err("unsupported_version");
                 }
+                live.update_project_catalog(projects)?;
                 host.ready = true;
                 live.agents = agents;
-                live.projects = projects;
-                for &id in live.rows.values() {
-                    self.sessions[id].live.error = Some("not_found".into());
-                }
-                for summary in sessions {
-                    let id = *live.rows.entry(summary.id.clone()).or_insert_with(|| {
-                        self.sessions
-                            .push(Session::blank(String::new(), self.theme));
-                        self.sessions.len() - 1
-                    });
-                    let row = &mut self.sessions[id];
-                    row.live.error = None;
-                    row.apply_summary(summary);
-                }
+                let selected = live.startup_project.take();
+                self.update_session_catalog(sessions, window, cx)?;
                 self.sync_live_sessions(cx);
+                if let Some((id, path)) = selected {
+                    self.send_host_for(id, Request::AddProject { path }, cx);
+                }
                 self.load_live_settings(cx);
             }
             Update::Project { id, project } => {
                 let path = project.path.clone();
-                live.projects.retain(|p| p.path != path);
-                live.projects.insert(0, project);
+                live.add_project(project)?;
                 if id == self.active {
                     self.select_live_project(path, window, cx);
                 }
@@ -495,7 +559,7 @@ impl Workbench {
                     return Err("invalid_session_id");
                 }
                 live.rows.insert(session.id.clone(), id);
-                row.apply_summary(session);
+                row.apply_summary(session, self.theme.tr("Untitled session", "未命名会话"));
                 host.sessions
                     .get_mut(&id)
                     .ok_or("invalid_session_id")?
@@ -512,16 +576,7 @@ impl Workbench {
                 let Some(&id) = live.rows.get(&session.id) else {
                     return Ok(());
                 };
-                let row = &mut self.sessions[id];
-                let was_running = row.running;
-                let was_waiting = row.waiting;
-                row.apply_summary(session);
-                if was_running && !row.running && (id != self.active || self.page != Page::Chat) {
-                    row.unread = true;
-                }
-                if self.page == Page::Overview && was_waiting != row.waiting {
-                    self.sync_live_sessions(cx);
-                }
+                self.update_saved_session(id, session, window, cx)?;
             }
             Update::Failure(failure) => self.live_failure(failure, window, cx)?,
             _ => return Err("unsupported_version"),
@@ -544,6 +599,16 @@ impl Workbench {
             entry,
         } = failure;
         let row = self.sessions.get_mut(id).ok_or("invalid_session_id")?;
+        let attachment_error = match action.as_str() {
+            "create" | "prompt" => self
+                .host
+                .as_ref()
+                .and_then(|host| host.sessions.get(&id))
+                .and_then(|state| state.prompt.as_ref()),
+            "queue" => token.and_then(|token| row.queue.pending.get(&token)),
+            _ => None,
+        }
+        .and_then(|message| message.attachment_error(&error, self.theme));
         match action.as_str() {
             "checkagent" => {
                 if row.live.checking != token {
@@ -558,8 +623,14 @@ impl Workbench {
                 }
                 row.live.synced = false;
                 row.live.error = Some(error.clone());
+                row.finish_context_read(true);
+                row.side_chat.detached();
+                self.requests.watch_failed(id);
             }
             "create" => {
+                if row.live.epoch != epoch || row.live.key.is_some() {
+                    return Ok(());
+                }
                 row.live.epoch = None;
                 if matches!(
                     error.as_str(),
@@ -575,8 +646,8 @@ impl Workbench {
                 self.restore_prompt(id, window, cx);
             }
             "queue" => {
-                if let Some(text) = token.and_then(|token| row.queue.pending.remove(&token)) {
-                    self.return_draft(id, text, window, cx);
+                if let Some(message) = token.and_then(|token| row.queue.pending.remove(&token)) {
+                    self.return_submission(id, message, window, cx);
                 }
             }
             "unqueue" => {
@@ -588,14 +659,29 @@ impl Workbench {
                 if let Some(state) = self.host.as_mut().and_then(|h| h.sessions.get_mut(&id))
                     && let Some(entry) = entry
                 {
-                    state.answering.remove(&entry);
+                    state.review_failed(&entry, row);
                 }
+            }
+            "context" => row.finish_context_read(true),
+            "requests" => {
+                if let Some(token) = token {
+                    self.requests.receive(id, token, None);
+                }
+            }
+            "sideask" | "sidestop" | "sideunqueue" | "sideclear" => {
+                if let Some(token) = token {
+                    self.side_ack(id, token, false, window, cx);
+                }
+                return Ok(());
             }
             "cancel" => row.stash.discard_interrupted(),
             "addproject" | "detach" | "sendnow" | "page" | "resume" | "retry" => {}
             _ => return Err("unsupported_version"),
         }
-        self.notice(label(&error, self.theme), cx);
+        self.notice(
+            attachment_error.unwrap_or_else(|| label(&error, self.theme)),
+            cx,
+        );
         Ok(())
     }
 
@@ -627,11 +713,24 @@ pub(crate) fn label(reason: &str, t: Theme) -> &'static str {
     }
     match reason {
         "connecting" => t.tr("Connecting to local services…", "正在连接本机服务…"),
+        "connecting_project" => t.tr(
+            "Folder selected. Connecting to local services…",
+            "已选择文件夹，正在连接本机服务…",
+        ),
         "checking" => t.tr("Checking agent and models…", "正在检查智能体和模型…"),
         "opening" => t.tr("Loading conversation…", "正在载入会话…"),
+        "archiving" => t.tr("Archiving session…", "正在归档会话…"),
+        "archive_busy" => t.tr(
+            "Finish active work, answer requests and clear the queue before archiving.",
+            "请先结束运行中的任务、处理审批并清空队列再归档。",
+        ),
         "starting" => t.tr("Starting agent…", "正在启动智能体…"),
         "select_project" => t.tr("Choose a project to start.", "请选择一个本地项目。"),
         "select_agent" => t.tr("Choose a local agent.", "请选择本机智能体。"),
+        "missing_runtime" => t.tr(
+            "Could not start the bundled host. Keep Kettu and its runtime folder together.",
+            "无法启动随附的本机服务，请将 Kettu 与 runtime 文件夹放在一起。",
+        ),
         "Could not start the Node agent host" => t.tr(
             "Install Node.js and check your PATH.",
             "请安装 Node.js 并检查 PATH。",
@@ -738,7 +837,7 @@ mod tests {
             panic!("Expected catalog")
         };
         let mut session = draft();
-        session.apply_summary(sessions.remove(0));
+        session.apply_summary(sessions.remove(0), "Untitled session");
         assert_eq!(session.project, projects[0].path);
         session
     }
@@ -754,9 +853,12 @@ mod tests {
         assert!(row.waiting && row.running);
         assert_eq!(row.live_blocker(), Some("opening"));
         row.live.epoch = Some(1);
+        assert!(!row.live.accepts_panel(Some(1)));
         assert_eq!(row.live.accept(None, 0), Err("unsupported_version"));
         assert_eq!(row.live.accept(Some(1), 1), Err("snapshot_failed"));
         assert_eq!(row.live.accept(Some(1), 0), Ok(true));
+        assert!(row.live.accepts_panel(Some(1)));
+        assert!(!row.live.accepts_panel(None));
         assert_eq!(row.live_blocker(), None);
         row.live.disconnect();
         assert_eq!(row.live.key.as_deref(), Some("saved"));
@@ -765,6 +867,8 @@ mod tests {
         assert_eq!(row.live.accept(Some(1), 0), Ok(false));
         assert_eq!(row.live_blocker(), Some("opening"));
         assert_eq!(row.live.accept(Some(2), 0), Ok(true));
+        assert!(!row.live.accepts_panel(Some(1)));
+        assert!(row.live.accepts_panel(Some(2)));
         row.host_info.status = Some(Status::Closed);
         assert_eq!(row.live_blocker(), None);
         assert_eq!(row.failed_turn_epoch(), None);

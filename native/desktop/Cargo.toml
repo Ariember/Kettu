@@ -8,6 +8,7 @@ publish = false
 description = "Kettu desktop workbench in GPUI"
 
 [features]
+bundled-host = []
 visual-tests = ["gpui/test-support", "gpui/profiler", "gpui_platform/test-support", "dep:tempfile"]
 
 [dependencies]
@@ -49,6 +50,7 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 embed-resource = "3"
+serde_json = "1"
 woff2-patched = "0.4"
 
 [profile.dev]

@@ -3,7 +3,7 @@
 use super::{frame, host::wait_for};
 use crate::{
     Page, Pane, Workbench,
-    host::{Host, Request, live::Project},
+    host::{Host, Request},
     settings::SectionId,
 };
 use gpui::{AsyncWindowContext, Entity, Result};
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 const PROJECT: &str = "/workspace/Orbit";
+mod session;
 
 pub(super) async fn exercise(
     path: &Path,
@@ -22,32 +23,68 @@ pub(super) async fn exercise(
         view.update(cx, |app, cx| {
             assert!(app.host.is_none() && app.live.is_none() && !app.demo);
             app.host = Some(host);
-            let live = app.live.get_or_insert_default();
-            live.projects.push(Project {
-                path: PROJECT.into(),
-                name: "Orbit".into(),
-                missing: false,
-            });
-            app.sessions[app.active].project = PROJECT.to_owned();
+            app.live = Some(Default::default());
+            app.sidebar.host_name = "Orbit Desktop".into();
+            app.onboarding = Some(Default::default());
             app.settings.usage_local_scan = false;
             app.settings.strict_command_guard = false;
-            app.load_live_settings(cx);
             cx.notify();
+        })
+    })?;
+    frame(path, "welcome-local", cx).await?;
+    super::input::key("enter", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            assert!(app.onboarding.is_none());
+            app.open_live_project("/workspace/Superseded", cx);
+            app.open_live_project(PROJECT, cx);
+            assert_eq!(app.live_reason(app.active), Some("connecting_project"));
+            assert!(commands.is_empty());
+            app.fixture_update(session::catalog(), window, cx);
+            let open = commands.try_recv().expect("missing startup project");
+            assert_eq!(open.id, app.active);
+            assert!(matches!(open.request, Request::AddProject {path} if path == PROJECT));
+            // Settings can beat the folder acknowledgement. Restoring a
+            // previous chat here would redirect the user's explicit choice.
+            let settings = commands.try_recv().expect("missing startup preferences");
+            let Request::Service { service: "settings", token, data } = settings.request else {
+                panic!("expected settings after one project request");
+            };
+            assert_eq!(data["action"], "get");
+            let mut saved = crate::settings_live::capture(&app.settings);
+            saved["general"]["restoreLastSession"] = json!(true);
+            saved["lastSession"] = json!("release");
+            app.receive_settings(settings.id, token, Ok(saved), window, cx);
+            assert_eq!(app.active, open.id);
+            assert!(app.sessions[open.id].is_draft());
+            app.fixture_update(
+                json!({"op":"project","id":open.id,"project":{"path":PROJECT,"name":"Orbit","missing":false}}),
+                window,
+                cx,
+            );
+            assert_eq!(app.sessions[app.active].project, PROJECT);
         })
     })?;
     let weak = view.downgrade();
     cx.spawn(async move |cx| {
+        let mut chat = session::Chat::default();
         while let Ok(line) = commands.recv().await {
             let Some(view) = weak.upgrade() else {break};
-            let Request::Service {service,token,data} = line.request else {break};
             let id = line.id;
             if cx.update(|window,cx| view.update(cx,|app,cx|{
+                let Request::Service {service,token,data} = line.request else {
+                    chat.respond(id, line.request, app, window, cx);
+                    return;
+                };
                 let action = data["action"].as_str().unwrap_or("");
                 match (service,action) {
+                    ("search","search") => app.receive_search(id,token,Ok(session::search()),window,cx),
+                    ("options","list") => app.receive_options(id,token,Ok(session::options()),window,cx),
                     ("settings","get"|"patch") => {
                         let saved = crate::settings_live::capture(&app.settings);
                         app.receive_settings(id,token,Ok(saved),window,cx);
                     }
+                    ("settings","remember") => app.receive_settings(id,token,Ok(json!({"remembered":true})),window,cx),
                     ("settings","today") => app.receive_settings(id,token,Ok(json!({
                         "total":48320,"cost":1.84,"unpriced":0,"recorded":true,"logs":[],"scanning":false
                     })),window,cx),
@@ -92,9 +129,11 @@ pub(super) async fn exercise(
     .await?;
     for (name, section) in [
         ("preferences", SectionId::General),
+        ("shortcuts", SectionId::Shortcuts),
         ("account", SectionId::Account),
         ("developer", SectionId::Devtools),
         ("usage-settings", SectionId::Usage),
+        ("about", SectionId::About),
     ] {
         cx.update(|window, cx| {
             view.update(cx, |app, cx| {
@@ -118,9 +157,12 @@ pub(super) async fn exercise(
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             app.navigate(Page::Chat, window, cx);
-            app.show_pane(Some(Pane::Files), cx);
+            app.show_pane(Some(Pane::Surfaces), cx);
+            app.focus_surfaces(window, cx);
         })
     })?;
+    frame(path, "tools", cx).await?;
+    super::input::key("f", cx).await?;
     wait_for("file listing", view, cx, |app| {
         app.live_files.projects.values().any(|ws| ws.tree.is_some())
     })
@@ -153,7 +195,7 @@ pub(super) async fn exercise(
     })
     .await?;
     frame(path, "shell", cx).await?;
-    Ok(())
+    session::exercise(path, view, cx).await
 }
 
 fn terminal(data: &Value) -> Value {

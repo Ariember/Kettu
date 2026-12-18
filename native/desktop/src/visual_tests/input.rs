@@ -9,11 +9,26 @@ pub(super) async fn key(binding: &str, cx: &mut AsyncWindowContext) -> Result<()
     let os = cx.update(|_, cx| cx.platform_info().os)?;
     let stroke = Keystroke::parse_with_os(&binding.replace("mod-", "secondary-"), os)?;
     let executor = cx.update(|window, cx| {
-        window.dispatch_keystroke(stroke.clone(), cx);
+        // dispatch_keystroke synthesizes a newline or tab. The Windows
+        // adapter strips control characters before the key-down handler.
+        if cfg!(windows) && matches!(stroke.key.as_str(), "enter" | "tab") {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: Keystroke {
+                        key_char: None,
+                        ..stroke.clone()
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        } else {
+            window.dispatch_keystroke(stroke.clone(), cx);
+        }
         cx.background_executor().clone()
     })?;
-    // dispatch_keystroke includes the simulated IME commit but leaves the
-    // key down. Focusable GPUI buttons activate on release.
+    // Focusable GPUI buttons activate on release.
     executor.timer(Duration::from_millis(12)).await;
     cx.update(|window, cx| {
         window.dispatch_event(
@@ -538,60 +553,80 @@ async fn returned_during_composition(
     Ok(id)
 }
 
+// A capture window can also receive physical pointer events. Count only
+// continuous time at the test point, without moving the OS cursor.
+async fn hover_at(x: f32, y: f32, duration: Duration, cx: &mut AsyncWindowContext) -> Result<()> {
+    use gpui::{point, px};
+    use std::time::Instant;
+
+    let target = point(px(x), px(y));
+    let executor = cx.update(|window, cx| {
+        window.simulate_mouse_move(target, cx);
+        cx.background_executor().clone()
+    })?;
+    let start = Instant::now();
+    let mut held_since = start;
+    loop {
+        let left = duration.saturating_sub(held_since.elapsed());
+        executor.timer(left.min(Duration::from_millis(32))).await;
+        if cx.update(|window, _| window.mouse_position() == target)? {
+            if held_since.elapsed() >= duration {
+                return Ok(());
+            }
+        } else {
+            if start.elapsed() >= duration + Duration::from_secs(2) {
+                return Err(io::Error::other("Pointer moved during sidebar hover check").into());
+            }
+            println!("Pointer moved during capture. Restarting the sidebar hover interval.");
+            cx.update(|window, cx| window.simulate_mouse_move(target, cx))?;
+            held_since = Instant::now();
+        }
+    }
+}
+
 async fn hover_peek(
     path: &Path,
     view: &Entity<Workbench>,
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
-    use gpui::{MouseMoveEvent, PlatformInput, point, px};
-    let pointer = |x: f32, y: f32, cx: &mut AsyncWindowContext| {
-        cx.update(|window, cx| {
-            window.dispatch_event(
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position: point(px(x), px(y)),
-                    ..Default::default()
-                }),
-                cx,
-            );
-            cx.background_executor().clone()
-        })
-    };
     let x = if cfg!(target_os = "macos") { 106. } else { 22. };
-    let wait = pointer(x, 20., cx)?;
-    wait.timer(Duration::from_millis(225)).await;
+    hover_at(x, 20., Duration::from_millis(225), cx).await?;
     check(
         view,
         cx,
         "hovering the collapsed sidebar toggle opens a peek",
         |app, _| app.sidebar.peek.visible() && app.layout.collapsed,
     )?;
-    pointer(100., 180., cx)?;
-    frame(path, "sidebar-peek", cx).await?;
+    // The panel must stay open beyond the leave delay and the fade.
+    let after_close = Duration::from_millis(580);
+    hover_at(100., 180., after_close, cx).await?;
     check(
         view,
         cx,
         "moving into the sidebar holds the peek",
-        |app, _| app.sidebar.peek.visible(),
+        |app, _| app.sidebar.peek.visible() && app.layout.collapsed,
     )?;
-    pointer(590., 500., cx)?;
-    wait.timer(Duration::from_millis(580)).await;
+    let save = super::save_current_frame(path, "sidebar-peek", cx)?;
+    hover_at(590., 500., after_close, cx).await?;
     check(
         view,
         cx,
         "leaving the peek keeps the sidebar collapsed",
         |app, _| !app.sidebar.peek.visible() && app.layout.collapsed,
     )?;
+    save.await?;
     cx.update(|_, cx| view.update(cx, |app, _| app.settings.hover_open_sidebar = false))?;
-    pointer(x, 20., cx)?;
-    wait.timer(Duration::from_millis(190)).await;
+    hover_at(x, 20., Duration::from_millis(190), cx).await?;
     check(
         view,
         cx,
         "disabled hover does not open the sidebar",
         |app, _| !app.sidebar.peek.visible(),
     )?;
-    pointer(590., 500., cx)?;
-    cx.update(|_, cx| view.update(cx, |app, _| app.settings.hover_open_sidebar = true))?;
+    cx.update(|window, cx| {
+        window.simulate_mouse_move(gpui::point(gpui::px(590.), gpui::px(500.)), cx);
+        view.update(cx, |app, _| app.settings.hover_open_sidebar = true)
+    })?;
     Ok(())
 }
 

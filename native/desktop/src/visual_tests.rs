@@ -23,11 +23,14 @@ mod views;
 mod workflows;
 mod workspace;
 
+type FormControls = std::collections::BTreeMap<(&'static str, usize), gpui::Point<gpui::Pixels>>;
+
 // Bottom-aligned short lists can report a logical scroll offset at the
 // end sentinel. The actual card's prepaint bounds are the click target.
 thread_local! {
     static TERMINAL_ACTION:std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
     static TERMINAL:std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+    static FORM_CONTROLS: std::cell::RefCell<FormControls> = const {std::cell::RefCell::new(FormControls::new())};
     static APPROVALS:std::cell::RefCell<std::collections::BTreeMap<usize,gpui::Bounds<gpui::Pixels>>>=const{std::cell::RefCell::new(std::collections::BTreeMap::new())};
 }
 
@@ -41,6 +44,10 @@ pub(crate) fn record_terminal_action(bounds: gpui::Bounds<gpui::Pixels>) {
 
 pub(crate) fn record_approval(index: usize, bounds: gpui::Bounds<gpui::Pixels>) {
     APPROVALS.with_borrow_mut(|map| map.insert(index, bounds));
+}
+
+pub(crate) fn record_form_control(id: (&'static str, usize), position: gpui::Point<gpui::Pixels>) {
+    FORM_CONTROLS.with_borrow_mut(|map| map.insert(id, position));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +77,7 @@ pub(crate) fn capture(
             } else {
                 exit.set(std::process::ExitCode::SUCCESS);
             }
-            // Return through GPUI so on_app_quit closes the preview host.
+            // Return through the application loop so the host is reaped.
             if cx.update(|_, cx| cx.quit()).is_err() {
                 exit.set(std::process::ExitCode::FAILURE);
             }

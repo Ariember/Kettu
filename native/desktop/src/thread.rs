@@ -697,7 +697,7 @@ impl Workbench {
                             render_turn_progress(
                                 None,
                                 running,
-                                waiting,
+                                waiting.then(|| self.waiting_label(session_ix)),
                                 t,
                                 session.host_info.turn_started_at,
                             ),
@@ -723,14 +723,26 @@ impl Workbench {
                     .or(Some(0))
             });
 
-        // Opening a global search result already dismissed its overlay.
-        // Resolve the jump here, after preferences and before measuring rows.
+        // A form may be taller than the viewport. Show its question on first
+        // arrival, preserving explicit jumps and readers who scrolled away.
         let reveal = self
             .thread
             .sessions
             .get_mut(session_ix)
             .and_then(|track| track.reveal.take())
-            .filter(|&ix| ix < msg_count);
+            .filter(|&ix| ix < msg_count)
+            .or_else(|| {
+                let previous = self.thread.sessions.get(session_ix);
+                if !waiting
+                    || self.live.is_none()
+                    || previous.is_some_and(|track| {
+                        track.was_waiting || (track.last_len > 0 && !list_state.is_following_tail())
+                    })
+                {
+                    return None;
+                }
+                self.host.as_ref()?.first_pending_form(session_ix)
+            });
         let mut reserve_header = None;
         if let Some(ix) = reveal
             && let Message::Tool { body, .. } = &session.messages[ix]
@@ -1030,6 +1042,7 @@ impl Workbench {
         let is_last = msg_ix + 1 == msg_count;
         let running = session.running;
         let waiting = session.waiting;
+        let waiting_label = (is_last && waiting).then(|| self.waiting_label(session_ix));
         let agent_mark = session.agent;
         let project = session.project.as_str();
         let t = self.theme;
@@ -1060,7 +1073,7 @@ impl Workbench {
                 tail_spacer = tail_spacer.child(render_turn_progress(
                     Some(msg),
                     running,
-                    waiting,
+                    waiting_label,
                     t,
                     session.host_info.turn_started_at,
                 ));
@@ -1347,7 +1360,7 @@ impl Workbench {
                 row_box = row_box.child(render_turn_progress(
                     Some(msg),
                     running,
-                    waiting,
+                    waiting_label,
                     t,
                     session.host_info.turn_started_at,
                 ));

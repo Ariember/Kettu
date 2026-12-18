@@ -1,7 +1,7 @@
 //! Opt-in end-to-end check. Only the initial, empty frame may be captured.
 //! The actual Node child gets a private temporary profile before its first RPC.
 use super::{host::wait_for, input::key};
-use crate::{Page, Pane, Workbench, files_live::Document, host::Request, terminal_live::Action};
+use crate::{Page, Pane, Workbench, files_live::Document, terminal_live::Action};
 use gpui::{AsyncWindowContext, Entity, Result};
 use serde_json::json;
 use std::{fs, io, path::Path, process::Command};
@@ -35,14 +35,22 @@ pub(super) async fn exercise(view: &Entity<Workbench>, cx: &mut AsyncWindowConte
     {
         return Err(io::Error::other("Could not initialize the isolated repository").into());
     }
-    cx.update(|window, cx| {
-        view.update(cx, |app, cx| {
-            app.connect_isolated_host(&profile, window, cx)
-        })
+    let executor = cx.update(|_, cx| {
+        view.update(cx, |app, cx| app.prepare_isolated_host(&profile, cx));
+        cx.background_executor().clone()
     })?;
+    executor.timer(std::time::Duration::from_millis(100)).await;
+    cx.update(|_, cx| assert!(view.read(cx).host.is_none()))?;
+    key("enter", cx).await?;
+    if !cx.update(|_, cx| {
+        let app = view.read(cx);
+        app.onboarding.is_none() && app.host.is_some()
+    })? {
+        return Err(io::Error::other("Enter did not connect from the welcome screen").into());
+    }
     let result = check(&project, view, cx).await;
     let exited = cx.update(|_, cx| view.read(cx).stop_isolated_host())?;
-    let _ = exited.recv().await;
+    exited.recv().await?.map_err(io::Error::other)?;
     profile.close()?;
     result
 }
@@ -61,6 +69,15 @@ async fn check(
     view: &Entity<Workbench>,
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.open_live_project(project.to_str().unwrap(), cx)
+        })
+    })?;
+    wait_for("temporary project", view, cx, |app| {
+        !app.sessions[app.active].project.is_empty()
+    })
+    .await?;
     wait_for("live preferences and account", view, cx, |app| {
         app.live_settings.loaded()
             && app.live_settings.today.is_some()
@@ -83,18 +100,49 @@ async fn check(
         view.update(cx, |app, cx| {
             assert!(!app.live_settings.failed);
             app.navigate(Page::Chat, window, cx);
-            assert!(app.send_host(
-                Request::AddProject {
-                    path: project.to_str().unwrap().to_owned()
-                },
-                cx
-            ));
         })
     })?;
-    wait_for("temporary project", view, cx, |app| {
-        !app.sessions[app.active].project.is_empty()
+    for pinned in [true, false] {
+        cx.update(|_, cx| {
+            view.update(cx, |app, cx| {
+                let path = &app.sessions[app.active].project;
+                let target = app.live.as_ref().unwrap().project_pin_target(path).unwrap();
+                app.change_project_pin(&target, cx);
+            })
+        })?;
+        wait_for("project pin acknowledgement", view, cx, |app| {
+            let live = app.live.as_ref().unwrap();
+            let path = &app.sessions[app.active].project;
+            !live.project_pin_pending(path)
+                && live
+                    .project(path)
+                    .is_some_and(|project| project.pinned_at().is_some() == pinned)
+        })
+        .await?;
+    }
+    // A new chat must be able to mention a file before the Files pane has
+    // ever been opened. Complete by keyboard without submitting the draft.
+    cx.update(|window, cx| view.update(cx, |app, cx| app.composer.focus(window, cx)))?;
+    for stroke in ["@", "s", "a", "m"] {
+        key(stroke, cx).await?;
+    }
+    wait_for("file mention results", view, cx, |app| {
+        app.live_files.projects.values().any(|workspace| {
+            workspace.mentions("sam").is_ok_and(|matches| {
+                matches.is_some_and(|rows| rows.paths.iter().any(|p| p.as_ref() == "sample.txt"))
+            })
+        })
     })
     .await?;
+    key("tab", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            assert_eq!(app.composer.value(cx), "@sample.txt ");
+            assert!(app.composer.open_menu.is_none());
+            assert!(app.sessions[app.active].is_draft());
+            app.composer.set_value(String::new(), window, cx);
+        })
+    })?;
     cx.update(|_, cx| view.update(cx, |app, cx| app.show_pane(Some(Pane::Files), cx)))?;
     wait_for("live file list", view, cx, |app| {
         app.live_files.projects.values().any(|w| w.tree.is_some())
@@ -126,6 +174,15 @@ async fn check(
     if fs::read_to_string(project.join("sample.txt"))? != "x" {
         return Err(io::Error::other("Saved file differs from the editor").into());
     }
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.attach_paths(app.active, vec![project.join("sample.txt")], cx);
+        })
+    })?;
+    wait_for("project file in composer", view, cx, |app| {
+        app.composer.has_selected_file("sample.txt")
+    })
+    .await?;
     cx.update(|_, cx| view.update(cx, |app, cx| app.show_pane(Some(Pane::Git), cx)))?;
     wait_for("live Git changes", view, cx, |app| {
         app.live_git

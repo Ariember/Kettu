@@ -128,6 +128,18 @@ impl Stash {
         self.interrupted = None;
     }
 
+    pub(crate) fn has_unsent_draft(&self) -> bool {
+        self.items.iter().any(|prompt| !prompt.empty())
+            || self
+                .interrupted
+                .as_ref()
+                .is_some_and(|prompt| !prompt.empty())
+            || self
+                .deferred_return
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+    }
+
     #[cfg(feature = "visual-tests")]
     pub(crate) fn state(&self) -> (usize, bool) {
         (self.items.len(), self.expanded)
@@ -624,5 +636,44 @@ mod tests {
         assert!(s.snapshot("wire", false).attachments.is_empty());
         assert_eq!(s.snapshot("wire", true).attachments[0].id, 1);
         assert!(s.snapshot("other", true).attachments.is_empty());
+    }
+
+    #[test]
+    fn unsent_draft_detection_tracks_stashed_interrupted_and_deferred_items_only() {
+        let mut s = Stash::default();
+        assert!(!s.has_unsent_draft());
+
+        // Sent history and explicitly deleted undo entries are not active drafts.
+        s.remember("sent".into(), draft("sent"));
+        s.removed.push((0, draft("deleted")));
+        assert!(!s.has_unsent_draft());
+
+        // Whitespace-only entries without attachments do not warn.
+        s.items.push(draft("  \n\t "));
+        s.interrupted = Some(draft("   "));
+        s.deferred_return = Some(" \n ".into());
+        assert!(!s.has_unsent_draft());
+
+        s.items.clear();
+        s.interrupted = None;
+        s.deferred_return = None;
+
+        s.items.push(draft("stashed"));
+        assert!(s.has_unsent_draft());
+        s.items.clear();
+
+        let mut attachment_only = Prompt::default();
+        attachment_only.attachments.push(Attachment {
+            id: 2,
+            name: "spec.md".into(),
+            detail: "1 KB".into(),
+            kind: AttachmentKind::File,
+        });
+        s.interrupted = Some(attachment_only);
+        assert!(s.has_unsent_draft());
+        s.interrupted = None;
+
+        s.deferred_return = Some("returned".into());
+        assert!(s.has_unsent_draft());
     }
 }

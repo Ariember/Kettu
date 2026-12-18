@@ -33,7 +33,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.is_ime_in_progress() || self.query.read(cx).is_composing() {
+        if crate::keys::is_ime_preedit(&event.keystroke) || self.query.read(cx).is_composing() {
             return;
         }
         let key = event.keystroke.key.as_str();

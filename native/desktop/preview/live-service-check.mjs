@@ -1,16 +1,20 @@
 // Real local detection only. Never open a session, send a prompt or use a supplied profile.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readdir, realpath, rm, stat, symlink } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, realpath, rm, stat, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
 import { buildLiveBundle } from './live-service-build.mjs'
 import { initTestRepository, verifyWorkspace } from './live-workspace-check.mjs'
 
 const launcher = join(import.meta.dirname, 'run-live.mjs')
+const args = process.argv.slice(2)
+if (args.length && (args.length !== 2 || args[0] !== '--package' || !args[1])) {
+  throw new Error('Expected --package DIRECTORY or no arguments')
+}
 let step = 'build'
 async function check() {
   for (const key of Object.keys(process.env)) {
@@ -125,7 +129,37 @@ async function check() {
     await mkdir(another)
     step = 'prepare disposable repository'
     await initTestRepository(another)
-    const desktop = spawn(process.execPath, [launcher, 'zh-CN'], {
+    let executable = process.execPath
+    let entry = [launcher]
+    let cwd = root
+    if (args.length) {
+      step = 'standalone runtime'
+      // Node resolves dependencies relative to its entry and walks up to
+      // node_modules. Test a relocated copy outside this checkout.
+      const destination = join(root, 'Kettu 本地版')
+      const runtime = join(destination, 'runtime')
+      const name = process.platform === 'win32' ? 'Kettu.exe' : 'Kettu'
+      await mkdir(destination)
+      await cp(resolve(args[1], name), join(destination, name))
+      const cli = (arg) =>
+        spawnSync(join(destination, name), [arg], {
+          cwd: root,
+          encoding: 'utf8',
+          timeout: 10_000,
+          windowsHide: true,
+        })
+      const version = cli('--version')
+      assert.equal(version.status, 0)
+      assert.match(version.stdout.trim(), /^Kettu GPUI \S+ \(standalone\)$/)
+      assert.equal(cli('--test-host').status, 2)
+      await cp(resolve(args[1], 'runtime'), runtime, { recursive: true })
+      executable = join(runtime, process.platform === 'win32' ? 'node.exe' : 'node')
+      entry = ['--no-global-search-paths', join(runtime, 'desktop.cjs')]
+      cwd = runtime
+    }
+    const desktop = spawn(executable, [...entry, 'zh-CN'], {
+      cwd,
+      env: { ...process.env, NODE_OPTIONS: undefined, NODE_PATH: undefined },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'ignore'],
       timeout: 120_000,
@@ -150,6 +184,7 @@ async function check() {
       assert.equal(added.project.path, another)
       await verifyWorkspace({
         project: another,
+        projectHandle: added.project.handle,
         desktop,
         read,
         step: (name) => {
@@ -167,6 +202,9 @@ async function check() {
     try {
       const projects = await restarted.port.request('projects.list', undefined)
       assert.deepEqual(projects.map(({ path }) => path).sort(), [project, another].sort())
+      step = 'persisted project pin'
+      assert.equal(projects.find((p) => p.path === project).pinnedAt, null)
+      assert.equal(typeof projects.find((p) => p.path === another).pinnedAt, 'number')
       step = 'persisted settings'
       assert.equal(restarted.runtime.settings.locale(), 'en')
       const settings = await restarted.runtime.settings.handle(0, 1, { action: 'get' })

@@ -339,6 +339,7 @@ pub(crate) struct State {
     remembering: Option<(u32, Option<String>)>,
     close_prompt: bool,
     startup_language: Option<bool>,
+    welcome_language: Option<LanguagePref>,
     startup_dark: Option<bool>,
     baseline: Option<Value>,
     pending: Option<Pending>,
@@ -351,6 +352,35 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn select_welcome_language(&mut self, language: LanguagePref) {
+        self.welcome_language = Some(language);
+    }
+
+    fn apply_startup(&mut self, s: &mut Settings) {
+        // CLI flags apply to this launch. An explicit choice on the welcome
+        // screen is an edit, including a choice to follow the system again.
+        if let Some(zh) = self.startup_language.take()
+            && self.welcome_language.is_none()
+        {
+            s.language = if zh {
+                LanguagePref::Chinese
+            } else {
+                LanguagePref::English
+            };
+        }
+        if let Some(dark) = self.startup_dark.take() {
+            s.color_mode = if dark {
+                ColorMode::Dark
+            } else {
+                ColorMode::Light
+            };
+        }
+        self.baseline = Some(capture(s));
+        if let Some(language) = self.welcome_language.take() {
+            s.language = language;
+        }
+    }
+
     pub(crate) fn new(options: &Options) -> Self {
         Self {
             startup: true,
@@ -358,6 +388,12 @@ impl State {
             startup_dark: options.dark,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn skip_session_restore(&mut self) {
+        // Choosing a folder takes precedence even if its acknowledgement
+        // arrives after the saved settings.
+        self.startup = false;
     }
 
     pub(crate) fn disconnected(&mut self) {
@@ -541,37 +577,19 @@ impl Workbench {
     ) {
         let s = &mut self.settings;
         saved.install(s);
-        if let Some(zh) = self.live_settings.startup_language.take() {
-            s.language = if zh {
-                LanguagePref::Chinese
-            } else {
-                LanguagePref::English
-            };
-        }
-        if let Some(dark) = self.live_settings.startup_dark.take() {
-            s.color_mode = if dark {
-                ColorMode::Dark
-            } else {
-                ColorMode::Light
-            };
-        }
+        self.live_settings.apply_startup(s);
         let system = Theme::system(cx);
         self.theme.dark = match s.color_mode {
             ColorMode::Light => false,
             ColorMode::Dark => true,
             ColorMode::System => system.dark,
         };
-        self.theme.zh = match s.language {
-            LanguagePref::English => false,
-            LanguagePref::Chinese => true,
-            LanguagePref::System => system.zh,
-        };
+        self.theme.zh = s.language.is_zh(system.zh);
         self.theme.reduce_motion |= saved.appearance.reduce_motion == "always";
         s.last_theme_dark = Some(self.theme.dark);
         s.last_theme_zh = Some(self.theme.zh);
         s.sync_typography_to_theme(&mut self.theme);
         self.composer.set_submit_on_enter(s.send_with_enter, cx);
-        self.live_settings.baseline = Some(capture(s));
         let left = s.usage_show_left;
         self.set_limit_display(left);
         self.apply_theme(window, cx);
@@ -644,6 +662,7 @@ impl Workbench {
         match (pending.sent, saved) {
             (None, Some(saved)) => {
                 self.install_preferences(&saved, window, cx);
+                self.sync_live_settings(cx);
                 self.restore_live_selection(&saved, window, cx);
                 self.load_live_account(cx);
                 self.refresh_today(cx);
@@ -679,6 +698,32 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_language_is_saved_but_launch_flags_are_temporary() {
+        let mut s = Settings::default();
+        let mut state = State {
+            startup_language: Some(true),
+            startup_dark: Some(true),
+            ..State::default()
+        };
+        state.apply_startup(&mut s);
+        assert_eq!(s.language, LanguagePref::Chinese);
+        assert_eq!(s.color_mode, ColorMode::Dark);
+        assert_eq!(delta(state.baseline.as_ref().unwrap(), &capture(&s)), None);
+        state.startup_language = Some(false);
+        state.select_welcome_language(LanguagePref::System);
+        state.apply_startup(&mut s);
+        assert_eq!(s.language, LanguagePref::System);
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&s)),
+            Some(json!({"general":{"language":"system"}}))
+        );
+        s.language = LanguagePref::English;
+        state.apply_startup(&mut s);
+        assert_eq!(s.language, LanguagePref::English);
+        assert_eq!(delta(state.baseline.as_ref().unwrap(), &capture(&s)), None);
+    }
 
     #[test]
     fn preferences_only_send_changes_since_last_ack() {

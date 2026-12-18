@@ -64,6 +64,7 @@ pub(crate) struct RequestPage {
 
 #[derive(Default, PartialEq)]
 struct Stamp {
+    synced: bool,
     running: bool,
     waiting: bool,
     started: Option<i64>,
@@ -216,11 +217,18 @@ impl Requests {
     }
 
     pub(crate) fn disconnected(&mut self) {
+        self.stamp.synced = false;
         self.refresh = None;
         self.loading = false;
         self.failed = self.owner.is_some();
         if self.expanded.is_some() && matches!(self.raw, Raw::Loading | Raw::WaitingForPage) {
             self.raw = Raw::Failed;
+        }
+    }
+
+    pub(crate) fn watch_failed(&mut self, id: usize) {
+        if self.owner == Some(id) {
+            self.disconnected();
         }
     }
 }
@@ -245,6 +253,11 @@ impl Workbench {
     }
 
     pub(crate) fn reload_raw(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_some() {
+            // Only the isolated ACP fixture exposes redacted wire records.
+            cx.notify();
+            return;
+        }
         if self.page == Page::Chat
             && self.pane == Some(Pane::Requests)
             && self.requests.owner == Some(self.active)
@@ -266,6 +279,7 @@ impl Workbench {
             .as_ref()
             .and_then(|u| u.last_request.as_ref());
         Stamp {
+            synced: session.live.current(),
             running: session.running,
             waiting: session.waiting,
             started: session.host_info.turn_started_at,
@@ -287,7 +301,14 @@ impl Workbench {
     }
 
     fn fetch_request_page(&mut self, token: u32, cx: &mut Context<Self>) {
-        if self.host.is_none() || self.sessions[self.active].messages.is_empty() {
+        let row = &self.sessions[self.active];
+        if self.live.is_some() && !row.live.current() {
+            // Restoring a saved tab opens its panel before the snapshot arrives.
+            // Keep it loading until Update::Thread or the watch failure.
+            if row.live.error.is_some() || !self.services_ready() {
+                self.requests.receive(self.active, token, None);
+            }
+        } else if self.host.is_none() || row.messages.is_empty() {
             self.requests.receive(
                 self.active,
                 token,
@@ -497,6 +518,26 @@ mod tests {
         panel.records(0, retry, Some(outline(22)), 1);
         assert!(panel.copy_text(0, retry).is_some());
         assert!(panel.copy_text(0, old).is_none());
+    }
+
+    #[test]
+    fn reconnect_refreshes_an_unchanged_request_summary() {
+        let mut panel = Requests::default();
+        let stamp = || Stamp {
+            synced: true,
+            ..Stamp::default()
+        };
+        let token = panel.begin(1, stamp());
+        panel.watch_failed(0);
+        assert!(panel.loading && !panel.failed && panel.stamp.synced);
+        panel.watch_failed(1);
+        assert!(!panel.loading && panel.failed && panel.stamp != stamp());
+        panel.receive(1, token, Some(example()));
+        assert!(panel.rows.is_empty());
+        let next = panel.begin(1, stamp());
+        panel.receive(1, next, Some(example()));
+        assert_eq!(panel.rows.len(), 1);
+        assert!(!panel.loading && !panel.failed);
     }
 
     #[test]

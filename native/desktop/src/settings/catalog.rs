@@ -86,6 +86,25 @@ pub(crate) const ALL_SECTIONS: &[SectionId] = &[
 ];
 
 impl SectionId {
+    pub(crate) fn available_in_live(self) -> bool {
+        matches!(
+            self,
+            Self::General
+                | Self::Appearance
+                | Self::Conversation
+                | Self::Notifications
+                | Self::Shortcuts
+                | Self::Account
+                | Self::Browser
+                | Self::Agents
+                | Self::Harnesses
+                | Self::Devtools
+                | Self::Permissions
+                | Self::Usage
+                | Self::About
+        )
+    }
+
     pub(crate) const fn index(self) -> usize {
         match self {
             Self::General => 0,
@@ -979,8 +998,8 @@ pub(crate) const CATALOG: &[SearchEntry] = &[
         SectionId::About,
         ("About", "关于 Kettu"),
         (
-            "Version 0.1.80, AGPL-3.0 license & contact",
-            "版本 0.1.80、AGPL-3.0 许可与联系方式",
+            "Version, AGPL-3.0 license & contact",
+            "版本、AGPL-3.0 许可与联系方式",
         ),
         (
             "Copy build details or contact hello@kettu.sh.",
@@ -1008,7 +1027,7 @@ pub(crate) struct SearchResults {
     pub hits: Vec<SearchHit>,
 }
 
-pub(crate) fn search_catalog(raw_query: &str) -> SearchResults {
+pub(crate) fn search_catalog(raw_query: &str, live: bool) -> SearchResults {
     let trimmed = raw_query.trim();
     let mut per_section = [0usize; 23];
     if trimmed.is_empty() {
@@ -1026,6 +1045,18 @@ pub(crate) fn search_catalog(raw_query: &str) -> SearchResults {
 
     let mut hits = Vec::new();
     for entry in CATALOG {
+        if live
+            && (!entry.section.available_in_live()
+                || matches!(
+                    entry.row_id,
+                    "browser-engine"
+                        | "account-sync"
+                        | "permissions-computer-use"
+                        | "shortcut-global-toggle"
+                ))
+        {
+            continue;
+        }
         let matched = terms.iter().all(|term| {
             contains_ci(entry.en_title, term)
                 || contains_ci(entry.zh_title, term)
@@ -1053,6 +1084,9 @@ pub(crate) fn search_catalog(raw_query: &str) -> SearchResults {
     }
 
     for def in &SHORTCUT_DEFS {
+        if live && !super::live_shortcut(def.row_id) {
+            continue;
+        }
         let (en_group, zh_group) = match def.group {
             ShortcutGroup::General => ("General", "通用"),
             ShortcutGroup::Sessions => ("Sessions", "会话"),

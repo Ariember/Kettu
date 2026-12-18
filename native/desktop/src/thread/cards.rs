@@ -2364,6 +2364,8 @@ pub(super) fn render_permission_message(
     card: CardContext<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    use gpui::Focusable as _;
+
     let CardContext {
         focused,
         session_ix,
@@ -2471,6 +2473,11 @@ pub(super) fn render_permission_message(
     }
 
     let agent_name = agent_display_name(agent_mark);
+    if let Some(review) = review_card
+        && review.review.structured()
+    {
+        return permissions::form(card, review, detail, agent_name, cx);
+    }
     let risk = permission_risk(title, detail, review_card.and_then(|c| c.review.risk));
     let glyph = inspect_tool(title, "", false, t).glyph;
     let (formatted, lang) = format_tool_body(detail);
@@ -2530,7 +2537,13 @@ pub(super) fn render_permission_message(
                 .text_size(px(t.ui))
                 .line_height(px(20.))
                 .text_color(t.c("thread-prose"))
-                .child(permission_title(agent_name, glyph, t)),
+                .child(
+                    if review_card.is_some_and(|c| c.review.question.is_some()) {
+                        gpui::StyledText::new(format!("{agent_name}{}", t.tr(" asks", " 提问")))
+                    } else {
+                        permission_title(agent_name, glyph, t)
+                    },
+                ),
         )
         .child(target)
         .when(!project.is_empty(), |d| {
@@ -2583,17 +2596,20 @@ pub(super) fn render_permission_message(
     }
 
     let picked = review_card.and_then(|c| c.selected.and_then(|i| c.review.options.get(i)));
-    let selected = picked.is_some_and(|o| o.selectable());
+    let selected = picked.is_some_and(|o| review_card.is_some_and(|c| c.review.selectable(o)));
+    let manual = review_card.is_some_and(|c| c.review.requires_choice());
+    let note = review_card.and_then(|c| c.note()).cloned();
+    let choosing = review_card.is_some_and(|c| c.expanded);
     let choice_index = review_card.and_then(|c| c.selected);
     let accept = picked.is_none_or(|o| o.grants());
     let needs_confirm = needs_explicit_confirmation(title, detail, review_card);
     let usable = review_card.is_none_or(|c| c.review.can_answer() && !c.sending);
-    let can_accept =
-        usable && (selected || review_card.is_none_or(|c| c.review.default_index(true).is_some()));
+    let can_accept = usable
+        && !(manual && choosing)
+        && (selected || review_card.is_none_or(|c| c.review.default_index(true).is_some()));
     let can_deny = usable && review_card.is_none_or(|c| c.review.default_index(false).is_some());
     let painted = review_card.map(|c| c.review.clone());
     let key_target = painted.clone();
-    let choosing = review_card.is_some_and(|c| c.expanded);
     let direct_scope = review_card.and_then(inline_permission_scope);
     // Numeric choices are staged immediately. A key or click can arrive
     // before the next paint, when the old default is no longer the selection.
@@ -2605,7 +2621,7 @@ pub(super) fn render_permission_message(
             (None, None) => true,
             (Some(host), Some(target)) => host.review_card(session_ix, msg_ix).is_some_and(|now| {
                 !now.sending
-                    && now.review == target
+                    && Arc::ptr_eq(now.review, target)
                     && now.selected == choice_index
                     && now.expanded == choosing
             }),
@@ -2622,7 +2638,11 @@ pub(super) fn render_permission_message(
                 let mods = ev.keystroke.modifiers;
                 if !focused
                     || ev.is_held
-                    || ev.keystroke.is_ime_in_progress()
+                    || crate::keys::is_ime_preedit(&ev.keystroke)
+                    || note.as_ref().is_some_and(|input| {
+                        let state = input.read(cx);
+                        state.is_composing() || state.focus_handle(cx).is_focused(window)
+                    })
                     || mods.alt
                     || mods.shift
                 {
@@ -2650,7 +2670,7 @@ pub(super) fn render_permission_message(
                     if choice.is_some() || (key == "escape" && choosing) {
                         cx.stop_propagation();
                         window.prevent_default();
-                        this.change_choice(session_ix, msg_ix, target, choice, cx);
+                        this.change_choice(session_ix, msg_ix, target, choice, window, cx);
                         return;
                     }
                 }
@@ -2745,7 +2765,15 @@ pub(super) fn render_permission_message(
     }));
 
     let confirming_scope = direct_scope.is_some() && choice_index == direct_scope;
-    let label = if confirming_scope {
+    let label = if manual && !selected {
+        t.tr("Select an option", "请选择选项")
+    } else if manual && picked.is_some_and(|o| o.kind == Outcome::AllowAlways) {
+        t.tr("Confirm always allow", "确认始终允许")
+    } else if manual && picked.is_some_and(|o| o.kind == Outcome::RejectAlways) {
+        t.tr("Confirm always deny", "确认始终拒绝")
+    } else if manual {
+        t.tr("Send response", "提交答复")
+    } else if confirming_scope {
         t.tr("Confirm always", "确认始终允许")
     } else if selected && !accept {
         t.tr("Confirm denial", "确认拒绝")
@@ -2754,7 +2782,9 @@ pub(super) fn render_permission_message(
     } else {
         t.tr("Allow once", "允许一次")
     };
-    let shortcut = if needs_confirm && width >= 230. {
+    let shortcut = if manual && (!can_accept || review_card.is_some_and(|c| c.note().is_some())) {
+        None
+    } else if needs_confirm && width >= 230. {
         Some(if cfg!(target_os = "macos") {
             "⌘↵"
         } else {
@@ -2782,13 +2812,18 @@ pub(super) fn render_permission_message(
         can_accept,
         t,
     )
+    .when(manual && can_accept && focused, |d| {
+        d.focusable().tab_stop(true).focus_visible(|s| {
+            s.shadow(crate::ui::elevated_card_shadow(t, t.c("focus-ring-color")))
+        })
+    })
     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     .on_click(
         cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
             cx.stop_propagation();
             if !can_accept
                 || !current(this, painted.as_ref())
-                || (needs_confirm && event.click_count() > 1)
+                || ((manual || needs_confirm) && event.click_count() > 1)
             {
                 return;
             }
@@ -2817,7 +2852,7 @@ pub(super) fn render_permission_message(
         .pb(px(10.))
         .border_t(px(0.5))
         .border_color(t.c("border-subtle"))
-        .child(deny)
+        .when(!manual, |d| d.child(deny))
         .child(allow);
     // This button only stages a scope. An explicit Confirm click or the
     // protected shortcut submits the exact option captured by the host.
@@ -2841,10 +2876,10 @@ pub(super) fn render_permission_message(
                 usable,
                 t,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 if current(this, Some(&target)) {
-                    this.change_choice(session_ix, msg_ix, &target, Some(index), cx);
+                    this.change_choice(session_ix, msg_ix, &target, Some(index), window, cx);
                 }
             })),
         );
@@ -3224,12 +3259,11 @@ fn waiting_clock(start: i64, t: Theme) -> Div {
 pub(super) fn render_turn_progress(
     last_msg: Option<&Message>,
     running: bool,
-    waiting: bool,
+    waiting: Option<&'static str>,
     t: Theme,
     turn_started_at_ms: Option<i64>,
 ) -> Div {
-    if waiting {
-        let phase = t.tr("Waiting for your approval", "等待你的授权");
+    if let Some(phase) = waiting {
         return row()
             .w_full()
             .min_w_0()

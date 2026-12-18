@@ -15,7 +15,12 @@ function quantity(value: number | null): value is number {
 }
 
 function displayLabel(value: string): boolean {
-  return !!value.trim() && value.length <= 160 && !/[@\r\n]|:\/\//.test(value)
+  return (
+    typeof value === 'string' &&
+    !!value.trim() &&
+    value.length <= 160 &&
+    !/[@\p{Cc}\ud800-\udfff]|:\/\//u.test(value)
+  )
 }
 
 // Preserve cache reads and writes separately. The renderer includes both in its input totals.
@@ -155,21 +160,32 @@ function planLimit(limit: PlanLimit): PlanLimit | null {
   }
 }
 
-// The preview opens only fake-agent sessions. Never retain account identity, authentication
-// records or raw AgentStatus objects. Re-evaluate model scopes when config or limits change.
+// One projection per agent. Never retain account identity or a raw status object.
 export class PreviewPlan {
+  constructor(private readonly agent: AgentStatus['id']) {}
+
   private label: string | null = null
   private limits: PlanLimit[] = []
   private configurations = new WeakMap<SessionView['config'], DisplayPlan>()
   private received = false
 
   update(status: AgentStatus, initial = false): boolean {
-    if (status.id !== 'fake-agent' || (initial && this.received)) return false
+    if (status.id !== this.agent || (initial && this.received)) return false
     this.received = true
     const { account } = status
-    const subscribed = account ? account.kind === 'account' : status.limits.length > 0
-    const limits = subscribed ? status.limits.map(planLimit).filter((item) => item !== null) : []
-    const label = account?.label && limits.length ? joinPlanTier(account.label, account.tier) : null
+    const subscribed = !account || account.kind === 'account'
+    const limits =
+      subscribed &&
+      !status.disabled &&
+      !status.uninstalled &&
+      !status.hidden &&
+      status.registered !== false
+        ? (status.limits ?? []).map(planLimit).filter((item) => item !== null)
+        : []
+    const label =
+      this.agent === 'fake-agent' && account?.label && limits.length
+        ? joinPlanTier(account.label, account.tier)
+        : account?.tier
     const nextLabel = label && displayLabel(label) ? label : null
     if (nextLabel === this.label && isDeepStrictEqual(limits, this.limits)) return false
     this.label = nextLabel
@@ -179,7 +195,7 @@ export class PreviewPlan {
   }
 
   forSession({ agentId, config }: SessionView): DisplayPlan | null {
-    if (agentId !== 'fake-agent' || !this.limits.length) return null
+    if (agentId !== this.agent || !this.limits.length) return null
     const cached = this.configurations.get(config)
     if (cached) return cached
     const model = config.find((option) => option.category === 'model' && option.type === 'select')

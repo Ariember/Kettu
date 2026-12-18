@@ -1,27 +1,33 @@
-//! The host owns the queue in test-host mode. Keep unacknowledged input
+//! The host owns the queue in both hosted modes. Keep unacknowledged input
 //! separately so a rejected operation can be returned to the correct draft.
 use crate::{
     Workbench,
+    composer::Submission,
     host::Request,
     ui::{col, icon, row},
 };
 use gpui::{BoxShadow, Context, Div, FontWeight, Window, div, prelude::*, px};
 use gpui_component::tooltip::Tooltip;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub(crate) struct Item {
     pub entry: String,
     pub text: String,
+    #[serde(default)]
+    pub editable: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Queue {
     pub items: Vec<Item>,
     pub paused: bool,
-    pub pending: BTreeMap<u32, String>,
-    pub editing: HashMap<String, String>,
+    pub pending: BTreeMap<u32, Submission>,
+    pub editing: HashMap<String, Submission>,
+    // The queue's text projection includes file names. Only an acknowledged
+    // entry id can recover the original editable draft and its selections.
+    confirmed: HashMap<String, Submission>,
     expanded: bool,
     confirm_remove_all: bool,
 }
@@ -43,10 +49,30 @@ impl Queue {
     pub fn has_messages(&self) -> bool {
         !self.items.is_empty() || !self.pending.is_empty() || !self.editing.is_empty()
     }
+
+    pub(crate) fn accept(&mut self, token: u32, entry: Option<String>) {
+        if let Some(message) = self.pending.remove(&token)
+            && let Some(entry) = entry
+        {
+            self.confirmed.insert(entry, message);
+        }
+    }
+
+    pub(crate) fn interrupted(&mut self) -> Vec<Submission> {
+        std::mem::take(&mut self.pending)
+            .into_values()
+            .chain(std::mem::take(&mut self.editing).into_values())
+            .collect()
+    }
+
     pub fn replace(&mut self, items: Vec<Item>, paused: bool) {
         if self.items != items {
             // Don't apply a stale confirmation to messages that arrived since the click.
             self.confirm_remove_all = false;
+            if !self.confirmed.is_empty() {
+                let entries: HashSet<_> = items.iter().map(|item| item.entry.as_str()).collect();
+                self.confirmed.retain(|id, _| entries.contains(id.as_str()));
+            }
         }
         self.items = items;
         self.paused = paused;
@@ -82,14 +108,19 @@ impl Queue {
 }
 
 impl Workbench {
-    pub(crate) fn enqueue(&mut self, text: String, now: bool, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn enqueue(
+        &mut self,
+        message: Submission,
+        now: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let id = self.active;
         let token = self.next_queue_token;
         self.next_queue_token = token.wrapping_add(1);
         if self.host.is_some() {
             if !self.send_host(
                 Request::Queue {
-                    text: text.clone(),
+                    text: message.clone(),
                     now,
                     token,
                 },
@@ -97,15 +128,16 @@ impl Workbench {
             ) {
                 return false;
             }
-            self.sessions[id].queue.pending.insert(token, text);
+            self.sessions[id].queue.pending.insert(token, message);
         } else if now {
             self.sessions[id].cancel();
-            self.start_preview(id, text, cx);
+            self.start_preview(id, message.text, cx);
         } else {
             self.sessions[id].queue.confirm_remove_all = false;
             self.sessions[id].queue.items.push(Item {
                 entry: token.to_string(),
-                text,
+                text: message.text,
+                editable: true,
             });
             self.advance_preview_queue(id, cx);
         }
@@ -196,18 +228,33 @@ impl Workbench {
             let Some(item) = queue.items.iter().find(|item| item.entry == entry) else {
                 return;
             };
-            let copy = edit.then(|| item.text.clone());
+            let copy = if !edit {
+                None
+            } else if self.live.is_none() || item.editable {
+                Some(Submission::plain(item.text.clone()))
+            } else if let Some(message) = queue.confirmed.get(entry) {
+                Some(message.clone())
+            } else {
+                self.notice(
+                    self.theme.tr(
+                        "The original draft is unavailable. Send or remove this queued message instead.",
+                        "没有可恢复的原始草稿，仍可发送或移除此排队消息。",
+                    ),
+                    cx,
+                );
+                return;
+            };
             if self.send_host(
                 Request::Unqueue {
                     entry: entry.to_string(),
                 },
                 cx,
-            ) && let Some(text) = copy
+            ) && let Some(message) = copy
             {
                 self.sessions[id]
                     .queue
                     .editing
-                    .insert(entry.to_owned(), text);
+                    .insert(entry.to_owned(), message);
             }
         } else if let Some(text) = self.sessions[id].queue.take(entry)
             && edit
@@ -701,6 +748,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn receipts_bind_original_messages_to_entry_ids_even_when_labels_match() {
+        let mut queue = Queue::default();
+        let item = |entry: &str| Item {
+            entry: entry.into(),
+            text: "photo.png".into(),
+            editable: false,
+        };
+        queue.pending.insert(10, "first".into());
+        queue.pending.insert(11, "second".into());
+        queue.accept(11, Some("b".into()));
+        queue.replace(vec![item("a"), item("b")], false);
+        queue.accept(10, Some("a".into()));
+        queue.accept(10, Some("b".into()));
+        assert_eq!(queue.confirmed["a"].text, "first");
+        assert_eq!(queue.confirmed["b"].text, "second");
+        queue.replace(vec![item("b"), item("c")], false);
+        assert_eq!(queue.confirmed.len(), 1);
+        assert_eq!(queue.confirmed["b"].text, "second");
+        assert!(queue.interrupted().is_empty());
+    }
+
+    #[test]
+    fn disconnect_only_restores_unacknowledged_messages_once() {
+        let mut queue = Queue::default();
+        queue.pending.insert(1, "ran immediately".into());
+        queue.pending.insert(2, "waiting".into());
+        queue.pending.insert(3, "queued".into());
+        queue.accept(1, None);
+        queue.accept(3, Some("known".into()));
+        queue.editing.insert("editing".into(), "draft".into());
+        let drafts = queue.interrupted();
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].text, "waiting");
+        assert_eq!(drafts[1].text, "draft");
+        assert!(queue.interrupted().is_empty());
+        assert_eq!(queue.confirmed["known"].text, "queued");
+    }
+
+    #[test]
     fn collapsed_stack_stops_growing_after_two_exposed_edges() {
         let mut queue = Queue::default();
         assert_eq!(queue.collapsed_height(), 0.);
@@ -708,6 +794,7 @@ mod tests {
             queue.items.push(Item {
                 entry: id.to_string(),
                 text: id.to_string(),
+                editable: true,
             });
             assert_eq!(queue.collapsed_height(), height);
         }
@@ -718,6 +805,7 @@ mod tests {
         let item = |id: &str| Item {
             entry: id.to_owned(),
             text: "same text".into(),
+            editable: true,
         };
         let mut queue = Queue::default();
         queue.replace(vec![item("a"), item("b")], false);
@@ -744,6 +832,7 @@ mod tests {
                 .map(|text| Item {
                     entry: text.into(),
                     text: text.into(),
+                    editable: true,
                 })
                 .collect(),
             false,
