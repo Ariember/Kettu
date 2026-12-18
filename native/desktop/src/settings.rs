@@ -26,7 +26,7 @@ pub(crate) use shortcuts_page::{SHORTCUT_DEFS, combo_to_caps};
 use shortcuts_page::{ShortcutsState, render_shortcuts_page};
 
 pub(crate) fn live_shortcut(action: &str) -> bool {
-    !matches!(action, "toggleWindow" | "toggleSwarm")
+    action != "toggleWindow"
 }
 
 pub(crate) const fn host_os_mark() -> &'static str {
@@ -2042,15 +2042,21 @@ mod tests {
 
     #[test]
     fn live_search_keeps_all_sections_and_excludes_unsupported_shortcuts() {
-        for query in ["global hotkey", "toggleSwarm"] {
-            assert!(!search_catalog(query, false).hits.is_empty());
-            assert!(
-                search_catalog(query, true)
-                    .hits
-                    .iter()
-                    .all(|hit| !matches!(hit.row_id, "shortcut-global-toggle" | "toggleSwarm"))
-            );
-        }
+        assert!(!live_shortcut("toggleWindow"));
+        assert!(live_shortcut("toggleSwarm"));
+        assert!(!search_catalog("global hotkey", false).hits.is_empty());
+        assert!(
+            search_catalog("global hotkey", true)
+                .hits
+                .iter()
+                .all(|hit| hit.row_id != "shortcut-global-toggle")
+        );
+        assert!(
+            search_catalog("toggleSwarm", true)
+                .hits
+                .iter()
+                .any(|hit| hit.row_id == "toggleSwarm")
+        );
         for query in [
             "Remote",
             "Updates",

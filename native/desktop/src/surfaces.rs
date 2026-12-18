@@ -27,12 +27,13 @@ struct Availability {
     live: bool,
     requests: bool,
     swarm: bool,
+    swarm_present: bool,
     deck: bool,
 }
 
 impl Pane {
     pub(crate) fn available_in_live(self) -> bool {
-        !matches!(self, Self::Swarm | Self::Diff | Self::Deck)
+        !matches!(self, Self::Diff | Self::Deck)
     }
 }
 
@@ -122,7 +123,7 @@ impl Availability {
             Some("B"),
             (!self.started && !self.project).then_some(Project),
         );
-        if self.swarm && self.started {
+        if self.swarm_present || (self.swarm && self.started) {
             push("surface-swarm", Some(Pane::Swarm), None, None);
         }
         push("surface-artifacts", Some(Pane::Artifacts), Some("A"), None);
@@ -204,12 +205,15 @@ impl Workbench {
 
     fn surface_items(&self) -> Vec<Item> {
         let session = &self.sessions[self.active];
+        let swarm_present = session.has_swarm();
+        let swarm = self.demo || swarm_present || (self.live.is_some() && session.supports_swarm());
         Availability {
             project: !session.project.trim().is_empty(),
             started: !session.messages.is_empty(),
             live: self.live.is_some(),
             requests: self.host.is_some(),
-            swarm: self.demo,
+            swarm,
+            swarm_present,
             deck: self.demo && session.example_artifact() == Some(ExampleArtifact::RetentionDeck),
         }
         .items()
@@ -524,6 +528,29 @@ impl Workbench {
             Some(Pane::Swarm) => self.settings.shortcuts.label("toggleSwarm"),
             _ => item.key.unwrap_or_default().to_owned(),
         };
+        let swarm_live = if tab == Some(Pane::Swarm) {
+            self.sessions[self.active]
+                .host_info
+                .swarm
+                .as_ref()
+                .map(|swarm| {
+                    let active = swarm.active_count();
+                    let badge = if active > 0 {
+                        if t.zh {
+                            Some(format!("{active} 活跃中"))
+                        } else {
+                            Some(format!("{active} active"))
+                        }
+                    } else if swarm.status == crate::session::SwarmStatus::Done {
+                        Some(t.tr("Done", "已完成").to_owned())
+                    } else {
+                        None
+                    };
+                    (swarm.is_active(), badge)
+                })
+        } else {
+            None
+        };
         let accessible = caption.map_or_else(|| label.to_owned(), |s| format!("{label} · {s}"));
         let dim = off.is_some() && !menu;
         let mut button = test_target(row(), item.id)
@@ -565,7 +592,31 @@ impl Workbench {
                     .when(off.is_some(), |d| d.flex_shrink_0())
                     .when(dim, |d| d.opacity(0.45))
                     .child(label),
-            );
+            )
+            .when_some(swarm_live, |r, (is_live, badge)| {
+                r.when(is_live, |r| {
+                    r.child(
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(t.c("control-on")),
+                    )
+                })
+                .when_some(badge, |r, text| {
+                    r.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(if is_live {
+                                t.c("control-on")
+                            } else {
+                                t.c("text-tertiary")
+                            })
+                            .child(text),
+                    )
+                })
+            });
         if let Some(caption) = caption {
             button = button.child(
                 div()
@@ -627,6 +678,7 @@ mod tests {
         live: false,
         requests: false,
         swarm: false,
+        swarm_present: false,
         deck: false,
     };
 
@@ -650,7 +702,7 @@ mod tests {
         assert_eq!(selection(&items, None, "a"), Some(Pane::Artifacts));
         assert_eq!(selection(&items, None, "A"), Some(Pane::Artifacts));
         assert!(Pane::Artifacts.available_in_live());
-        assert!(!Pane::Swarm.available_in_live());
+        assert!(Pane::Swarm.available_in_live());
         assert!(!Pane::Diff.available_in_live());
         assert!(!Pane::Deck.available_in_live());
         let draft = Availability {
@@ -758,6 +810,57 @@ mod tests {
         assert_eq!(
             demo.last().unwrap().position(demo.len() - 1),
             demo.len() + 2
+        );
+    }
+
+    #[test]
+    fn live_picker_shows_swarm_only_when_active_or_supported() {
+        let unsupported = Availability {
+            live: true,
+            project: true,
+            started: true,
+            requests: true,
+            ..EMPTY
+        }
+        .items();
+        assert!(!unsupported.iter().any(|i| i.tab == Some(Pane::Swarm)));
+
+        let supported_draft = Availability {
+            live: true,
+            swarm: true,
+            ..EMPTY
+        }
+        .items();
+        assert!(!supported_draft.iter().any(|i| i.tab == Some(Pane::Swarm)));
+
+        let supported_started = Availability {
+            live: true,
+            started: true,
+            swarm: true,
+            ..EMPTY
+        }
+        .items();
+        let item = supported_started
+            .iter()
+            .find(|i| i.tab == Some(Pane::Swarm))
+            .unwrap();
+        assert_eq!(item.off, None);
+        assert_eq!(
+            selection(&supported_started, Some(Pane::Swarm), "enter"),
+            Some(Pane::Swarm)
+        );
+
+        let present_before_messages = Availability {
+            live: true,
+            swarm: true,
+            swarm_present: true,
+            ..EMPTY
+        }
+        .items();
+        assert!(
+            present_before_messages
+                .iter()
+                .any(|i| i.tab == Some(Pane::Swarm) && i.off.is_none())
         );
     }
 }

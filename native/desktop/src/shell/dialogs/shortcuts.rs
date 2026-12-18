@@ -457,12 +457,13 @@ mod tests {
     }
 
     #[test]
-    fn live_shortcut_help_has_no_swarm_actions() {
+    fn live_shortcut_help_includes_swarm_and_hides_global_window_toggle() {
         let settings = Settings::default();
         let t = sample_theme(false);
         let live = groups(&settings, t, "", true);
-        assert!(live[1].iter().all(|s| s.title != label(t, "toggleSwarm")));
+        assert!(live[1].iter().any(|s| s.title == label(t, "toggleSwarm")));
         assert!(live[3].iter().any(|s| s.title == label(t, "sideChat")));
+        assert!(live[0].iter().all(|s| s.title != label(t, "toggleWindow")));
     }
 
     #[test]

@@ -24,6 +24,241 @@ pub(crate) struct HostInfo {
     pub(crate) context: Option<ContextReport>,
     pub(crate) usage: Option<SessionUsage>,
     pub(crate) plan: Option<UsagePlan>,
+    #[serde(default)]
+    pub(crate) swarm_supported: bool,
+    #[serde(default)]
+    pub(crate) swarm: Option<SwarmSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SwarmStatus {
+    Active,
+    #[default]
+    Idle,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SwarmSource {
+    #[default]
+    Disk,
+    AcpFallback,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SwarmMemberRole {
+    Coordinator,
+    #[default]
+    Worker,
+    Verifier,
+    Monitor,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SwarmMemberState {
+    Working,
+    #[default]
+    Waiting,
+    Stopped,
+    Killed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SwarmWorkspaceMode {
+    #[default]
+    Inherit,
+    Share,
+    Branch,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SwarmPostKind {
+    Brief,
+    Done,
+    Stall,
+    #[default]
+    Normal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SwarmWorkstreamStatus {
+    #[default]
+    Pending,
+    Active,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SwarmMemberColor {
+    Blue,
+    #[default]
+    Purple,
+    Green,
+    Cyan,
+    Pink,
+}
+
+impl SwarmMemberColor {
+    pub(crate) fn token(self) -> &'static str {
+        match self {
+            Self::Blue => "swarm-member-blue",
+            Self::Purple => "swarm-member-purple",
+            Self::Green => "swarm-member-green",
+            Self::Cyan => "swarm-member-cyan",
+            Self::Pink => "swarm-member-pink",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SwarmMember {
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) role: SwarmMemberRole,
+    #[serde(default)]
+    pub(crate) state: SwarmMemberState,
+    #[serde(default)]
+    pub(crate) quota_paused: bool,
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) workspace_mode: SwarmWorkspaceMode,
+    #[serde(default)]
+    pub(crate) last_post_seq: u64,
+    pub(crate) summary: Option<String>,
+    #[serde(default)]
+    pub(crate) color: SwarmMemberColor,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SwarmPost {
+    pub(crate) seq: u64,
+    pub(crate) agent: String,
+    #[serde(default)]
+    pub(crate) text: String,
+    pub(crate) at: Option<String>,
+    #[serde(default)]
+    pub(crate) kind: SwarmPostKind,
+    #[serde(default)]
+    pub(crate) channel: String,
+    #[serde(default)]
+    pub(crate) mentions: Vec<String>,
+    #[serde(default)]
+    pub(crate) refs: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SwarmWorkstream {
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) done_count: usize,
+    #[serde(default)]
+    pub(crate) total_count: usize,
+    #[serde(default)]
+    pub(crate) status: SwarmWorkstreamStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SwarmOverview {
+    pub(crate) goal: Option<String>,
+    #[serde(default)]
+    pub(crate) done_count: usize,
+    #[serde(default)]
+    pub(crate) total_count: usize,
+    #[serde(default)]
+    pub(crate) streams: Vec<SwarmWorkstream>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SwarmWorkerInfo {
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) role: SwarmMemberRole,
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) workspace_mode: SwarmWorkspaceMode,
+    #[serde(default)]
+    pub(crate) killed: bool,
+    #[serde(default)]
+    pub(crate) direct_promptable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SwarmSnapshot {
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) status: SwarmStatus,
+    #[serde(default)]
+    pub(crate) source: SwarmSource,
+    #[serde(default)]
+    pub(crate) members: Vec<SwarmMember>,
+    #[serde(default)]
+    pub(crate) total_members: usize,
+    #[serde(default)]
+    pub(crate) posts: Vec<SwarmPost>,
+    #[serde(default)]
+    pub(crate) total_posts: usize,
+    #[serde(default)]
+    pub(crate) channels: Vec<String>,
+    #[serde(default)]
+    pub(crate) overview: SwarmOverview,
+    pub(crate) worker: Option<SwarmWorkerInfo>,
+}
+
+impl SwarmSnapshot {
+    pub(crate) fn all_workers_killed(&self) -> bool {
+        let mut has_worker = false;
+        for m in &self.members {
+            if m.role != SwarmMemberRole::Coordinator {
+                has_worker = true;
+                if m.state != SwarmMemberState::Killed {
+                    return false;
+                }
+            }
+        }
+        has_worker
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        let ended_by_kill = self.all_workers_killed();
+        self.members
+            .iter()
+            .filter(|m| {
+                m.state == SwarmMemberState::Working
+                    && !(ended_by_kill && m.role == SwarmMemberRole::Coordinator)
+            })
+            .count()
+    }
+
+    pub(crate) fn live_member_count(&self) -> usize {
+        self.members
+            .iter()
+            .filter(|m| m.state != SwarmMemberState::Killed)
+            .count()
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.status == SwarmStatus::Active
+            || self.active_count() > 0
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|w| !w.killed && self.members.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
@@ -244,6 +479,16 @@ impl Session {
     /// A saved conversation can have an empty or still unopened local replica.
     pub(crate) fn is_draft(&self) -> bool {
         self.messages.is_empty() && self.live.is_draft()
+    }
+
+    pub(crate) fn has_swarm(&self) -> bool {
+        self.host_info.swarm.is_some()
+    }
+
+    pub(crate) fn supports_swarm(&self) -> bool {
+        self.host_info.swarm_supported
+            || self.agent == "AntigravityMark"
+            || self.live.agent_id.starts_with("antigravity")
     }
 
     fn with_example_artifact(mut self, artifact: ExampleArtifact) -> Self {
@@ -686,6 +931,97 @@ mod tests {
         assert!(session.host_info.usage.is_none());
         assert!(session.host_info.plan.is_none());
         assert!(session.host_info.context.is_none());
+        assert!(session.host_info.swarm.is_none());
+        assert!(!session.host_info.swarm_supported);
+    }
+
+    #[test]
+    fn host_info_deserializes_optional_swarm_snapshot_and_clears_when_absent() {
+        let mut session = empty();
+        let info: HostInfo = serde_json::from_value(serde_json::json!({
+            "title": "Coordinator",
+            "swarmSupported": true,
+            "swarm": {
+                "title": "Refactor auth",
+                "status": "active",
+                "source": "disk",
+                "totalMembers": 2,
+                "totalPosts": 1,
+                "channels": ["general"],
+                "members": [
+                    {
+                        "name": "coordinator",
+                        "role": "coordinator",
+                        "state": "waiting",
+                        "model": "gemini-4-neon",
+                        "workspaceMode": "inherit",
+                        "channels": ["general"],
+                        "lastReadSeq": 1,
+                        "lastPostSeq": 1,
+                        "color": "blue"
+                    },
+                    {
+                        "name": "auditor",
+                        "role": "verifier",
+                        "state": "working",
+                        "quotaPaused": false,
+                        "model": "claude-sonnet",
+                        "workspaceMode": "share",
+                        "channels": ["general"],
+                        "lastReadSeq": 1,
+                        "lastPostSeq": 0,
+                        "summary": "Audit token bounds",
+                        "color": "purple"
+                    }
+                ],
+                "posts": [
+                    {
+                        "seq": 1,
+                        "agent": "coordinator",
+                        "text": "@auditor check token bounds",
+                        "at": "10:15",
+                        "kind": "brief",
+                        "channel": "general",
+                        "mentions": ["auditor"],
+                        "refs": []
+                    }
+                ],
+                "overview": {
+                    "goal": "Ship safe auth",
+                    "doneCount": 0,
+                    "totalCount": 1,
+                    "streams": [
+                        {
+                            "id": "auditor",
+                            "title": "Audit token bounds",
+                            "members": ["auditor"],
+                            "doneCount": 0,
+                            "totalCount": 1,
+                            "status": "active"
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        session.apply_host_info(info);
+        assert!(session.has_swarm());
+        assert!(session.supports_swarm());
+        let swarm = session.host_info.swarm.as_ref().unwrap();
+        assert_eq!(swarm.title, "Refactor auth");
+        assert_eq!(swarm.active_count(), 1);
+        assert_eq!(swarm.live_member_count(), 2);
+        assert!(swarm.is_active());
+        assert_eq!(swarm.members[1].color.token(), "swarm-member-purple");
+        assert_eq!(swarm.posts[0].kind, SwarmPostKind::Brief);
+        assert_eq!(
+            swarm.overview.streams[0].status,
+            SwarmWorkstreamStatus::Active
+        );
+
+        session.apply_host_info(serde_json::from_str("{}").unwrap());
+        assert!(!session.has_swarm());
+        assert!(!session.host_info.swarm_supported);
     }
 
     #[test]

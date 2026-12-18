@@ -4,6 +4,17 @@ import { isDeepStrictEqual } from 'node:util'
 import { hunksOfDiff, structuredDiffToPatch } from '@shared/diff-hunks'
 import { PortRequestError } from '@shared/port-rpc'
 import { FORM_FIELDS, FORM_KEY_CHARS } from '../../../src/agent-host/elicitation'
+import {
+  assignSwarmMemberColors,
+  DEFAULT_SWARM_CHANNEL,
+  inferSwarmNaiveTimezoneOffsetMs,
+  parseExplicitUtcTimestamp,
+  parseNaiveSwarmTimestampAsUtc,
+  swarmMemberColorOf,
+  type SwarmMemberColorKey,
+  type SwarmMemberInfo,
+  type SwarmSnapshot,
+} from '@shared/swarm'
 import type {
   AnyToolContent,
   DiffHunk,
@@ -1313,6 +1324,494 @@ export function sameWireQueue(a: readonly WireQueueItem[], b: readonly WireQueue
   return true
 }
 
+export type DisplaySwarmStatus = 'active' | 'idle' | 'done'
+export type DisplaySwarmSource = 'disk' | 'acp_fallback'
+export type DisplaySwarmRole = 'coordinator' | 'worker' | 'verifier' | 'monitor'
+export type DisplaySwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed'
+export type DisplaySwarmWorkspaceMode = 'inherit' | 'share' | 'branch'
+export type DisplaySwarmPostKind = 'brief' | 'done' | 'stall' | 'normal'
+export type DisplaySwarmWorkstreamStatus = 'pending' | 'active' | 'done'
+export type DisplaySwarmColor = SwarmMemberColorKey
+
+export interface DisplaySwarmMember {
+  name: string
+  role: DisplaySwarmRole
+  state: DisplaySwarmMemberState
+  quotaPaused?: boolean
+  model: string | null
+  workspaceMode: DisplaySwarmWorkspaceMode
+  channels: string[]
+  lastReadSeq: number
+  lastPostSeq: number
+  summary?: string
+  color: DisplaySwarmColor
+}
+
+export interface DisplaySwarmPost {
+  seq: number
+  agent: string
+  text: string
+  at?: string
+  kind: DisplaySwarmPostKind
+  channel: string
+  mentions: string[]
+  refs: number[]
+}
+
+export interface DisplaySwarmWorkstream {
+  id: string
+  title: string
+  goal?: string
+  members: string[]
+  doneCount: number
+  totalCount: number
+  status: DisplaySwarmWorkstreamStatus
+}
+
+export interface DisplaySwarmOverview {
+  goal?: string
+  doneCount: number
+  totalCount: number
+  streams: DisplaySwarmWorkstream[]
+}
+
+export interface DisplaySwarmWorker {
+  name: string
+  role: Exclude<DisplaySwarmRole, 'coordinator'>
+  model: string | null
+  workspaceMode: DisplaySwarmWorkspaceMode
+  killed: boolean
+  directPromptable: boolean
+}
+
+export interface DisplaySwarm {
+  title: string
+  status: DisplaySwarmStatus
+  source: DisplaySwarmSource
+  members: DisplaySwarmMember[]
+  totalMembers: number
+  posts: DisplaySwarmPost[]
+  totalPosts: number
+  channels: string[]
+  overview: DisplaySwarmOverview
+  worker?: DisplaySwarmWorker
+}
+
+const MAX_SWARM_TITLE = 160
+const MAX_SWARM_GOAL = 280
+const MAX_SWARM_NAME = 64
+const MAX_SWARM_MODEL = 80
+const MAX_SWARM_SUMMARY = 240
+const MAX_SWARM_POST_TEXT = 1_200
+const MAX_SWARM_MEMBERS = 48
+const MAX_SWARM_POSTS = 120
+const MAX_SWARM_CHANNELS = 24
+const MAX_SWARM_STREAMS = 24
+const MAX_SWARM_STREAM_MEMBERS = 32
+const MAX_SWARM_MENTIONS = 16
+const MAX_SWARM_REFS = 16
+
+const SWARM_STATUSES = new Set<DisplaySwarmStatus>(['active', 'idle', 'done'])
+const SWARM_SOURCES = new Set<DisplaySwarmSource>(['disk', 'acp_fallback'])
+const SWARM_ROLES = new Set<DisplaySwarmRole>(['coordinator', 'worker', 'verifier', 'monitor'])
+const SWARM_MEMBER_STATES = new Set<DisplaySwarmMemberState>([
+  'working',
+  'waiting',
+  'stopped',
+  'killed',
+])
+const SWARM_WORKSPACE_MODES = new Set<DisplaySwarmWorkspaceMode>(['inherit', 'share', 'branch'])
+const SWARM_POST_KINDS = new Set<DisplaySwarmPostKind>(['brief', 'done', 'stall', 'normal'])
+const SWARM_STREAM_STATUSES = new Set<DisplaySwarmWorkstreamStatus>(['pending', 'active', 'done'])
+
+const swarmSnapshotCache = new WeakMap<object, DisplaySwarm | null>()
+const swarmWorkerCache = new WeakMap<object, DisplaySwarmWorker | null>()
+const swarmCombinedCache = new WeakMap<object, WeakMap<object, DisplaySwarm | null>>()
+
+function clipChars(text: string, maxChars: number): string {
+  const chars = Array.from(text)
+  if (chars.length <= maxChars) return text
+  return `${chars.slice(0, maxChars).join('').trimEnd()}…`
+}
+
+function stripLoneSurrogates(text: string): string {
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += text[i]! + text[i + 1]!
+        i++
+      }
+      continue
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue
+    out += text[i]!
+  }
+  return out
+}
+
+function swarmLine(value: unknown, maxChars: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const clean = stripLoneSurrogates(value)
+    .replace(/\p{Cc}+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!clean) return undefined
+  return clipChars(clean, maxChars)
+}
+
+function swarmBody(value: unknown, maxChars: number): string {
+  if (typeof value !== 'string') return ''
+  const clean = stripLoneSurrogates(value)
+    .replace(/\r\n?/g, '\n')
+    .replace(/\p{Cc}/gu, (ch) => (ch === '\n' || ch === '\t' ? ch : ''))
+    .trim()
+  if (!clean) return ''
+  return clipChars(clean, maxChars)
+}
+
+function swarmNonNegInt(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
+}
+
+function formatSwarmClock(raw: unknown, naiveOffsetMs: number | null): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 64) return undefined
+  if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(trimmed)) return trimmed.slice(0, 5)
+  let parsed: number | null = null
+  if (naiveOffsetMs !== null) {
+    const naiveUtcMs = parseNaiveSwarmTimestampAsUtc(trimmed)
+    if (naiveUtcMs !== null) parsed = naiveUtcMs - naiveOffsetMs
+  }
+  if (parsed === null) parsed = parseExplicitUtcTimestamp(trimmed)
+  if (parsed === null) {
+    let fallback = Date.parse(trimmed)
+    if (!Number.isFinite(fallback) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(trimmed)) {
+      fallback = Date.parse(trimmed.replace(' ', 'T'))
+    }
+    if (!Number.isFinite(fallback)) return undefined
+    parsed = fallback
+  }
+  const date = new Date(parsed)
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+function projectSwarmWorker(raw: SwarmMemberInfo | null | undefined): DisplaySwarmWorker | null {
+  if (!raw || typeof raw !== 'object') return null
+  const cached = swarmWorkerCache.get(raw)
+  if (cached !== undefined) return cached
+  const name = swarmLine(raw.name, MAX_SWARM_NAME)
+  const role =
+    raw.role === 'worker' || raw.role === 'verifier' || raw.role === 'monitor' ? raw.role : null
+  const workspaceMode = SWARM_WORKSPACE_MODES.has(raw.workspaceMode) ? raw.workspaceMode : 'inherit'
+  if (
+    !name ||
+    !role ||
+    typeof raw.killed !== 'boolean' ||
+    typeof raw.directPromptable !== 'boolean'
+  ) {
+    swarmWorkerCache.set(raw, null)
+    return null
+  }
+  const model = raw.model === null ? null : (swarmLine(raw.model, MAX_SWARM_MODEL) ?? null)
+  const projected: DisplaySwarmWorker = {
+    name,
+    role,
+    model,
+    workspaceMode,
+    killed: raw.killed,
+    directPromptable: raw.directPromptable,
+  }
+  swarmWorkerCache.set(raw, projected)
+  return projected
+}
+
+function projectSwarmSnapshot(raw: SwarmSnapshot | null | undefined): DisplaySwarm | null {
+  if (!raw || typeof raw !== 'object') return null
+  const cached = swarmSnapshotCache.get(raw)
+  if (cached !== undefined) return cached
+
+  if (
+    !SWARM_STATUSES.has(raw.status) ||
+    !SWARM_SOURCES.has(raw.source) ||
+    !Array.isArray(raw.members) ||
+    !Array.isArray(raw.posts) ||
+    !Array.isArray(raw.channels) ||
+    !raw.overview ||
+    typeof raw.overview !== 'object' ||
+    !Array.isArray(raw.overview.streams)
+  ) {
+    swarmSnapshotCache.set(raw, null)
+    return null
+  }
+
+  // Only whitelist display fields; never forward conversationId, sessionId, swarmId, or paths.
+  const validRawMembers: {
+    name: string
+    role: DisplaySwarmRole
+    state: DisplaySwarmMemberState
+    quotaPaused?: boolean
+    model: string | null
+    workspaceMode: DisplaySwarmWorkspaceMode
+    channels: string[]
+    lastReadSeq: number
+    lastPostSeq: number
+    summary?: string
+  }[] = []
+  const seenMembers = new Set<string>()
+  for (const item of raw.members) {
+    if (!item || typeof item !== 'object') continue
+    const name = swarmLine(item.name, MAX_SWARM_NAME)
+    if (!name) continue
+    const key = name.toLowerCase()
+    if (seenMembers.has(key)) continue
+    if (!SWARM_ROLES.has(item.role) || !SWARM_MEMBER_STATES.has(item.state)) continue
+    seenMembers.add(key)
+    const channels: string[] = []
+    if (Array.isArray(item.channels)) {
+      const seenCh = new Set<string>()
+      for (const ch of item.channels) {
+        const cleanCh = swarmLine(ch, MAX_SWARM_NAME)
+        if (!cleanCh || seenCh.has(cleanCh)) continue
+        seenCh.add(cleanCh)
+        channels.push(cleanCh)
+        if (channels.length >= MAX_SWARM_CHANNELS) break
+      }
+    }
+    const summary = swarmLine(item.summary, MAX_SWARM_SUMMARY)
+    validRawMembers.push({
+      name,
+      role: item.role,
+      state: item.state,
+      ...(item.quotaPaused === true ? { quotaPaused: true } : {}),
+      model: item.model === null ? null : (swarmLine(item.model, MAX_SWARM_MODEL) ?? null),
+      workspaceMode: SWARM_WORKSPACE_MODES.has(item.workspaceMode) ? item.workspaceMode : 'inherit',
+      channels,
+      lastReadSeq: swarmNonNegInt(item.lastReadSeq),
+      lastPostSeq: swarmNonNegInt(item.lastPostSeq),
+      ...(summary ? { summary } : {}),
+    })
+  }
+  const colorMap = assignSwarmMemberColors(validRawMembers)
+  const members: DisplaySwarmMember[] = validRawMembers.slice(0, MAX_SWARM_MEMBERS).map((m) => ({
+    ...m,
+    color: swarmMemberColorOf(colorMap, m.name),
+  }))
+
+  const sortedPosts = raw.posts
+    .filter(
+      (p) =>
+        p &&
+        typeof p === 'object' &&
+        typeof p.seq === 'number' &&
+        Number.isSafeInteger(p.seq) &&
+        p.seq > 0 &&
+        SWARM_POST_KINDS.has(p.kind),
+    )
+    .sort((a, b) => a.seq - b.seq)
+
+  const createdAtMs = parseExplicitUtcTimestamp(raw.createdAt)
+  let naiveOffsetMs: number | null = null
+  if (createdAtMs !== null) {
+    for (const post of sortedPosts) {
+      const naiveMs = parseNaiveSwarmTimestampAsUtc(post.time)
+      if (naiveMs !== null) {
+        naiveOffsetMs = inferSwarmNaiveTimezoneOffsetMs(naiveMs, createdAtMs, 'after')
+        break
+      }
+    }
+  }
+
+  const tailPosts =
+    sortedPosts.length > MAX_SWARM_POSTS
+      ? sortedPosts.slice(sortedPosts.length - MAX_SWARM_POSTS)
+      : sortedPosts
+  const posts: DisplaySwarmPost[] = []
+  for (const post of tailPosts) {
+    const agent = swarmLine(post.agent, MAX_SWARM_NAME)
+    if (!agent) continue
+    const channel = swarmLine(post.channel, MAX_SWARM_NAME) ?? DEFAULT_SWARM_CHANNEL
+    const mentions: string[] = []
+    if (Array.isArray(post.mentions)) {
+      const seen = new Set<string>()
+      for (const m of post.mentions) {
+        const clean = swarmLine(m, MAX_SWARM_NAME)
+        if (!clean || seen.has(clean)) continue
+        seen.add(clean)
+        mentions.push(clean)
+        if (mentions.length >= MAX_SWARM_MENTIONS) break
+      }
+    }
+    const refs: number[] = []
+    if (Array.isArray(post.refs)) {
+      const seen = new Set<number>()
+      for (const r of post.refs) {
+        if (typeof r !== 'number' || !Number.isSafeInteger(r) || r <= 0 || seen.has(r)) continue
+        seen.add(r)
+        refs.push(r)
+        if (refs.length >= MAX_SWARM_REFS) break
+      }
+    }
+    const at = formatSwarmClock(post.time, naiveOffsetMs)
+    posts.push({
+      seq: post.seq,
+      agent,
+      text: swarmBody(post.text, MAX_SWARM_POST_TEXT),
+      ...(at ? { at } : {}),
+      kind: post.kind,
+      channel,
+      mentions,
+      refs,
+    })
+  }
+
+  const channels: string[] = []
+  const seenChannels = new Set<string>()
+  for (const ch of raw.channels) {
+    const clean = swarmLine(ch, MAX_SWARM_NAME)
+    if (!clean || seenChannels.has(clean)) continue
+    seenChannels.add(clean)
+    channels.push(clean)
+    if (channels.length >= MAX_SWARM_CHANNELS) break
+  }
+
+  const streams: DisplaySwarmWorkstream[] = []
+  for (const stream of raw.overview.streams) {
+    if (!stream || typeof stream !== 'object') continue
+    if (!SWARM_STREAM_STATUSES.has(stream.status)) continue
+    const id = swarmLine(stream.id, MAX_SWARM_NAME)
+    const title = swarmLine(stream.title, MAX_SWARM_TITLE)
+    if (!id || !title) continue
+    const goal = swarmLine(stream.goal, MAX_SWARM_GOAL)
+    const streamMembers: string[] = []
+    if (Array.isArray(stream.members)) {
+      const seen = new Set<string>()
+      for (const name of stream.members) {
+        const clean = swarmLine(name, MAX_SWARM_NAME)
+        if (!clean || seen.has(clean)) continue
+        seen.add(clean)
+        streamMembers.push(clean)
+        if (streamMembers.length >= MAX_SWARM_STREAM_MEMBERS) break
+      }
+    }
+    streams.push({
+      id,
+      title,
+      ...(goal ? { goal } : {}),
+      members: streamMembers,
+      doneCount: swarmNonNegInt(stream.doneCount),
+      totalCount: swarmNonNegInt(stream.totalCount),
+      status: stream.status,
+    })
+    if (streams.length >= MAX_SWARM_STREAMS) break
+  }
+
+  const overviewGoal = swarmLine(raw.overview.goal, MAX_SWARM_GOAL)
+  const projected: DisplaySwarm = {
+    title: swarmLine(raw.title, MAX_SWARM_TITLE) ?? '',
+    status: raw.status,
+    source: raw.source,
+    members,
+    totalMembers: validRawMembers.length,
+    posts,
+    totalPosts: sortedPosts.length,
+    channels,
+    overview: {
+      ...(overviewGoal ? { goal: overviewGoal } : {}),
+      doneCount: swarmNonNegInt(raw.overview.doneCount),
+      totalCount: swarmNonNegInt(raw.overview.totalCount),
+      streams,
+    },
+  }
+  swarmSnapshotCache.set(raw, projected)
+  return projected
+}
+
+/**
+ * Memoized, whitelist-only projection of `SessionView.swarm` and `SessionView.subagent.swarmMember`.
+ * Keeps unchanged references O(1) across streaming tokens and never forwards raw session/conversation IDs.
+ */
+export function displaySwarm(
+  session: Pick<SessionView, 'swarm' | 'subagent'>,
+): DisplaySwarm | undefined {
+  const rawSnapshot = session.swarm ?? null
+  const rawWorker = session.subagent?.swarmMember ?? null
+  if (!rawSnapshot && !rawWorker) return undefined
+
+  if (rawSnapshot && !rawWorker) {
+    return projectSwarmSnapshot(rawSnapshot) ?? undefined
+  }
+  if (!rawSnapshot && rawWorker) {
+    let byWorker = swarmCombinedCache.get(rawWorker)
+    if (byWorker?.has(rawWorker)) return byWorker.get(rawWorker) ?? undefined
+    const worker = projectSwarmWorker(rawWorker)
+    const projected: DisplaySwarm | null = worker
+      ? {
+          title: '',
+          status: worker.killed ? 'done' : 'active',
+          source: 'disk',
+          members: [],
+          totalMembers: 0,
+          posts: [],
+          totalPosts: 0,
+          channels: [],
+          overview: { doneCount: 0, totalCount: 0, streams: [] },
+          worker,
+        }
+      : null
+    if (!byWorker) {
+      byWorker = new WeakMap()
+      swarmCombinedCache.set(rawWorker, byWorker)
+    }
+    byWorker.set(rawWorker, projected)
+    return projected ?? undefined
+  }
+
+  // Both snapshot and worker metadata present.
+  let byWorker = swarmCombinedCache.get(rawSnapshot!)
+  if (byWorker?.has(rawWorker!)) return byWorker.get(rawWorker!) ?? undefined
+  const base = projectSwarmSnapshot(rawSnapshot)
+  const worker = projectSwarmWorker(rawWorker)
+  const projected: DisplaySwarm | null = base
+    ? worker
+      ? { ...base, worker }
+      : base
+    : worker
+      ? {
+          title: '',
+          status: worker.killed ? 'done' : 'active',
+          source: 'disk',
+          members: [],
+          totalMembers: 0,
+          posts: [],
+          totalPosts: 0,
+          channels: [],
+          overview: { doneCount: 0, totalCount: 0, streams: [] },
+          worker,
+        }
+      : null
+  if (!byWorker) {
+    byWorker = new WeakMap()
+    swarmCombinedCache.set(rawSnapshot!, byWorker)
+  }
+  byWorker.set(rawWorker!, projected)
+  return projected ?? undefined
+}
+
+function hasSwarmSlashCommand(commands: SessionView['commands'] | undefined): boolean {
+  if (!Array.isArray(commands)) return false
+  return commands.some(
+    (cmd) =>
+      cmd !== null &&
+      typeof cmd === 'object' &&
+      typeof cmd.name === 'string' &&
+      cmd.name.trim().toLowerCase() === 'swarm',
+  )
+}
+
 // Limit the UI replica to display values. Full choices, paths, environment,
 // commands and connection settings stay in the host.
 export interface DisplayInfo {
@@ -1332,6 +1831,8 @@ export interface DisplayInfo {
   context: ReturnType<typeof displayContext>
   usage: ReturnType<typeof displayUsage>
   plan: DisplayPlan | null
+  swarmSupported?: boolean
+  swarm?: DisplaySwarm
 }
 
 export function displayInfo(session: SessionView, plan: DisplayPlan | null = null): DisplayInfo {
@@ -1349,6 +1850,8 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
     usage.size > 0 &&
     Number.isSafeInteger(usage.used) &&
     usage.used >= 0
+  const swarmSupported = hasSwarmSlashCommand(session.commands)
+  const swarm = displaySwarm(session)
   return {
     title: session.title,
     createdAt: session.createdAt,
@@ -1364,6 +1867,8 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
     context: displayContext(session),
     usage: displayUsage(session),
     plan,
+    ...(swarmSupported ? { swarmSupported: true } : {}),
+    ...(swarm ? { swarm } : {}),
   }
 }
 
@@ -1382,6 +1887,8 @@ function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
     a.contextPercent === b.contextPercent &&
     a.contextUsed === b.contextUsed &&
     a.contextSize === b.contextSize &&
+    a.swarmSupported === b.swarmSupported &&
+    (a.swarm === b.swarm || isDeepStrictEqual(a.swarm, b.swarm)) &&
     isDeepStrictEqual(a.context, b.context) &&
     isDeepStrictEqual(a.usage, b.usage) &&
     isDeepStrictEqual(a.plan, b.plan)
