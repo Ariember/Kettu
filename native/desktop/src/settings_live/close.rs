@@ -124,7 +124,7 @@ impl Workbench {
             self.sessions
                 .get(id)
                 .is_some_and(Session::session_available)
-        })
+        }) || self.live_tasks.has_unsent_draft(cx)
     }
 
     pub(crate) fn can_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

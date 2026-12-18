@@ -868,8 +868,8 @@ fn render_narrow_back_bar(t: Theme, cx: &mut Context<Workbench>) -> Div {
             )
             .h(px(26.0))
             .text_size(px(12.0))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.back_to_live_tasks_list(cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.back_to_live_tasks_list(window, cx);
             })),
         )
 }
@@ -1357,10 +1357,13 @@ fn render_needs_summary_banner(
                 )
                 .h(px(24.0))
                 .text_size(px(11.5))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.live_tasks.selected_step_id = Some(first_step.clone());
-                    this.live_tasks.detail_tab = DetailTab::Needs;
-                    cx.notify();
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_live_task_step(
+                        first_step.clone(),
+                        Some(DetailTab::Needs),
+                        window,
+                        cx,
+                    );
                 })),
             ),
     )
@@ -1393,9 +1396,8 @@ fn render_detail_tabs(
                         active == DetailTab::Steps,
                         t,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_tasks.detail_tab = DetailTab::Steps;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_live_task_tab(DetailTab::Steps, window, cx);
                     })),
                 )
                 .child(
@@ -1406,9 +1408,8 @@ fn render_detail_tabs(
                         active == DetailTab::Needs,
                         t,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_tasks.detail_tab = DetailTab::Needs;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_live_task_tab(DetailTab::Needs, window, cx);
                     })),
                 )
                 .child(
@@ -1419,9 +1420,8 @@ fn render_detail_tabs(
                         active == DetailTab::Deliverables,
                         t,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_tasks.detail_tab = DetailTab::Deliverables;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_live_task_tab(DetailTab::Deliverables, window, cx);
                     })),
                 )
                 .child(
@@ -1433,24 +1433,7 @@ fn render_detail_tabs(
                         t,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.live_tasks.detail_tab = DetailTab::Pin;
-                        if let Some(detail) = this.live_tasks.detail.clone() {
-                            let step = this
-                                .live_tasks
-                                .effective_step_id(&detail)
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    detail
-                                        .workflow_steps
-                                        .iter()
-                                        .find(|s| s.by == StepBy::Agent)
-                                        .map(|s| s.id.clone())
-                                });
-                            if let Some(sid) = step {
-                                this.prepare_pin_editor(sid, window, cx);
-                            }
-                        }
-                        cx.notify();
+                        this.select_live_task_tab(DetailTab::Pin, window, cx);
                     })),
                 ),
         )
@@ -1497,12 +1480,7 @@ fn render_steps_strip(
                 })
                 .hover(|s| s.bg(t.c("bg-hover")))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.live_tasks.selected_step_id = Some(step_id.clone());
-                    this.live_tasks.input_choice = None;
-                    if this.live_tasks.detail_tab == DetailTab::Pin {
-                        this.prepare_pin_editor(step_id.clone(), window, cx);
-                    }
-                    cx.notify();
+                    this.select_live_task_step(step_id.clone(), None, window, cx);
                 }))
                 .child(status_dot(dot_color, 7.0))
                 .child(
@@ -2557,6 +2535,33 @@ fn render_review_card(
         }
     }
 
+    let bound = wb
+        .live_tasks
+        .active_inputs
+        .matches_review(&view.summary.id, step_id, round_id);
+    if !bound {
+        let focus_step = step_id.to_owned();
+        return card.child(
+            row().justify_end().child(
+                action_btn(
+                    SharedString::from(format!("tasks-rev-focus-{idx}")),
+                    None,
+                    t.tr("Focus this step to review", "切换至此步骤评审"),
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_live_task_step(
+                        focus_step.clone(),
+                        Some(DetailTab::Needs),
+                        window,
+                        cx,
+                    );
+                })),
+            ),
+        );
+    }
+
     if let Some(inp) = wb.live_tasks.review_note_input.as_ref() {
         card = card.child(render_input_box(inp, t));
     }
@@ -2646,6 +2651,10 @@ fn render_person_card(
             ),
     );
 
+    let bound = wb
+        .live_tasks
+        .active_inputs
+        .matches_person(&view.summary.id, step_id, round_id);
     if let Some(s) = step {
         if !s.prompt.is_empty() {
             card = card.child(
@@ -2656,7 +2665,8 @@ fn render_person_card(
                     .child(s.prompt.clone()),
             );
         }
-        if let Some(cfg) = &s.input
+        if bound
+            && let Some(cfg) = &s.input
             && !cfg.choices.is_empty()
         {
             let mut choices_row = row().flex_wrap().gap(px(6.0));
@@ -2671,17 +2681,35 @@ fn render_person_card(
                         t,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.live_tasks.input_choice.as_deref() == Some(val.as_str()) {
-                            this.live_tasks.input_choice = None;
-                        } else {
-                            this.live_tasks.input_choice = Some(val.clone());
-                        }
-                        cx.notify();
+                        this.toggle_live_task_input_choice(val.clone(), cx);
                     })),
                 );
             }
             card = card.child(choices_row);
         }
+    }
+
+    if !bound {
+        let focus_step = step_id.to_owned();
+        return card.child(
+            row().justify_end().child(
+                action_btn(
+                    SharedString::from(format!("tasks-person-focus-{idx}")),
+                    None,
+                    t.tr("Focus this step to respond", "切换至此步骤填写"),
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_live_task_step(
+                        focus_step.clone(),
+                        Some(DetailTab::Needs),
+                        window,
+                        cx,
+                    );
+                })),
+            ),
+        );
     }
 
     if let Some(inp) = wb.live_tasks.person_input.as_ref() {
@@ -2798,7 +2826,17 @@ fn render_retry_card(
                 .child(body),
         );
 
-    if can_retry && let Some(inp) = wb.live_tasks.retry_note_input.as_ref() {
+    let retry_bound = !can_retry
+        || wb.live_tasks.active_inputs.matches_retry(
+            &view.summary.id,
+            step_id,
+            round_id.as_deref(),
+        );
+
+    if can_retry
+        && retry_bound
+        && let Some(inp) = wb.live_tasks.retry_note_input.as_ref()
+    {
         card = card.child(render_input_box(inp, t));
     }
 
@@ -2807,7 +2845,12 @@ fn render_retry_card(
     let sid_retry = step_id.to_owned();
     let sid_reopen = step_id.to_owned();
     let sid_pin = step_id.to_owned();
-    let reopen_round = if can_retry { round_id.clone() } else { None };
+    let sid_focus = step_id.to_owned();
+    let reopen_round = if can_retry && retry_bound {
+        round_id.clone()
+    } else {
+        None
+    };
 
     card.child(
         row()
@@ -2824,10 +2867,31 @@ fn render_retry_card(
                         t,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.live_tasks.selected_step_id = Some(sid_pin.clone());
-                        this.live_tasks.detail_tab = DetailTab::Pin;
-                        this.prepare_pin_editor(sid_pin.clone(), window, cx);
-                        cx.notify();
+                        this.select_live_task_step(
+                            sid_pin.clone(),
+                            Some(DetailTab::Pin),
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+            })
+            .when(can_retry && !retry_bound, |el| {
+                el.child(
+                    action_btn(
+                        SharedString::from(format!("tasks-retry-focus-{idx}")),
+                        None,
+                        t.tr("Focus this step to retry", "切换至此步骤重试"),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_live_task_step(
+                            sid_focus.clone(),
+                            Some(DetailTab::Needs),
+                            window,
+                            cx,
+                        );
                     })),
                 )
             })
@@ -2852,7 +2916,7 @@ fn render_retry_card(
                     })),
                 )
             })
-            .when(can_retry, |el| {
+            .when(can_retry && retry_bound, |el| {
                 el.child(
                     action_btn(
                         SharedString::from(format!("tasks-retry-btn-{idx}")),

@@ -1,13 +1,15 @@
 //! Live Tasks workbench state, host service dispatch, and GPUI view for `--live` mode (`tasks.*`).
+mod drafts;
 mod model;
 mod view;
 
-use gpui::{AnyElement, AppContext as _, Context, Entity, Window};
+use gpui::{AnyElement, App, AppContext as _, Context, Entity, Window};
 use gpui_component::input::{InputEvent, InputState};
 use serde_json::{Value, json};
 
 use crate::{Page, Workbench};
 
+use drafts::{InputSnapshot, PersonDraft};
 pub(crate) use model::State;
 use model::{
     ActionKind, ConfirmAction, ConfirmKind, DetailTab, NoticeKind, PendingAction, PendingDetail,
@@ -27,7 +29,9 @@ impl Workbench {
             self.navigate(Page::Overview, window, cx);
             return;
         }
+        self.flush_live_tasks_inputs(cx);
         self.navigate_subpage(Page::Overview, crate::actions::SubPage::Tasks, window, cx);
+        self.ensure_live_tasks_inputs(window, cx);
 
         let target_id = target.and_then(|raw| {
             let trimmed = raw.trim().to_owned();
@@ -40,13 +44,14 @@ impl Workbench {
                 self.ensure_live_tasks_loaded(cx);
             }
             None => {
-                self.live_tasks.selected_task_id = None;
-                self.live_tasks.detail = None;
-                self.live_tasks.sessions.clear();
-                self.live_tasks.detail_error = None;
-                self.live_tasks.selected_step_id = None;
-                self.live_tasks.reset_step_drafts();
+                let reload_id = self.live_tasks.reconcile_selection_on_reentry();
+                self.sync_live_tasks_inputs(false, window, cx);
                 self.ensure_live_tasks_loaded(cx);
+                if let Some(task_id) = reload_id
+                    && self.services_ready()
+                {
+                    self.request_live_task_detail(task_id, cx);
+                }
             }
         }
         cx.notify();
@@ -60,7 +65,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_live_tasks_loaded(cx);
-        self.ensure_live_tasks_inputs(window, cx);
+        let created = self.ensure_live_tasks_inputs(window, cx);
+        if created || self.live_tasks.active_inputs != self.live_tasks.desired_active_inputs() {
+            self.sync_live_tasks_inputs(created, window, cx);
+        }
         view::render_tasks_view(self, width, height, cx)
     }
 
@@ -72,6 +80,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_live_tasks_inputs(cx);
         let outcome = self
             .live_tasks
             .apply_response(id, token, self.active, result);
@@ -84,9 +93,7 @@ impl Workbench {
             return;
         };
 
-        if clear_inputs {
-            self.clear_live_tasks_draft_inputs(window, cx);
-        }
+        self.sync_live_tasks_inputs(clear_inputs, window, cx);
 
         if let Some(kind) = notice {
             let t = self.theme;
@@ -183,22 +190,104 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_live_tasks_inputs(cx);
         let changed = self.live_tasks.selected_task_id.as_deref() != Some(task_id.as_str());
-        self.live_tasks.selected_task_id = Some(task_id.clone());
-        self.live_tasks.detail_error = None;
         if changed {
+            if let (Some(prev_tid), Some(prev_sid)) = (
+                self.live_tasks.selected_task_id.clone(),
+                self.live_tasks.selected_step_id.clone(),
+            ) {
+                self.live_tasks.drafts.remember_step(&prev_tid, &prev_sid);
+            }
+            self.live_tasks.selected_task_id = Some(task_id.clone());
+            self.live_tasks.detail_error = None;
             self.live_tasks.detail = None;
             self.live_tasks.sessions.clear();
-            self.live_tasks.selected_step_id = None;
+            self.live_tasks.selected_step_id = self
+                .live_tasks
+                .drafts
+                .saved_step(&task_id)
+                .map(str::to_owned);
             self.live_tasks.detail_tab = DetailTab::Steps;
             self.live_tasks.pin_step_id = None;
             self.live_tasks.pin_agent_id = None;
             self.live_tasks.reset_step_drafts();
-            self.clear_live_tasks_draft_inputs(window, cx);
+            self.sync_live_tasks_inputs(true, window, cx);
+            set_input_if_changed(&self.live_tasks.pin_model_input, String::new(), window, cx);
+            set_input_if_changed(&self.live_tasks.pin_effort_input, String::new(), window, cx);
+        } else {
+            self.live_tasks.detail_error = None;
+            self.live_tasks.confirm_action = None;
+            self.live_tasks.action_error = None;
+            self.sync_live_tasks_inputs(false, window, cx);
         }
         if self.services_ready() {
             self.request_live_task_detail(task_id, cx);
         }
+        cx.notify();
+    }
+
+    fn select_live_task_step(
+        &mut self,
+        step_id: String,
+        tab: Option<DetailTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_live_tasks_inputs(cx);
+        self.live_tasks.selected_step_id = Some(step_id.clone());
+        if let Some(task_id) = self.live_tasks.selected_task_id.clone() {
+            self.live_tasks.drafts.remember_step(&task_id, &step_id);
+        }
+        if let Some(next_tab) = tab {
+            self.live_tasks.detail_tab = next_tab;
+        }
+        self.live_tasks.confirm_action = None;
+        self.live_tasks.action_error = None;
+        if self.live_tasks.detail_tab == DetailTab::Pin {
+            self.prepare_pin_editor(step_id, window, cx);
+        }
+        self.sync_live_tasks_inputs(false, window, cx);
+        cx.notify();
+    }
+
+    fn select_live_task_tab(
+        &mut self,
+        tab: DetailTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_live_tasks_inputs(cx);
+        self.live_tasks.detail_tab = tab;
+        if tab == DetailTab::Pin
+            && let Some(detail) = self.live_tasks.detail.clone()
+        {
+            let step = self
+                .live_tasks
+                .effective_step_id(&detail)
+                .map(str::to_owned)
+                .or_else(|| {
+                    detail
+                        .workflow_steps
+                        .iter()
+                        .find(|s| s.by == StepBy::Agent)
+                        .map(|s| s.id.clone())
+                });
+            if let Some(sid) = step {
+                self.prepare_pin_editor(sid, window, cx);
+            }
+        }
+        self.sync_live_tasks_inputs(false, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_live_task_input_choice(&mut self, choice: String, cx: &mut Context<Self>) {
+        if self.live_tasks.input_choice.as_deref() == Some(choice.as_str()) {
+            self.live_tasks.input_choice = None;
+        } else {
+            self.live_tasks.input_choice = Some(choice);
+        }
+        self.flush_live_tasks_inputs(cx);
         cx.notify();
     }
 
@@ -226,17 +315,28 @@ impl Workbench {
     }
 
     pub(super) fn close_live_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_live_tasks_inputs(cx);
         self.live_tasks.confirm_action = None;
         self.navigate(Page::Overview, window, cx);
     }
 
-    pub(super) fn back_to_live_tasks_list(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn back_to_live_tasks_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_live_tasks_inputs(cx);
+        if let (Some(task_id), Some(step_id)) = (
+            self.live_tasks.selected_task_id.clone(),
+            self.live_tasks.selected_step_id.clone(),
+        ) {
+            self.live_tasks.drafts.remember_step(&task_id, &step_id);
+        }
         self.live_tasks.selected_task_id = None;
         self.live_tasks.detail = None;
         self.live_tasks.sessions.clear();
         self.live_tasks.detail_error = None;
         self.live_tasks.selected_step_id = None;
+        self.live_tasks.pin_step_id = None;
+        self.live_tasks.pin_agent_id = None;
         self.live_tasks.reset_step_drafts();
+        self.sync_live_tasks_inputs(true, window, cx);
         cx.notify();
     }
 
@@ -266,11 +366,9 @@ impl Workbench {
         }
 
         let note = self
-            .live_tasks
-            .review_note_input
-            .as_ref()
-            .map(|inp| inp.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
+            .current_review_note(&task_id, &step_id, &round_id, cx)
+            .trim()
+            .to_owned();
         if !approve && note.is_empty() {
             self.live_tasks.action_error = Some("empty_text".into());
             self.notice(
@@ -301,6 +399,9 @@ impl Workbench {
                 id,
                 token,
                 task_id,
+                step_id: Some(step_id),
+                round_id: Some(round_id),
+                from_retry_input: false,
                 kind: if approve {
                     ActionKind::ReviewApprove
                 } else {
@@ -352,13 +453,9 @@ impl Workbench {
             return;
         };
 
-        let text = self
-            .live_tasks
-            .person_input
-            .as_ref()
-            .map(|inp| inp.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
-        let choice = self.live_tasks.input_choice.clone();
+        let person_draft = self.current_person_draft(&task_id, &step_id, &round_id, cx);
+        let text = person_draft.text.trim().to_owned();
+        let choice = person_draft.choice;
 
         let use_trigger_input = has_input_cfg || choice.is_some() || outcome_count <= 1;
         if use_trigger_input && input_required && text.is_empty() && choice.is_none() {
@@ -411,6 +508,9 @@ impl Workbench {
                 id,
                 token,
                 task_id,
+                step_id: Some(step_id),
+                round_id: Some(round_id),
+                from_retry_input: false,
                 kind,
             });
             cx.notify();
@@ -479,17 +579,15 @@ impl Workbench {
         };
 
         let note = self
-            .live_tasks
-            .retry_note_input
-            .as_ref()
-            .map(|inp| inp.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
+            .current_retry_note(&task_id, &step_id, bound_round.as_deref(), cx)
+            .trim()
+            .to_owned();
 
         let mut payload = serde_json::Map::new();
         payload.insert("action".into(), json!("retry"));
         payload.insert("taskId".into(), json!(task_id));
         payload.insert("stepId".into(), json!(step_id));
-        if let Some(rid) = bound_round {
+        if let Some(rid) = bound_round.clone() {
             payload.insert("roundId".into(), json!(rid));
         }
         if !note.is_empty() {
@@ -503,6 +601,9 @@ impl Workbench {
                 id,
                 token,
                 task_id,
+                step_id: Some(step_id),
+                round_id: bound_round,
+                from_retry_input: true,
                 kind: ActionKind::Retry,
             });
             cx.notify();
@@ -524,6 +625,7 @@ impl Workbench {
             text: None,
             workflow_hash: None,
             restarts_ended: false,
+            from_retry_input: false,
         });
         cx.notify();
     }
@@ -609,6 +711,7 @@ impl Workbench {
                     text: desc,
                     workflow_hash: Some(hash),
                     restarts_ended: false,
+                    from_retry_input: false,
                 });
                 self.live_tasks.action_error = None;
                 cx.notify();
@@ -672,11 +775,10 @@ impl Workbench {
             return;
         };
         let note = self
-            .live_tasks
-            .step_action_input
-            .as_ref()
-            .map(|inp| inp.read(cx).value().trim().to_owned())
-            .filter(|s| !s.is_empty());
+            .current_step_action(&task_id, &step_id, Some(round_id.as_str()), cx)
+            .trim()
+            .to_owned();
+        let note = (!note.is_empty()).then_some(note);
         self.live_tasks.confirm_action = Some(ConfirmAction {
             kind: ConfirmKind::CompleteStep,
             task_id,
@@ -688,6 +790,7 @@ impl Workbench {
             text: note,
             workflow_hash: None,
             restarts_ended: false,
+            from_retry_input: false,
         });
         self.live_tasks.action_error = None;
         cx.notify();
@@ -723,11 +826,9 @@ impl Workbench {
             return;
         };
         let text = self
-            .live_tasks
-            .step_action_input
-            .as_ref()
-            .map(|inp| inp.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
+            .current_step_action(&task_id, &step_id, expected_round_id.as_deref(), cx)
+            .trim()
+            .to_owned();
         if (by == StepBy::Agent || input_required) && text.is_empty() {
             self.live_tasks.action_error = Some("empty_text".into());
             self.notice(
@@ -751,6 +852,7 @@ impl Workbench {
             text: (!text.is_empty()).then_some(text),
             workflow_hash: None,
             restarts_ended,
+            from_retry_input: false,
         });
         self.live_tasks.action_error = None;
         cx.notify();
@@ -796,6 +898,7 @@ impl Workbench {
             text: None,
             workflow_hash: None,
             restarts_ended: false,
+            from_retry_input: false,
         });
         self.live_tasks.action_error = None;
         cx.notify();
@@ -847,14 +950,13 @@ impl Workbench {
                 return;
             }
         };
-        let input_slot = if from_retry_input {
-            self.live_tasks.retry_note_input.as_ref()
+        let raw = if from_retry_input {
+            self.current_retry_note(&task_id, &step_id, Some(round_id.as_str()), cx)
         } else {
-            self.live_tasks.step_action_input.as_ref()
+            self.current_step_action(&task_id, &step_id, Some(round_id.as_str()), cx)
         };
-        let note = input_slot
-            .map(|inp| inp.read(cx).value().trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let trimmed = raw.trim().to_owned();
+        let note = (!trimmed.is_empty()).then_some(trimmed);
         self.live_tasks.confirm_action = Some(ConfirmAction {
             kind: ConfirmKind::ReopenRound,
             task_id,
@@ -866,6 +968,7 @@ impl Workbench {
             text: note,
             workflow_hash: None,
             restarts_ended: false,
+            from_retry_input,
         });
         self.live_tasks.action_error = None;
         cx.notify();
@@ -878,6 +981,9 @@ impl Workbench {
         let Some(action) = self.live_tasks.confirm_action.clone() else {
             return;
         };
+        let pending_step = action.step_id.clone();
+        let pending_round = action.round_id.clone();
+        let from_retry_input = action.from_retry_input;
         let mut payload = serde_json::Map::new();
         let kind = match action.kind {
             ConfirmKind::Cancel => {
@@ -978,6 +1084,9 @@ impl Workbench {
                 id,
                 token,
                 task_id: action.task_id,
+                step_id: pending_step,
+                round_id: pending_round,
+                from_retry_input,
                 kind,
             });
             cx.notify();
@@ -1055,6 +1164,9 @@ impl Workbench {
                 id,
                 token,
                 task_id,
+                step_id: Some(step_id),
+                round_id: None,
+                from_retry_input: false,
                 kind: ActionKind::Pin,
             });
             cx.notify();
@@ -1065,12 +1177,7 @@ impl Workbench {
         if self.live.is_none() || !self.services_ready() || self.live_tasks.action_busy() {
             return;
         }
-        let text = self
-            .live_tasks
-            .task_note_input
-            .as_ref()
-            .map(|inp| inp.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
+        let text = self.current_task_note(&task_id, cx).trim().to_owned();
         if text.is_empty() {
             self.live_tasks.action_error = Some("empty_text".into());
             self.notice(error_label("empty_text", self.theme), cx);
@@ -1089,6 +1196,9 @@ impl Workbench {
                 id,
                 token,
                 task_id,
+                step_id: None,
+                round_id: None,
+                from_retry_input: false,
                 kind: ActionKind::Note,
             });
             cx.notify();
@@ -1116,6 +1226,9 @@ impl Workbench {
                 id,
                 token,
                 task_id,
+                step_id: None,
+                round_id: None,
+                from_retry_input: false,
                 kind: ActionKind::Update,
             });
             cx.notify();
@@ -1128,6 +1241,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_live_tasks_inputs(cx);
+        self.live_tasks.confirm_action = None;
         if let Some(index) = self
             .sessions
             .iter()
@@ -1151,6 +1266,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_live_tasks_inputs(cx);
+        self.live_tasks.confirm_action = None;
         self.navigate(Page::Artifacts, window, cx);
         self.open_live_artifact(artifact_id, cx);
     }
@@ -1191,8 +1308,9 @@ impl Workbench {
         cx.notify();
     }
 
-    fn ensure_live_tasks_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ensure_live_tasks_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let t = self.theme;
+        let mut created = false;
         if self.live_tasks.review_note_input.is_none() {
             let ph = t.tr(
                 "Note for sending back (required to send back)…",
@@ -1200,16 +1318,19 @@ impl Workbench {
             );
             let entity = self.make_task_input(ph, window, cx);
             self.live_tasks.review_note_input = Some(entity);
+            created = true;
         }
         if self.live_tasks.person_input.is_none() {
             let ph = t.tr("Enter your instructions or answer…", "输入您的指示或答复…");
             let entity = self.make_task_input(ph, window, cx);
             self.live_tasks.person_input = Some(entity);
+            created = true;
         }
         if self.live_tasks.retry_note_input.is_none() {
             let ph = t.tr("Optional guidance for retry…", "可选的重试补充说明…");
             let entity = self.make_task_input(ph, window, cx);
             self.live_tasks.retry_note_input = Some(entity);
+            created = true;
         }
         if self.live_tasks.step_action_input.is_none() {
             let ph = t.tr(
@@ -1218,6 +1339,7 @@ impl Workbench {
             );
             let entity = self.make_task_input(ph, window, cx);
             self.live_tasks.step_action_input = Some(entity);
+            created = true;
         }
         if self.live_tasks.task_note_input.is_none() {
             let ph = t.tr(
@@ -1226,6 +1348,7 @@ impl Workbench {
             );
             let entity = self.make_task_input(ph, window, cx);
             self.live_tasks.task_note_input = Some(entity);
+            created = true;
         }
         if self.live_tasks.pin_model_input.is_none() {
             let ph = t.tr(
@@ -1234,6 +1357,7 @@ impl Workbench {
             );
             let entity = self.make_task_input(ph, window, cx);
             self.live_tasks.pin_model_input = Some(entity);
+            created = true;
         }
         if self.live_tasks.pin_effort_input.is_none() {
             let ph = t.tr(
@@ -1242,7 +1366,9 @@ impl Workbench {
             );
             let entity = self.make_task_input(ph, window, cx);
             self.live_tasks.pin_effort_input = Some(entity);
+            created = true;
         }
+        created
     }
 
     fn make_task_input(
@@ -1255,8 +1381,9 @@ impl Workbench {
         let sub = cx.subscribe_in(
             &entity,
             window,
-            |_this, _state, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) && !this.live_tasks.syncing_inputs {
+                    this.flush_live_tasks_inputs(cx);
                     cx.notify();
                 }
             },
@@ -1265,18 +1392,205 @@ impl Workbench {
         entity
     }
 
-    fn clear_live_tasks_draft_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for slot in [
-            self.live_tasks.review_note_input.clone(),
-            self.live_tasks.person_input.clone(),
-            self.live_tasks.retry_note_input.clone(),
-            self.live_tasks.step_action_input.clone(),
-            self.live_tasks.task_note_input.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            slot.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    fn capture_live_tasks_inputs(&self, cx: &App) -> InputSnapshot {
+        let read_val = |slot: &Option<Entity<InputState>>| {
+            slot.as_ref()
+                .map(|inp| inp.read(cx).value().to_string())
+                .unwrap_or_default()
+        };
+        InputSnapshot {
+            review_note: read_val(&self.live_tasks.review_note_input),
+            person_text: read_val(&self.live_tasks.person_input),
+            person_choice: self.live_tasks.input_choice.clone(),
+            retry_note: read_val(&self.live_tasks.retry_note_input),
+            step_action: read_val(&self.live_tasks.step_action_input),
+            task_note: read_val(&self.live_tasks.task_note_input),
         }
+    }
+
+    fn flush_live_tasks_inputs(&mut self, cx: &App) {
+        if self.live_tasks.syncing_inputs {
+            return;
+        }
+        let snapshot = self.capture_live_tasks_inputs(cx);
+        self.live_tasks
+            .drafts
+            .flush(&self.live_tasks.active_inputs, &snapshot);
+    }
+
+    fn sync_live_tasks_inputs(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let prev = self.live_tasks.active_inputs.clone();
+        let next = self.live_tasks.desired_active_inputs();
+        let restored = self.live_tasks.drafts.restore(&next);
+        self.live_tasks.active_inputs = next.clone();
+        self.live_tasks.syncing_inputs = true;
+
+        if force || prev.review != next.review {
+            set_input_if_changed(
+                &self.live_tasks.review_note_input,
+                restored.review_note,
+                window,
+                cx,
+            );
+        }
+        if force || prev.person != next.person {
+            set_input_if_changed(
+                &self.live_tasks.person_input,
+                restored.person_text,
+                window,
+                cx,
+            );
+            self.live_tasks.input_choice = restored.person_choice;
+        }
+        if force || prev.retry != next.retry {
+            set_input_if_changed(
+                &self.live_tasks.retry_note_input,
+                restored.retry_note,
+                window,
+                cx,
+            );
+        }
+        if force || prev.step_action != next.step_action {
+            set_input_if_changed(
+                &self.live_tasks.step_action_input,
+                restored.step_action,
+                window,
+                cx,
+            );
+        }
+        if force || prev.task_note != next.task_note {
+            set_input_if_changed(
+                &self.live_tasks.task_note_input,
+                restored.task_note,
+                window,
+                cx,
+            );
+        }
+
+        self.live_tasks.syncing_inputs = false;
+    }
+
+    fn current_review_note(
+        &self,
+        task_id: &str,
+        step_id: &str,
+        round_id: &str,
+        cx: &App,
+    ) -> String {
+        if self
+            .live_tasks
+            .active_inputs
+            .matches_review(task_id, step_id, round_id)
+        {
+            return self
+                .live_tasks
+                .review_note_input
+                .as_ref()
+                .map(|inp| inp.read(cx).value().to_string())
+                .unwrap_or_default();
+        }
+        self.live_tasks
+            .drafts
+            .review_note(task_id, step_id, round_id)
+    }
+
+    fn current_person_draft(
+        &self,
+        task_id: &str,
+        step_id: &str,
+        round_id: &str,
+        cx: &App,
+    ) -> PersonDraft {
+        if self
+            .live_tasks
+            .active_inputs
+            .matches_person(task_id, step_id, round_id)
+        {
+            return PersonDraft {
+                text: self
+                    .live_tasks
+                    .person_input
+                    .as_ref()
+                    .map(|inp| inp.read(cx).value().to_string())
+                    .unwrap_or_default(),
+                choice: self.live_tasks.input_choice.clone(),
+            };
+        }
+        self.live_tasks
+            .drafts
+            .person_draft(task_id, step_id, round_id)
+    }
+
+    fn current_retry_note(
+        &self,
+        task_id: &str,
+        step_id: &str,
+        round_id: Option<&str>,
+        cx: &App,
+    ) -> String {
+        if self
+            .live_tasks
+            .active_inputs
+            .matches_retry(task_id, step_id, round_id)
+        {
+            return self
+                .live_tasks
+                .retry_note_input
+                .as_ref()
+                .map(|inp| inp.read(cx).value().to_string())
+                .unwrap_or_default();
+        }
+        self.live_tasks
+            .drafts
+            .retry_note(task_id, step_id, round_id)
+    }
+
+    fn current_step_action(
+        &self,
+        task_id: &str,
+        step_id: &str,
+        round_id: Option<&str>,
+        cx: &App,
+    ) -> String {
+        if self
+            .live_tasks
+            .active_inputs
+            .matches_step_action(task_id, step_id, round_id)
+        {
+            return self
+                .live_tasks
+                .step_action_input
+                .as_ref()
+                .map(|inp| inp.read(cx).value().to_string())
+                .unwrap_or_default();
+        }
+        self.live_tasks
+            .drafts
+            .step_action(task_id, step_id, round_id)
+    }
+
+    fn current_task_note(&self, task_id: &str, cx: &App) -> String {
+        if self.live_tasks.active_inputs.matches_task_note(task_id) {
+            return self
+                .live_tasks
+                .task_note_input
+                .as_ref()
+                .map(|inp| inp.read(cx).value().to_string())
+                .unwrap_or_default();
+        }
+        self.live_tasks.drafts.task_note(task_id)
+    }
+}
+
+fn set_input_if_changed(
+    slot: &Option<Entity<InputState>>,
+    next: String,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    if let Some(inp) = slot.clone()
+        && inp.read(cx).value().as_str() != next.as_str()
+    {
+        inp.update(cx, |state, cx| state.set_value(next, window, cx));
     }
 }

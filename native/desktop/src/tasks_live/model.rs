@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashSet};
 
-use gpui::{Entity, Subscription};
+use gpui::{App, Entity, Subscription};
 use gpui_component::input::InputState;
 use serde::Deserialize;
 use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::ui::Theme;
+
+use super::drafts::{ActiveInputs, DraftStore, resolve_active_inputs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -442,6 +444,7 @@ pub(super) struct ConfirmAction {
     pub(super) text: Option<String>,
     pub(super) workflow_hash: Option<String>,
     pub(super) restarts_ended: bool,
+    pub(super) from_retry_input: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,6 +491,9 @@ pub(super) struct PendingAction {
     pub(super) id: usize,
     pub(super) token: u32,
     pub(super) task_id: String,
+    pub(super) step_id: Option<String>,
+    pub(super) round_id: Option<String>,
+    pub(super) from_retry_input: bool,
     pub(super) kind: ActionKind,
 }
 
@@ -588,6 +594,9 @@ pub(crate) struct State {
     pub(super) pending_detail: Option<PendingDetail>,
     pub(super) pending_sessions: Option<PendingSessions>,
     pub(super) pending_action: Option<PendingAction>,
+    pub(super) drafts: DraftStore,
+    pub(super) active_inputs: ActiveInputs,
+    pub(super) syncing_inputs: bool,
     pub(super) subscriptions: Vec<Subscription>,
 }
 
@@ -746,6 +755,54 @@ impl State {
             .collect()
     }
 
+    pub(crate) fn has_unsent_draft(&self, cx: &App) -> bool {
+        if self.drafts.has_any_draft() {
+            return true;
+        }
+        let non_empty = |slot: &Option<Entity<InputState>>| {
+            slot.as_ref()
+                .is_some_and(|inp| !inp.read(cx).value().trim().is_empty())
+        };
+        (self.active_inputs.review.is_some() && non_empty(&self.review_note_input))
+            || (self.active_inputs.person.is_some()
+                && (non_empty(&self.person_input) || self.input_choice.is_some()))
+            || (self.active_inputs.retry.is_some() && non_empty(&self.retry_note_input))
+            || (self.active_inputs.step_action.is_some() && non_empty(&self.step_action_input))
+            || (self.active_inputs.task_note.is_some() && non_empty(&self.task_note_input))
+    }
+
+    pub(super) fn desired_active_inputs(&self) -> ActiveInputs {
+        let Some(view) = self.detail.as_ref() else {
+            return ActiveInputs::default();
+        };
+        if self.selected_task_id.as_deref() != Some(view.summary.id.as_str()) {
+            return ActiveInputs::default();
+        }
+        resolve_active_inputs(view, self.selected_step_id.as_deref(), self.detail_tab)
+    }
+
+    pub(super) fn reconcile_selection_on_reentry(&mut self) -> Option<String> {
+        self.confirm_action = None;
+        self.action_error = None;
+        let selected = self.selected_task_id.clone()?;
+        if self.loaded && !self.tasks.iter().any(|t| !t.archived && t.id == selected) {
+            self.selected_task_id = None;
+            self.detail = None;
+            self.sessions.clear();
+            self.selected_step_id = None;
+            self.detail_error = None;
+            self.pin_step_id = None;
+            self.pin_agent_id = None;
+            self.input_choice = None;
+            return None;
+        }
+        let needs_detail = self
+            .detail
+            .as_ref()
+            .is_none_or(|d| d.summary.id != selected);
+        needs_detail.then_some(selected)
+    }
+
     pub(super) fn detail_loading(&self) -> bool {
         self.pending_detail.is_some()
     }
@@ -830,13 +887,20 @@ impl State {
     pub(super) fn apply_view(&mut self, view: TaskView) {
         let id = view.summary.id.clone();
         self.upsert_summary(view.summary.clone());
+        self.drafts.prune_for_view(&view);
         if self.selected_task_id.as_deref() == Some(id.as_str()) {
             let keep_step = self
                 .selected_step_id
                 .as_deref()
                 .is_some_and(|sid| view.workflow_steps.iter().any(|s| s.id == sid));
             if !keep_step {
-                self.selected_step_id = default_step_id(&view).map(str::to_owned);
+                let restored_step = self
+                    .drafts
+                    .saved_step(&id)
+                    .filter(|sid| view.workflow_steps.iter().any(|s| s.id == *sid))
+                    .map(str::to_owned);
+                self.selected_step_id =
+                    restored_step.or_else(|| default_step_id(&view).map(str::to_owned));
             }
             if let Some(pending) = &self.confirm_action
                 && pending.task_id == id
@@ -912,17 +976,21 @@ impl State {
                     }
                     self.last_revision = revision;
                     self.tasks.retain(|t| t.id != task_id);
-                    if self.selected_task_id.as_deref() == Some(task_id.as_str()) {
+                    self.drafts.remove_task(&task_id);
+                    let was_selected = self.selected_task_id.as_deref() == Some(task_id.as_str());
+                    if was_selected {
                         self.selected_task_id = None;
                         self.detail = None;
                         self.sessions.clear();
                         self.selected_step_id = None;
                         self.detail_error = None;
+                        self.pin_step_id = None;
+                        self.pin_agent_id = None;
                         self.reset_step_drafts();
                     }
                     return ReceiveOutcome::Updated {
                         reload_detail: None,
-                        clear_inputs: true,
+                        clear_inputs: was_selected,
                         notice: None,
                     };
                 }
@@ -957,15 +1025,27 @@ impl State {
                     self.loaded = true;
                     self.list_error = None;
                     self.tasks = resp.tasks;
+                    let known: HashSet<&str> = self
+                        .tasks
+                        .iter()
+                        .filter(|t| !t.archived)
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    self.drafts.prune_to_known_tasks(&known);
+                    let mut lost_selected = false;
                     if let Some(sel) = self.selected_task_id.as_deref()
-                        && !self.tasks.iter().any(|t| t.id == sel)
+                        && !known.contains(sel)
                     {
                         self.detail = None;
+                        self.sessions.clear();
+                        self.confirm_action = None;
+                        self.input_choice = None;
                         self.detail_error = Some("not_found".into());
+                        lost_selected = true;
                     }
                     return ReceiveOutcome::Updated {
                         reload_detail: None,
-                        clear_inputs: false,
+                        clear_inputs: lost_selected,
                         notice: pending.manual.then_some(NoticeKind::Refreshed),
                     };
                 }
@@ -1014,10 +1094,18 @@ impl State {
                     };
                 }
                 Err(code) => {
+                    let missing = code == "not_found";
+                    if missing {
+                        self.drafts.remove_task(&pending.task_id);
+                        self.detail = None;
+                        self.sessions.clear();
+                        self.confirm_action = None;
+                        self.input_choice = None;
+                    }
                     self.detail_error = Some(code);
                     return ReceiveOutcome::Updated {
                         reload_detail: None,
-                        clear_inputs: false,
+                        clear_inputs: missing,
                         notice: None,
                     };
                 }
@@ -1074,13 +1162,25 @@ impl State {
                         .saved
                         .as_ref()
                         .is_some_and(|s| s.usable);
+                    self.drafts.clear_after_action(
+                        &pending.task_id,
+                        pending.kind,
+                        pending.step_id.as_deref(),
+                        pending.round_id.as_deref(),
+                        pending.from_retry_input,
+                    );
                     if resp.revision >= self.last_revision {
                         self.last_revision = resp.revision;
                         self.apply_view(resp.task);
                     }
                     self.action_error = None;
                     self.confirm_action = None;
-                    self.input_choice = None;
+                    if matches!(
+                        pending.kind,
+                        ActionKind::Answer | ActionKind::TriggerInput | ActionKind::Cancel
+                    ) {
+                        self.input_choice = None;
+                    }
                     let notice = match pending.kind {
                         ActionKind::ReviewApprove => NoticeKind::ReviewApproved,
                         ActionKind::ReviewSendBack => NoticeKind::ReviewSentBack,
@@ -1106,7 +1206,10 @@ impl State {
                         reload_detail: None,
                         clear_inputs: !matches!(
                             pending.kind,
-                            ActionKind::Update | ActionKind::SaveWorkflow
+                            ActionKind::Pin
+                                | ActionKind::Update
+                                | ActionKind::ClearAsking
+                                | ActionKind::SaveWorkflow
                         ),
                         notice: Some(notice),
                     };
@@ -1693,6 +1796,9 @@ mod tests {
                 id: 0,
                 token: 7,
                 task_id: "t1".into(),
+                step_id: Some("plan".into()),
+                round_id: Some("r-1".into()),
+                from_retry_input: false,
                 kind: ActionKind::ReviewApprove,
             }),
             ..Default::default()
@@ -1724,6 +1830,7 @@ mod tests {
                 text: None,
                 workflow_hash: None,
                 restarts_ended: false,
+                from_retry_input: false,
             }),
             ..Default::default()
         };
@@ -1778,6 +1885,7 @@ mod tests {
                 text: None,
                 workflow_hash: Some("a".repeat(64)),
                 restarts_ended: false,
+                from_retry_input: false,
             }),
             ..Default::default()
         };
@@ -1812,6 +1920,9 @@ mod tests {
                 id: 0,
                 token: 42,
                 task_id: "t1".into(),
+                step_id: None,
+                round_id: None,
+                from_retry_input: false,
                 kind: ActionKind::SaveWorkflow,
             }),
             ..Default::default()
@@ -1831,6 +1942,9 @@ mod tests {
             id: 1,
             token: 43,
             task_id: "t1".into(),
+            step_id: None,
+            round_id: None,
+            from_retry_input: false,
             kind: ActionKind::SaveWorkflow,
         });
         let accepted = state.apply_response(
@@ -1867,6 +1981,9 @@ mod tests {
             id: 1,
             token: 44,
             task_id: "t1".into(),
+            step_id: None,
+            round_id: None,
+            from_retry_input: false,
             kind: ActionKind::SaveWorkflow,
         });
         let saved_only = state.apply_response(
@@ -1947,5 +2064,213 @@ mod tests {
             state.task_steps_summary("t-need"),
             vec![("Build", "done", 1), ("Review", "needs_you", 1)]
         );
+    }
+
+    #[test]
+    fn reentry_retains_valid_selection_and_clears_removed_task() {
+        let mut state = State {
+            loaded: true,
+            selected_task_id: Some("t1".into()),
+            confirm_action: Some(ConfirmAction {
+                kind: ConfirmKind::Cancel,
+                task_id: "t1".into(),
+                step_id: None,
+                round_id: None,
+                round_n: None,
+                outcome: None,
+                outcome_label: None,
+                text: None,
+                workflow_hash: None,
+                restarts_ended: false,
+                from_retry_input: false,
+            }),
+            ..Default::default()
+        };
+        let s1: TaskSummary =
+            serde_json::from_value(sample_summary("t1", "running", true, 100)).unwrap();
+        state.tasks.push(s1);
+
+        // Re-entering with t1 still in list keeps selection and requests missing detail,
+        // while never reusing a stale confirm bar.
+        assert_eq!(state.reconcile_selection_on_reentry(), Some("t1".into()));
+        assert_eq!(state.selected_task_id.as_deref(), Some("t1"));
+        assert!(state.confirm_action.is_none());
+
+        // When detail is already loaded for t1, re-entry does not force an extra reload.
+        let v1: TaskView = serde_json::from_value(sample_view("t1", "running")).unwrap();
+        state.detail = Some(v1);
+        assert_eq!(state.reconcile_selection_on_reentry(), None);
+        assert_eq!(state.selected_task_id.as_deref(), Some("t1"));
+
+        // When t1 disappeared from loaded tasks, re-entry clears the dead selection.
+        state.tasks.clear();
+        assert_eq!(state.reconcile_selection_on_reentry(), None);
+        assert!(state.selected_task_id.is_none());
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn list_failures_keep_drafts_while_real_shrink_and_unrelated_removal_behave_accurately() {
+        let mut state = State {
+            selected_task_id: Some("t1".into()),
+            ..Default::default()
+        };
+        let v1: TaskView = serde_json::from_value(sample_view("t1", "running")).unwrap();
+        state.apply_view(v1);
+        let active_t1 = state.desired_active_inputs();
+        state.drafts.flush(
+            &active_t1,
+            &super::super::drafts::InputSnapshot {
+                review_note: "Keep my review draft".into(),
+                task_note: "Keep my note".into(),
+                ..Default::default()
+            },
+        );
+        state.drafts.flush(
+            &ActiveInputs {
+                task_note: Some("t2".into()),
+                ..Default::default()
+            },
+            &super::super::drafts::InputSnapshot {
+                task_note: "Other task draft".into(),
+                ..Default::default()
+            },
+        );
+
+        // Failed or malformed list response must not clear any drafts.
+        state.pending_list = Some(PendingList {
+            id: 0,
+            token: 1,
+            manual: true,
+        });
+        let err_out = state.apply_response(0, 1, 0, Err("request_failed".into()));
+        assert!(matches!(
+            err_out,
+            ReceiveOutcome::Updated {
+                clear_inputs: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            state.drafts.review_note("t1", "plan", "r-1"),
+            "Keep my review draft"
+        );
+        assert_eq!(state.drafts.task_note("t2"), "Other task draft");
+
+        state.pending_list = Some(PendingList {
+            id: 0,
+            token: 2,
+            manual: true,
+        });
+        let bad_out = state.apply_response(0, 2, 0, Ok(json!({})));
+        assert!(matches!(
+            bad_out,
+            ReceiveOutcome::Updated {
+                clear_inputs: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            state.drafts.review_note("t1", "plan", "r-1"),
+            "Keep my review draft"
+        );
+
+        // Push removal of unrelated task t2 keeps t1 selection and does not request clearing t1 inputs.
+        let removed_other = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({ "event": "removed", "revision": 3, "taskId": "t2" })),
+        );
+        assert_eq!(
+            removed_other,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: false,
+                notice: None,
+            }
+        );
+        assert_eq!(state.drafts.task_note("t2"), "");
+        assert_eq!(
+            state.drafts.review_note("t1", "plan", "r-1"),
+            "Keep my review draft"
+        );
+
+        // Successful Note action clears only t1's task_note and keeps review_note intact.
+        state.pending_action = Some(PendingAction {
+            id: 0,
+            token: 4,
+            task_id: "t1".into(),
+            step_id: None,
+            round_id: None,
+            from_retry_input: false,
+            kind: ActionKind::Note,
+        });
+        let note_ok = state.apply_response(
+            0,
+            4,
+            0,
+            Ok(json!({ "action": "note", "revision": 4, "task": sample_view("t1", "running") })),
+        );
+        assert_eq!(
+            note_ok,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: true,
+                notice: Some(NoticeKind::NoteAdded),
+            }
+        );
+        assert_eq!(state.drafts.task_note("t1"), "");
+        assert_eq!(
+            state.drafts.review_note("t1", "plan", "r-1"),
+            "Keep my review draft"
+        );
+
+        // Failed Review action preserves review_note.
+        state.pending_action = Some(PendingAction {
+            id: 0,
+            token: 5,
+            task_id: "t1".into(),
+            step_id: Some("plan".into()),
+            round_id: Some("r-1".into()),
+            from_retry_input: false,
+            kind: ActionKind::ReviewSendBack,
+        });
+        let rev_fail = state.apply_response(0, 5, 0, Err("request_failed".into()));
+        assert_eq!(
+            rev_fail,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: false,
+                notice: Some(NoticeKind::ActionFailed),
+            }
+        );
+        assert_eq!(
+            state.drafts.review_note("t1", "plan", "r-1"),
+            "Keep my review draft"
+        );
+
+        // Valid list shrink dropping t1 prunes t1 drafts and marks selected detail missing.
+        state.pending_list = Some(PendingList {
+            id: 0,
+            token: 6,
+            manual: true,
+        });
+        let shrink = state.apply_response(
+            0,
+            6,
+            0,
+            Ok(json!({ "action": "list", "revision": 5, "tasks": [] })),
+        );
+        assert_eq!(
+            shrink,
+            ReceiveOutcome::Updated {
+                reload_detail: None,
+                clear_inputs: true,
+                notice: Some(NoticeKind::Refreshed),
+            }
+        );
+        assert!(!state.drafts.has_any_draft());
+        assert_eq!(state.detail_error.as_deref(), Some("not_found"));
     }
 }
