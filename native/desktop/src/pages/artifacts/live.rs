@@ -1,19 +1,20 @@
 //! Live artifacts library and in-page native reader for GPUI `--live` mode.
-//! Never executes untrusted HTML/scripts and never falls back to demo fixtures.
+//! Uses pre-parsed cached Markdown blocks, never executes untrusted HTML/scripts,
+//! and never falls back to demo fixtures.
 use gpui::{AnyElement, Div, FontWeight, SharedString, div, prelude::*, px};
 use gpui_component::{
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
 };
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use time::OffsetDateTime;
 
 use crate::{
     Workbench,
     artifacts_live::{
-        ARTIFACT_TITLE_MAX_CHARS, ArtifactContent, ArtifactDetail, ArtifactSummary, DetailTab,
-        LiveArrange, LiveKind, Sheet, Slide, artifact_error_label, days_left_in_trash,
-        format_bytes_short, format_relative_time,
+        ARTIFACT_TITLE_MAX_CHARS, ArtifactContent, ArtifactDetail, ArtifactSummary, CachedMarkdown,
+        CommentTarget, DetailTab, DocumentAnchor, LiveArrange, LiveKind, MARKDOWN_BATCH_SIZE,
+        MarkdownBlock, Sheet, Slide, artifact_error_label, days_left_in_trash, format_bytes_short,
+        format_relative_time,
     },
     host::live as host_live,
     pages::kit::{
@@ -22,179 +23,6 @@ use crate::{
     },
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row},
 };
-
-fn render_markdown_body(markdown: &str, t: Theme) -> Div {
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TASKLISTS);
-    opts.insert(Options::ENABLE_TABLES);
-
-    let mut blocks: Vec<AnyElement> = Vec::new();
-    let mut buf = String::new();
-    let mut heading: Option<HeadingLevel> = None;
-    let mut in_code = false;
-    let mut in_quote = false;
-    let mut list_depth: usize = 0;
-
-    let flush_text = |buf: &mut String, quote: bool, out: &mut Vec<AnyElement>| {
-        let text = buf.trim();
-        if !text.is_empty() {
-            out.push(
-                div()
-                    .whitespace_normal()
-                    .text_size(px(t.prose))
-                    .line_height(px(22.0))
-                    .text_color(if quote {
-                        t.c("text-secondary")
-                    } else {
-                        t.c("text-primary")
-                    })
-                    .when(quote, |el| {
-                        el.pl(px(12.0))
-                            .py(px(2.0))
-                            .border_l_2()
-                            .border_color(t.c("border-strong"))
-                    })
-                    .child(text.to_owned())
-                    .into_any_element(),
-            );
-        }
-        buf.clear();
-    };
-
-    for event in Parser::new_ext(markdown, opts) {
-        match event {
-            Event::Start(tag) => match tag {
-                Tag::Heading { level, .. } => {
-                    flush_text(&mut buf, in_quote, &mut blocks);
-                    heading = Some(level);
-                }
-                Tag::CodeBlock(_) => {
-                    flush_text(&mut buf, in_quote, &mut blocks);
-                    in_code = true;
-                }
-                Tag::BlockQuote(_) => {
-                    flush_text(&mut buf, in_quote, &mut blocks);
-                    in_quote = true;
-                }
-                Tag::List(_) => {
-                    flush_text(&mut buf, in_quote, &mut blocks);
-                    list_depth += 1;
-                }
-                Tag::Item => {
-                    flush_text(&mut buf, in_quote, &mut blocks);
-                }
-                _ => {}
-            },
-            Event::End(tag) => match tag {
-                TagEnd::Heading(_) => {
-                    let level = heading.take().unwrap_or(HeadingLevel::H2);
-                    let text = buf.trim().to_owned();
-                    buf.clear();
-                    if !text.is_empty() {
-                        let size = match level {
-                            HeadingLevel::H1 => t.prose + 6.0,
-                            HeadingLevel::H2 => t.prose + 3.5,
-                            HeadingLevel::H3 => t.prose + 1.5,
-                            _ => t.prose,
-                        };
-                        blocks.push(
-                            div()
-                                .mt(px(4.0))
-                                .whitespace_normal()
-                                .text_size(px(size))
-                                .line_height(px(size + 8.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.c("text-primary"))
-                                .child(text)
-                                .into_any_element(),
-                        );
-                    }
-                }
-                TagEnd::CodeBlock => {
-                    in_code = false;
-                    let code = buf.trim_end().to_owned();
-                    buf.clear();
-                    blocks.push(
-                        div()
-                            .w_full()
-                            .p(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(t.c("bg-subtle"))
-                            .border_1()
-                            .border_color(t.c("border-subtle"))
-                            .font_family("JetBrains Mono")
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(t.c("text-primary"))
-                            .whitespace_normal()
-                            .child(code)
-                            .into_any_element(),
-                    );
-                }
-                TagEnd::BlockQuote(_) => {
-                    flush_text(&mut buf, true, &mut blocks);
-                    in_quote = false;
-                }
-                TagEnd::List(_) => {
-                    list_depth = list_depth.saturating_sub(1);
-                }
-                TagEnd::Item => {
-                    let item = buf.trim().to_owned();
-                    buf.clear();
-                    if !item.is_empty() {
-                        let indent = (list_depth.saturating_sub(1) as f32) * 14.0;
-                        blocks.push(
-                            div()
-                                .pl(px(indent))
-                                .whitespace_normal()
-                                .text_size(px(t.prose))
-                                .line_height(px(21.0))
-                                .text_color(t.c("text-primary"))
-                                .child(format!("• {item}"))
-                                .into_any_element(),
-                        );
-                    }
-                }
-                TagEnd::Paragraph | TagEnd::TableRow => {
-                    flush_text(&mut buf, in_quote, &mut blocks);
-                }
-                TagEnd::TableCell | TagEnd::TableHead => {
-                    if !buf.is_empty() {
-                        buf.push_str("  |  ");
-                    }
-                }
-                _ => {}
-            },
-            Event::Text(text) | Event::Code(text) => buf.push_str(&text),
-            Event::SoftBreak => buf.push(if in_code { '\n' } else { ' ' }),
-            Event::HardBreak => buf.push('\n'),
-            Event::TaskListMarker(done) => buf.push_str(if done { "[x] " } else { "[ ] " }),
-            Event::Rule => {
-                flush_text(&mut buf, in_quote, &mut blocks);
-                blocks.push(
-                    div()
-                        .w_full()
-                        .h(px(1.0))
-                        .my(px(4.0))
-                        .bg(t.c("border-subtle"))
-                        .into_any_element(),
-                );
-            }
-            _ => {}
-        }
-    }
-    flush_text(&mut buf, in_quote, &mut blocks);
-    if blocks.is_empty() {
-        return col().child(
-            div()
-                .text_size(px(12.5))
-                .text_color(t.c("text-tertiary"))
-                .child(t.tr("Empty document.", "空文档。")),
-        );
-    }
-    col().gap(px(8.0)).children(blocks)
-}
 
 #[derive(Clone, Copy)]
 struct PageMetrics {
@@ -209,6 +37,137 @@ struct PageMetrics {
 
 fn now_ms() -> i64 {
     (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+fn render_cached_markdown(
+    cache: &CachedMarkdown,
+    t: Theme,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
+    if cache.blocks.is_empty() {
+        return col().child(
+            div()
+                .text_size(px(12.5))
+                .text_color(t.c("text-tertiary"))
+                .child(t.tr("Empty document.", "空文档。")),
+        );
+    }
+    let shown = cache.visible_limit.min(cache.blocks.len());
+    let remaining = cache.blocks.len().saturating_sub(shown);
+    let mut out = col().w_full().min_w_0().gap(px(8.0));
+
+    for block in &cache.blocks[..shown] {
+        let el: AnyElement = match block {
+            MarkdownBlock::Heading { level, text } => {
+                let size = match level {
+                    1 => t.prose + 6.0,
+                    2 => t.prose + 3.5,
+                    3 => t.prose + 1.5,
+                    _ => t.prose,
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .mt(px(4.0))
+                    .whitespace_normal()
+                    .text_size(px(size))
+                    .line_height(px(size + 8.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("text-primary"))
+                    .child(text.clone())
+                    .into_any_element()
+            }
+            MarkdownBlock::Paragraph { text } => div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(t.prose))
+                .line_height(px(22.0))
+                .text_color(t.c("text-primary"))
+                .child(text.clone())
+                .into_any_element(),
+            MarkdownBlock::Quote { text } => div()
+                .w_full()
+                .min_w_0()
+                .pl(px(12.0))
+                .py(px(2.0))
+                .border_l_2()
+                .border_color(t.c("border-strong"))
+                .whitespace_normal()
+                .text_size(px(t.prose))
+                .line_height(px(22.0))
+                .text_color(t.c("text-secondary"))
+                .child(text.clone())
+                .into_any_element(),
+            MarkdownBlock::Code { text } => div()
+                .w_full()
+                .min_w_0()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(t.c("bg-subtle"))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .font_family("JetBrains Mono")
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(t.c("text-primary"))
+                .whitespace_normal()
+                .child(text.clone())
+                .into_any_element(),
+            MarkdownBlock::ListItem { depth, text } => div()
+                .w_full()
+                .min_w_0()
+                .pl(px((*depth as f32) * 14.0))
+                .whitespace_normal()
+                .text_size(px(t.prose))
+                .line_height(px(21.0))
+                .text_color(t.c("text-primary"))
+                .child(format!("• {text}"))
+                .into_any_element(),
+            MarkdownBlock::Rule => div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(4.0))
+                .bg(t.c("border-subtle"))
+                .into_any_element(),
+        };
+        out = out.child(el);
+    }
+
+    if remaining > 0 {
+        let next_step = remaining.min(MARKDOWN_BATCH_SIZE);
+        let label = if t.zh {
+            format!("继续加载 {next_step} 段（剩余 {remaining} 段）")
+        } else {
+            format!("Show {next_step} more blocks ({remaining} remaining)")
+        };
+        out = out.child(row().pt(px(8.0)).child(
+            action_btn("live-art-md-more", Some("ArrowDown01Icon"), label, false, t).on_click(
+                cx.listener(|this, _, _, cx| {
+                    if let Some(cache) = &mut this.live_artifacts.markdown_cache {
+                        cache.show_more();
+                        cx.notify();
+                    }
+                }),
+            ),
+        ));
+    }
+
+    if cache.truncated_blocks || cache.truncated_bytes {
+        out = out.child(
+            div()
+                .pt(px(6.0))
+                .w_full()
+                .whitespace_normal()
+                .text_size(px(11.5))
+                .text_color(t.c("settings-warn-ink"))
+                .child(t.tr(
+                    "Long document capped for smooth native rendering.",
+                    "文档较长，已按原生流畅上限截断展示。",
+                )),
+        );
+    }
+    out
 }
 
 fn notice_banner(
@@ -230,6 +189,7 @@ fn notice_banner(
     };
     row()
         .w_full()
+        .min_w_0()
         .flex_wrap()
         .justify_between()
         .gap(px(10.0))
@@ -252,6 +212,8 @@ fn notice_banner(
                         .gap(px(2.0))
                         .child(
                             div()
+                                .w_full()
+                                .whitespace_normal()
                                 .text_size(px(12.5))
                                 .line_height(px(17.0))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -260,6 +222,7 @@ fn notice_banner(
                         )
                         .child(
                             div()
+                                .w_full()
                                 .whitespace_normal()
                                 .text_size(px(12.0))
                                 .line_height(px(17.0))
@@ -272,7 +235,7 @@ fn notice_banner(
 }
 
 fn loading_skeleton(cols: usize, card_w: f32, gap_x: f32, t: Theme) -> Div {
-    let mut rows = col().gap(px(14.0));
+    let mut rows = col().w_full().gap(px(14.0));
     let count = (cols * 2).clamp(2, 6);
     for chunk in (0..count).collect::<Vec<_>>().chunks(cols.max(1)) {
         let mut r = row().gap(px(gap_x));
@@ -316,6 +279,8 @@ fn loading_skeleton(cols: usize, card_w: f32, gap_x: f32, t: Theme) -> Div {
 
 fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
     let mut card = surface_card(t)
+        .w_full()
+        .min_w_0()
         .p(px(20.0))
         .gap(px(12.0))
         .bg(t.c("bg-surface"));
@@ -339,6 +304,8 @@ fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
     if let Some(title) = &slide.title {
         card = card.child(
             div()
+                .w_full()
+                .whitespace_normal()
                 .text_size(px(18.0))
                 .line_height(px(25.0))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -349,6 +316,7 @@ fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
     if let Some(sub) = &slide.subtitle {
         card = card.child(
             div()
+                .w_full()
                 .whitespace_normal()
                 .text_size(px(13.5))
                 .line_height(px(20.0))
@@ -359,6 +327,7 @@ fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
     if let Some(quote) = &slide.quote {
         card = card.child(
             col()
+                .w_full()
                 .pl(px(12.0))
                 .py(px(6.0))
                 .border_l_2()
@@ -366,6 +335,7 @@ fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
                 .gap(px(4.0))
                 .child(
                     div()
+                        .w_full()
                         .whitespace_normal()
                         .text_size(px(14.5))
                         .line_height(px(22.0))
@@ -412,10 +382,11 @@ fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
         card = card.child(stats_row);
     }
     if !slide.bullets.is_empty() {
-        let mut list = col().gap(px(6.0));
+        let mut list = col().w_full().gap(px(6.0));
         for bullet in &slide.bullets {
             list = list.child(
                 div()
+                    .w_full()
                     .whitespace_normal()
                     .text_size(px(13.5))
                     .line_height(px(20.0))
@@ -427,6 +398,7 @@ fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
     }
     if !slide.columns.is_empty() || !slide.rows.is_empty() {
         let mut tbl = col()
+            .w_full()
             .rounded(px(8.0))
             .border_1()
             .border_color(t.c("border-subtle"))
@@ -476,6 +448,7 @@ fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
     if let Some(notes) = &slide.notes {
         card = card.child(
             col()
+                .w_full()
                 .mt(px(4.0))
                 .pt(px(10.0))
                 .border_t_1()
@@ -490,6 +463,7 @@ fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
                 )
                 .child(
                     div()
+                        .w_full()
                         .whitespace_normal()
                         .text_size(px(12.5))
                         .line_height(px(18.0))
@@ -502,7 +476,7 @@ fn render_slide_card(slide: &Slide, total: usize, t: Theme) -> Div {
 }
 
 fn render_sheet_table(sheet: &Sheet, t: Theme) -> Div {
-    let mut out = col().gap(px(8.0));
+    let mut out = col().w_full().min_w_0().gap(px(8.0));
     if sheet.rows.is_empty() {
         return out.child(empty_card(
             "GridTableIcon",
@@ -515,6 +489,7 @@ fn render_sheet_table(sheet: &Sheet, t: Theme) -> Div {
         ));
     }
     let mut table = col()
+        .w_full()
         .rounded(px(10.0))
         .border_1()
         .border_color(t.c("border-subtle"))
@@ -538,7 +513,7 @@ fn render_sheet_table(sheet: &Sheet, t: Theme) -> Div {
         hdr = hdr.child(
             div()
                 .flex_1()
-                .min_w(px(72.0))
+                .min_w(px(64.0))
                 .truncate()
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
@@ -568,7 +543,7 @@ fn render_sheet_table(sheet: &Sheet, t: Theme) -> Div {
             r = r.child(
                 div()
                     .flex_1()
-                    .min_w(px(72.0))
+                    .min_w(px(64.0))
                     .truncate()
                     .text_size(px(12.0))
                     .text_color(t.c("text-primary"))
@@ -581,6 +556,8 @@ fn render_sheet_table(sheet: &Sheet, t: Theme) -> Div {
     if sheet.truncated {
         out = out.child(
             div()
+                .w_full()
+                .whitespace_normal()
                 .text_size(px(11.5))
                 .text_color(t.c("text-tertiary"))
                 .child(if t.zh {
@@ -641,16 +618,17 @@ impl Workbench {
 
         let t = self.theme;
         let viewport = px_val(window.viewport_size().width);
-        let small = viewport <= 600.;
+        let gutter = SCROLLBAR_WIDTH;
+        let container = (width - gutter).max(0.);
+        let compact = container <= 540. || viewport <= 760.;
+        let small = container <= 440. || viewport <= 660.;
         let (pad_x, pad_top, pad_bot) = if small {
-            (16., 44., 40.)
-        } else if viewport <= 759. {
-            (24., 40., 48.)
+            (14., 28., 36.)
+        } else if compact {
+            (18., 32., 40.)
         } else {
             (32., 40., 56.)
         };
-        let gutter = SCROLLBAR_WIDTH;
-        let container = (width - gutter).max(0.);
         let inner_w = (container.min(1120.) - 2. * pad_x).max(0.);
         let metrics = PageMetrics {
             width,
@@ -670,42 +648,44 @@ impl Workbench {
         let ready = self.services_ready();
         let loading = self.live_artifacts.is_list_loading();
 
-        let header = row()
-            .flex_wrap()
+        let subtitle = if compact {
+            t.tr(
+                "Documents, decks, sheets, pages and canvases on this computer.",
+                "这台电脑上的文档、幻灯片、表格、网页和画布。",
+            )
+        } else {
+            t.tr(
+                "Documents, slide decks, pages and canvases the agents made, in every project.",
+                "智能体在各个项目里做的文档、幻灯片、网页和画布。",
+            )
+        };
+
+        let title_row = row()
+            .w_full()
+            .min_w_0()
             .justify_between()
             .gap(px(10.0))
             .child(
-                col()
-                    .gap(px(4.0))
-                    .child(
-                        row()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(if small { 20.0 } else { 24.0 }))
-                                    .line_height(px(if small { 26.0 } else { 32.0 }))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-strong"))
-                                    .child(t.tr("Artifacts", "产物")),
-                            )
-                            .when(loading, |el| {
-                                el.child(pill_badge(
-                                    t.tr("Loading…", "载入中…"),
-                                    t.c("bg-subtle"),
-                                    t.c("text-tertiary"),
-                                ))
-                            }),
-                    )
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .line_height(px(20.0))
-                            .text_color(t.c("shell-text"))
-                            .child(t.tr(
-                                "Documents, slide decks, spreadsheets, pages and canvases from your local host.",
-                                "来自本机服务的文档、幻灯片、表格、页面与画布产物。",
-                            )),
-                    ),
+                            .text_size(px(if small { 20.0 } else { 24.0 }))
+                            .line_height(px(if small { 26.0 } else { 32.0 }))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("shell-strong"))
+                            .child(t.tr("Artifacts", "产物")),
+                    )
+                    .when(loading, |el| {
+                        el.child(pill_badge(
+                            t.tr("Loading…", "载入中…"),
+                            t.c("bg-subtle"),
+                            t.c("text-tertiary"),
+                        ))
+                    }),
             )
             .when(ready, |el| {
                 el.child(
@@ -720,6 +700,7 @@ impl Workbench {
                         false,
                         t,
                     )
+                    .flex_none()
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.live_artifacts.is_list_loading() {
                             this.request_live_artifacts_list(cx);
@@ -728,8 +709,25 @@ impl Workbench {
                 )
             });
 
-        let mut page_col = col()
+        let header = col()
             .w_full()
+            .min_w_0()
+            .gap(px(4.0))
+            .child(title_row)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(13.0))
+                    .line_height(px(19.0))
+                    .text_color(t.c("shell-text"))
+                    .child(subtitle),
+            );
+
+        let mut page_col = col()
+            .w(px(inner_w))
+            .min_w_0()
             .max_w(px(inner_w))
             .mx_auto()
             .gap(px(14.0))
@@ -803,7 +801,7 @@ impl Workbench {
             ));
         }
 
-        if let Some(bar) = self.render_live_mutation_banners(cx) {
+        if let Some(bar) = self.render_live_mutation_banners(now_ms(), cx) {
             page_col = page_col.child(bar);
         }
 
@@ -813,7 +811,8 @@ impl Workbench {
             .clamp(1.0, 4.0) as usize;
         let card_w = ((inner_w - gap_x * (cols.saturating_sub(1) as f32)) / (cols as f32))
             .floor()
-            .max(200.0);
+            .min(inner_w)
+            .max(160.0);
 
         if !self.live_artifacts.loaded {
             if host_error.is_none() && self.live_artifacts.list_error.is_none() {
@@ -890,7 +889,7 @@ impl Workbench {
             .collect();
 
         match self.live_artifacts.arrange {
-            LiveArrange::Recent => filtered.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+            LiveArrange::Recent => filtered.sort_by_key(|item| std::cmp::Reverse(item.updated_at)),
             LiveArrange::ByProject => filtered.sort_by(|a, b| {
                 a.project_name
                     .as_deref()
@@ -898,12 +897,10 @@ impl Workbench {
                     .cmp(b.project_name.as_deref().unwrap_or(""))
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             }),
-            LiveArrange::Name => {
-                filtered.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-            }
+            LiveArrange::Name => filtered.sort_by_key(|item| item.title.to_lowercase()),
         }
 
-        page_col = page_col.child(self.render_live_toolbar(filtered.len(), &query, cx));
+        page_col = page_col.child(self.render_live_toolbar(filtered.len(), &query, compact, cx));
 
         let now = now_ms();
         if filtered.is_empty() {
@@ -1009,9 +1006,10 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_live_mutation_banners(&self, cx: &mut gpui::Context<Self>) -> Option<Div> {
+    fn render_live_mutation_banners(&self, now: i64, cx: &mut gpui::Context<Self>) -> Option<Div> {
         let t = self.theme;
         let busy = self.live_artifacts.is_action_busy();
+
         if let Some(draft) = &self.live_artifacts.renaming {
             let current = draft.input.read(cx).value();
             let trimmed = current.trim();
@@ -1040,7 +1038,7 @@ impl Workbench {
                             .child(
                                 row()
                                     .flex_1()
-                                    .min_w(px(180.0))
+                                    .min_w(px(160.0))
                                     .h(px(30.0))
                                     .px(px(10.0))
                                     .rounded(px(7.0))
@@ -1126,6 +1124,7 @@ impl Workbench {
                 t,
                 Some(
                     row()
+                        .flex_wrap()
                         .gap(px(8.0))
                         .child(
                             action_btn(
@@ -1161,6 +1160,221 @@ impl Workbench {
                 ),
             ));
         }
+
+        if let Some(confirm) = &self.live_artifacts.confirm_restore_version {
+            let ago = format_relative_time(confirm.target_created_at, now, t);
+            let heading = if t.zh {
+                format!(
+                    "确认将“{}”恢复到版本 v{}？",
+                    confirm.title, confirm.target_version
+                )
+            } else {
+                format!(
+                    "Restore “{}” to version v{}?",
+                    confirm.title, confirm.target_version
+                )
+            };
+            let body = if t.zh {
+                format!(
+                    "目标版本：v{}（{}） · 当前最新版本：v{}。恢复会在当前最新之上创建新版本 v{}，不会丢失历史版本。",
+                    confirm.target_version,
+                    ago,
+                    confirm.base_version,
+                    confirm.base_version + 1
+                )
+            } else {
+                format!(
+                    "Target: v{} ({}) · Current latest: v{}. Restoring writes a new version v{} on top without erasing earlier history.",
+                    confirm.target_version,
+                    ago,
+                    confirm.base_version,
+                    confirm.base_version + 1
+                )
+            };
+            return Some(notice_banner(
+                "Clock01Icon",
+                heading,
+                body,
+                false,
+                t,
+                Some(
+                    row()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            action_btn(
+                                "live-art-restore-ver-cancel",
+                                Some("Cancel01Icon"),
+                                t.tr("Cancel", "取消"),
+                                false,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.live_artifacts.confirm_restore_version = None;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            action_btn(
+                                "live-art-restore-ver-confirm",
+                                Some("DeletePutBackIcon"),
+                                if busy {
+                                    t.tr("Restoring…", "恢复中…")
+                                } else {
+                                    t.tr("Restore version", "确认恢复此版本")
+                                },
+                                true,
+                                t,
+                            )
+                            .when(busy, |el| el.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_live_artifact_restore_version(cx);
+                            })),
+                        )
+                        .into_any_element(),
+                ),
+            ));
+        }
+
+        if let Some(save) = &self.live_artifacts.saving_to_project {
+            let conflict = save.conflict_path.clone();
+            let heading = if t.zh {
+                format!("保存 v{} 到项目「{}」", save.version, save.project_name)
+            } else {
+                format!("Save v{} to project “{}”", save.version, save.project_name)
+            };
+            return Some(
+                col()
+                    .w_full()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(if conflict.is_some() {
+                        t.c("danger-border")
+                    } else {
+                        t.c("border-strong")
+                    })
+                    .bg(t.c("bg-surface"))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text-primary"))
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .whitespace_normal()
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-secondary"))
+                            .child(t.tr(
+                                "Relative .md path inside this authorized project (no .. or .git).",
+                                "仅允许保存到已授权项目内的相对 .md 路径（不可越界或写入 .git）。",
+                            )),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .border_1()
+                                    .border_color(t.c("border-default"))
+                                    .bg(t.c("bg-app"))
+                                    .child(
+                                        Input::new(&save.input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .focus_bordered(false)
+                                            .w_full()
+                                            .text_size(px(12.5))
+                                            .text_color(t.c("text-primary"))
+                                            .px_0()
+                                            .py_0(),
+                                    ),
+                            )
+                            .when(conflict.is_none(), |el| {
+                                el.child(
+                                    action_btn(
+                                        "live-art-save-submit",
+                                        Some("Tick02Icon"),
+                                        if busy {
+                                            t.tr("Saving…", "保存中…")
+                                        } else {
+                                            t.tr("Save .md", "保存 .md")
+                                        },
+                                        true,
+                                        t,
+                                    )
+                                    .when(busy, |b| b.opacity(0.5))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.submit_live_artifact_save_to_project(false, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                action_btn(
+                                    "live-art-save-cancel",
+                                    Some("Cancel01Icon"),
+                                    t.tr("Cancel", "取消"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.live_artifacts.saving_to_project = None;
+                                        this.live_artifacts.action_error = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .when_some(conflict, |el, existing| {
+                        let msg = if t.zh {
+                            format!("文件 “{existing}” 已存在，为避免误覆盖请显式确认替换。")
+                        } else {
+                            format!(
+                                "“{existing}” already exists. Confirm explicitly to replace it."
+                            )
+                        };
+                        el.child(notice_banner(
+                            "Alert02Icon",
+                            t.tr("File already exists", "目标文件已存在"),
+                            msg,
+                            true,
+                            t,
+                            Some(
+                                action_btn(
+                                    "live-art-save-replace",
+                                    Some("Tick02Icon"),
+                                    if busy {
+                                        t.tr("Replacing…", "覆盖中…")
+                                    } else {
+                                        t.tr("Replace file", "确认覆盖保存")
+                                    },
+                                    true,
+                                    t,
+                                )
+                                .when(busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_live_artifact_save_to_project(true, cx);
+                                }))
+                                .into_any_element(),
+                            ),
+                        ))
+                    }),
+            );
+        }
+
         None
     }
 
@@ -1168,6 +1382,7 @@ impl Workbench {
         &self,
         shown_count: usize,
         query: &str,
+        compact: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -1183,19 +1398,23 @@ impl Workbench {
             }
         }
 
-        let mut tabs = seg_track(t).flex_wrap().child(
-            seg_btn(
-                "live-arts-tab-all",
-                t.tr("All", "全部"),
-                Some(shown_count),
-                kind_filter.is_none(),
-                t,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.live_artifacts.kind_filter = None;
-                cx.notify();
-            })),
-        );
+        let mut tabs = seg_track(t)
+            .min_w_0()
+            .flex_wrap()
+            .when(compact, |el| el.w_full())
+            .child(
+                seg_btn(
+                    "live-arts-tab-all",
+                    t.tr("All", "全部"),
+                    Some(shown_count),
+                    kind_filter.is_none(),
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.live_artifacts.kind_filter = None;
+                    cx.notify();
+                })),
+            );
         for kind in LiveKind::ALL {
             tabs = tabs.child(
                 seg_btn(
@@ -1212,11 +1431,16 @@ impl Workbench {
             );
         }
 
-        let mut controls = row().flex_wrap().gap(px(8.0));
+        let mut controls = row()
+            .min_w_0()
+            .flex_wrap()
+            .gap(px(8.0))
+            .when(compact, |el| el.w_full());
         if let Some(search_input) = &self.live_artifacts.search_input {
             controls = controls.child(
                 row()
-                    .w(px(190.0))
+                    .when(compact, |el| el.flex_1().min_w(px(140.0)))
+                    .when(!compact, |el| el.w(px(190.0)))
                     .h(px(28.0))
                     .px(px(9.0))
                     .gap(px(6.0))
@@ -1301,12 +1525,23 @@ impl Workbench {
             })),
         );
 
-        row()
-            .flex_wrap()
-            .justify_between()
-            .gap(px(10.0))
-            .child(tabs)
-            .child(controls)
+        if compact {
+            col()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.0))
+                .child(tabs)
+                .child(controls)
+        } else {
+            row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(10.0))
+                .child(tabs)
+                .child(controls)
+        }
     }
 
     fn render_live_card_grid(
@@ -1318,7 +1553,7 @@ impl Workbench {
         now: i64,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
-        let mut out = col().gap(px(14.0));
+        let mut out = col().w_full().gap(px(14.0));
         for (row_idx, chunk) in items.chunks(cols.max(1)).enumerate() {
             let mut r = row().items_stretch().gap(px(gap_x));
             for (col_idx, item) in chunk.iter().enumerate() {
@@ -1506,6 +1741,7 @@ impl Workbench {
             row()
                 .flex_wrap()
                 .justify_between()
+                .gap(px(6.0))
                 .px(px(12.0))
                 .py(px(7.0))
                 .rounded(px(10.0))
@@ -1546,10 +1782,7 @@ impl Workbench {
                     div()
                         .text_size(px(11.5))
                         .text_color(t.c("text-tertiary"))
-                        .child(t.tr(
-                            "Kept for 30 days before permanent removal",
-                            "保留 30 天后永久移除",
-                        )),
+                        .child(t.tr("Kept 30 days", "保留 30 天")),
                 ),
         );
 
@@ -1673,64 +1906,95 @@ impl Workbench {
         let is_deleted = detail
             .as_ref()
             .is_some_and(|d| d.summary.deleted_at.is_some());
+        let can_save_doc = detail.as_ref().is_some_and(|d| {
+            d.summary.deleted_at.is_none()
+                && matches!(
+                    &d.content,
+                    ArtifactContent::Document {
+                        suggested_save_path: Some(_),
+                        ..
+                    }
+                )
+        });
 
-        let mut bar = row().flex_wrap().justify_between().gap(px(10.0)).child(
-            row()
-                .flex_1()
-                .min_w_0()
-                .gap(px(8.0))
-                .child(
-                    action_btn(
-                        "live-art-back",
-                        Some("ArrowLeft01Icon"),
-                        t.tr("Back", "返回"),
-                        false,
-                        t,
+        let mut bar = row()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(8.0))
+                    .child(
+                        action_btn(
+                            "live-art-back",
+                            Some("ArrowLeft01Icon"),
+                            t.tr("Back", "返回"),
+                            false,
+                            t,
+                        )
+                        .flex_none()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_artifacts.selected_id = None;
+                            this.live_artifacts.detail = None;
+                            this.live_artifacts.markdown_cache = None;
+                            this.live_artifacts.detail_error = None;
+                            this.live_artifacts.requested_version = None;
+                            this.live_artifacts.read_in_flight = None;
+                            this.live_artifacts.comments_in_flight = None;
+                            this.live_artifacts.renaming = None;
+                            this.live_artifacts.confirm_trash = None;
+                            this.live_artifacts.confirm_restore_version = None;
+                            this.live_artifacts.saving_to_project = None;
+                            this.live_artifacts.saved_notice = None;
+                            this.live_artifacts.new_comment = None;
+                            this.live_artifacts.reply_thread_id = None;
+                            this.live_artifacts.reply_input = None;
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.live_artifacts.selected_id = None;
-                        this.live_artifacts.detail = None;
-                        this.live_artifacts.detail_error = None;
-                        this.live_artifacts.requested_version = None;
-                        this.live_artifacts.read_in_flight = None;
-                        this.live_artifacts.comments_in_flight = None;
-                        this.live_artifacts.renaming = None;
-                        this.live_artifacts.confirm_trash = None;
-                        this.live_artifacts.reply_thread_id = None;
-                        this.live_artifacts.reply_input = None;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("shell-strong"))
-                        .child(title.clone()),
-                )
-                .when_some(detail.as_ref(), |el, d| {
-                    let ver_label = if d.version < d.latest_version {
-                        format!("v{} / v{}", d.version, d.latest_version)
-                    } else {
-                        format!("v{}", d.version)
-                    };
-                    el.child(pill_badge(
-                        ver_label,
-                        t.c("bg-subtle"),
-                        t.c("text-secondary"),
-                    ))
-                })
-                .when(loading, |el| {
-                    el.child(pill_badge(
-                        t.tr("Loading…", "载入中…"),
-                        t.c("bg-subtle"),
-                        t.c("text-tertiary"),
-                    ))
-                }),
-        );
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("shell-strong"))
+                            .child(title.clone()),
+                    )
+                    .when_some(detail.as_ref(), |el, d| {
+                        let is_old = d.version < d.latest_version;
+                        let ver_label = if is_old {
+                            format!("v{} / v{}", d.version, d.latest_version)
+                        } else {
+                            format!("v{}", d.version)
+                        };
+                        el.child(pill_badge(
+                            ver_label,
+                            if is_old {
+                                t.c("settings-warn-bg")
+                            } else {
+                                t.c("bg-subtle")
+                            },
+                            if is_old {
+                                t.c("settings-warn-ink")
+                            } else {
+                                t.c("text-secondary")
+                            },
+                        ))
+                    })
+                    .when(loading, |el| {
+                        el.child(pill_badge(
+                            t.tr("Loading…", "载入中…"),
+                            t.c("bg-subtle"),
+                            t.c("text-tertiary"),
+                        ))
+                    }),
+            );
 
         let mut actions = row().flex_wrap().gap(px(6.0));
         if let Some(d) = &detail {
@@ -1754,6 +2018,20 @@ impl Workbench {
                 let ren_title = art_title.clone();
                 let del_id = art_id.clone();
                 let del_title = art_title.clone();
+                if can_save_doc {
+                    actions = actions.child(
+                        action_btn(
+                            "live-art-detail-save-project",
+                            Some("FolderMark"),
+                            t.tr("Save to project", "保存到项目"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_live_artifact_save_to_project(window, cx);
+                        })),
+                    );
+                }
                 actions = actions
                     .child(
                         action_btn(
@@ -1805,7 +2083,8 @@ impl Workbench {
         bar = bar.child(actions);
 
         let mut page_col = col()
-            .w_full()
+            .w(px(inner_w))
+            .min_w_0()
             .max_w(px(inner_w))
             .mx_auto()
             .gap(px(14.0))
@@ -1846,11 +2125,74 @@ impl Workbench {
                 artifact_error_label(code, t),
                 true,
                 t,
-                None,
+                Some(
+                    action_btn(
+                        "live-art-detail-dismiss-err",
+                        Some("Cancel01Icon"),
+                        t.tr("Dismiss", "关闭"),
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.live_artifacts.action_error = None;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ),
             ));
         }
 
-        if let Some(banner) = self.render_live_mutation_banners(cx) {
+        if let Some(saved_path) = self.live_artifacts.saved_notice.clone() {
+            let msg = if t.zh {
+                format!("已将当前文档版本保存到项目文件：{saved_path}")
+            } else {
+                format!("Saved this document version to project file: {saved_path}")
+            };
+            page_col = page_col.child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .bg(t.c("success-tint"))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.0))
+                            .child(icon("CheckmarkCircle02Icon", 16.0, t.c("success")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(px(12.5))
+                                    .text_color(t.c("text-primary"))
+                                    .child(msg),
+                            ),
+                    )
+                    .child(
+                        action_btn(
+                            "live-art-saved-dismiss",
+                            Some("Cancel01Icon"),
+                            t.tr("Dismiss", "关闭"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_artifacts.saved_notice = None;
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
+        if let Some(banner) = self.render_live_mutation_banners(now, cx) {
             page_col = page_col.child(banner);
         }
 
@@ -1860,25 +2202,101 @@ impl Workbench {
                     "Delete02Icon",
                     t.tr("In Recently deleted", "位于「最近删除」"),
                     t.tr(
-                        "Restore this artifact to rename it or reply to comments.",
-                        "恢复该产物后即可重命名或回复评论。",
+                        "Restore this artifact to rename it, restore a version, or comment.",
+                        "恢复该产物后即可重命名、恢复版本或发起评论。",
                     ),
                     false,
                     t,
                     None,
+                ));
+            } else if d.version < d.latest_version {
+                let jump_id = d.summary.id.clone();
+                let latest_ver = d.latest_version;
+                let target_ver = d.version;
+                let target_at = d
+                    .versions
+                    .iter()
+                    .find(|v| v.version == target_ver)
+                    .map(|v| v.created_at)
+                    .unwrap_or(d.summary.updated_at);
+                let heading = if t.zh {
+                    format!("正在查看历史版本 v{}（最新为 v{}）", target_ver, latest_ver)
+                } else {
+                    format!(
+                        "Viewing earlier version v{} (latest is v{})",
+                        target_ver, latest_ver
+                    )
+                };
+                page_col = page_col.child(notice_banner(
+                    "Clock01Icon",
+                    heading,
+                    t.tr(
+                        "Historical versions are read-only. You can switch back to latest or restore this version as the new latest.",
+                        "历史版本仅可只读浏览；可切回最新版，或经确认将其恢复为最新内容。",
+                    ),
+                    false,
+                    t,
+                    Some(
+                        row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                action_btn(
+                                    "live-art-jump-latest",
+                                    Some("ArrowRight01Icon"),
+                                    if t.zh {
+                                        format!("回到最新 v{latest_ver}")
+                                    } else {
+                                        format!("View latest v{latest_ver}")
+                                    },
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_live_artifact_read(
+                                        jump_id.clone(),
+                                        Some(latest_ver),
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                action_btn(
+                                    "live-art-banner-restore-ver",
+                                    Some("DeletePutBackIcon"),
+                                    t.tr("Restore this version…", "恢复此版本…"),
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ask_live_artifact_restore_version(
+                                        target_ver, target_at, cx,
+                                    );
+                                })),
+                            )
+                            .into_any_element(),
+                    ),
                 ));
             }
 
             let reader = self.render_live_reader(d, cx);
             let inspector = self.render_live_inspector(d, now, cx);
             let split = if narrow {
-                col().gap(px(14.0)).child(reader).child(inspector)
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(14.0))
+                    .child(reader)
+                    .child(inspector)
             } else {
                 row()
+                    .w_full()
+                    .min_w_0()
                     .items_start()
                     .gap(px(16.0))
                     .child(div().flex_1().min_w_0().child(reader))
-                    .child(div().w(px(310.0)).flex_none().child(inspector))
+                    .child(div().w(px(320.0)).flex_none().child(inspector))
             };
             page_col = page_col.child(split);
         } else if loading {
@@ -1888,15 +2306,76 @@ impl Workbench {
         self.wrap_live_artifacts_scroll("live-art-detail-scroll", metrics, page_col)
     }
 
+    fn render_doc_anchor_bar(
+        &self,
+        anchors: &[DocumentAnchor],
+        can_comment: bool,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<Div> {
+        if !can_comment || anchors.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let mut chips = row().flex_wrap().gap(px(6.0));
+        for (i, anchor) in anchors.iter().take(6).enumerate() {
+            let target = CommentTarget::DocumentSection {
+                offset: anchor.offset,
+                tag: anchor.tag.clone(),
+                text: anchor.text.clone(),
+            };
+            let label = if anchor.text.chars().count() > 28 {
+                let short: String = anchor.text.chars().take(28).collect();
+                format!("<{}> {short}…", anchor.tag)
+            } else {
+                format!("<{}> {}", anchor.tag, anchor.text)
+            };
+            chips = chips.child(
+                chip_btn(("live-doc-anchor-cite", i), label, false, t).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.start_live_artifact_comment(target.clone(), window, cx);
+                    },
+                )),
+            );
+        }
+        Some(
+            col()
+                .w_full()
+                .p(px(10.0))
+                .gap(px(6.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-surface"))
+                .child(
+                    row()
+                        .gap(px(6.0))
+                        .child(icon("Comment01Icon", 13.0, t.c("text-tertiary")))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("text-secondary"))
+                                .child(
+                                    t.tr("Cite a section to comment:", "引用文档段落发起评论："),
+                                ),
+                        ),
+                )
+                .child(chips),
+        )
+    }
+
     fn render_live_reader(&self, detail: &ArtifactDetail, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
+        let can_comment =
+            detail.summary.deleted_at.is_none() && detail.version >= detail.latest_version;
         match &detail.content {
             ArtifactContent::Document {
-                markdown,
                 truncated,
                 image_count,
+                anchors,
+                ..
             } => {
-                let mut box_col = col().gap(px(10.0));
+                let mut box_col = col().w_full().min_w_0().gap(px(10.0));
                 if *truncated || *image_count > 0 {
                     let note = if t.zh {
                         format!(
@@ -1940,11 +2419,25 @@ impl Workbench {
                         None,
                     ));
                 }
+                if let Some(anchor_bar) = self.render_doc_anchor_bar(anchors, can_comment, cx) {
+                    box_col = box_col.child(anchor_bar);
+                }
+                let rendered = match &self.live_artifacts.markdown_cache {
+                    Some(cache) => render_cached_markdown(cache, t, cx),
+                    None => col().child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(t.tr("Empty document.", "空文档。")),
+                    ),
+                };
                 box_col.child(
                     surface_card(t)
+                        .w_full()
+                        .min_w_0()
                         .p(px(20.0))
                         .bg(t.c("bg-surface"))
-                        .child(render_markdown_body(markdown, t)),
+                        .child(rendered),
                 )
             }
             ArtifactContent::Slides {
@@ -1953,7 +2446,7 @@ impl Workbench {
                 truncated,
                 slides,
             } => {
-                let mut out = col().gap(px(12.0));
+                let mut out = col().w_full().min_w_0().gap(px(12.0));
                 if slides.is_empty() {
                     return out.child(empty_card(
                         "Presentation01Icon",
@@ -1967,6 +2460,12 @@ impl Workbench {
                 }
                 let slide_count = slides.len();
                 let active = self.live_artifacts.selected_slide.min(slide_count - 1);
+                let active_slide = &slides[active];
+                let slide_target = CommentTarget::Page {
+                    number: active_slide.index,
+                    name: active_slide.title.clone(),
+                    text: active_slide.title.clone().unwrap_or_default(),
+                };
                 let nav = row()
                     .flex_wrap()
                     .justify_between()
@@ -1988,7 +2487,28 @@ impl Workbench {
                     )
                     .child(
                         row()
+                            .flex_wrap()
                             .gap(px(6.0))
+                            .when(can_comment, |el| {
+                                el.child(
+                                    action_btn(
+                                        "live-slide-comment",
+                                        Some("Comment01Icon"),
+                                        t.tr("Comment on slide", "评论本页"),
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.start_live_artifact_comment(
+                                                slide_target.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 action_btn(
                                     "live-slide-prev",
@@ -2034,7 +2554,7 @@ impl Workbench {
                     );
                 out = out
                     .child(nav)
-                    .child(render_slide_card(&slides[active], *total_slides, t));
+                    .child(render_slide_card(active_slide, *total_slides, t));
                 out
             }
             ArtifactContent::Sheet {
@@ -2042,7 +2562,7 @@ impl Workbench {
                 truncated,
                 sheets,
             } => {
-                let mut out = col().gap(px(10.0));
+                let mut out = col().w_full().min_w_0().gap(px(10.0));
                 if sheets.is_empty() {
                     return out.child(empty_card(
                         "GridTableIcon",
@@ -2055,6 +2575,12 @@ impl Workbench {
                     ));
                 }
                 let active = self.live_artifacts.selected_sheet.min(sheets.len() - 1);
+                let active_sheet = &sheets[active];
+                let sheet_target = CommentTarget::Page {
+                    number: active + 1,
+                    name: Some(active_sheet.name.clone()),
+                    text: active_sheet.name.clone(),
+                };
                 let mut tabs = seg_track(t).flex_wrap();
                 for (i, sheet) in sheets.iter().enumerate() {
                     tabs = tabs.child(
@@ -2071,6 +2597,31 @@ impl Workbench {
                         })),
                     );
                 }
+                let top = row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(tabs)
+                    .when(can_comment, |el| {
+                        el.child(
+                            action_btn(
+                                "live-sheet-comment",
+                                Some("Comment01Icon"),
+                                t.tr("Comment on sheet", "评论本表"),
+                                false,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.start_live_artifact_comment(
+                                        sheet_target.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    });
                 if *truncated {
                     out = out.child(
                         div()
@@ -2083,8 +2634,7 @@ impl Workbench {
                             }),
                     );
                 }
-                out.child(tabs)
-                    .child(render_sheet_table(&sheets[active], t))
+                out.child(top).child(render_sheet_table(active_sheet, t))
             }
             ArtifactContent::TooLarge { size, max_bytes } => notice_banner(
                 "Alert02Icon",
@@ -2155,7 +2705,7 @@ impl Workbench {
                         ),
                     ),
                 };
-                let mut out = col().gap(px(12.0)).child(notice_banner(
+                let mut out = col().w_full().min_w_0().gap(px(12.0)).child(notice_banner(
                     "BrowserIcon",
                     title,
                     desc,
@@ -2282,6 +2832,8 @@ impl Workbench {
         };
 
         surface_card(t)
+            .w_full()
+            .min_w_0()
             .p(px(12.0))
             .gap(px(10.0))
             .bg(t.c("bg-surface"))
@@ -2296,6 +2848,7 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
+        let is_deleted = detail.summary.deleted_at.is_some();
         let mut out = col().gap(px(6.0));
         if detail.versions_truncated {
             out = out.child(
@@ -2315,9 +2868,11 @@ impl Workbench {
             );
         }
         for (i, ver) in detail.versions.iter().enumerate() {
-            let active = ver.version == detail.version;
+            let viewing = ver.version == detail.version;
+            let is_latest = ver.version == detail.latest_version;
             let art_id = detail.summary.id.clone();
             let target_ver = ver.version;
+            let target_at = ver.created_at;
             let author = if ver.by_agent {
                 t.tr("Agent", "智能体")
             } else {
@@ -2329,15 +2884,15 @@ impl Workbench {
                     .id(("live-art-ver", i))
                     .cursor_pointer()
                     .p(px(8.0))
-                    .gap(px(3.0))
+                    .gap(px(4.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(if active {
+                    .border_color(if viewing {
                         t.c("control-on")
                     } else {
                         t.c("border-subtle")
                     })
-                    .bg(if active {
+                    .bg(if viewing {
                         t.c("bg-selected")
                     } else {
                         t.c("bg-app")
@@ -2357,7 +2912,8 @@ impl Workbench {
                             .gap(px(6.0))
                             .child(
                                 row()
-                                    .gap(px(6.0))
+                                    .flex_wrap()
+                                    .gap(px(5.0))
                                     .child(
                                         div()
                                             .text_size(px(12.5))
@@ -2365,16 +2921,24 @@ impl Workbench {
                                             .text_color(t.c("text-primary"))
                                             .child(format!("v{}", ver.version)),
                                     )
-                                    .when(ver.version == detail.latest_version, |el| {
+                                    .when(is_latest, |el| {
                                         el.child(pill_badge(
                                             t.tr("Latest", "最新"),
                                             t.c("success-tint"),
                                             t.c("success"),
                                         ))
+                                    })
+                                    .when(viewing && !is_latest, |el| {
+                                        el.child(pill_badge(
+                                            t.tr("Viewing", "当前查看"),
+                                            t.c("settings-warn-bg"),
+                                            t.c("settings-warn-ink"),
+                                        ))
                                     }),
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_size(px(11.0))
                                     .text_color(t.c("text-tertiary"))
                                     .child(format_bytes_short(ver.size)),
@@ -2393,6 +2957,26 @@ impl Workbench {
                                 .text_size(px(12.0))
                                 .text_color(t.c("text-secondary"))
                                 .child(note),
+                        )
+                    })
+                    .when(!is_deleted && !is_latest && viewing, |el| {
+                        el.child(
+                            row().pt(px(2.0)).child(
+                                chip_btn(
+                                    ("live-art-ver-restore", i),
+                                    t.tr("Restore this version…", "恢复为最新版…"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ask_live_artifact_restore_version(
+                                            target_ver, target_at, cx,
+                                        );
+                                    },
+                                )),
+                            ),
                         )
                     }),
             );
@@ -2436,7 +3020,147 @@ impl Workbench {
             );
         };
 
+        let is_deleted = detail.summary.deleted_at.is_some();
+        let on_latest = detail.version >= detail.latest_version;
+        let can_comment = !is_deleted && on_latest;
+        let action_busy = self.live_artifacts.is_action_busy();
         let mut out = col().gap(px(8.0));
+
+        if can_comment {
+            if let Some(draft) = &self.live_artifacts.new_comment {
+                let target_label = draft.target.label(t);
+                out = out.child(
+                    col()
+                        .p(px(10.0))
+                        .gap(px(6.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(t.c("border-strong"))
+                        .bg(t.c("bg-app"))
+                        .child(
+                            row()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-secondary"))
+                                        .child(format!(
+                                            "{}: {target_label}",
+                                            t.tr("Target", "引用位置")
+                                        )),
+                                )
+                                .when(!matches!(draft.target, CommentTarget::Whole), |el| {
+                                    el.child(
+                                        chip_btn(
+                                            "live-art-comment-reset-target",
+                                            t.tr("Whole", "改为整篇"),
+                                            false,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(d) =
+                                                    &mut this.live_artifacts.new_comment
+                                                {
+                                                    d.target = CommentTarget::Whole;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            row()
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(t.c("border-default"))
+                                .bg(t.c("bg-surface"))
+                                .child(
+                                    Input::new(&draft.input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .w_full()
+                                        .text_size(px(12.0))
+                                        .text_color(t.c("text-primary"))
+                                        .px_0()
+                                        .py_0(),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(px(6.0))
+                                .child(
+                                    action_btn(
+                                        "live-art-comment-submit",
+                                        Some("Tick02Icon"),
+                                        if action_busy {
+                                            t.tr("Posting…", "发送中…")
+                                        } else {
+                                            t.tr("Post comment", "发布评论")
+                                        },
+                                        true,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.submit_live_artifact_comment(cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    action_btn(
+                                        "live-art-comment-cancel",
+                                        Some("Cancel01Icon"),
+                                        t.tr("Cancel", "取消"),
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.live_artifacts.new_comment = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            } else {
+                out = out.child(
+                    action_btn(
+                        "live-art-new-comment",
+                        Some("Comment01Icon"),
+                        t.tr("New comment", "发起评论"),
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.start_live_artifact_comment(CommentTarget::Whole, window, cx);
+                    })),
+                );
+            }
+        } else if !is_deleted {
+            out = out.child(
+                div()
+                    .w_full()
+                    .whitespace_normal()
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr(
+                        "Switch to the latest version to start a new comment.",
+                        "切回最新版本即可发起新评论。",
+                    )),
+            );
+        }
+
         if detail.comments_truncated {
             out = out.child(
                 div()
@@ -2458,14 +3182,18 @@ impl Workbench {
             );
         }
 
-        let is_deleted = detail.summary.deleted_at.is_some();
-        let action_busy = self.live_artifacts.is_action_busy();
         for (i, thread) in threads.iter().enumerate() {
             let tid = thread.id.clone();
             let reply_tid = thread.id.clone();
             let next_resolved = !thread.resolved;
             let replying_here =
                 self.live_artifacts.reply_thread_id.as_deref() == Some(thread.id.as_str());
+            let anchor_header = match (&thread.anchor_page, thread.anchor_text.is_empty()) {
+                (Some(page), false) => format!("{page} · “{}”", thread.anchor_text),
+                (Some(page), true) => format!("v{} · {page}", thread.anchor_version),
+                (None, false) => format!("“{}”", thread.anchor_text),
+                (None, true) => format!("v{} · {}", thread.anchor_version, thread.anchor_path),
+            };
             let mut card = col()
                 .p(px(10.0))
                 .gap(px(6.0))
@@ -2485,11 +3213,7 @@ impl Workbench {
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.c("text-secondary"))
-                                .child(if thread.anchor_text.is_empty() {
-                                    format!("v{} · {}", thread.anchor_version, thread.anchor_path)
-                                } else {
-                                    format!("“{}”", thread.anchor_text)
-                                }),
+                                .child(anchor_header),
                         )
                         .when(thread.resolved, |el| {
                             el.child(pill_badge(

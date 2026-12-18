@@ -14,6 +14,8 @@ const BIG_DOC_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D8'
 const TRASH_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D9'
 const UNKNOWN_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2DA'
 const THREAD_1 = 'thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'
+const THREAD_2 = 'thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D4'
+const THREAD_3 = 'thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D5'
 
 const encoder = new globalThis.TextEncoder()
 
@@ -36,6 +38,25 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   let malformedList = false
   let failComments = false
   let padActiveList = 0
+  let authorizedProjects = new Set(['/workspace/kettu'])
+  let saveToProjectReceiptOverride
+  const savedProjectFiles = new Set(['docs/existing.md'])
+  const docVersions = [
+    {
+      version: 2,
+      createdAt: 1_700_000_100_000,
+      author: 'sess-1',
+      note: 'Second revision',
+      size: 1024,
+    },
+    {
+      version: 1,
+      createdAt: 1_700_000_000_000,
+      author: null,
+      note: 'Initial draft',
+      size: 512,
+    },
+  ]
 
   const activeItems = new Map([
     [
@@ -239,6 +260,13 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     sessionDirectory: {
       get: (key) => sessionMap.get(key),
     },
+    project(projectPath) {
+      if (authorizedProjects.has(projectPath)) return projectPath
+      const err = new Error('project_unavailable')
+      err.name = 'PreviewError'
+      err.code = 'project_unavailable'
+      throw err
+    },
     emit(id, data) {
       assert.equal(id, 0)
       assertClean(data)
@@ -408,6 +436,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
             throw new Error('Unexpected artifacts.file ' + params.path)
           }
           case 'artifacts.versions':
+            if (params.id === DOC_ID) return [...docVersions]
             return [
               {
                 version: 2,
@@ -424,6 +453,66 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                 size: 512,
               },
             ]
+          case 'artifacts.restoreVersion': {
+            const item = activeItems.get(params.id)
+            if (!item || item.version !== params.baseVersion) {
+              const err = new Error('conflict')
+              err.name = 'PortRequestError'
+              err.code = 'conflict'
+              throw err
+            }
+            const nextVer = item.version + 1
+            item.version = nextVer
+            if (params.id === DOC_ID) {
+              docVersions.unshift({
+                version: nextVer,
+                createdAt: 1_700_000_900_000,
+                author: null,
+                note: `Restored v${params.version}`,
+                size: 512,
+              })
+            }
+            return { version: nextVer }
+          }
+          case 'artifacts.comment': {
+            const list = threadsByArtifact.get(params.id) ?? []
+            const id = list.length === 1 ? THREAD_2 : THREAD_3
+            const created = {
+              id,
+              anchor: params.anchor,
+              comments: [
+                {
+                  n: 0,
+                  author: { person: 'owner', session: null },
+                  createdAt: 1_700_000_700_000,
+                  sentAt: null,
+                  body: params.body,
+                },
+              ],
+              resolvedAt: null,
+              sentAt: null,
+              sentTo: null,
+            }
+            list.push(created)
+            threadsByArtifact.set(params.id, list)
+            return created
+          }
+          case 'artifacts.saveToProject': {
+            assert.equal(params.sync, false, 'One-shot save must keep sync: false')
+            if (saveToProjectReceiptOverride !== undefined) {
+              const receipt = saveToProjectReceiptOverride
+              saveToProjectReceiptOverride = undefined
+              return receipt
+            }
+            if (savedProjectFiles.has(params.path) && !params.replace) {
+              const err = new Error('conflict')
+              err.name = 'PortRequestError'
+              err.code = 'conflict'
+              throw err
+            }
+            savedProjectFiles.add(params.path)
+            return { path: params.path }
+          }
           case 'artifacts.comments':
             if (failComments) throw new Error(SECRET)
             return threadsByArtifact.get(params.id) ?? []
@@ -512,6 +601,25 @@ export async function verifyLiveArtifacts(ArtifactsService) {
       'invalid_request',
     ],
     [{ action: 'resolve', id: DOC_ID, threadId: THREAD_1, resolved: 'yes' }, 'invalid_request'],
+    [{ action: 'restoreVersion', id: DOC_ID, version: 1, baseVersion: 2 }, 'invalid_request'],
+    [
+      { action: 'restoreVersion', id: DOC_ID, version: 2, baseVersion: 2, confirm: true },
+      'invalid_request',
+    ],
+    [{ action: 'comment', id: DOC_ID, body: '   ' }, 'invalid_request'],
+    [{ action: 'comment', id: DOC_ID, body: 'ok', anchor: { tag: 'BAD TAG' } }, 'invalid_request'],
+    [
+      { action: 'comment', id: DOC_ID, body: 'ok', anchor: { pageName: 'Missing number' } },
+      'invalid_request',
+    ],
+    [{ action: 'saveToProject', id: DOC_ID, version: 2, path: '../escape.md' }, 'invalid_path'],
+    [{ action: 'saveToProject', id: DOC_ID, version: 2, path: '/abs/spec.md' }, 'invalid_path'],
+    [{ action: 'saveToProject', id: DOC_ID, version: 2, path: '.git/spec.md' }, 'invalid_path'],
+    [{ action: 'saveToProject', id: DOC_ID, version: 2, path: 'docs/spec.html' }, 'invalid_path'],
+    [
+      { action: 'saveToProject', id: DOC_ID, version: 2, path: 'docs/spec.md', replace: true },
+      'invalid_request',
+    ],
   ]) {
     const before = calls.length
     await assert.rejects(() => service.handle(0, 1, bad), { name: 'PreviewError', code })
@@ -563,6 +671,9 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   assert.equal(docRead.detail.content.kind, 'document')
   assert.ok(docRead.detail.content.markdown.includes('Updated with native reader'))
   assert.equal(docRead.detail.content.imageCount, 1)
+  assert.ok(docRead.detail.content.anchors.length >= 2)
+  assert.equal(docRead.detail.content.anchors[0].tag, 'h1')
+  assert.equal(docRead.detail.content.suggestedSavePath, 'Architecture Spec.md')
   assert.equal(docRead.detail.summary.unseen, false)
   assert.equal(docRead.detail.versions.length, 2)
   assert.equal(docRead.detail.comments.length, 1)
@@ -696,6 +807,148 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     restored.deleted.some((i) => i.id === DOC_ID),
     false,
   )
+
+  // 9b. Create new comment thread with document section anchor and slide page anchor.
+  const firstAnchor = docRead.detail.content.anchors[0]
+  const createdDocThread = assertClean(
+    await service.handle(0, 181, {
+      action: 'comment',
+      id: DOC_ID,
+      body: 'Add latency budget here.',
+      anchor: {
+        offset: firstAnchor.offset,
+        tag: firstAnchor.tag,
+        text: firstAnchor.text,
+      },
+    }),
+  )
+  assert.equal(createdDocThread.action, 'comment')
+  assert.equal(createdDocThread.thread.anchorPath, 'document.md')
+  assert.equal(createdDocThread.thread.anchorText, firstAnchor.text)
+  assert.equal(createdDocThread.thread.comments[0].body, 'Add latency budget here.')
+
+  const createdSlideThread = assertClean(
+    await service.handle(0, 182, {
+      action: 'comment',
+      id: SLIDES_ID,
+      body: 'Tighten slide 2 bullets.',
+      anchor: { pageNumber: 2, pageName: 'Highlights', text: 'Highlights' },
+    }),
+  )
+  assert.equal(createdSlideThread.thread.anchorPath, 'index.html')
+  assert.equal(createdSlideThread.thread.anchorPage, '2. Highlights')
+
+  // 9c. Save document to authorized project: blocks non-docs, unauthorized projects, and silent overwrite.
+  await assert.rejects(
+    () =>
+      service.handle(0, 183, {
+        action: 'saveToProject',
+        id: WEB_ID,
+        version: 1,
+        path: 'docs/page.md',
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 184, {
+        action: 'saveToProject',
+        id: DOC_ID,
+        version: 2,
+        path: 'docs/existing.md',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const savedReplace = assertClean(
+    await service.handle(0, 185, {
+      action: 'saveToProject',
+      id: DOC_ID,
+      version: 2,
+      path: 'docs/existing.md',
+      replace: true,
+      confirmReplace: true,
+    }),
+  )
+  assert.equal(savedReplace.path, 'docs/existing.md')
+  authorizedProjects = new Set()
+  await assert.rejects(
+    () =>
+      service.handle(0, 186, {
+        action: 'saveToProject',
+        id: DOC_ID,
+        version: 2,
+        path: 'docs/fresh.md',
+      }),
+    { name: 'PreviewError', code: 'project_unavailable' },
+  )
+  authorizedProjects = new Set(['/workspace/kettu'])
+
+  // Malformed, unsafe, or mismatched saveToProject host receipts must fail explicitly without retry.
+  for (const badReceipt of [
+    null,
+    {},
+    { path: 123 },
+    { path: '../escape.md' },
+    { path: '/abs/docs/fresh.md' },
+    { path: '.git/fresh.md' },
+    { path: 'docs/fresh.md\n' + SECRET },
+    { path: 'docs/other.md' },
+  ]) {
+    calls.length = 0
+    saveToProjectReceiptOverride = badReceipt
+    await assert.rejects(
+      () =>
+        service.handle(0, 1861, {
+          action: 'saveToProject',
+          id: DOC_ID,
+          version: 2,
+          path: 'docs/fresh.md',
+        }),
+      (error) => {
+        assert.equal(error.name, 'PreviewError')
+        assert.equal(error.code, 'request_failed')
+        assert.ok(!error.message.includes(SECRET))
+        return true
+      },
+    )
+    assert.equal(
+      calls.filter(([m]) => m === 'artifacts.saveToProject').length,
+      1,
+      `Bad receipt must fail immediately without retry: ${JSON.stringify(badReceipt)}`,
+    )
+  }
+
+  // 9d. Historical version restore: rejects drift before calling host, succeeds with matching baseVersion.
+  calls.length = 0
+  await assert.rejects(
+    () =>
+      service.handle(0, 187, {
+        action: 'restoreVersion',
+        id: DOC_ID,
+        version: 1,
+        baseVersion: 5,
+        confirm: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  assert.equal(
+    calls.some(([m]) => m === 'artifacts.restoreVersion'),
+    false,
+    'Drifted baseVersion must abort before calling artifacts.restoreVersion',
+  )
+  const restoredVer = assertClean(
+    await service.handle(0, 188, {
+      action: 'restoreVersion',
+      id: DOC_ID,
+      version: 1,
+      baseVersion: 2,
+      confirm: true,
+    }),
+  )
+  assert.equal(restoredVer.action, 'restoreVersion')
+  assert.equal(restoredVer.version, 3)
+  assert.equal(restoredVer.detail.version, 3)
+  assert.equal(restoredVer.detail.latestVersion, 3)
 
   // 10. Host errors are mapped to safe static error codes without leaking secrets.
   failList = true

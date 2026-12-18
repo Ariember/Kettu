@@ -17,9 +17,23 @@ import {
   OWNER,
   THREAD_ID,
   type ArtifactComment,
+  type CommentAnchor,
   type CommentThread,
 } from '@shared/artifact-comments'
 import { isImagePath } from '@shared/artifact-document'
+import {
+  anchorBlocks,
+  blockTag,
+  blockWords,
+  DOCUMENT_ENTRY,
+} from '@shared/artifact-document-anchors'
+import { ARTIFACT_ENTRY } from '@shared/artifact-files'
+import {
+  documentFileName,
+  normalizeProjectFile,
+  projectFileProblem,
+} from '@shared/artifact-project-file'
+import { snippet, SNIPPET_CHARS } from '@shared/artifact-runtime/page-messages'
 import { CONTENT_ENTRIES, isArtifactTypeName } from '@shared/artifact-types'
 import { CANVAS_FILE, type CanvasDoc } from '@shared/canvas-doc'
 import type { Deck, Slide } from '@shared/artifact-slides'
@@ -36,6 +50,7 @@ const MAX_COMMENTS_PER_THREAD = 50
 const MAX_DOCUMENT_BYTES = 256 * 1024
 const MAX_STRUCTURED_BYTES = 512 * 1024
 const MAX_PREVIEW_CHARS = 64_000
+const MAX_DOC_ANCHORS = 80
 const MAX_SLIDES = 100
 const MAX_SLIDE_BULLETS = 20
 const MAX_SLIDE_STATS = 8
@@ -48,15 +63,29 @@ const MAX_CELL_CHARS = 200
 const MAX_CANVAS_PAGES = 64
 const MAX_PROJECT_CHARS = 32_768
 const MAX_VERSION = 1_000_000
+const MAX_OFFSET = 64 * 1024 * 1024
+const MAX_PAGE_NAME_CHARS = 200
+const ELEMENT_TAG = /^[a-z][a-z0-9-]{0,31}$/
 
 const LIST_KEYS = new Set(['action'])
 const READ_KEYS = new Set(['action', 'id', 'version', 'markSeen'])
 const RENAME_KEYS = new Set(['action', 'id', 'title'])
 const TRASH_KEYS = new Set(['action', 'id', 'confirm'])
 const RESTORE_KEYS = new Set(['action', 'id'])
+const RESTORE_VERSION_KEYS = new Set(['action', 'id', 'version', 'baseVersion', 'confirm'])
 const COMMENTS_KEYS = new Set(['action', 'id'])
+const COMMENT_KEYS = new Set(['action', 'id', 'body', 'anchor'])
+const ANCHOR_KEYS = new Set(['offset', 'tag', 'text', 'pageNumber', 'pageName'])
 const REPLY_KEYS = new Set(['action', 'id', 'threadId', 'body'])
 const RESOLVE_KEYS = new Set(['action', 'id', 'threadId', 'resolved'])
+const SAVE_TO_PROJECT_KEYS = new Set([
+  'action',
+  'id',
+  'version',
+  'path',
+  'replace',
+  'confirmReplace',
+])
 
 export type WireArtifactKind = 'document' | 'slides' | 'sheet' | 'canvas' | 'web'
 
@@ -66,6 +95,7 @@ export interface WireArtifactSummary {
   kind: WireArtifactKind
   project: string | null
   projectName: string | null
+  projectFile: string | null
   scratch: boolean
   sessionId: string | null
   sessionTitle: string | null
@@ -96,6 +126,12 @@ export interface WireVersionSummary {
   byAgent: boolean
   note: string | null
   size: number
+}
+
+export interface WireDocumentAnchor {
+  offset: number
+  tag: string
+  text: string
 }
 
 export interface WireSlideStat {
@@ -139,6 +175,8 @@ export type WireArtifactContent =
       markdown: string
       truncated: boolean
       imageCount: number
+      anchors: WireDocumentAnchor[]
+      suggestedSavePath: string | null
     }
   | {
       kind: 'slides'
@@ -207,15 +245,32 @@ export interface WireArtifactDetail {
   commentsError: SafeErrorCode | null
 }
 
+interface ParsedCommentAnchorInput {
+  offset: number | null
+  tag: string | null
+  text: string
+  pageNumber: number | null
+  pageName: string | null
+}
+
 type ParsedRequest =
   | { action: 'list' }
   | { action: 'read'; id: string; version?: number; markSeen: boolean }
   | { action: 'rename'; id: string; title: string }
   | { action: 'trash'; id: string; confirm: true }
   | { action: 'restore'; id: string }
+  | {
+      action: 'restoreVersion'
+      id: string
+      version: number
+      baseVersion: number
+      confirm: true
+    }
   | { action: 'comments'; id: string }
+  | { action: 'comment'; id: string; body: string; anchor: ParsedCommentAnchorInput | null }
   | { action: 'reply'; id: string; threadId: string; body: string }
   | { action: 'resolve'; id: string; threadId: string; resolved: boolean }
+  | { action: 'saveToProject'; id: string; version: number; path: string; replace: boolean }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -310,12 +365,87 @@ function parseVersionParam(value: unknown): number {
   return value
 }
 
+function parseCommentAnchorInput(value: unknown): ParsedCommentAnchorInput | null {
+  if (value === undefined || value === null) return null
+  if (!isRecord(value)) throw new PreviewError('invalid_request')
+  checkAllowedKeys(value, ANCHOR_KEYS)
+
+  let offset: number | null = null
+  const rawOffset = ownField(value, 'offset')
+  if (rawOffset !== undefined && rawOffset !== null) {
+    if (
+      typeof rawOffset !== 'number' ||
+      !Number.isSafeInteger(rawOffset) ||
+      rawOffset < 0 ||
+      rawOffset > MAX_OFFSET
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    offset = rawOffset
+  }
+
+  let tag: string | null = null
+  const rawTag = ownField(value, 'tag')
+  if (rawTag !== undefined && rawTag !== null) {
+    if (typeof rawTag !== 'string' || !ELEMENT_TAG.test(rawTag)) {
+      throw new PreviewError('invalid_request')
+    }
+    tag = rawTag
+  }
+
+  let text = ''
+  const rawText = ownField(value, 'text')
+  if (rawText !== undefined && rawText !== null) {
+    if (typeof rawText !== 'string' || hasControlChars(rawText) || longer(rawText, SNIPPET_CHARS)) {
+      throw new PreviewError('invalid_request')
+    }
+    text = snippet(rawText, SNIPPET_CHARS)
+  }
+
+  let pageNumber: number | null = null
+  const rawPageNumber = ownField(value, 'pageNumber')
+  if (rawPageNumber !== undefined && rawPageNumber !== null) {
+    if (
+      typeof rawPageNumber !== 'number' ||
+      !Number.isSafeInteger(rawPageNumber) ||
+      rawPageNumber < 1 ||
+      rawPageNumber > 9_999
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    pageNumber = rawPageNumber
+  }
+
+  let pageName: string | null = null
+  const rawPageName = ownField(value, 'pageName')
+  if (rawPageName !== undefined && rawPageName !== null) {
+    if (
+      typeof rawPageName !== 'string' ||
+      hasControlChars(rawPageName) ||
+      longer(rawPageName, MAX_PAGE_NAME_CHARS)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    const trimmed = rawPageName.trim()
+    pageName = trimmed.length > 0 ? trimmed : null
+  }
+  if (pageNumber === null && pageName !== null) {
+    throw new PreviewError('invalid_request')
+  }
+
+  return { offset, tag, text, pageNumber, pageName }
+}
+
 function classifyHostError(
   error: unknown,
   fallback: SafeErrorCode = 'request_failed',
 ): PreviewError {
   if (error instanceof PreviewError) return error
-  if (error instanceof PortRequestError && error.code === 'conflict') {
+  if (
+    (error instanceof PortRequestError ||
+      (error instanceof Error && error.name === 'PortRequestError')) &&
+    (error as { code?: unknown }).code === 'conflict'
+  ) {
     return new PreviewError('conflict')
   }
   return new PreviewError(toSafeErrorCode(error, fallback))
@@ -384,6 +514,24 @@ function sanitizeThread(thread: CommentThread): WireCommentThread | null {
     anchorMissing: thread.anchor?.missing === true,
     comments,
   }
+}
+
+function extractDocumentAnchors(markdown: string): WireDocumentAnchor[] {
+  const out: WireDocumentAnchor[] = []
+  try {
+    for (const block of anchorBlocks(markdown)) {
+      if (out.length >= MAX_DOC_ANCHORS) break
+      const tag = blockTag(block.kind)
+      if (!ELEMENT_TAG.test(tag)) continue
+      const words = blockWords(markdown.slice(block.from, block.to))
+      const text = sanitizeLine(words, SNIPPET_CHARS)
+      if (!text) continue
+      out.push({ offset: block.from, tag, text })
+    }
+  } catch {
+    return []
+  }
+  return out
 }
 
 function flattenBullets(raw: unknown, into: string[]): void {
@@ -718,9 +866,33 @@ export class ArtifactsService {
         checkAllowedKeys(data, RESTORE_KEYS)
         return { action: 'restore', id: parseArtifactId(ownField(data, 'id')) }
       }
+      case 'restoreVersion': {
+        checkAllowedKeys(data, RESTORE_VERSION_KEYS)
+        const id = parseArtifactId(ownField(data, 'id'))
+        const version = parseVersionParam(ownField(data, 'version'))
+        const baseVersion = parseVersionParam(ownField(data, 'baseVersion'))
+        if (ownField(data, 'confirm') !== true || version >= baseVersion) {
+          throw new PreviewError('invalid_request')
+        }
+        return { action: 'restoreVersion', id, version, baseVersion, confirm: true }
+      }
       case 'comments': {
         checkAllowedKeys(data, COMMENTS_KEYS)
         return { action: 'comments', id: parseArtifactId(ownField(data, 'id')) }
+      }
+      case 'comment': {
+        checkAllowedKeys(data, COMMENT_KEYS)
+        const id = parseArtifactId(ownField(data, 'id'))
+        const rawBody = ownField(data, 'body')
+        if (typeof rawBody !== 'string' || hasDisallowedMultilineChars(rawBody)) {
+          throw new PreviewError('invalid_request')
+        }
+        const body = rawBody.trim()
+        if (body.length === 0 || longer(body, COMMENT_CHARS)) {
+          throw new PreviewError('invalid_request')
+        }
+        const anchor = parseCommentAnchorInput(ownField(data, 'anchor'))
+        return { action: 'comment', id, body, anchor }
       }
       case 'reply': {
         checkAllowedKeys(data, REPLY_KEYS)
@@ -743,6 +915,37 @@ export class ArtifactsService {
         const resolved = ownField(data, 'resolved')
         if (typeof resolved !== 'boolean') throw new PreviewError('invalid_request')
         return { action: 'resolve', id, threadId, resolved }
+      }
+      case 'saveToProject': {
+        checkAllowedKeys(data, SAVE_TO_PROJECT_KEYS)
+        const id = parseArtifactId(ownField(data, 'id'))
+        const version = parseVersionParam(ownField(data, 'version'))
+        const rawPath = ownField(data, 'path')
+        if (typeof rawPath !== 'string' || hasControlChars(rawPath)) {
+          throw new PreviewError('invalid_path')
+        }
+        const trimmedPath = rawPath.trim()
+        if (projectFileProblem(trimmedPath) !== null) {
+          throw new PreviewError('invalid_path')
+        }
+        const rawReplace = ownField(data, 'replace')
+        const rawConfirmReplace = ownField(data, 'confirmReplace')
+        if (rawReplace !== undefined && typeof rawReplace !== 'boolean') {
+          throw new PreviewError('invalid_request')
+        }
+        if (rawConfirmReplace !== undefined && typeof rawConfirmReplace !== 'boolean') {
+          throw new PreviewError('invalid_request')
+        }
+        if (rawReplace === true && rawConfirmReplace !== true) {
+          throw new PreviewError('invalid_request')
+        }
+        return {
+          action: 'saveToProject',
+          id,
+          version,
+          path: normalizeProjectFile(trimmedPath),
+          replace: rawReplace === true && rawConfirmReplace === true,
+        }
       }
       default:
         throw new PreviewError('unsupported_op')
@@ -767,6 +970,13 @@ export class ArtifactsService {
       project = raw.project
       projectName = folderBasename(raw.project)
     }
+    const projectFile =
+      !scratch &&
+      typeof raw.projectFile === 'string' &&
+      !hasControlChars(raw.projectFile) &&
+      projectFileProblem(raw.projectFile) === null
+        ? normalizeProjectFile(raw.projectFile)
+        : null
     const rawSessionId =
       typeof raw.sessionId === 'string' &&
       raw.sessionId !== NO_SESSION &&
@@ -790,6 +1000,7 @@ export class ArtifactsService {
       kind,
       project,
       projectName,
+      projectFile,
       scratch,
       sessionId: rawSessionId,
       sessionTitle,
@@ -882,6 +1093,15 @@ export class ArtifactsService {
     return found
   }
 
+  private isAuthorizedProject(projectPath: string | null): boolean {
+    if (!projectPath) return false
+    try {
+      return this.ctx.project(projectPath) === projectPath
+    } catch {
+      return false
+    }
+  }
+
   private async readSafeContent(
     id: string,
     read: ArtifactContent,
@@ -916,7 +1136,20 @@ export class ArtifactsService {
         return { kind: 'tooLarge', size: file.bytes.byteLength, maxBytes: MAX_DOCUMENT_BYTES }
       }
       const { text, truncated } = sanitizeMultiline(decodeUtf8(file.bytes), MAX_PREVIEW_CHARS)
-      return { kind: 'document', markdown: text, truncated, imageCount }
+      const anchors = extractDocumentAnchors(text)
+      const canSave = !summary.scratch && this.isAuthorizedProject(summary.project)
+      const suggestedSavePath = canSave
+        ? (summary.projectFile ??
+          documentFileName(sanitizeLine(read.title, ARTIFACT_TITLE_CHARS) || summary.title))
+        : null
+      return {
+        kind: 'document',
+        markdown: text,
+        truncated,
+        imageCount,
+        anchors,
+        suggestedSavePath,
+      }
     }
 
     if (typeName === 'slides') {
@@ -1091,6 +1324,139 @@ export class ArtifactsService {
     }
   }
 
+  private async restoreHistoricalVersion(
+    id: string,
+    version: number,
+    baseVersion: number,
+  ): Promise<{
+    action: 'restoreVersion'
+    id: string
+    version: number
+    detail: WireArtifactDetail
+    items: WireArtifactSummary[]
+    deleted: WireArtifactSummary[]
+    itemsTruncated: boolean
+    deletedTruncated: boolean
+  }> {
+    // Always refresh before restoring so version drift or deletion is caught before writing.
+    await this.fetchLists()
+    const current = this.knownActive.get(id)
+    if (!current) {
+      throw new PreviewError(this.knownDeleted.has(id) ? 'conflict' : 'not_found')
+    }
+    if (current.version !== baseVersion || version >= current.version) {
+      throw new PreviewError('conflict')
+    }
+
+    let rawVersions: unknown
+    try {
+      rawVersions = await this.ctx.port.request('artifacts.versions', { id })
+    } catch (error) {
+      throw classifyHostError(error)
+    }
+    if (!Array.isArray(rawVersions)) {
+      throw new PreviewError('request_failed')
+    }
+    const latestFromHost = rawVersions.reduce<number>(
+      (max, entry) => Math.max(max, posInt((entry as VersionSummary)?.version)),
+      0,
+    )
+    if (latestFromHost !== baseVersion) {
+      throw new PreviewError('conflict')
+    }
+    const targetExists = rawVersions.some((entry) => (entry as VersionSummary)?.version === version)
+    if (!targetExists) {
+      throw new PreviewError('not_found')
+    }
+
+    let restored: { version: number }
+    try {
+      restored = await this.ctx.port.request('artifacts.restoreVersion', {
+        id,
+        version,
+        baseVersion,
+      })
+    } catch (error) {
+      throw classifyHostError(error)
+    }
+    const nextVersion = posInt(restored?.version)
+    const lists = await this.fetchLists()
+    const read = await this.readArtifact(id, nextVersion, true)
+    return {
+      action: 'restoreVersion',
+      id,
+      version: nextVersion,
+      detail: read.detail,
+      ...lists,
+    }
+  }
+
+  private async createCommentThread(
+    id: string,
+    body: string,
+    input: ParsedCommentAnchorInput | null,
+  ): Promise<{ action: 'comment'; id: string; thread: WireCommentThread }> {
+    const summary = await this.resolveOwned(id, 'active')
+    const anchor: CommentAnchor = {
+      version: summary.version,
+      path: summary.kind === 'document' ? DOCUMENT_ENTRY : ARTIFACT_ENTRY,
+      page: input?.pageNumber != null ? { number: input.pageNumber, name: input.pageName } : null,
+      offset: summary.kind === 'document' ? (input?.offset ?? null) : null,
+      tag: summary.kind === 'document' ? (input?.tag ?? null) : null,
+      text: input?.text ?? '',
+      missing: false,
+    }
+    try {
+      const raw = await this.ctx.port.request('artifacts.comment', { id, anchor, body })
+      const thread = sanitizeThread(raw)
+      if (!thread) throw new PreviewError('request_failed')
+      return { action: 'comment', id, thread }
+    } catch (error) {
+      throw classifyHostError(error)
+    }
+  }
+
+  private async saveDocumentToProject(
+    id: string,
+    version: number,
+    filePath: string,
+    replace: boolean,
+  ): Promise<{ action: 'saveToProject'; id: string; version: number; path: string }> {
+    const summary = await this.resolveOwned(id, 'active')
+    if (summary.kind !== 'document' || summary.scratch || !summary.project) {
+      throw new PreviewError('operation_restricted')
+    }
+    try {
+      this.ctx.project(summary.project)
+    } catch (error) {
+      throw classifyHostError(error, 'project_unavailable')
+    }
+    try {
+      const result: unknown = await this.ctx.port.request('artifacts.saveToProject', {
+        id,
+        version,
+        path: filePath,
+        sync: false,
+        replace,
+      })
+      if (
+        !isRecord(result) ||
+        typeof result.path !== 'string' ||
+        hasControlChars(result.path) ||
+        projectFileProblem(result.path) !== null
+      ) {
+        throw new PreviewError('request_failed')
+      }
+      const savedPath = normalizeProjectFile(result.path)
+      if (savedPath !== filePath) {
+        throw new PreviewError('request_failed')
+      }
+      return { action: 'saveToProject', id, version, path: savedPath }
+    } catch (error) {
+      throw classifyHostError(error)
+    }
+  }
+
   receive(event: HostEvent): void {
     if (this.closing) return
     switch (event.type) {
@@ -1173,6 +1539,8 @@ export class ArtifactsService {
         const lists = await this.fetchLists()
         return { action: 'restore', id: req.id, ...lists }
       }
+      case 'restoreVersion':
+        return this.restoreHistoricalVersion(req.id, req.version, req.baseVersion)
       case 'comments': {
         await this.resolveOwned(req.id, 'any')
         try {
@@ -1192,6 +1560,8 @@ export class ArtifactsService {
           throw classifyHostError(error)
         }
       }
+      case 'comment':
+        return this.createCommentThread(req.id, req.body, req.anchor)
       case 'reply': {
         await this.resolveOwned(req.id, 'active')
         try {
@@ -1222,6 +1592,8 @@ export class ArtifactsService {
           throw classifyHostError(error)
         }
       }
+      case 'saveToProject':
+        return this.saveDocumentToProject(req.id, req.version, req.path, req.replace)
     }
   }
 

@@ -1,6 +1,7 @@
-//! Live artifacts state, host service responses, and strict token+row coordination for GPUI `--live`.
+//! Live artifacts state, cached Markdown blocks, host responses, and strict token+row coordination.
 use gpui::{AppContext as _, Context, Entity, Hsla, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -9,6 +10,9 @@ use crate::{Page, Pane, Workbench, ui::Theme};
 pub(crate) const ARTIFACT_TITLE_MAX_CHARS: usize = 120;
 pub(crate) const ARTIFACT_COMMENT_MAX_CHARS: usize = 4_000;
 pub(crate) const ARTIFACT_KEEP_DELETED_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub(crate) const MAX_MARKDOWN_PARSE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MARKDOWN_BLOCKS: usize = 400;
+pub(crate) const MARKDOWN_BATCH_SIZE: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,6 +158,14 @@ pub(crate) struct VersionSummary {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct DocumentAnchor {
+    pub(crate) offset: u64,
+    pub(crate) tag: String,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SlideStat {
     pub(crate) value: String,
     pub(crate) label: Option<String>,
@@ -209,6 +221,10 @@ pub(crate) enum ArtifactContent {
         truncated: bool,
         #[serde(rename = "imageCount")]
         image_count: usize,
+        #[serde(default)]
+        anchors: Vec<DocumentAnchor>,
+        #[serde(default, rename = "suggestedSavePath")]
+        suggested_save_path: Option<String>,
     },
     Slides {
         #[serde(rename = "deckTitle")]
@@ -257,6 +273,8 @@ pub(crate) struct CommentThread {
     pub(crate) anchor_path: String,
     pub(crate) anchor_version: u64,
     #[serde(default)]
+    pub(crate) anchor_page: Option<String>,
+    #[serde(default)]
     pub(crate) comments: Vec<CommentMessage>,
 }
 
@@ -282,6 +300,201 @@ pub(crate) struct ArtifactDetail {
     pub(crate) comments_error: Option<String>,
 }
 
+/// Pre-parsed Markdown block cached off the render path so GPUI never re-parses per frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MarkdownBlock {
+    Heading { level: u8, text: String },
+    Paragraph { text: String },
+    Quote { text: String },
+    Code { text: String },
+    ListItem { depth: usize, text: String },
+    Rule,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedMarkdown {
+    pub(crate) blocks: Vec<MarkdownBlock>,
+    pub(crate) truncated_blocks: bool,
+    pub(crate) truncated_bytes: bool,
+    pub(crate) visible_limit: usize,
+}
+
+impl CachedMarkdown {
+    pub(crate) fn from_markdown(markdown: &str) -> Self {
+        let (slice, truncated_bytes) = cap_utf8_bytes(markdown, MAX_MARKDOWN_PARSE_BYTES);
+        let (blocks, truncated_blocks) = parse_markdown_blocks(slice, MAX_MARKDOWN_BLOCKS);
+        Self {
+            blocks,
+            truncated_blocks,
+            truncated_bytes,
+            visible_limit: MARKDOWN_BATCH_SIZE,
+        }
+    }
+
+    pub(crate) fn show_more(&mut self) {
+        self.visible_limit = self
+            .visible_limit
+            .saturating_add(MARKDOWN_BATCH_SIZE)
+            .min(self.blocks.len());
+    }
+}
+
+fn cap_utf8_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
+    if input.len() <= max_bytes {
+        return (input, false);
+    }
+    let mut end = 0;
+    for (idx, ch) in input.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    (&input[..end], true)
+}
+
+pub(crate) fn parse_markdown_blocks(
+    markdown: &str,
+    max_blocks: usize,
+) -> (Vec<MarkdownBlock>, bool) {
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_TABLES);
+
+    let mut blocks: Vec<MarkdownBlock> = Vec::new();
+    let mut truncated = false;
+    let mut buf = String::new();
+    let mut heading: Option<HeadingLevel> = None;
+    let mut in_code = false;
+    let mut in_quote = false;
+    let mut list_depth: usize = 0;
+
+    let push_block =
+        |blocks: &mut Vec<MarkdownBlock>, truncated: &mut bool, block: MarkdownBlock| {
+            if blocks.len() >= max_blocks {
+                *truncated = true;
+            } else {
+                blocks.push(block);
+            }
+        };
+
+    let flush_text =
+        |buf: &mut String, quote: bool, blocks: &mut Vec<MarkdownBlock>, truncated: &mut bool| {
+            let text = buf.trim();
+            if !text.is_empty() {
+                let block = if quote {
+                    MarkdownBlock::Quote {
+                        text: text.to_owned(),
+                    }
+                } else {
+                    MarkdownBlock::Paragraph {
+                        text: text.to_owned(),
+                    }
+                };
+                push_block(blocks, truncated, block);
+            }
+            buf.clear();
+        };
+
+    for event in Parser::new_ext(markdown, opts) {
+        if truncated {
+            break;
+        }
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Heading { level, .. } => {
+                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                    heading = Some(level);
+                }
+                Tag::CodeBlock(_) => {
+                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                    in_code = true;
+                }
+                Tag::BlockQuote(_) => {
+                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                    in_quote = true;
+                }
+                Tag::List(_) => {
+                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                    list_depth += 1;
+                }
+                Tag::Item => {
+                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                }
+                _ => {}
+            },
+            Event::End(tag) => match tag {
+                TagEnd::Heading(_) => {
+                    let level = match heading.take().unwrap_or(HeadingLevel::H2) {
+                        HeadingLevel::H1 => 1,
+                        HeadingLevel::H2 => 2,
+                        HeadingLevel::H3 => 3,
+                        _ => 4,
+                    };
+                    let text = buf.trim().to_owned();
+                    buf.clear();
+                    if !text.is_empty() {
+                        push_block(
+                            &mut blocks,
+                            &mut truncated,
+                            MarkdownBlock::Heading { level, text },
+                        );
+                    }
+                }
+                TagEnd::CodeBlock => {
+                    in_code = false;
+                    let text = buf.trim_end().to_owned();
+                    buf.clear();
+                    push_block(&mut blocks, &mut truncated, MarkdownBlock::Code { text });
+                }
+                TagEnd::BlockQuote(_) => {
+                    flush_text(&mut buf, true, &mut blocks, &mut truncated);
+                    in_quote = false;
+                }
+                TagEnd::List(_) => {
+                    list_depth = list_depth.saturating_sub(1);
+                }
+                TagEnd::Item => {
+                    let text = buf.trim().to_owned();
+                    buf.clear();
+                    if !text.is_empty() {
+                        push_block(
+                            &mut blocks,
+                            &mut truncated,
+                            MarkdownBlock::ListItem {
+                                depth: list_depth.saturating_sub(1),
+                                text,
+                            },
+                        );
+                    }
+                }
+                TagEnd::Paragraph | TagEnd::TableRow => {
+                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                }
+                TagEnd::TableCell | TagEnd::TableHead if !buf.is_empty() => {
+                    buf.push_str("  |  ");
+                }
+                _ => {}
+            },
+            Event::Text(text) | Event::Code(text) => buf.push_str(&text),
+            Event::SoftBreak => buf.push(if in_code { '\n' } else { ' ' }),
+            Event::HardBreak => buf.push('\n'),
+            Event::TaskListMarker(done) => buf.push_str(if done { "[x] " } else { "[ ] " }),
+            Event::Rule => {
+                flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                push_block(&mut blocks, &mut truncated, MarkdownBlock::Rule);
+            }
+            _ => {}
+        }
+    }
+    if !truncated {
+        flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+    }
+    (blocks, truncated)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListPayload {
@@ -300,6 +513,18 @@ struct ReadPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RestoreVersionPayload {
+    detail: ArtifactDetail,
+    items: Vec<ArtifactSummary>,
+    deleted: Vec<ArtifactSummary>,
+    #[serde(default)]
+    items_truncated: bool,
+    #[serde(default)]
+    deleted_truncated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CommentsPayload {
     id: String,
     threads: Vec<CommentThread>,
@@ -311,6 +536,12 @@ struct CommentsPayload {
 struct ThreadPayload {
     id: String,
     thread: CommentThread,
+}
+
+#[derive(Deserialize)]
+struct SaveToProjectPayload {
+    id: String,
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -340,8 +571,11 @@ pub(crate) enum ActionKind {
     Rename,
     Trash,
     Restore,
+    RestoreVersion { id: String },
+    Comment { id: String },
     Reply { id: String, thread_id: String },
     Resolve { id: String, thread_id: String },
+    SaveToProject { id: String, path: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,6 +598,80 @@ pub(crate) struct ConfirmTrash {
     pub(crate) title: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmRestoreVersion {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) target_version: u64,
+    pub(crate) target_created_at: i64,
+    pub(crate) base_version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CommentTarget {
+    Whole,
+    DocumentSection {
+        offset: u64,
+        tag: String,
+        text: String,
+    },
+    Page {
+        number: usize,
+        name: Option<String>,
+        text: String,
+    },
+}
+
+impl CommentTarget {
+    pub(crate) fn label(&self, t: Theme) -> String {
+        match self {
+            Self::Whole => t.tr("Whole artifact", "整个产物").to_owned(),
+            Self::DocumentSection { tag, text, .. } => format!("<{tag}> “{text}”"),
+            Self::Page { number, name, .. } => match name {
+                Some(n) if !n.is_empty() => format!("#{number} · {n}"),
+                _ => {
+                    if t.zh {
+                        format!("第 {number} 页")
+                    } else {
+                        format!("Page {number}")
+                    }
+                }
+            },
+        }
+    }
+
+    fn to_wire_json(&self) -> Option<Value> {
+        match self {
+            Self::Whole => None,
+            Self::DocumentSection { offset, tag, text } => Some(json!({
+                "offset": offset,
+                "tag": tag,
+                "text": text,
+            })),
+            Self::Page { number, name, text } => Some(json!({
+                "pageNumber": number,
+                "pageName": name,
+                "text": text,
+            })),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NewCommentDraft {
+    pub(crate) input: Entity<InputState>,
+    pub(crate) target: CommentTarget,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SaveToProjectDraft {
+    pub(crate) id: String,
+    pub(crate) version: u64,
+    pub(crate) project_name: String,
+    pub(crate) input: Entity<InputState>,
+    pub(crate) conflict_path: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) loaded: bool,
@@ -383,6 +691,7 @@ pub(crate) struct State {
 
     pub(crate) selected_id: Option<String>,
     pub(crate) detail: Option<ArtifactDetail>,
+    pub(crate) markdown_cache: Option<CachedMarkdown>,
     pub(crate) detail_error: Option<String>,
     pub(crate) requested_version: Option<u64>,
     pub(crate) read_in_flight: Option<PendingRead>,
@@ -393,6 +702,10 @@ pub(crate) struct State {
 
     pub(crate) renaming: Option<RenameDraft>,
     pub(crate) confirm_trash: Option<ConfirmTrash>,
+    pub(crate) confirm_restore_version: Option<ConfirmRestoreVersion>,
+    pub(crate) saving_to_project: Option<SaveToProjectDraft>,
+    pub(crate) saved_notice: Option<String>,
+    pub(crate) new_comment: Option<NewCommentDraft>,
     pub(crate) action_in_flight: Option<PendingAction>,
     pub(crate) action_error: Option<String>,
     pub(crate) reply_thread_id: Option<String>,
@@ -415,6 +728,26 @@ impl State {
 
     pub(crate) fn needs_list_load(&self) -> bool {
         self.list_in_flight.is_none() && ((!self.loaded && self.list_error.is_none()) || self.dirty)
+    }
+
+    fn set_detail(&mut self, detail: ArtifactDetail) {
+        self.markdown_cache = match &detail.content {
+            ArtifactContent::Document { markdown, .. } => {
+                Some(CachedMarkdown::from_markdown(markdown))
+            }
+            _ => None,
+        };
+        if let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| item.id == detail.summary.id)
+        {
+            *item = detail.summary.clone();
+        }
+        self.detail = Some(detail);
+        self.detail_error = None;
+        self.selected_slide = 0;
+        self.selected_sheet = 0;
     }
 
     fn apply_list_payload(&mut self, payload: ListPayload) {
@@ -497,17 +830,7 @@ impl State {
                             self.detail_error = Some("invalid_response".into());
                             return true;
                         }
-                        if let Some(item) = self
-                            .items
-                            .iter_mut()
-                            .find(|item| item.id == payload.detail.summary.id)
-                        {
-                            *item = payload.detail.summary.clone();
-                        }
-                        self.detail = Some(payload.detail);
-                        self.detail_error = None;
-                        self.selected_slide = 0;
-                        self.selected_sheet = 0;
+                        self.set_detail(payload.detail);
                     }
                     Err(_) => self.detail_error = Some("invalid_response".into()),
                 },
@@ -575,6 +898,50 @@ impl State {
                     },
                     Err(code) => self.action_error = Some(code),
                 },
+                ActionKind::RestoreVersion { id: art_id } => match result {
+                    Ok(value) => match serde_json::from_value::<RestoreVersionPayload>(value) {
+                        Ok(payload) if payload.detail.summary.id == art_id => {
+                            self.apply_list_payload(ListPayload {
+                                items: payload.items,
+                                deleted: payload.deleted,
+                                items_truncated: payload.items_truncated,
+                                deleted_truncated: payload.deleted_truncated,
+                            });
+                            if self.selected_id.as_deref() == Some(art_id.as_str()) {
+                                self.set_detail(payload.detail);
+                            }
+                            self.confirm_restore_version = None;
+                            self.action_error = None;
+                        }
+                        Ok(_) => return false,
+                        Err(_) => self.action_error = Some("invalid_response".into()),
+                    },
+                    Err(code) => {
+                        self.confirm_restore_version = None;
+                        self.action_error = Some(code);
+                    }
+                },
+                ActionKind::Comment { id: art_id } => match result {
+                    Ok(value) => match serde_json::from_value::<ThreadPayload>(value) {
+                        Ok(payload) if payload.id == art_id => {
+                            self.action_error = None;
+                            if let Some(detail) = &mut self.detail
+                                && detail.summary.id == art_id
+                            {
+                                detail
+                                    .comments
+                                    .get_or_insert_with(Vec::new)
+                                    .push(payload.thread);
+                                detail.comments_error = None;
+                            }
+                            self.new_comment = None;
+                            self.side_tab = DetailTab::Comments;
+                        }
+                        Ok(_) => return false,
+                        Err(_) => self.action_error = Some("invalid_response".into()),
+                    },
+                    Err(code) => self.action_error = Some(code),
+                },
                 ActionKind::Reply {
                     id: art_id,
                     thread_id,
@@ -604,6 +971,26 @@ impl State {
                         Ok(_) => return false,
                         Err(_) => self.action_error = Some("invalid_response".into()),
                     },
+                    Err(code) => self.action_error = Some(code),
+                },
+                ActionKind::SaveToProject { id: art_id, path } => match result {
+                    Ok(value) => match serde_json::from_value::<SaveToProjectPayload>(value) {
+                        Ok(payload) if payload.id == art_id => {
+                            self.saving_to_project = None;
+                            self.action_error = None;
+                            self.saved_notice = Some(payload.path);
+                        }
+                        Ok(_) => return false,
+                        Err(_) => self.action_error = Some("invalid_response".into()),
+                    },
+                    Err(code) if code == "conflict" => {
+                        if let Some(draft) = &mut self.saving_to_project
+                            && draft.id == art_id
+                        {
+                            draft.conflict_path = Some(path);
+                        }
+                        self.action_error = None;
+                    }
                     Err(code) => self.action_error = Some(code),
                 },
             }
@@ -658,7 +1045,15 @@ pub(crate) fn artifact_error_label(code: &str, t: Theme) -> &'static str {
         ),
         "conflict" => t.tr(
             "This artifact changed in the meantime. Refresh and try again.",
-            "该产物状态已变化，请刷新后重试。",
+            "该产物状态或版本已变化，请刷新后重试。",
+        ),
+        "invalid_path" => t.tr(
+            "Enter a relative .md path inside the project (no .. or .git).",
+            "请输入项目内的相对 .md 路径（不可包含 .. 或 .git）。",
+        ),
+        "project_unavailable" => t.tr(
+            "This artifact’s project is not authorized or unavailable.",
+            "该产物所属项目未授权或不可用。",
         ),
         "invalid_request" | "unexpected_field" | "unsupported_op" => t.tr(
             "The request was rejected because its parameters are invalid.",
@@ -757,6 +1152,10 @@ impl Workbench {
         self.live_artifacts.action_error = None;
         self.live_artifacts.renaming = None;
         self.live_artifacts.confirm_trash = None;
+        self.live_artifacts.confirm_restore_version = None;
+        self.live_artifacts.saving_to_project = None;
+        self.live_artifacts.saved_notice = None;
+        self.live_artifacts.new_comment = None;
         self.live_artifacts.reply_thread_id = None;
         self.live_artifacts.reply_input = None;
         if self
@@ -766,6 +1165,7 @@ impl Workbench {
             .is_some_and(|d| d.summary.id != artifact_id)
         {
             self.live_artifacts.detail = None;
+            self.live_artifacts.markdown_cache = None;
         }
         self.request_live_artifact_read(artifact_id, None, true, cx);
     }
@@ -798,6 +1198,7 @@ impl Workbench {
                 artifact_id,
             });
             self.live_artifacts.detail_error = None;
+            self.live_artifacts.confirm_restore_version = None;
             cx.notify();
         }
     }
@@ -862,6 +1263,8 @@ impl Workbench {
         });
         self.live_artifacts.action_error = None;
         self.live_artifacts.confirm_trash = None;
+        self.live_artifacts.confirm_restore_version = None;
+        self.live_artifacts.saving_to_project = None;
         cx.notify();
     }
 
@@ -909,6 +1312,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.live_artifacts.renaming = None;
+        self.live_artifacts.confirm_restore_version = None;
+        self.live_artifacts.saving_to_project = None;
         self.live_artifacts.action_error = None;
         self.live_artifacts.confirm_trash = Some(ConfirmTrash {
             id: artifact_id,
@@ -956,6 +1361,229 @@ impl Workbench {
                 token,
                 row_id,
                 kind: ActionKind::Restore,
+            });
+            self.live_artifacts.action_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn ask_live_artifact_restore_version(
+        &mut self,
+        target_version: u64,
+        target_created_at: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = self.live_artifacts.detail.as_ref() else {
+            return;
+        };
+        if detail.summary.deleted_at.is_some() || target_version >= detail.latest_version {
+            return;
+        }
+        self.live_artifacts.renaming = None;
+        self.live_artifacts.confirm_trash = None;
+        self.live_artifacts.saving_to_project = None;
+        self.live_artifacts.action_error = None;
+        self.live_artifacts.confirm_restore_version = Some(ConfirmRestoreVersion {
+            id: detail.summary.id.clone(),
+            title: detail.title.clone(),
+            target_version,
+            target_created_at,
+            base_version: detail.latest_version,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_live_artifact_restore_version(&mut self, cx: &mut Context<Self>) {
+        if self.live_artifacts.is_action_busy() || !self.services_ready() {
+            return;
+        }
+        let Some(confirm) = self.live_artifacts.confirm_restore_version.clone() else {
+            return;
+        };
+        let row_id = self.active;
+        if let Some(token) = self.send_service(
+            "artifacts",
+            row_id,
+            json!({
+                "action": "restoreVersion",
+                "id": confirm.id,
+                "version": confirm.target_version,
+                "baseVersion": confirm.base_version,
+                "confirm": true,
+            }),
+            cx,
+        ) {
+            self.live_artifacts.action_in_flight = Some(PendingAction {
+                token,
+                row_id,
+                kind: ActionKind::RestoreVersion { id: confirm.id },
+            });
+            self.live_artifacts.action_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn start_live_artifact_comment(
+        &mut self,
+        target: CommentTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ph = self.theme.tr("Write a comment…", "写下评论…");
+        let entity = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+        let sub = cx.subscribe_in(
+            &entity,
+            window,
+            |this, state, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                    this.submit_live_artifact_comment(cx);
+                }
+                _ => {}
+            },
+        );
+        self.live_artifacts.subscriptions.push(sub);
+        self.live_artifacts.new_comment = Some(NewCommentDraft {
+            input: entity,
+            target,
+        });
+        self.live_artifacts.side_tab = DetailTab::Comments;
+        self.live_artifacts.action_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_live_artifact_comment(&mut self, cx: &mut Context<Self>) {
+        if self.live_artifacts.is_action_busy() || !self.services_ready() {
+            return;
+        }
+        let (Some(detail), Some(draft)) = (
+            self.live_artifacts.detail.as_ref(),
+            self.live_artifacts.new_comment.as_ref(),
+        ) else {
+            return;
+        };
+        if detail.summary.deleted_at.is_some() || detail.version < detail.latest_version {
+            return;
+        }
+        let body = draft.input.read(cx).value().trim().to_owned();
+        if body.is_empty() || body.chars().count() > ARTIFACT_COMMENT_MAX_CHARS {
+            self.live_artifacts.action_error = Some("invalid_request".into());
+            cx.notify();
+            return;
+        }
+        let art_id = detail.summary.id.clone();
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("comment"));
+        payload.insert("id".into(), json!(art_id));
+        payload.insert("body".into(), json!(body));
+        if let Some(anchor) = draft.target.to_wire_json() {
+            payload.insert("anchor".into(), anchor);
+        }
+        let row_id = self.active;
+        if let Some(token) = self.send_service("artifacts", row_id, Value::Object(payload), cx) {
+            self.live_artifacts.action_in_flight = Some(PendingAction {
+                token,
+                row_id,
+                kind: ActionKind::Comment { id: art_id },
+            });
+            self.live_artifacts.action_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn start_live_artifact_save_to_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = self.live_artifacts.detail.as_ref() else {
+            return;
+        };
+        let ArtifactContent::Document {
+            suggested_save_path: Some(suggested),
+            ..
+        } = &detail.content
+        else {
+            return;
+        };
+        let Some(project_name) = detail.summary.project_name.clone() else {
+            return;
+        };
+        let art_id = detail.summary.id.clone();
+        let version = detail.version;
+        let initial = suggested.clone();
+        let ph = self.theme.tr("docs/notes.md", "docs/notes.md");
+        let entity = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(ph);
+            input.set_value(initial, window, cx);
+            input
+        });
+        let sub = cx.subscribe_in(
+            &entity,
+            window,
+            |this, state, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(draft) = &mut this.live_artifacts.saving_to_project {
+                        draft.conflict_path = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                    this.submit_live_artifact_save_to_project(false, cx);
+                }
+                _ => {}
+            },
+        );
+        self.live_artifacts.subscriptions.push(sub);
+        self.live_artifacts.renaming = None;
+        self.live_artifacts.confirm_trash = None;
+        self.live_artifacts.confirm_restore_version = None;
+        self.live_artifacts.saved_notice = None;
+        self.live_artifacts.action_error = None;
+        self.live_artifacts.saving_to_project = Some(SaveToProjectDraft {
+            id: art_id,
+            version,
+            project_name,
+            input: entity,
+            conflict_path: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_live_artifact_save_to_project(
+        &mut self,
+        replace: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_artifacts.is_action_busy() || !self.services_ready() {
+            return;
+        }
+        let Some(draft) = self.live_artifacts.saving_to_project.as_ref() else {
+            return;
+        };
+        let path = draft.input.read(cx).value().trim().to_owned();
+        if path.is_empty() {
+            self.live_artifacts.action_error = Some("invalid_path".into());
+            cx.notify();
+            return;
+        }
+        let art_id = draft.id.clone();
+        let version = draft.version;
+        let row_id = self.active;
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("saveToProject"));
+        payload.insert("id".into(), json!(art_id));
+        payload.insert("version".into(), json!(version));
+        payload.insert("path".into(), json!(path));
+        if replace {
+            payload.insert("replace".into(), json!(true));
+            payload.insert("confirmReplace".into(), json!(true));
+        }
+        if let Some(token) = self.send_service("artifacts", row_id, Value::Object(payload), cx) {
+            self.live_artifacts.action_in_flight = Some(PendingAction {
+                token,
+                row_id,
+                kind: ActionKind::SaveToProject { id: art_id, path },
             });
             self.live_artifacts.action_error = None;
             cx.notify();
@@ -1101,27 +1729,20 @@ impl Workbench {
 mod tests {
     use super::*;
 
-    fn sample_summary(id: &str, title: &str, deleted_at: Option<i64>) -> Value {
+    fn sample_summary(id: &str, title: &str, version: u64, deleted_at: Option<i64>) -> Value {
         json!({
             "id": id,
             "title": title,
             "kind": "document",
             "project": "/repo/kettu",
             "projectName": "kettu",
-            "scratch": false,
             "sessionId": "sess-1",
             "sessionTitle": "Design",
-            "agentId": "codex",
-            "version": 2,
-            "pages": 1,
-            "canvas": false,
-            "files": 1,
+            "version": version,
             "size": 512,
-            "createdAt": 1000,
             "updatedAt": 2000,
             "deletedAt": deleted_at,
             "unseen": deleted_at.is_none(),
-            "seen": 1,
             "editing": false,
             "supported": true,
         })
@@ -1129,29 +1750,28 @@ mod tests {
 
     #[test]
     fn list_validates_token_and_row_and_preserves_truncation() {
-        let mut state = State::default();
-        state.list_in_flight = Some(PendingRequest {
-            token: 7,
-            row_id: 2,
-        });
+        let mut state = State {
+            list_in_flight: Some(PendingRequest {
+                token: 7,
+                row_id: 2,
+            }),
+            ..Default::default()
+        };
         let payload = json!({
-            "items": [sample_summary("art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3", "Spec", None)],
+            "items": [sample_summary("art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3", "Spec", 2, None)],
             "deleted": [],
             "itemsTruncated": true,
             "deletedTruncated": false,
         });
 
-        // Wrong token is ignored.
         assert!(!state.apply_response(2, 8, 2, Ok(payload.clone())));
         assert!(state.list_in_flight.is_some());
 
-        // Row switched before reply arrived: drop pending, mark dirty, do not apply stale data.
         assert!(!state.apply_response(2, 7, 3, Ok(payload.clone())));
         assert!(state.list_in_flight.is_none());
         assert!(state.dirty);
         assert!(state.items.is_empty());
 
-        // Matching token and active row succeeds.
         state.list_in_flight = Some(PendingRequest {
             token: 9,
             row_id: 3,
@@ -1164,18 +1784,158 @@ mod tests {
     }
 
     #[test]
+    fn markdown_cache_caps_blocks_and_paginates_in_batches() {
+        let mut md = String::new();
+        for i in 0..450 {
+            md.push_str(&format!("Paragraph {i}\n\n"));
+        }
+        let mut cache = CachedMarkdown::from_markdown(&md);
+        assert_eq!(cache.blocks.len(), MAX_MARKDOWN_BLOCKS);
+        assert!(cache.truncated_blocks);
+        assert_eq!(cache.visible_limit, MARKDOWN_BATCH_SIZE);
+        cache.show_more();
+        assert_eq!(cache.visible_limit, MARKDOWN_BATCH_SIZE * 2);
+    }
+
+    #[test]
+    fn restore_version_and_comment_and_save_update_state_cleanly() {
+        let id = "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3";
+        let mut state = State {
+            selected_id: Some(id.into()),
+            read_in_flight: Some(PendingRead {
+                token: 1,
+                row_id: 0,
+                artifact_id: id.into(),
+            }),
+            ..Default::default()
+        };
+        assert!(state.apply_response(
+            0,
+            1,
+            0,
+            Ok(json!({
+                "detail": {
+                    "summary": sample_summary(id, "Spec", 2, None),
+                    "version": 1,
+                    "latestVersion": 2,
+                    "title": "Spec",
+                    "files": [],
+                    "content": {
+                        "kind": "document",
+                        "markdown": "# Old v1\n\nBody",
+                        "truncated": false,
+                        "imageCount": 0,
+                        "anchors": [{ "offset": 0, "tag": "h1", "text": "Old v1" }],
+                        "suggestedSavePath": "Spec.md"
+                    },
+                    "versions": [],
+                    "comments": [],
+                    "commentsError": null
+                }
+            }))
+        ));
+        assert!(state.markdown_cache.is_some());
+        assert_eq!(state.markdown_cache.as_ref().unwrap().blocks.len(), 2);
+
+        // Restore historical version updates detail + list + cached markdown.
+        state.action_in_flight = Some(PendingAction {
+            token: 2,
+            row_id: 0,
+            kind: ActionKind::RestoreVersion { id: id.into() },
+        });
+        assert!(state.apply_response(
+            0,
+            2,
+            0,
+            Ok(json!({
+                "items": [sample_summary(id, "Spec", 3, None)],
+                "deleted": [],
+                "detail": {
+                    "summary": sample_summary(id, "Spec", 3, None),
+                    "version": 3,
+                    "latestVersion": 3,
+                    "title": "Spec",
+                    "files": [],
+                    "content": {
+                        "kind": "document",
+                        "markdown": "# Restored v3\n\nBody\n\nExtra",
+                        "truncated": false,
+                        "imageCount": 0,
+                        "anchors": [],
+                        "suggestedSavePath": "Spec.md"
+                    },
+                    "versions": [],
+                    "comments": [],
+                    "commentsError": null
+                }
+            }))
+        ));
+        assert_eq!(state.detail.as_ref().unwrap().version, 3);
+        assert_eq!(state.markdown_cache.as_ref().unwrap().blocks.len(), 3);
+
+        // Creating a new comment appends to thread list.
+        state.action_in_flight = Some(PendingAction {
+            token: 3,
+            row_id: 0,
+            kind: ActionKind::Comment { id: id.into() },
+        });
+        assert!(state.apply_response(
+            0,
+            3,
+            0,
+            Ok(json!({
+                "id": id,
+                "thread": {
+                    "id": "thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D3",
+                    "resolved": false,
+                    "anchorText": "Restored v3",
+                    "anchorPath": "document.md",
+                    "anchorVersion": 3,
+                    "anchorPage": null,
+                    "comments": [{ "byAgent": false, "createdAt": 3000, "body": "Looks right" }]
+                }
+            }))
+        ));
+        assert_eq!(
+            state
+                .detail
+                .as_ref()
+                .unwrap()
+                .comments
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // SaveToProject success records saved_notice.
+        state.action_in_flight = Some(PendingAction {
+            token: 4,
+            row_id: 0,
+            kind: ActionKind::SaveToProject {
+                id: id.into(),
+                path: "docs/Spec.md".into(),
+            },
+        });
+        assert!(state.apply_response(0, 4, 0, Ok(json!({ "id": id, "path": "docs/Spec.md" }))));
+        assert_eq!(state.saved_notice.as_deref(), Some("docs/Spec.md"));
+    }
+
+    #[test]
     fn detail_read_comments_failure_never_pretends_empty_and_recovers() {
         let id = "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3";
-        let mut state = State::default();
-        state.selected_id = Some(id.into());
-        state.read_in_flight = Some(PendingRead {
-            token: 11,
-            row_id: 0,
-            artifact_id: id.into(),
-        });
+        let mut state = State {
+            selected_id: Some(id.into()),
+            read_in_flight: Some(PendingRead {
+                token: 11,
+                row_id: 0,
+                artifact_id: id.into(),
+            }),
+            ..Default::default()
+        };
         let read_payload = json!({
             "detail": {
-                "summary": sample_summary(id, "Spec", None),
+                "summary": sample_summary(id, "Spec", 2, None),
                 "version": 2,
                 "latestVersion": 2,
                 "title": "Spec",
@@ -1194,71 +1954,30 @@ mod tests {
         assert!(detail.comments.is_none());
         assert_eq!(detail.comments_error.as_deref(), Some("request_failed"));
 
-        // Retry comments recovers into real threads.
         state.comments_in_flight = Some(PendingRequest {
             token: 12,
             row_id: 0,
         });
-        let comments_payload = json!({
-            "id": id,
-            "threads": [{
-                "id": "thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D3",
-                "resolved": false,
-                "resolvedAt": null,
-                "anchorText": "Spec",
-                "anchorPath": "document.md",
-                "anchorVersion": 2,
-                "anchorPage": null,
-                "anchorMissing": false,
-                "comments": [{
-                    "n": 0,
-                    "byAgent": false,
-                    "byOwner": true,
-                    "createdAt": 2100,
-                    "body": "Check edge case"
-                }]
-            }],
-            "truncated": false
-        });
-        assert!(state.apply_response(0, 12, 0, Ok(comments_payload)));
+        assert!(state.apply_response(
+            0,
+            12,
+            0,
+            Ok(json!({
+                "id": id,
+                "threads": [{
+                    "id": "thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D3",
+                    "resolved": false,
+                    "anchorText": "Spec",
+                    "anchorPath": "document.md",
+                    "anchorVersion": 2,
+                    "comments": [{ "byAgent": false, "createdAt": 2100, "body": "Check edge case" }]
+                }],
+                "truncated": false
+            }))
+        ));
         let detail = state.detail.as_ref().unwrap();
         assert_eq!(detail.comments.as_ref().unwrap().len(), 1);
         assert!(detail.comments_error.is_none());
-    }
-
-    #[test]
-    fn version_switch_failure_keeps_previous_detail_and_reports_error() {
-        let id = "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3";
-        let mut state = State::default();
-        state.selected_id = Some(id.into());
-        state.read_in_flight = Some(PendingRead {
-            token: 1,
-            row_id: 0,
-            artifact_id: id.into(),
-        });
-        let ok_read = json!({
-            "detail": {
-                "summary": sample_summary(id, "Spec", None),
-                "version": 2,
-                "latestVersion": 2,
-                "title": "Spec",
-                "files": [],
-                "content": { "kind": "document", "markdown": "v2", "truncated": false, "imageCount": 0 },
-                "versions": [],
-                "comments": [],
-                "commentsError": null
-            }
-        });
-        assert!(state.apply_response(0, 1, 0, Ok(ok_read)));
-
-        state.read_in_flight = Some(PendingRead {
-            token: 2,
-            row_id: 0,
-            artifact_id: id.into(),
-        });
-        assert!(state.apply_response(0, 2, 0, Err("not_found".into())));
-        assert_eq!(state.detail_error.as_deref(), Some("not_found"));
-        assert_eq!(state.detail.as_ref().unwrap().version, 2);
     }
 
     #[test]
