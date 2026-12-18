@@ -184,6 +184,17 @@ impl History {
         }
     }
 
+    fn matches_pending(&self, id: usize, token: u32) -> bool {
+        token != 0
+            && matches!(
+                self.stage,
+                Stage::Pending {
+                    id: row,
+                    token: request
+                } if row == id && request == token
+            )
+    }
+
     fn receive(
         &mut self,
         id: usize,
@@ -299,11 +310,33 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.current_history_query(cx);
+        if token == 0 {
+            if self
+                .finder
+                .resources
+                .receive(id, token, self.active, result)
+            {
+                self.finder.global.invalidate();
+                cx.notify();
+            }
+            return;
+        }
+        if self.finder.history.matches_pending(id, token) {
+            let current = self.current_history_query(cx);
+            if self
+                .finder
+                .history
+                .receive(id, token, current, result, &self.sessions)
+            {
+                self.finder.global.invalidate();
+                cx.notify();
+            }
+            return;
+        }
         if self
             .finder
-            .history
-            .receive(id, token, current, result, &self.sessions)
+            .resources
+            .receive(id, token, self.active, result)
         {
             self.finder.global.invalidate();
             cx.notify();
@@ -312,6 +345,7 @@ impl Workbench {
 
     pub(crate) fn disconnect_search(&mut self) {
         self.finder.history = History::default();
+        self.finder.resources.disconnect();
         self.finder.reveal = None;
         self.finder.global.clear_results();
     }

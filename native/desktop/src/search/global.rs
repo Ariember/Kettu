@@ -23,6 +23,7 @@ use super::index::{
     snippet_around,
 };
 use super::live::{Notice, listed_key};
+use super::resources::{LiveResourcesStamp, ResourceBanner};
 
 const RECENT_LIMIT: usize = 6;
 const ALL_GROUP_LIMIT: usize = 3;
@@ -88,18 +89,8 @@ impl GlobalScope {
         Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
     }
 
-    fn available(live: bool) -> &'static [Self] {
-        if live {
-            &[
-                Self::All,
-                Self::Sessions,
-                Self::Conversations,
-                Self::Projects,
-                Self::Settings,
-            ]
-        } else {
-            &Self::ALL
-        }
+    fn available(_live: bool) -> &'static [Self] {
+        &Self::ALL
     }
 
     fn tab_index(self, live: bool) -> usize {
@@ -169,7 +160,7 @@ impl GlobalScope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EntryKind {
+pub(super) enum EntryKind {
     Session,
     Bot,
     Task,
@@ -402,7 +393,7 @@ impl GlobalAction {
 }
 
 #[derive(Clone, Debug)]
-enum GlobalTarget {
+pub(super) enum GlobalTarget {
     Session {
         index: usize,
         archived: bool,
@@ -423,31 +414,41 @@ enum GlobalTarget {
     },
     Workflow(String),
     Routine(String),
+    LiveBot(String),
+    LiveTask(String),
+    LiveWorkflow(String),
+    LiveArtifact(String),
+    LiveRoutine(String),
     Section(SectionId),
     Action(GlobalAction),
     SwitchScope(GlobalScope),
 }
 
-#[derive(Clone, Copy, Debug)]
-enum LeadingVisual {
+#[derive(Clone, Debug)]
+pub(super) enum LeadingVisual {
     Glyph(&'static str),
     Agent(&'static str),
+    Bot {
+        palette: crate::pages::kit::BotPalette,
+        label: String,
+    },
     Folder,
 }
 
 #[derive(Clone, Debug)]
-struct SearchCandidate {
-    kind: EntryKind,
-    visual: LeadingVisual,
-    title: String,
-    meta: Option<String>,
-    detail: Option<String>,
-    trailing: Option<String>,
-    shortcut: Option<&'static str>,
-    folded_primary: String,
-    folded_haystack: String,
-    recency: i64,
-    target: GlobalTarget,
+pub(super) struct SearchCandidate {
+    pub(super) kind: EntryKind,
+    pub(super) visual: LeadingVisual,
+    pub(super) title: String,
+    pub(super) meta: Option<String>,
+    pub(super) detail: Option<String>,
+    pub(super) trailing: Option<String>,
+    pub(super) shortcut: Option<&'static str>,
+    pub(super) exact_terms: Vec<String>,
+    pub(super) folded_primary: String,
+    pub(super) folded_haystack: String,
+    pub(super) recency: i64,
+    pub(super) target: GlobalTarget,
 }
 
 #[derive(Clone, Debug)]
@@ -486,6 +487,7 @@ struct GlobalCacheKey {
     sessions: Vec<SessionMetaStamp>,
     live: bool,
     history_token: Option<u32>,
+    resources_stamp: LiveResourcesStamp,
     active_session: usize,
     catalog_revision: u64,
     query: String,
@@ -563,7 +565,13 @@ fn match_tier(candidate: &SearchCandidate, folded_query: &str, words: &[String])
     if words.is_empty() || candidate.kind == EntryKind::Conversation {
         return 0;
     }
-    if !folded_query.is_empty() && candidate.folded_primary == folded_query {
+    if !folded_query.is_empty()
+        && (candidate.folded_primary == folded_query
+            || candidate
+                .exact_terms
+                .iter()
+                .any(|term| term == folded_query))
+    {
         return 3;
     }
     if words
@@ -677,12 +685,9 @@ impl Workbench {
             .global
             .rows
             .iter()
-            .filter_map(|row| {
-                if let GlobalTarget::Workflow(id) = &row.target {
-                    Some(id.as_str())
-                } else {
-                    None
-                }
+            .filter_map(|row| match &row.target {
+                GlobalTarget::Workflow(id) | GlobalTarget::LiveWorkflow(id) => Some(id.as_str()),
+                _ => None,
             })
             .collect()
     }
@@ -724,6 +729,7 @@ impl Workbench {
             sessions: session_stamps,
             live,
             history_token: self.finder.history.hits().map(|(token, _)| token),
+            resources_stamp: self.live_resources_stamp(t),
             active_session: self.active,
             catalog_revision: if live {
                 0
@@ -783,6 +789,7 @@ impl Workbench {
                     detail: Some(hit.snippet.clone()),
                     trailing: hit.matches.map(|count| message_badge(count as usize, t)),
                     shortcut: None,
+                    exact_terms: Vec::new(),
                     folded_primary: String::new(),
                     folded_haystack: String::new(),
                     recency: -(rank as i64),
@@ -847,6 +854,7 @@ impl Workbench {
                 detail: None,
                 trailing: (!trailing_parts.is_empty()).then(|| trailing_parts.join(" · ")),
                 shortcut: None,
+                exact_terms: Vec::new(),
                 folded_primary: title_folded,
                 folded_haystack: hay,
                 recency,
@@ -874,6 +882,7 @@ impl Workbench {
                 detail: None,
                 trailing: Some(trail),
                 shortcut: None,
+                exact_terms: Vec::new(),
                 folded_primary: folded.clone(),
                 folded_haystack: folded,
                 recency: rec,
@@ -899,6 +908,7 @@ impl Workbench {
                 detail: None,
                 trailing: Some(artifact.version().to_owned()),
                 shortcut: None,
+                exact_terms: Vec::new(),
                 folded_primary: fold_str(title),
                 folded_haystack: hay,
                 recency: 35_000 - artifact as i64 * 1_000 - idx as i64,
@@ -909,6 +919,9 @@ impl Workbench {
             });
         }
         self.finder.global.cache_key = Some(key);
+        if live {
+            self.collect_live_resource_candidates(t, &mut candidates);
+        }
         // In a fresh workspace the built-in templates belong to the marketplace.
         // User-created or edited drafts remain searchable before the first chat.
         for (wf_ix, wf) in self.catalog.workflows.iter().enumerate() {
@@ -934,6 +947,7 @@ impl Workbench {
                 detail: None,
                 trailing: Some(trail),
                 shortcut: None,
+                exact_terms: Vec::new(),
                 folded_primary: fold_str(&name),
                 folded_haystack: hay,
                 recency: 20_000 - wf_ix as i64,
@@ -960,6 +974,7 @@ impl Workbench {
                 detail: None,
                 trailing: Some(sched),
                 shortcut: None,
+                exact_terms: Vec::new(),
                 folded_primary: fold_str(&name),
                 folded_haystack: hay,
                 recency: 24_000 - r_ix as i64,
@@ -995,6 +1010,7 @@ impl Workbench {
                 detail: None,
                 trailing: None,
                 shortcut: None,
+                exact_terms: Vec::new(),
                 folded_primary: fold_str(&title),
                 folded_haystack: hay,
                 recency: 5_000 - sec_ix as i64,
@@ -1019,6 +1035,7 @@ impl Workbench {
                 detail: None,
                 trailing: None,
                 shortcut: act.shortcut_action(),
+                exact_terms: Vec::new(),
                 folded_primary: fold_str(&title),
                 folded_haystack: hay,
                 recency: 1_000 - act_ix as i64,
@@ -1081,7 +1098,7 @@ impl Workbench {
             for c in items {
                 let row_ix = rows.len();
                 rows.push(GlobalRow {
-                    visual: c.visual,
+                    visual: c.visual.clone(),
                     title: c.title.clone(),
                     meta: c.meta.clone(),
                     detail: c.detail.clone(),
@@ -1304,6 +1321,21 @@ impl Workbench {
                 self.ensure_inputs(window, cx);
                 self.open_routine_detail(&routine_id, window, cx);
             }
+            GlobalTarget::LiveBot(bot_id) => {
+                self.open_live_search_bot(bot_id, window, cx);
+            }
+            GlobalTarget::LiveTask(task_id) => {
+                self.open_live_search_task(task_id, window, cx);
+            }
+            GlobalTarget::LiveWorkflow(workflow_id) => {
+                self.open_live_search_workflow(workflow_id, window, cx);
+            }
+            GlobalTarget::LiveArtifact(artifact_id) => {
+                self.open_live_search_artifact(artifact_id, window, cx);
+            }
+            GlobalTarget::LiveRoutine(routine_id) => {
+                self.open_live_search_routine(routine_id, window, cx);
+            }
             GlobalTarget::Section(section) => {
                 self.settings.open_section(section);
                 self.navigate(Page::Settings, window, cx);
@@ -1422,22 +1454,50 @@ impl Workbench {
         let trimmed = query_raw.trim();
         let composing = input.read(cx).is_composing();
         let notice = self.sync_history_query(trimmed, composing, cx);
+        let scope = self.finder.global.scope;
+        let resource_banner = if notice.is_some_and(Notice::invalid_query) {
+            None
+        } else {
+            self.sync_live_search_resources(scope, cx)
+        };
         if notice.is_some_and(Notice::invalid_query) {
             self.finder.global.clear_results();
         } else {
             self.sync_global_results(trimmed);
         }
 
-        let scope = self.finder.global.scope;
         let notice = notice.filter(|n| {
             n.invalid_query() || matches!(scope, GlobalScope::All | GlobalScope::Conversations)
         });
+        let resource_banner = resource_banner.filter(|banner| {
+            !(matches!(banner, ResourceBanner::LoadingMore) && notice == Some(Notice::Searching))
+        });
+        let empty_resource_banner = if self.finder.global.rows.is_empty()
+            && notice.is_none()
+            && resource_banner
+                .as_ref()
+                .is_some_and(ResourceBanner::replaces_empty)
+        {
+            resource_banner.clone()
+        } else {
+            None
+        };
+        let top_resource_banner = if empty_resource_banner.is_some() {
+            None
+        } else {
+            resource_banner
+        };
         let card_w = (w - 32.).clamp(320., 600.);
         let compact = card_w < 480.;
         let left = ((w - card_w) * 0.5).max(16.);
         let top = (h * 0.12).clamp(16., 96.);
-        let notice_h = if notice.is_some() { 40. } else { 0. };
-        let max_list_h = (h - 240. - notice_h).clamp(180., 420.);
+        let notice_h = if notice.is_some() { 40. } else { 0. }
+            + if top_resource_banner.is_some() {
+                40.
+            } else {
+                0.
+            };
+        let max_list_h = (h - 240. - notice_h).clamp(160., 420.);
 
         let include_archived = self.finder.global.include_archived;
         let show_archived_toggle = !live && scope.supports_archived();
@@ -1628,6 +1688,8 @@ impl Workbench {
         // 3. Results list or empty state
         let list_body: AnyElement = if self.finder.global.rows.is_empty() && notice.is_some() {
             div().into_any_element()
+        } else if let Some(ref banner) = empty_resource_banner {
+            self.render_global_resource_empty(banner, scope, input, cx)
         } else if self.finder.global.rows.is_empty() {
             self.render_global_empty(trimmed, input, cx)
         } else {
@@ -1672,9 +1734,13 @@ impl Workbench {
                         let is_selected = row_ix == selected;
                         let has_detail = item.detail.is_some();
 
-                        let leading = match item.visual {
+                        let leading = match &item.visual {
                             LeadingVisual::Agent(agent) => {
                                 icon(agent, 16., agent_mark_color(agent, t)).into_any_element()
+                            }
+                            LeadingVisual::Bot { palette, label } => {
+                                crate::pages::kit::bot_avatar_box(*palette, label, 20., t)
+                                    .into_any_element()
                             }
                             LeadingVisual::Folder => {
                                 icon("FolderMark", 17., t.c("project-folder-body"))
@@ -1865,6 +1931,40 @@ impl Workbench {
                         }),
                 )
             })
+            .when_some(top_resource_banner, |card, banner| {
+                let focus = input.clone();
+                let retry = t.tr("Retry", "重试");
+                card.child(
+                    row()
+                        .w_full()
+                        .min_h(px(40.))
+                        .px(px(14.))
+                        .gap(px(8.))
+                        .text_size(px(12.5))
+                        .text_color(t.c("text-secondary"))
+                        .child(div().flex_1().min_w_0().child(banner.label(t)))
+                        .when(banner.retryable(), |line| {
+                            line.child(
+                                row()
+                                    .id("resource-search-retry")
+                                    .role(gpui::Role::Button)
+                                    .aria_label(retry)
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .text_color(t.c("shell-row"))
+                                    .hover(|s| s.bg(t.c("bg-hover")))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.retry_live_search_resources(scope, cx);
+                                        focus.update(cx, |input, cx| input.focus(window, cx));
+                                    }))
+                                    .child(retry),
+                            )
+                        }),
+                )
+            })
             .child(list_body);
 
         if !compact {
@@ -1919,6 +2019,58 @@ impl Workbench {
         card.into_any_element()
     }
 
+    fn render_global_resource_empty(
+        &self,
+        banner: &ResourceBanner,
+        scope: GlobalScope,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let focus_inp = input.clone();
+        let retry = t.tr("Retry", "重试");
+        col()
+            .w_full()
+            .py(px(30.))
+            .px(px(16.))
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .max_w(px(460.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("shell-row"))
+                    .text_center()
+                    .child(banner.label(t)),
+            )
+            .when(banner.retryable(), |el| {
+                el.child(
+                    row()
+                        .id("empty-resource-retry")
+                        .role(gpui::Role::Button)
+                        .aria_label(retry)
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .hover(|s| s.bg(t.c("bg-hover")).border_color(t.c("border-strong")))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-row"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.retry_live_search_resources(scope, cx);
+                            focus_inp.update(cx, |state, cx| state.focus(window, cx));
+                        }))
+                        .child(retry),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_global_empty(
         &self,
         trimmed: &str,
@@ -1956,16 +2108,10 @@ impl Workbench {
         };
 
         let subline: Option<String> = if !trimmed.is_empty() && !short_conv {
-            Some(if self.live.is_some() && scope == GlobalScope::All {
+            Some(if scope == GlobalScope::All {
                 t.tr(
-                    "Searched local sessions, conversations, projects, settings and actions.",
-                    "已搜索本机会话、对话、项目、设置和操作。",
-                )
-                .to_owned()
-            } else if scope == GlobalScope::All {
-                t.tr(
-                    "Searched sessions, Bots, tasks, conversations, artifacts, routines, projects, settings and actions.",
-                    "搜了会话、Bot、需求、对话、产物、定时任务、项目、设置和操作。",
+                    "Searched sessions, Bots, tasks, workflows, conversations, artifacts, routines, projects, settings and actions.",
+                    "已搜索会话、Bot、需求、工作流、对话、产物、定时任务、项目、设置和操作。",
                 )
                 .to_owned()
             } else if t.zh {
@@ -2138,6 +2284,7 @@ fn collect_conversation_hits(
             detail: Some(snippet),
             trailing: Some(trailing),
             shortcut: None,
+            exact_terms: Vec::new(),
             folded_primary: fold_str(&session.title),
             folded_haystack: String::new(),
             recency: 28_000 - s_ix as i64 + (matched_msgs.min(999) as i64),
@@ -2160,15 +2307,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_tabs_skip_sample_scopes_in_both_directions() {
+    fn live_tabs_cover_all_ten_scopes_in_both_directions() {
         use GlobalScope::*;
-        assert_eq!(Sessions.step(1, true), Conversations);
-        assert_eq!(Conversations.step(-1, true), Sessions);
-        assert_eq!(Conversations.step(1, true), Projects);
-        assert_eq!(Settings.step(1, true), All);
-        assert_eq!(All.step(-1, true), Settings);
-        assert_eq!(Sessions.step(1, false), Bots);
-        assert_eq!(Conversations.step(1, false), Artifacts);
+        let order = [
+            All,
+            Sessions,
+            Bots,
+            Tasks,
+            Workflows,
+            Conversations,
+            Artifacts,
+            Routines,
+            Projects,
+            Settings,
+        ];
+        for (i, &scope) in order.iter().enumerate() {
+            let next = order[(i + 1) % order.len()];
+            let prev = order[(i + order.len() - 1) % order.len()];
+            assert_eq!(scope.step(1, true), next);
+            assert_eq!(scope.step(-1, true), prev);
+            assert_eq!(scope.step(1, false), next);
+            assert_eq!(scope.step(-1, false), prev);
+        }
+    }
+
+    #[test]
+    fn exact_terms_rank_bot_handles_and_workflow_ids_highest() {
+        let bot = SearchCandidate {
+            kind: EntryKind::Bot,
+            visual: LeadingVisual::Glyph("BotIcon"),
+            title: "Release Helper".into(),
+            meta: Some("@ops".into()),
+            detail: None,
+            trailing: None,
+            shortcut: None,
+            exact_terms: vec!["release helper".into(), "@ops".into(), "ops".into()],
+            folded_primary: "release helper @ops ops".into(),
+            folded_haystack: "release helper @ops ops deploy".into(),
+            recency: 100,
+            target: GlobalTarget::LiveBot("bot-1".into()),
+        };
+        let words_handle = query_words("@ops");
+        assert_eq!(match_tier(&bot, "@ops", &words_handle), 3);
+        let words_raw = query_words("ops");
+        assert_eq!(match_tier(&bot, "ops", &words_raw), 3);
+        let words_meta = query_words("deploy");
+        assert_eq!(match_tier(&bot, "deploy", &words_meta), 1);
     }
 
     #[test]

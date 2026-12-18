@@ -3,6 +3,7 @@ mod global;
 mod index;
 mod live;
 mod outline;
+mod resources;
 
 use gpui::{AnyElement, Context, Entity, KeyDownEvent, Subscription, Window, prelude::*};
 use gpui_component::input::{InputEvent, InputState};
@@ -28,6 +29,7 @@ pub(crate) struct Search {
     index: IndexStore,
     global: GlobalState,
     history: live::History,
+    resources: resources::LiveResources,
     reveal: Option<live::Reveal>,
     find: FindState,
     outline: OutlineState,
@@ -92,17 +94,10 @@ impl Workbench {
             self.finder.last_zh = Some(zh);
             let t = self.theme;
             if let Some(inp) = self.finder.global_input.clone() {
-                let ph = if self.live.is_some() {
-                    t.tr(
-                        "Search sessions and local history",
-                        "搜索会话和本机历史消息",
-                    )
-                } else {
-                    t.tr(
-                        "Search sessions, Bots, tasks and more",
-                        "搜索会话、Bot、需求、产物等",
-                    )
-                };
+                let ph = t.tr(
+                    "Search sessions, Bots, tasks and more",
+                    "搜索会话、Bot、需求、产物等",
+                );
                 inp.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
             }
             if let Some(inp) = self.finder.find_input.clone() {
@@ -136,6 +131,7 @@ impl Workbench {
         match mode {
             Mode::Global => {
                 self.finder.global.reset_for_open();
+                self.finder.resources.clear_errors_for_reopen();
                 if let Some(inp) = self.finder.global_input.clone() {
                     inp.update(cx, |s, cx| {
                         s.set_value(String::new(), window, cx);
