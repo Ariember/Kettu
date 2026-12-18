@@ -2,6 +2,7 @@ mod artifact_picker;
 mod attachments;
 pub(crate) use attachments::Submission;
 mod builtin_commands;
+mod cache_notice;
 mod completions;
 mod input_history;
 mod lightbox;
@@ -761,6 +762,7 @@ pub(crate) struct Composer {
     pub(crate) lightbox: Option<lightbox::ImageLightbox>,
     pub(crate) open_menu: Option<ComposerMenu>,
     pub(crate) worktree: worktree::State,
+    cache_notice: cache_notice::State,
     usage: usage::State,
     input_history: input_history::InputHistory,
     highlight: completions::Highlight,
@@ -875,6 +877,7 @@ impl Composer {
             lightbox: None,
             open_menu: None,
             worktree,
+            cache_notice: cache_notice::State::default(),
             usage: usage::State::default(),
             input_history: input_history::InputHistory::default(),
             highlight: completions::Highlight::default(),
@@ -3628,6 +3631,7 @@ impl Workbench {
         let trays = [
             self.recovery_tray(index, width, cx),
             rewind_tray,
+            self.cache_drop_tray(index, width, cx),
             in_workflow
                 .then(|| self.render_workflow_cap(index, width, cx))
                 .flatten(),

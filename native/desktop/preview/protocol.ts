@@ -1912,6 +1912,87 @@ function displayBackgroundDigest(background: SessionView['background']): string 
   return digest
 }
 
+export type DisplayCacheDropReason = 'model_changed' | 'compacted' | 'expired'
+
+export interface DisplayCacheDrop {
+  at: number
+  baselineShare: number
+  currentShare: number
+  baselineCacheRead: number
+  currentCacheRead: number
+  currentTotalInput: number
+  missedTokens: number
+  reason: DisplayCacheDropReason | null
+  extraCostUsd: number | null
+}
+
+const CACHE_DROP_REASONS = new Set<DisplayCacheDropReason>([
+  'model_changed',
+  'compacted',
+  'expired',
+])
+const CACHE_DROP_MIN_EXTRA_COST_USD = 0.01
+const CACHE_DROP_MAX_EXTRA_COST_USD = 1_000_000
+
+function finiteShare(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+    ? value
+    : null
+}
+
+function nonNegInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+export function displayCacheDrop(raw: SessionView['cacheDrop']): DisplayCacheDrop | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const at =
+    typeof raw.at === 'number' && Number.isSafeInteger(raw.at) && raw.at > 0 ? raw.at : null
+  const baselineShare = finiteShare(raw.baselineShare)
+  const currentShare = finiteShare(raw.currentShare)
+  const baselineCacheRead = nonNegInt(raw.baselineCacheRead)
+  const currentCacheRead = nonNegInt(raw.currentCacheRead)
+  const currentTotalInput = nonNegInt(raw.currentTotalInput)
+  const missedTokens = nonNegInt(raw.missedTokens)
+  if (
+    at === null ||
+    baselineShare === null ||
+    currentShare === null ||
+    baselineCacheRead === null ||
+    currentCacheRead === null ||
+    currentTotalInput === null ||
+    missedTokens === null ||
+    currentTotalInput <= 0 ||
+    baselineCacheRead <= 0 ||
+    currentCacheRead > currentTotalInput ||
+    missedTokens > currentTotalInput
+  ) {
+    return null
+  }
+  const reason =
+    typeof raw.reason === 'string' && CACHE_DROP_REASONS.has(raw.reason as DisplayCacheDropReason)
+      ? (raw.reason as DisplayCacheDropReason)
+      : null
+  const extraCostUsd =
+    typeof raw.extraCostUsd === 'number' &&
+    Number.isFinite(raw.extraCostUsd) &&
+    raw.extraCostUsd >= CACHE_DROP_MIN_EXTRA_COST_USD &&
+    raw.extraCostUsd <= CACHE_DROP_MAX_EXTRA_COST_USD
+      ? raw.extraCostUsd
+      : null
+  return {
+    at,
+    baselineShare,
+    currentShare,
+    baselineCacheRead,
+    currentCacheRead,
+    currentTotalInput,
+    missedTokens,
+    reason,
+    extraCostUsd,
+  }
+}
+
 // Limit the UI replica to display values. Full choices, paths, environment,
 // commands and connection settings stay in the host.
 export interface DisplayInfo {
@@ -1931,6 +2012,7 @@ export interface DisplayInfo {
   context: ReturnType<typeof displayContext>
   usage: ReturnType<typeof displayUsage>
   plan: DisplayPlan | null
+  cacheDrop?: DisplayCacheDrop | null
   interruption?: WireInterruption | null
   swarmSupported?: boolean
   swarm?: DisplaySwarm
@@ -1952,6 +2034,7 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
     usage.size > 0 &&
     Number.isSafeInteger(usage.used) &&
     usage.used >= 0
+  const cacheDrop = displayCacheDrop(session.cacheDrop)
   const interruption = projectInterruption(session)
   const swarmSupported = hasSwarmSlashCommand(session.commands)
   const swarm = displaySwarm(session)
@@ -1971,6 +2054,7 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
     context: displayContext(session),
     usage: displayUsage(session),
     plan,
+    ...(cacheDrop ? { cacheDrop } : {}),
     ...(interruption ? { interruption } : {}),
     ...(swarmSupported ? { swarmSupported: true } : {}),
     ...(swarm ? { swarm } : {}),
@@ -1999,6 +2083,7 @@ function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
     isDeepStrictEqual(a.context, b.context) &&
     isDeepStrictEqual(a.usage, b.usage) &&
     isDeepStrictEqual(a.plan, b.plan) &&
+    isDeepStrictEqual(a.cacheDrop ?? null, b.cacheDrop ?? null) &&
     isDeepStrictEqual(a.interruption ?? null, b.interruption ?? null)
   )
 }

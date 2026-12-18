@@ -25,6 +25,8 @@ pub(crate) struct HostInfo {
     pub(crate) usage: Option<SessionUsage>,
     pub(crate) plan: Option<UsagePlan>,
     #[serde(default)]
+    pub(crate) cache_drop: Option<PromptCacheDrop>,
+    #[serde(default)]
     pub(crate) interruption: Option<crate::recovery_live::Interruption>,
     #[serde(default)]
     pub(crate) swarm_supported: bool,
@@ -32,6 +34,63 @@ pub(crate) struct HostInfo {
     pub(crate) swarm: Option<SwarmSnapshot>,
     #[serde(default)]
     pub(crate) background_digest: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheDropReason {
+    ModelChanged,
+    Compacted,
+    Expired,
+}
+
+fn deserialize_cache_drop_reason<'de, D>(
+    deserializer: D,
+) -> Result<Option<CacheDropReason>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(match raw.as_deref() {
+        Some("model_changed") => Some(CacheDropReason::ModelChanged),
+        Some("compacted") => Some(CacheDropReason::Compacted),
+        Some("expired") => Some(CacheDropReason::Expired),
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PromptCacheDrop {
+    pub(crate) at: i64,
+    pub(crate) baseline_share: f64,
+    pub(crate) current_share: f64,
+    pub(crate) baseline_cache_read: u64,
+    pub(crate) current_cache_read: u64,
+    pub(crate) current_total_input: u64,
+    pub(crate) missed_tokens: u64,
+    #[serde(default, deserialize_with = "deserialize_cache_drop_reason")]
+    pub(crate) reason: Option<CacheDropReason>,
+    #[serde(default)]
+    pub(crate) extra_cost_usd: Option<f64>,
+}
+
+impl PromptCacheDrop {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.at > 0
+            && self.baseline_share.is_finite()
+            && (0.0..=1.0).contains(&self.baseline_share)
+            && self.current_share.is_finite()
+            && (0.0..=1.0).contains(&self.current_share)
+            && self.baseline_cache_read > 0
+            && self.current_total_input > 0
+            && self.current_cache_read <= self.current_total_input
+            && self.missed_tokens <= self.current_total_input
+    }
+
+    pub(crate) fn valid_extra_cost_usd(&self) -> Option<f64> {
+        self.extra_cost_usd
+            .filter(|cost| cost.is_finite() && (0.01..=1_000_000.0).contains(cost))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -1175,5 +1234,49 @@ mod tests {
             });
             assert_eq!(session.workspace_folder(), None);
         }
+    }
+
+    #[test]
+    fn host_info_deserializes_cache_drop_and_ignores_unknown_reason() {
+        let info: HostInfo = serde_json::from_value(serde_json::json!({
+            "cacheDrop": {
+                "at": 1_700_000_000_123_i64,
+                "baselineShare": 0.9,
+                "currentShare": 0.2,
+                "baselineCacheRead": 45_000,
+                "currentCacheRead": 10_000,
+                "currentTotalInput": 50_000,
+                "missedTokens": 40_000,
+                "reason": "model_changed",
+                "extraCostUsd": 0.12
+            }
+        }))
+        .unwrap();
+        let drop = info.cache_drop.unwrap();
+        assert!(drop.is_valid());
+        assert_eq!(drop.reason, Some(CacheDropReason::ModelChanged));
+        assert_eq!(drop.valid_extra_cost_usd(), Some(0.12));
+
+        let unknown: HostInfo = serde_json::from_value(serde_json::json!({
+            "cacheDrop": {
+                "at": 1_700_000_000_999_i64,
+                "baselineShare": 0.85,
+                "currentShare": 0.3,
+                "baselineCacheRead": 30_000,
+                "currentCacheRead": 9_000,
+                "currentTotalInput": 30_000,
+                "missedTokens": 21_000,
+                "reason": "future_unrecognized_reason",
+                "extraCostUsd": 0.002
+            }
+        }))
+        .unwrap();
+        let drop = unknown.cache_drop.unwrap();
+        assert!(drop.is_valid());
+        assert_eq!(drop.reason, None);
+        assert_eq!(drop.valid_extra_cost_usd(), None);
+
+        let cleared: HostInfo = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(cleared.cache_drop, None);
     }
 }

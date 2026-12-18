@@ -588,7 +588,7 @@ impl Default for Settings {
             collapse_after_turn: false,
             outline_summaries: true,
             web_link_previews: true,
-            prompt_cache_drop_notice: true,
+            prompt_cache_drop_notice: false,
             prompt_cache_notices: true,
             conversation_width: 1,
             wrap_code_blocks: false,

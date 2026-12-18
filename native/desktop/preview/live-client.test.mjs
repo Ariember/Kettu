@@ -1149,6 +1149,150 @@ export async function verifyWorkspaceLexicalBoundaries(sessionWorkspaceFolder) {
   }
 }
 
+async function verifyCacheDropProjection(LiveClient, displayCacheDrop) {
+  assert.equal(displayCacheDrop(null), null)
+  assert.equal(displayCacheDrop(undefined), null)
+  assert.equal(displayCacheDrop('bad'), null)
+
+  const base = {
+    at: 1_700_000_000_123,
+    baselineShare: 0.92,
+    currentShare: 0.25,
+    baselineCacheRead: 46_000,
+    currentCacheRead: 12_500,
+    currentTotalInput: 50_000,
+    missedTokens: 37_500,
+    reason: 'expired',
+    extraCostUsd: 0.14,
+  }
+  assert.deepEqual(
+    displayCacheDrop({
+      ...base,
+      secret: 'do-not-leak',
+      path: '/private/repo',
+      prompt: 'user text',
+      sessionId: 'sess-1',
+    }),
+    base,
+  )
+  assert.deepEqual(displayCacheDrop({ ...base, reason: 'custom_text_leak', extraCostUsd: 0.005 }), {
+    ...base,
+    reason: null,
+    extraCostUsd: null,
+  })
+  assert.deepEqual(displayCacheDrop({ ...base, extraCostUsd: Number.POSITIVE_INFINITY }), {
+    ...base,
+    extraCostUsd: null,
+  })
+  for (const invalid of [
+    { ...base, at: 0 },
+    { ...base, at: -5 },
+    { ...base, baselineShare: 1.2 },
+    { ...base, currentShare: -0.1 },
+    { ...base, currentShare: Number.NaN },
+    { ...base, currentTotalInput: 0, currentCacheRead: 0, missedTokens: 0 },
+    { ...base, baselineCacheRead: 0 },
+    { ...base, currentCacheRead: 50_001 },
+    { ...base, missedTokens: 50_001 },
+    { ...base, baselineCacheRead: -1 },
+  ]) {
+    assert.equal(displayCacheDrop(invalid), null)
+  }
+
+  // End-to-end live session.patches projection and clearing.
+  const project = await realpath(tmpdir())
+  const saved = {
+    id: 'cache-sess',
+    agentId: 'codex',
+    projectPath: project,
+    title: 'Cache check',
+    status: 'ready',
+    origin: 'user',
+    createdAt: 1000,
+    updatedAt: 2000,
+    permissionCount: 0,
+  }
+  const frames = []
+  const port = {
+    async request(method) {
+      if (method === 'projects.list') return [{ name: 'project', path: project, missing: false }]
+      if (method === 'sessions.list') return [saved]
+      if (method === 'agents.list') return []
+      if (method === 'sessions.open') {
+        return {
+          session: {
+            ...saved,
+            config: [],
+            commands: [],
+            queue: [],
+            queuePaused: false,
+            usage: null,
+            context: null,
+            turnStartedAt: null,
+            cacheDrop: null,
+          },
+          entries: [],
+          older: null,
+          plan: null,
+          seq: 1,
+        }
+      }
+      if (
+        method === 'sessions.watch' ||
+        method === 'sessions.unwatch' ||
+        method === 'sessions.show'
+      )
+        return {}
+      throw new Error(`unexpected ${method}`)
+    },
+  }
+  const client = new LiveClient(port, (frame) => frames.push(frame))
+  await client.start()
+  frames.length = 0
+  client.processLine(JSON.stringify({ v: 1, op: 'open', id: 1, epoch: 1, session: saved.id }))
+  await client.drain()
+  const opened = frames.find((f) => f.op === 'thread' && f.id === 1)
+  assert.ok(opened)
+  assert.equal(opened.info.cacheDrop, undefined)
+
+  frames.length = 0
+  client.receive({
+    type: 'session.patches',
+    batch: {
+      sessionId: saved.id,
+      seq: 2,
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            status: 'ready',
+            cacheDrop: { ...base, reason: 'compacted', secret: 'hidden', path: '/secret' },
+          },
+        },
+      ],
+    },
+  })
+  const dropped = frames.find((f) => f.op === 'thread' && f.id === 1)
+  assert.ok(dropped)
+  assert.deepEqual(dropped.info.cacheDrop, { ...base, reason: 'compacted' })
+  assert.equal('secret' in dropped.info.cacheDrop, false)
+  assert.equal('path' in dropped.info.cacheDrop, false)
+
+  frames.length = 0
+  client.receive({
+    type: 'session.patches',
+    batch: {
+      sessionId: saved.id,
+      seq: 3,
+      patches: [{ op: 'session.update', changes: { status: 'running', cacheDrop: null } }],
+    },
+  })
+  const cleared = frames.find((f) => f.op === 'thread' && f.id === 1)
+  assert.ok(cleared)
+  assert.equal(cleared.info.cacheDrop, undefined)
+  await client.close()
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
   const options = {
@@ -1157,11 +1301,13 @@ if (import.meta.main) {
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
   }
-  const [{ module }, { module: wf }] = await Promise.all([
+  const [{ module }, { module: wf }, { module: protocol }] = await Promise.all([
     runnerImport(path.join(import.meta.dirname, 'live-client.ts'), options),
     runnerImport(path.join(import.meta.dirname, 'live-workspace-folder.ts'), options),
+    runnerImport(path.join(import.meta.dirname, 'protocol.ts'), options),
   ])
   await verifyLiveClient(module.LiveClient)
   await verifyWorkspaceLexicalBoundaries(wf.sessionWorkspaceFolder)
+  await verifyCacheDropProjection(module.LiveClient, protocol.displayCacheDrop)
   console.log('Live client checks passed.')
 }
