@@ -1,23 +1,45 @@
 // Explicit, user-initiated plain-text metadata preview for one seen public HTTP(S) URL
 // in the current synced session. Never called on render; never exposes media or raw HTML.
 import { parse as parseDomain } from 'tldts'
-import type { ThreadEntry, UserContent } from '@shared/thread'
 import type { SettingsFile } from '@shared/settings'
 import type { PluginLinkCard, WebLinkPreviewResult } from '@shared/plugin-refs'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
 
 const MAX_URL_CHARS = 2048
-const MAX_OLDER_PAGES = 4
 const MAX_TITLE_CHARS = 160
 const MAX_DESC_CHARS = 280
 const MAX_SITE_CHARS = 80
 const MAX_HOST_CHARS = 120
 const MAX_KIND_CHARS = 24
 
-const UNSAFE_CHARS_RE = /[\u0000-\u001f\u007f\u202A-\u202E\u2066-\u2069]/
 const WHITESPACE_RE = /\s/
 const HTML_TAG_RE = /<[^>]*>/g
+
+function isUnsafeCharCode(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    code === 0x7f ||
+    (code >= 0x80 && code <= 0x9f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  )
+}
+
+function hasUnsafeChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (isUnsafeCharCode(value.charCodeAt(i))) return true
+  }
+  return false
+}
+
+function replaceUnsafeChars(value: string): string {
+  let out = ''
+  for (let i = 0; i < value.length; i++) {
+    out += isUnsafeCharCode(value.charCodeAt(i)) ? ' ' : value[i]
+  }
+  return out
+}
 
 const BLOCKED_TLDS = new Set([
   'localhost',
@@ -128,7 +150,7 @@ export function parseSafePreviewUrl(raw: unknown): string | null {
   if (
     raw.length === 0 ||
     raw.length > MAX_URL_CHARS ||
-    UNSAFE_CHARS_RE.test(raw) ||
+    hasUnsafeChars(raw) ||
     WHITESPACE_RE.test(raw) ||
     raw.includes('<redacted>') ||
     raw.includes('?') ||
@@ -242,61 +264,23 @@ function collectCompleteUrlsFromText(text: string, into: Set<string>): void {
   }
 }
 
-function collectFromUserContent(content: UserContent[], into: Set<string>): void {
-  for (const part of content) {
-    if (part.type === 'text') {
-      collectCompleteUrlsFromText(part.text, into)
-    } else if (part.type === 'ref' && part.ref.kind === 'link') {
-      const canonical = parseSafePreviewUrl(part.ref.uri)
-      if (canonical) into.add(canonical)
-    }
-  }
-}
-
 /**
- * Extracts only complete, safe, canonicalized HTTP(S) URLs from thread entries.
+ * Extracts only complete, safe, canonicalized HTTP(S) URLs from one projected message text.
  * Never performs substring matching against arbitrary message text.
  */
-export function extractCompleteUrlsFromEntries(entries: readonly ThreadEntry[]): Set<string> {
+export function extractCompleteUrlsFromText(text: string): Set<string> {
   const urls = new Set<string>()
-  for (const entry of entries) {
-    switch (entry.kind) {
-      case 'agent':
-        collectCompleteUrlsFromText(entry.markdown, urls)
-        for (const att of entry.attachments) {
-          if (att.kind === 'link') {
-            const canonical = parseSafePreviewUrl(att.uri)
-            if (canonical) urls.add(canonical)
-          }
-        }
-        break
-      case 'thought':
-        collectCompleteUrlsFromText(entry.markdown, urls)
-        break
-      case 'user':
-        collectFromUserContent(entry.content, urls)
-        break
-      case 'session_message':
-        collectFromUserContent(entry.content, urls)
-        break
-      case 'notice':
-        collectCompleteUrlsFromText(entry.title, urls)
-        if (entry.description) collectCompleteUrlsFromText(entry.description, urls)
-        break
-      default:
-        break
-    }
-  }
+  collectCompleteUrlsFromText(text, urls)
   return urls
+}
+
+export function textContainsCompleteUrl(text: string, canonicalUrl: string): boolean {
+  return extractCompleteUrlsFromText(text).has(canonicalUrl)
 }
 
 function sanitizePlainText(raw: unknown, max: number): string | undefined {
   if (typeof raw !== 'string') return undefined
-  const stripped = raw
-    .replace(HTML_TAG_RE, ' ')
-    .replace(/[\u0000-\u001f\u007f\u202A-\u202E\u2066-\u2069]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+  const stripped = replaceUnsafeChars(raw.replace(HTML_TAG_RE, ' ')).replace(/\s+/g, ' ').trim()
   if (!stripped) return undefined
   return stripped.slice(0, max)
 }
@@ -368,30 +352,16 @@ export class LinkpreviewService {
     return sessionId
   }
 
-  private async sessionContainsSeenUrl(sessionId: string, canonicalUrl: string): Promise<boolean> {
-    const snapshot = await this.context.port.request('sessions.snapshot', {
-      sessionId,
-    })
-    if (!snapshot || !Array.isArray(snapshot.entries)) return false
-    if (extractCompleteUrlsFromEntries(snapshot.entries).has(canonicalUrl)) {
-      return true
+  private ensurePaintedUrl(id: number, canonicalUrl: string): void {
+    if (typeof this.context.paintedLinkMatch !== 'function') {
+      throw new PreviewError('session_not_started')
     }
-
-    let cursor = typeof snapshot.older === 'number' ? snapshot.older : null
-    for (let page = 0; page < MAX_OLDER_PAGES && cursor !== null; page++) {
-      const older = await this.context.port.request('sessions.page', {
-        sessionId,
-        before: cursor,
-      })
-      if (!older || !Array.isArray(older.entries) || older.entries.length === 0) {
-        return false
-      }
-      if (extractCompleteUrlsFromEntries(older.entries).has(canonicalUrl)) {
-        return true
-      }
-      cursor = typeof older.older === 'number' && older.older < cursor ? older.older : null
+    const seen = this.context.paintedLinkMatch(id, (text) =>
+      textContainsCompleteUrl(text, canonicalUrl),
+    )
+    if (!seen) {
+      throw new PreviewError('invalid_request')
     }
-    return false
   }
 
   async handle(id: number, _token: number, data: unknown): Promise<LinkPreviewReply> {
@@ -409,20 +379,16 @@ export class LinkpreviewService {
 
     this.ensureEnabled()
     const sessionId = this.ensureSyncedSession(id)
+    this.ensurePaintedUrl(id, canonicalUrl)
 
-    const seen = await this.sessionContainsSeenUrl(sessionId, canonicalUrl)
-    if (!seen) {
-      throw new PreviewError('invalid_request')
-    }
+    const fallbackHost = new URL(canonicalUrl).hostname.replace(/^www\./i, '')
+    const result = await this.context.port.request('links.preview', { url: canonicalUrl })
 
-    // Re-check preference and synced session ownership right before contacting the host.
+    // Re-check preference and synced session ownership before returning a response.
     this.ensureEnabled()
     if (this.ensureSyncedSession(id) !== sessionId) {
       throw new PreviewError('session_not_started')
     }
-
-    const fallbackHost = new URL(canonicalUrl).hostname.replace(/^www\./i, '')
-    const result = await this.context.port.request('links.preview', { url: canonicalUrl })
     return projectPlainTextPreview(result, fallbackHost)
   }
 }

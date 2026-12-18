@@ -62,6 +62,7 @@ interface Bindings {
   session(id: number): string
   reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
   recoverySession?(id: number): SessionView | undefined
+  paintedLinkMatch?(id: number, matchText: (text: string) => boolean): boolean
   turnTools?(id: number, anchor: string): { sessionId: string; toolIds: string[] } | undefined
   rewindTarget?(id: number, anchor: string): { sessionId: string; entry: ThreadEntry } | undefined
 }

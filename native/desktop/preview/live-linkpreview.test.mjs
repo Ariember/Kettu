@@ -32,7 +32,7 @@ export async function verifyLiveLinkpreview(mod) {
   const {
     LinkpreviewService,
     parseSafePreviewUrl,
-    extractCompleteUrlsFromEntries,
+    extractCompleteUrlsFromText,
     projectPlainTextPreview,
   } = mod
   const isPreviewCode = (code) => (err) => err?.name === 'PreviewError' && err?.code === code
@@ -91,26 +91,20 @@ export async function verifyLiveLinkpreview(mod) {
   }
 
   // 2. Complete URL extraction never falls back to substring matching.
-  const extracted = extractCompleteUrlsFromEntries([
-    {
-      kind: 'agent',
-      id: 'e1',
-      markdown: [
-        'See [Rust Book](https://docs.rust-lang.org/book/ch01.html "Title").',
-        'Also check https://example.org/docs/subpage and https://example.org/secret?token=abc.',
-        'With fragment https://example.org/guide#part1.',
-        '中文句号测试 https://example.org/cn-guide。',
-      ].join('\n'),
-      attachments: [],
-      streaming: false,
-    },
-  ])
+  const extracted = extractCompleteUrlsFromText(
+    [
+      'See [Rust Book](https://docs.rust-lang.org/book/ch01.html "Title").',
+      'Also check https://example.org/docs/subpage and https://example.org/secret?token=abc.',
+      'With fragment https://example.org/guide#part1.',
+      '中文句号测试 https://example.org/cn-guide。',
+    ].join('\n'),
+  )
   assert.equal(extracted.has('https://docs.rust-lang.org/book/ch01.html'), true)
   assert.equal(extracted.has('https://example.org/docs/subpage'), true)
   assert.equal(extracted.has('https://example.org/cn-guide'), true)
-  assert.equal(extracted.has('https://example.org/docs'), false) // no prefix/substring match
-  assert.equal(extracted.has('https://example.org/secret'), false) // query URL never stripped to match
-  assert.equal(extracted.has('https://example.org/guide'), false) // fragment URL never stripped to match
+  assert.equal(extracted.has('https://example.org/docs'), false)
+  assert.equal(extracted.has('https://example.org/secret'), false)
+  assert.equal(extracted.has('https://example.org/guide'), false)
 
   // 3. Plain-text whitelist projection strips HTML/media/footer.image and handles unavailable.
   const projected = projectPlainTextPreview(
@@ -153,10 +147,11 @@ export async function verifyLiveLinkpreview(mod) {
     { status: 'unavailable' },
   )
 
-  // 4. End-to-end mocked service checks (zero real network).
+  // 4. End-to-end mocked service checks (zero real network, zero history RPCs).
   const calls = []
   let webLinkPreviews = true
   let synced = true
+  let boundSessionId = 'sess-1'
   let previewImpl = async () => ({
     ok: true,
     card: {
@@ -170,40 +165,20 @@ export async function verifyLiveLinkpreview(mod) {
     },
   })
 
-  const entriesPage1 = [
+  // Simulated GPUI painted messages (user + assistant readable text only; tool is excluded).
+  const paintedMessages = [
     {
-      kind: 'agent',
-      id: 'm2',
-      markdown:
-        'Read [Rust Book](https://docs.rust-lang.org/book/ch01.html) and https://example.org/docs/subpage',
-      attachments: [],
-      streaming: false,
+      kind: 'assistant',
+      text: 'Read [Rust Book](https://docs.rust-lang.org/book/ch01.html) and https://example.org/docs/subpage',
     },
-  ]
-  const entriesOlder = [
-    {
-      kind: 'user',
-      id: 'm1',
-      content: [{ type: 'text', text: 'Earlier link: https://example.org/older-page' }],
-    },
+    { kind: 'user', text: 'Very old paged link: https://example.org/very-old-paged' },
+    { kind: 'tool', body: 'Hidden tool output https://example.org/tool-only' },
   ]
 
   const context = {
     port: {
       async request(method, params) {
         calls.push([method, params])
-        if (method === 'sessions.snapshot') {
-          return {
-            session: makeSessionView(params.sessionId),
-            entries: entriesPage1,
-            seq: 2,
-            older: 1,
-            plan: null,
-          }
-        }
-        if (method === 'sessions.page') {
-          return { entries: entriesOlder, older: null }
-        }
         if (method === 'links.preview') {
           return previewImpl(params)
         }
@@ -217,17 +192,23 @@ export async function verifyLiveLinkpreview(mod) {
         err.code = 'session_not_started'
         throw err
       }
-      return 'sess-1'
+      return boundSessionId
     },
-    listed: (sid) => sid === 'sess-1',
-    recoverySession: (id) => (synced && id === 0 ? makeSessionView('sess-1') : undefined),
+    listed: (sid) => sid === 'sess-1' || sid === 'sess-2',
+    recoverySession: (id) => (synced && id === 0 ? makeSessionView(boundSessionId) : undefined),
+    paintedLinkMatch: (id, matchText) => {
+      if (!synced || id !== 0) return false
+      return paintedMessages.some(
+        (m) => (m.kind === 'user' || m.kind === 'assistant') && m.text && matchText(m.text),
+      )
+    },
   }
   const settings = {
     snapshot: () => ({ thread: { webLinkPreviews } }),
   }
   const service = new LinkpreviewService(context, settings)
 
-  // Happy path: seen URL in latest snapshot -> contacts links.preview and returns plain text only.
+  // Happy path: painted assistant URL -> ONLY links.preview RPC (zero snapshot/page RPCs).
   const okReply = await service.handle(0, 1, {
     action: 'preview',
     url: 'https://docs.rust-lang.org/book/ch01.html',
@@ -242,47 +223,48 @@ export async function verifyLiveLinkpreview(mod) {
       kind: 'Article',
     },
   })
-  assert.deepEqual(calls, [
-    ['sessions.snapshot', { sessionId: 'sess-1' }],
-    ['links.preview', { url: 'https://docs.rust-lang.org/book/ch01.html' }],
-  ])
+  assert.deepEqual(calls, [['links.preview', { url: 'https://docs.rust-lang.org/book/ch01.html' }]])
 
-  // Happy path: seen URL in older page -> walks sessions.page once and succeeds.
+  // Happy path: very old user message already painted in GPUI -> ONLY links.preview RPC.
   calls.length = 0
-  const olderReply = await service.handle(0, 2, {
+  const oldReply = await service.handle(0, 2, {
     action: 'preview',
-    url: 'https://example.org/older-page',
+    url: 'https://example.org/very-old-paged',
   })
-  assert.equal(olderReply.status, 'ok')
-  assert.deepEqual(calls, [
-    ['sessions.snapshot', { sessionId: 'sess-1' }],
-    ['sessions.page', { sessionId: 'sess-1', before: 1 }],
-    ['links.preview', { url: 'https://example.org/older-page' }],
-  ])
+  assert.equal(oldReply.status, 'ok')
+  assert.deepEqual(calls, [['links.preview', { url: 'https://example.org/very-old-paged' }]])
 
-  // Substring URL NOT seen as complete URL -> rejected BEFORE links.preview!
+  // Substring URL, hidden tool URL, and unseen URL -> rejected with ZERO RPCs.
+  for (const blocked of [
+    'https://example.org/docs',
+    'https://example.org/tool-only',
+    'https://example.org/never-seen',
+  ]) {
+    calls.length = 0
+    await assert.rejects(
+      () => service.handle(0, 3, { action: 'preview', url: blocked }),
+      isPreviewCode('invalid_request'),
+    )
+    assert.equal(calls.length, 0)
+  }
+
+  // Missing paintedLinkMatch callback -> conservatively rejected with ZERO RPCs.
   calls.length = 0
+  const noCallbackService = new LinkpreviewService(
+    { ...context, paintedLinkMatch: undefined },
+    settings,
+  )
   await assert.rejects(
-    () => service.handle(0, 3, { action: 'preview', url: 'https://example.org/docs' }),
-    isPreviewCode('invalid_request'),
+    () =>
+      noCallbackService.handle(0, 4, {
+        action: 'preview',
+        url: 'https://docs.rust-lang.org/book/ch01.html',
+      }),
+    isPreviewCode('session_not_started'),
   )
-  assert.equal(
-    calls.some(([m]) => m === 'links.preview'),
-    false,
-  )
+  assert.equal(calls.length, 0)
 
-  // Unseen external URL -> rejected BEFORE links.preview!
-  calls.length = 0
-  await assert.rejects(
-    () => service.handle(0, 4, { action: 'preview', url: 'https://example.org/never-seen' }),
-    isPreviewCode('invalid_request'),
-  )
-  assert.equal(
-    calls.some(([m]) => m === 'links.preview'),
-    false,
-  )
-
-  // Disabled preference -> rejected immediately with zero host RPCs.
+  // Disabled preference -> rejected immediately with ZERO RPCs.
   calls.length = 0
   webLinkPreviews = false
   await assert.rejects(
@@ -296,7 +278,7 @@ export async function verifyLiveLinkpreview(mod) {
   assert.equal(calls.length, 0)
   webLinkPreviews = true
 
-  // Unsynced/detached session -> rejected immediately with zero host RPCs.
+  // Unsynced/detached session -> rejected immediately with ZERO RPCs.
   calls.length = 0
   synced = false
   await assert.rejects(
@@ -310,7 +292,7 @@ export async function verifyLiveLinkpreview(mod) {
   assert.equal(calls.length, 0)
   synced = true
 
-  // Query/credential/local URLs -> rejected before touching sessions.snapshot or links.preview.
+  // Query/credential/local URLs -> rejected with ZERO RPCs.
   for (const unsafeUrl of [
     'https://docs.rust-lang.org/book/ch01.html?ref=1',
     'https://docs.rust-lang.org/book/ch01.html#top',
@@ -347,40 +329,40 @@ export async function verifyLiveLinkpreview(mod) {
     /network_timeout/,
   )
 
-  // Preference disabled mid-flight (during sessions.snapshot) aborts before calling links.preview.
-  calls.length = 0
-  let disableDuringSnapshot = true
-  const midFlightContext = {
-    ...context,
-    port: {
-      async request(method, params) {
-        calls.push([method, params])
-        if (method === 'sessions.snapshot') {
-          if (disableDuringSnapshot) webLinkPreviews = false
-          return {
-            session: makeSessionView(params.sessionId),
-            entries: entriesPage1,
-            seq: 2,
-            older: null,
-            plan: null,
-          }
-        }
-        throw new Error(`Must not call ${method} after toggle off`)
-      },
-    },
+  // Preference disabled or session switched mid-flight during links.preview -> rejects cleanly.
+  previewImpl = async () => {
+    webLinkPreviews = false
+    return {
+      ok: true,
+      card: { title: 'Should be discarded', label: 'docs.rust-lang.org' },
+    }
   }
-  const midFlightService = new LinkpreviewService(midFlightContext, settings)
   await assert.rejects(
     () =>
-      midFlightService.handle(0, 10, {
+      service.handle(0, 10, {
         action: 'preview',
         url: 'https://docs.rust-lang.org/book/ch01.html',
       }),
     isPreviewCode('operation_restricted'),
   )
-  assert.deepEqual(calls, [['sessions.snapshot', { sessionId: 'sess-1' }]])
-  disableDuringSnapshot = false
   webLinkPreviews = true
+
+  previewImpl = async () => {
+    boundSessionId = 'sess-2'
+    return {
+      ok: true,
+      card: { title: 'Should be discarded', label: 'docs.rust-lang.org' },
+    }
+  }
+  await assert.rejects(
+    () =>
+      service.handle(0, 11, {
+        action: 'preview',
+        url: 'https://docs.rust-lang.org/book/ch01.html',
+      }),
+    isPreviewCode('session_not_started'),
+  )
+  boundSessionId = 'sess-1'
 }
 
 if (import.meta.main) {

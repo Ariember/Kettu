@@ -392,6 +392,25 @@ export class ReplicaManager {
   }
 
   /**
+   * Checks whether any currently projected `user` or `assistant` message in the row's live
+   * replica satisfies `matchText`. Rejects hidden tools, unpaged history, stale or detached
+   * replicas, and fake-agent sessions without exposing raw message text outside Node.
+   */
+  hasPaintedMessageMatch(
+    id: number,
+    sessionId: string,
+    matchText: (text: string) => boolean,
+  ): boolean {
+    const active = this.liveSlot(id, sessionId)
+    if (!active) return false
+    for (const message of active.lastSent.messages) {
+      if (message.kind !== 'user' && message.kind !== 'assistant') continue
+      if (message.text && matchText(message.text)) return true
+    }
+    return false
+  }
+
+  /**
    * Resolves a closing non-streaming assistant anchor in the currently visible replica to the
    * complete set of completed edit tool entry IDs for that single user turn (after the previous
    * user message up to before the next user message, including trailing tools). Rejects stale,

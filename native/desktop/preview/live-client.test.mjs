@@ -1293,6 +1293,339 @@ async function verifyCacheDropProjection(LiveClient, displayCacheDrop) {
   await client.close()
 }
 
+export async function verifyLinkpreviewProjection(LiveClient) {
+  const project = await realpath(tmpdir())
+  const sess1 = {
+    id: 'lp-sess-1',
+    agentId: 'codex',
+    projectPath: project,
+    title: 'Link preview thread',
+    status: 'ready',
+    origin: 'user',
+    createdAt: 1000,
+    updatedAt: 2000,
+    permissionCount: 0,
+  }
+  const sess2 = {
+    ...sess1,
+    id: 'lp-sess-2',
+    title: 'Other session',
+  }
+
+  const makeView = (s) => ({
+    ...s,
+    config: [],
+    commands: [],
+    queue: [],
+    queuePaused: false,
+    usage: null,
+    context: null,
+    turnStartedAt: null,
+    cacheDrop: null,
+  })
+
+  // 6 older pages so the earliest entry sits beyond any 4-page cap until paged into GPUI.
+  const olderPages = new Map([
+    [
+      6,
+      {
+        entries: [
+          {
+            kind: 'agent',
+            id: 'old-6',
+            markdown: 'Page 6 note',
+            attachments: [],
+            streaming: false,
+          },
+        ],
+        older: 5,
+      },
+    ],
+    [
+      5,
+      {
+        entries: [
+          {
+            kind: 'agent',
+            id: 'old-5',
+            markdown: 'Page 5 note',
+            attachments: [],
+            streaming: false,
+          },
+        ],
+        older: 4,
+      },
+    ],
+    [
+      4,
+      {
+        entries: [
+          {
+            kind: 'agent',
+            id: 'old-4',
+            markdown: 'Page 4 note',
+            attachments: [],
+            streaming: false,
+          },
+        ],
+        older: 3,
+      },
+    ],
+    [
+      3,
+      {
+        entries: [
+          {
+            kind: 'agent',
+            id: 'old-3',
+            markdown: 'Page 3 note',
+            attachments: [],
+            streaming: false,
+          },
+        ],
+        older: 2,
+      },
+    ],
+    [
+      2,
+      {
+        entries: [
+          {
+            kind: 'agent',
+            id: 'old-2',
+            markdown: 'Page 2 note',
+            attachments: [],
+            streaming: false,
+          },
+        ],
+        older: 1,
+      },
+    ],
+    [
+      1,
+      {
+        entries: [
+          {
+            kind: 'user',
+            id: 'old-1',
+            content: [{ type: 'text', text: 'Ancient link https://example.org/ancient-loaded' }],
+          },
+        ],
+        older: null,
+      },
+    ],
+  ])
+
+  const calls = []
+  const frames = []
+  let webLinkPreviews = true
+  const runtime = {
+    profile: project,
+    settings: {
+      locale: () => 'en',
+      cloud: () => false,
+      snapshot: () => ({ thread: { webLinkPreviews } }),
+    },
+    agentsReady: async () => {},
+  }
+  const port = {
+    async request(method, params) {
+      calls.push([method, params])
+      if (method === 'projects.list') return [{ name: 'project', path: project, missing: false }]
+      if (method === 'sessions.list') return [sess1, sess2]
+      if (method === 'agents.list') return []
+      if (method === 'sessions.open') {
+        if (params.sessionId === sess1.id) {
+          return {
+            session: makeView(sess1),
+            entries: [
+              {
+                kind: 'user',
+                id: 'u1',
+                content: [{ type: 'text', text: 'Check https://example.org/docs/subpage' }],
+              },
+              {
+                kind: 'thought',
+                id: 'th1',
+                markdown: 'Hidden thought https://example.org/thought-only',
+                streaming: false,
+              },
+              {
+                kind: 'tool',
+                id: 't1',
+                title: 'Read file',
+                status: 'completed',
+                toolKind: 'read',
+                content: [
+                  { type: 'markdown', markdown: 'Hidden tool https://example.org/tool-only' },
+                ],
+                locations: [],
+                permission: null,
+                permissionResult: null,
+              },
+              {
+                kind: 'agent',
+                id: 'a1',
+                markdown: 'See [Rust](https://docs.rust-lang.org/book/ch01.html) for details.',
+                attachments: [],
+                streaming: false,
+              },
+            ],
+            older: 6,
+            plan: null,
+            seq: 1,
+          }
+        }
+        return {
+          session: makeView(sess2),
+          entries: [
+            {
+              kind: 'agent',
+              id: 'a2',
+              markdown: 'Different session without links.',
+              attachments: [],
+              streaming: false,
+            },
+          ],
+          older: null,
+          plan: null,
+          seq: 1,
+        }
+      }
+      if (method === 'sessions.page') {
+        return olderPages.get(params.before) ?? { entries: [], older: null }
+      }
+      if (method === 'links.preview') {
+        return {
+          ok: true,
+          card: {
+            template: 'media-banner',
+            label: new URL(params.url).hostname,
+            end: 'Article',
+            title: '<b>Mock Title</b>',
+            body: 'Mock summary text.',
+            media: { src: 'data:image/png;base64,NOPE', alt: 'nope' },
+            footer: { text: 'Mock Site', image: 'data:image/png;base64,NOPE2' },
+          },
+        }
+      }
+      if (
+        method === 'sessions.watch' ||
+        method === 'sessions.unwatch' ||
+        method === 'sessions.show'
+      ) {
+        return {}
+      }
+      throw new Error(`unexpected ${method}`)
+    },
+  }
+
+  const sendPreview = async (client, id, token, url) => {
+    frames.length = 0
+    calls.length = 0
+    client.processLine(
+      JSON.stringify({
+        v: 1,
+        op: 'service',
+        service: 'linkpreview',
+        id,
+        token,
+        data: { action: 'preview', url },
+      }),
+    )
+    await client.drain()
+    return frames.find(
+      (f) => f.op === 'service' && f.service === 'linkpreview' && f.token === token,
+    )
+  }
+
+  const client = new LiveClient(port, (frame) => frames.push(frame), runtime)
+  await client.start()
+  client.processLine(JSON.stringify({ v: 1, op: 'open', id: 1, epoch: 1, session: sess1.id }))
+  await client.drain()
+
+  // 1. Valid visible link -> ONLY links.preview RPC (no sessions.snapshot or sessions.page!).
+  const okFrame = await sendPreview(client, 1, 10, 'https://docs.rust-lang.org/book/ch01.html')
+  assert.ok(okFrame)
+  assert.equal(okFrame.error, undefined)
+  assert.deepEqual(okFrame.data, {
+    status: 'ok',
+    preview: {
+      title: 'Mock Title',
+      description: 'Mock summary text.',
+      siteName: 'Mock Site',
+      host: 'docs.rust-lang.org',
+      kind: 'Article',
+    },
+  })
+  assert.deepEqual(calls, [['links.preview', { url: 'https://docs.rust-lang.org/book/ch01.html' }]])
+
+  // 2. Hidden tool, thought, unpaged ancient message, and incomplete substring -> rejected with ZERO RPCs.
+  for (const [tok, url] of [
+    [11, 'https://example.org/tool-only'],
+    [12, 'https://example.org/thought-only'],
+    [13, 'https://example.org/ancient-loaded'],
+    [14, 'https://example.org/docs'],
+  ]) {
+    const denied = await sendPreview(client, 1, tok, url)
+    assert.ok(denied)
+    assert.equal(denied.error, 'invalid_request')
+    assert.equal(calls.length, 0, `expected zero RPCs for rejected ${url}`)
+  }
+
+  // 3. Page all 6 older pages into GPUI -> ancient link is now painted and succeeds with ONLY links.preview RPC.
+  for (let p = 0; p < 6; p++) {
+    client.processLine(JSON.stringify({ v: 1, op: 'page', id: 1 }))
+    await client.drain()
+  }
+  const ancientFrame = await sendPreview(client, 1, 15, 'https://example.org/ancient-loaded')
+  assert.ok(ancientFrame)
+  assert.equal(ancientFrame.error, undefined)
+  assert.equal(ancientFrame.data.status, 'ok')
+  assert.deepEqual(calls, [['links.preview', { url: 'https://example.org/ancient-loaded' }]])
+
+  // 4. Opening sess2 on row 2 rejects sess1's link on row 2 with ZERO RPCs.
+  frames.length = 0
+  client.processLine(JSON.stringify({ v: 1, op: 'open', id: 2, epoch: 1, session: sess2.id }))
+  await client.drain()
+  assert.ok(frames.find((f) => f.op === 'thread' && f.id === 2))
+  const otherSessionDenied = await sendPreview(
+    client,
+    2,
+    16,
+    'https://docs.rust-lang.org/book/ch01.html',
+  )
+  assert.ok(otherSessionDenied)
+  assert.equal(otherSessionDenied.error, 'invalid_request')
+  assert.equal(calls.length, 0)
+
+  // 5. Detaching row 1 rejects sess1's link with session_not_started and ZERO RPCs.
+  client.processLine(JSON.stringify({ v: 1, op: 'detach', id: 1, epoch: 1 }))
+  await client.drain()
+  const detachedDenied = await sendPreview(
+    client,
+    1,
+    17,
+    'https://docs.rust-lang.org/book/ch01.html',
+  )
+  assert.ok(detachedDenied)
+  assert.equal(detachedDenied.error, 'session_not_started')
+  assert.equal(calls.length, 0)
+
+  // 6. Re-open sess1 on row 1 with preference off -> operation_restricted and ZERO RPCs.
+  frames.length = 0
+  client.processLine(JSON.stringify({ v: 1, op: 'open', id: 1, epoch: 2, session: sess1.id }))
+  await client.drain()
+  assert.ok(frames.find((f) => f.op === 'thread' && f.id === 1))
+  webLinkPreviews = false
+  const prefOff = await sendPreview(client, 1, 18, 'https://docs.rust-lang.org/book/ch01.html')
+  assert.ok(prefOff)
+  assert.equal(prefOff.error, 'operation_restricted')
+  assert.equal(calls.length, 0)
+
+  await client.close()
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
   const options = {
@@ -1309,5 +1642,6 @@ if (import.meta.main) {
   await verifyLiveClient(module.LiveClient)
   await verifyWorkspaceLexicalBoundaries(wf.sessionWorkspaceFolder)
   await verifyCacheDropProjection(module.LiveClient, protocol.displayCacheDrop)
+  await verifyLinkpreviewProjection(module.LiveClient)
   console.log('Live client checks passed.')
 }

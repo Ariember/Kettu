@@ -162,6 +162,10 @@ export class LiveClient {
           const sessionId = this.boundSession(id)
           return sessionId ? this.replicas.recoverySession(id, sessionId) : undefined
         },
+        paintedLinkMatch: (id, matchText) => {
+          const sessionId = this.boundSession(id)
+          return sessionId ? this.replicas.hasPaintedMessageMatch(id, sessionId, matchText) : false
+        },
         turnTools: (id, anchor) => {
           const sessionId = this.boundSession(id)
           return sessionId ? this.replicas.turnTools(id, sessionId, anchor) : undefined
