@@ -69,6 +69,7 @@ impl Workbench {
         self.thread.clear_selection();
         self.overlay = None;
         self.close_image_lightbox();
+        self.dismiss_unapplied_turn_undo(cx);
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
         self.layout.maximized = false;
@@ -127,6 +128,7 @@ impl Workbench {
                 self.history.push(self.place());
             }
             self.overlay = Some(Overlay::Settings);
+            self.dismiss_unapplied_turn_undo(cx);
             self.layout.drawer = false;
             self.layout.tabs_menu = false;
             self.focus.focus(window, cx);
@@ -179,6 +181,7 @@ impl Workbench {
         }
         self.overlay = None;
         self.close_image_lightbox();
+        self.dismiss_unapplied_turn_undo(cx);
         self.sidebar.peek.clear();
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
@@ -378,6 +381,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let place = self.place();
+        self.dismiss_unapplied_turn_undo_for(index, cx);
         if self.split.contains(index) {
             // Removing a pane is not a new visit. Keep the forward stack and
             // the page the user navigated to while the host was working.
@@ -439,6 +443,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.turn_undo_blocking_chat() {
+            return false;
+        }
         let id = self.active;
         if message.text.trim().is_empty() && !message.has_files() {
             return false;

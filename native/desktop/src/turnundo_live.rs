@@ -6,7 +6,7 @@
 //! re-verifies session identity, message anchor, and readiness before confirming.
 use std::collections::HashSet;
 
-use gpui::{Context, Window};
+use gpui::{Context, FocusHandle, KeyDownEvent, Modifiers, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -254,16 +254,60 @@ enum WireResponse {
     Discarded,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnUndoViewStage {
+    Loading,
+    Preview,
+    Applying,
+    Failed,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TurnUndoSnapshot {
+    session_ix: usize,
+    visible: bool,
+    stage: TurnUndoViewStage,
+    can_confirm: bool,
+    has_handle: bool,
+    conflict_count: usize,
+    stale_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAction {
+    Close,
+    Block,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ApplyOutcome {
     Ignored,
-    Updated,
-    Applied { total_count: usize },
+    Updated {
+        background_feedback: Option<BackgroundFeedback>,
+        discard_handle: Option<String>,
+    },
+    Applied {
+        session_ix: usize,
+        total_count: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BackgroundFeedback {
+    Stale { session_ix: usize },
+    Conflict { session_ix: usize },
+    Error { session_ix: usize, code: String },
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     dialog: Option<TurnUndoDialogState>,
+    focus: Option<FocusHandle>,
+    previous_focus: Option<FocusHandle>,
+    needs_focus: bool,
+    restore_focus: bool,
 }
 
 fn is_valid_hex(value: &str, len: usize) -> bool {
@@ -345,7 +389,32 @@ pub(crate) fn applied_toast(total_count: usize, t: Theme) -> String {
     }
 }
 
+fn scoped_toast(title: Option<&str>, message: String, t: Theme) -> String {
+    match title.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) if t.zh => format!("{name}：{message}"),
+        Some(name) => format!("{name}: {message}"),
+        None => message,
+    }
+}
+
+fn classify_dialog_key(event: &KeyDownEvent, applying: bool) -> KeyAction {
+    let stroke = &event.keystroke;
+    if !event.is_held
+        && !crate::keys::is_ime_preedit(stroke)
+        && stroke.key == "escape"
+        && stroke.modifiers == Modifiers::default()
+        && !applying
+    {
+        return KeyAction::Close;
+    }
+    KeyAction::Block
+}
+
 impl State {
+    pub(crate) fn focus_handle(&self) -> Option<&FocusHandle> {
+        self.focus.as_ref()
+    }
+
     pub(crate) fn active_dialog_for(
         &self,
         session_ix: usize,
@@ -356,12 +425,68 @@ impl State {
             .filter(|dialog| dialog.session_ix == session_ix && dialog.session_key == session_key)
     }
 
+    #[cfg(test)]
+    fn snapshot(
+        &self,
+        active_session_ix: usize,
+        on_chat: bool,
+        active_session_key: Option<&str>,
+    ) -> Option<TurnUndoSnapshot> {
+        let dialog = self.dialog.as_ref()?;
+        let visible = on_chat
+            && dialog.session_ix == active_session_ix
+            && active_session_key == Some(dialog.session_key.as_str());
+        let (stage, has_handle, conflict_count) = match &dialog.phase {
+            TurnUndoPhase::Loading => (TurnUndoViewStage::Loading, false, 0),
+            TurnUndoPhase::Preview(preview) => (
+                TurnUndoViewStage::Preview,
+                preview.handle.is_some(),
+                preview.conflicts.len(),
+            ),
+            TurnUndoPhase::Applying(preview) => (
+                TurnUndoViewStage::Applying,
+                preview.handle.is_some(),
+                preview.conflicts.len(),
+            ),
+            TurnUndoPhase::Failed(_) => (TurnUndoViewStage::Failed, false, 0),
+        };
+        Some(TurnUndoSnapshot {
+            session_ix: dialog.session_ix,
+            visible,
+            stage,
+            can_confirm: visible && dialog.can_confirm(),
+            has_handle,
+            conflict_count,
+            stale_count: dialog.stale_paths.len(),
+        })
+    }
+
+    /// Closes any preview/loading/failed dialog and returns `(session_ix, handle)` if an
+    /// unused preview handle should be discarded on Node. Never drops an in-flight `apply`.
+    fn dismiss_unapplied(
+        &mut self,
+        only_session: Option<usize>,
+    ) -> Option<(usize, Option<String>)> {
+        let dialog = self.dialog.as_ref()?;
+        if dialog.is_applying() {
+            return None;
+        }
+        if only_session.is_some_and(|target| dialog.session_ix != target) {
+            return None;
+        }
+        let mut closed = self.dialog.take()?;
+        self.needs_focus = false;
+        let handle = closed.take_handle();
+        Some((closed.session_ix, handle))
+    }
+
     fn apply_response(
         &mut self,
         id: usize,
         token: u32,
         bound_session_key: Option<&str>,
         anchor_msg_ix: Option<usize>,
+        target_visible: bool,
         result: Result<Value, String>,
     ) -> ApplyOutcome {
         if token == 0 {
@@ -373,16 +498,33 @@ impl State {
         if dialog.session_ix != id || dialog.pending_token != Some(token) {
             return ApplyOutcome::Ignored;
         }
-        if bound_session_key != Some(dialog.session_key.as_str()) {
-            self.dialog = None;
-            return ApplyOutcome::Updated;
-        }
-        if anchor_msg_ix.is_none() {
-            self.dialog = None;
-            return ApplyOutcome::Updated;
-        }
         let op = dialog.pending_op.take();
         dialog.pending_token = None;
+
+        if bound_session_key != Some(dialog.session_key.as_str()) {
+            self.dialog = None;
+            self.needs_focus = false;
+            return ApplyOutcome::Updated {
+                background_feedback: None,
+                discard_handle: None,
+            };
+        }
+        if op == Some(PendingOp::Preview) && (anchor_msg_ix.is_none() || !target_visible) {
+            let discard_handle = result.ok().and_then(|value| {
+                serde_json::from_value::<WireResponse>(value)
+                    .ok()
+                    .and_then(|resp| match resp {
+                        WireResponse::Preview(preview) => preview.sanitize().handle,
+                        _ => None,
+                    })
+            });
+            self.dialog = None;
+            self.needs_focus = false;
+            return ApplyOutcome::Updated {
+                background_feedback: None,
+                discard_handle,
+            };
+        }
 
         match result {
             Ok(value) => match serde_json::from_value::<WireResponse>(value) {
@@ -399,42 +541,90 @@ impl State {
                     dialog.stale_paths.clear();
                     dialog.apply_error = None;
                     dialog.phase = TurnUndoPhase::Preview(preview);
-                    ApplyOutcome::Updated
+                    ApplyOutcome::Updated {
+                        background_feedback: None,
+                        discard_handle: None,
+                    }
                 }
                 Ok(WireResponse::Applied {
                     anchor,
                     total_count,
                 }) if op == Some(PendingOp::Apply) && anchor == dialog.anchor => {
                     self.dialog = None;
-                    ApplyOutcome::Applied { total_count }
+                    self.needs_focus = false;
+                    self.restore_focus = target_visible;
+                    ApplyOutcome::Applied {
+                        session_ix: id,
+                        total_count,
+                    }
                 }
                 Ok(WireResponse::Stale {
                     anchor,
                     changed_paths,
                     preview,
                 }) if op == Some(PendingOp::Apply) && anchor == dialog.anchor => {
-                    let sanitized = preview.sanitize();
+                    let mut sanitized = preview.sanitize();
+                    if !target_visible || anchor_msg_ix.is_none() {
+                        let discard_handle = sanitized.handle.take();
+                        self.dialog = None;
+                        self.needs_focus = false;
+                        return ApplyOutcome::Updated {
+                            background_feedback: Some(BackgroundFeedback::Stale { session_ix: id }),
+                            discard_handle,
+                        };
+                    }
                     dialog.expanded = default_expanded_keys(&sanitized);
                     dialog.stale_paths = changed_paths;
                     dialog.apply_error = None;
                     dialog.phase = TurnUndoPhase::Preview(sanitized);
-                    ApplyOutcome::Updated
+                    ApplyOutcome::Updated {
+                        background_feedback: None,
+                        discard_handle: None,
+                    }
                 }
                 Ok(WireResponse::Conflict { anchor, preview })
                     if op == Some(PendingOp::Apply) && anchor == dialog.anchor =>
                 {
                     let mut sanitized = preview.sanitize();
                     sanitized.invalidate_handle();
+                    if !target_visible || anchor_msg_ix.is_none() {
+                        self.dialog = None;
+                        self.needs_focus = false;
+                        return ApplyOutcome::Updated {
+                            background_feedback: Some(BackgroundFeedback::Conflict {
+                                session_ix: id,
+                            }),
+                            discard_handle: None,
+                        };
+                    }
                     dialog.expanded = default_expanded_keys(&sanitized);
                     dialog.stale_paths.clear();
                     dialog.apply_error = None;
                     dialog.phase = TurnUndoPhase::Preview(sanitized);
-                    ApplyOutcome::Updated
+                    ApplyOutcome::Updated {
+                        background_feedback: None,
+                        discard_handle: None,
+                    }
                 }
                 Ok(WireResponse::Discarded) => ApplyOutcome::Ignored,
                 _ => {
+                    if op == Some(PendingOp::Apply) && (!target_visible || anchor_msg_ix.is_none())
+                    {
+                        self.dialog = None;
+                        self.needs_focus = false;
+                        return ApplyOutcome::Updated {
+                            background_feedback: Some(BackgroundFeedback::Error {
+                                session_ix: id,
+                                code: "request_failed".to_owned(),
+                            }),
+                            discard_handle: None,
+                        };
+                    }
                     self.record_failure(op, "request_failed".to_owned());
-                    ApplyOutcome::Updated
+                    ApplyOutcome::Updated {
+                        background_feedback: None,
+                        discard_handle: None,
+                    }
                 }
             },
             Err(code) => {
@@ -443,8 +633,22 @@ impl State {
                 } else {
                     code
                 };
+                if op == Some(PendingOp::Apply) && (!target_visible || anchor_msg_ix.is_none()) {
+                    self.dialog = None;
+                    self.needs_focus = false;
+                    return ApplyOutcome::Updated {
+                        background_feedback: Some(BackgroundFeedback::Error {
+                            session_ix: id,
+                            code: safe,
+                        }),
+                        discard_handle: None,
+                    };
+                }
                 self.record_failure(op, safe);
-                ApplyOutcome::Updated
+                ApplyOutcome::Updated {
+                    background_feedback: None,
+                    discard_handle: None,
+                }
             }
         }
     }
@@ -472,6 +676,116 @@ impl State {
 }
 
 impl Workbench {
+    pub(crate) fn turn_undo_blocking_chat(&self) -> bool {
+        if self.live.is_none()
+            || self.onboarding.is_some()
+            || self.overlay.is_some()
+            || self.page != Page::Chat
+        {
+            return false;
+        }
+        let Some(session_key) = self
+            .sessions
+            .get(self.active)
+            .and_then(|session| session.live.session_key())
+        else {
+            return false;
+        };
+        self.live_turnundo
+            .active_dialog_for(self.active, session_key)
+            .is_some()
+    }
+
+    pub(crate) fn sync_turn_undo_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.is_none() {
+            return;
+        }
+        let out_of_context = self.live_turnundo.dialog.as_ref().is_some_and(|dialog| {
+            self.onboarding.is_some()
+                || self.overlay.is_some()
+                || self.page != Page::Chat
+                || self.active != dialog.session_ix
+                || self
+                    .sessions
+                    .get(dialog.session_ix)
+                    .and_then(|session| session.live.session_key())
+                    != Some(dialog.session_key.as_str())
+        });
+        if out_of_context {
+            self.dismiss_unapplied_turn_undo(cx);
+        }
+
+        if self.turn_undo_blocking_chat() {
+            if self.live_turnundo.needs_focus || self.composer.editor_focused(window, cx) {
+                if self.live_turnundo.needs_focus && self.live_turnundo.previous_focus.is_none() {
+                    self.live_turnundo.previous_focus = window.focused(cx);
+                }
+                let focus = self
+                    .live_turnundo
+                    .focus
+                    .get_or_insert_with(|| cx.focus_handle())
+                    .clone();
+                window.focus(&focus, cx);
+                self.live_turnundo.needs_focus = false;
+            }
+        } else if self.live_turnundo.restore_focus {
+            self.live_turnundo.restore_focus = false;
+            let previous = self.live_turnundo.previous_focus.take();
+            if self.overlay.is_none()
+                && self.onboarding.is_none()
+                && !self.links.showing()
+                && self.page == Page::Chat
+                && let Some(handle) = previous
+            {
+                window.focus(&handle, cx);
+            }
+        }
+    }
+
+    pub(crate) fn turn_undo_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.links.showing() || !self.turn_undo_blocking_chat() {
+            return false;
+        }
+        let applying = self
+            .live_turnundo
+            .dialog
+            .as_ref()
+            .is_some_and(TurnUndoDialogState::is_applying);
+        window.prevent_default();
+        cx.stop_propagation();
+        if classify_dialog_key(event, applying) == KeyAction::Close {
+            self.close_live_turn_undo(cx);
+        }
+        true
+    }
+
+    pub(crate) fn dismiss_unapplied_turn_undo(&mut self, cx: &mut Context<Self>) {
+        if let Some((session_ix, handle)) = self.live_turnundo.dismiss_unapplied(None) {
+            self.live_turnundo.previous_focus = None;
+            self.live_turnundo.restore_focus = false;
+            if let Some(handle) = handle {
+                self.discard_turn_undo_handle(session_ix, handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_unapplied_turn_undo_for(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some((session_ix, handle)) = self.live_turnundo.dismiss_unapplied(Some(id)) {
+            self.live_turnundo.previous_focus = None;
+            self.live_turnundo.restore_focus = false;
+            if let Some(handle) = handle {
+                self.discard_turn_undo_handle(session_ix, handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
     fn discard_turn_undo_handle(
         &mut self,
         session_ix: usize,
@@ -498,6 +812,21 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.live.is_none() || self.page != Page::Chat || session_ix != self.active {
+            return;
+        }
+        if self
+            .live_turnundo
+            .dialog
+            .as_ref()
+            .is_some_and(TurnUndoDialogState::is_applying)
+        {
+            self.notice(
+                self.theme.tr(
+                    "An undo operation is still finishing. Wait for it to complete first.",
+                    "上一项撤销操作正在完成，请稍候再试。",
+                ),
+                cx,
+            );
             return;
         }
         let Some(session) = self.sessions.get(session_ix) else {
@@ -533,11 +862,14 @@ impl Workbench {
             return;
         };
 
-        if let Some(mut previous) = self.live_turnundo.dialog.take()
-            && let Some(old_handle) = previous.take_handle()
+        if let Some((prev_session_ix, Some(old_handle))) =
+            self.live_turnundo.dismiss_unapplied(None)
         {
-            self.discard_turn_undo_handle(previous.session_ix, old_handle, cx);
+            self.discard_turn_undo_handle(prev_session_ix, old_handle, cx);
         }
+
+        self.live_turnundo.needs_focus = true;
+        self.live_turnundo.restore_focus = false;
 
         if !self.services_ready() {
             self.live_turnundo.dialog = Some(TurnUndoDialogState {
@@ -771,12 +1103,15 @@ impl Workbench {
         let Some(dialog) = self.live_turnundo.dialog.as_ref() else {
             return;
         };
-        if dialog.is_applying() && dialog.session_ix == self.active {
+        if dialog.is_applying() {
             return;
         }
+        let was_visible = dialog.session_ix == self.active && self.page == Page::Chat;
         let Some(mut closed) = self.live_turnundo.dialog.take() else {
             return;
         };
+        self.live_turnundo.needs_focus = false;
+        self.live_turnundo.restore_focus = was_visible;
         if let Some(handle) = closed.take_handle() {
             self.discard_turn_undo_handle(closed.session_ix, handle, cx);
         }
@@ -812,6 +1147,7 @@ impl Workbench {
             .get(id)
             .and_then(|session| session.live.session_key())
             .map(str::to_owned);
+        let target_visible = self.page == Page::Chat && self.active == id && self.overlay.is_none();
         let anchor_msg_ix = self
             .live_turnundo
             .dialog
@@ -827,14 +1163,69 @@ impl Workbench {
             token,
             bound_session_key.as_deref(),
             anchor_msg_ix,
+            target_visible,
             result,
         ) {
             ApplyOutcome::Ignored => {}
-            ApplyOutcome::Updated => {
+            ApplyOutcome::Updated {
+                background_feedback,
+                discard_handle,
+            } => {
+                if let Some(handle) = discard_handle {
+                    self.discard_turn_undo_handle(id, handle, cx);
+                }
+                if let Some(feedback) = background_feedback {
+                    let t = self.theme;
+                    let target_title = |session_ix: usize| {
+                        self.sessions
+                            .get(session_ix)
+                            .map(|session| session.title.as_str())
+                    };
+                    let message = match feedback {
+                        BackgroundFeedback::Stale { session_ix } => scoped_toast(
+                            target_title(session_ix),
+                            t.tr(
+                                "Undo stopped — files changed after preview. Nothing was written.",
+                                "预览后文件有变化，未写入任何文件。",
+                            )
+                            .to_owned(),
+                            t,
+                        ),
+                        BackgroundFeedback::Conflict { session_ix } => scoped_toast(
+                            target_title(session_ix),
+                            t.tr(
+                                "Could not undo — conflicting file changes. Nothing was written.",
+                                "存在文件冲突，未写入任何文件。",
+                            )
+                            .to_owned(),
+                            t,
+                        ),
+                        BackgroundFeedback::Error { session_ix, code } => scoped_toast(
+                            target_title(session_ix),
+                            error_label(&code, t).to_owned(),
+                            t,
+                        ),
+                    };
+                    self.notice(message, cx);
+                }
                 cx.notify();
             }
-            ApplyOutcome::Applied { total_count } => {
-                self.notice(applied_toast(total_count, self.theme), cx);
+            ApplyOutcome::Applied {
+                session_ix,
+                total_count,
+            } => {
+                let t = self.theme;
+                let base = applied_toast(total_count, t);
+                let message = if self.page == Page::Chat && self.active == session_ix {
+                    base
+                } else {
+                    let title = self
+                        .sessions
+                        .get(session_ix)
+                        .map(|session| session.title.as_str());
+                    scoped_toast(title, base, t)
+                };
+                self.notice(message, cx);
                 cx.notify();
             }
         }
@@ -907,6 +1298,15 @@ mod tests {
                 apply_error: None,
                 expanded: HashSet::new(),
             }),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(spec: &'static str, is_held: bool) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(spec).expect("valid keystroke"),
+            is_held,
+            prefer_character_input: false,
         }
     }
 
@@ -923,6 +1323,7 @@ mod tests {
                 12,
                 Some("sess-1"),
                 Some(4),
+                true,
                 Ok(ready_preview_json(&anchor, &handle))
             ),
             ApplyOutcome::Ignored
@@ -933,6 +1334,7 @@ mod tests {
                 11,
                 Some("sess-1"),
                 Some(4),
+                true,
                 Ok(ready_preview_json(&anchor, &handle))
             ),
             ApplyOutcome::Ignored
@@ -949,13 +1351,36 @@ mod tests {
                 11,
                 Some("sess-1"),
                 Some(6),
+                true,
                 Ok(ready_preview_json(&anchor, &handle))
             ),
-            ApplyOutcome::Updated
+            ApplyOutcome::Updated {
+                background_feedback: None,
+                discard_handle: None,
+            }
         );
         let dialog = state.dialog.as_ref().unwrap();
         assert!(dialog.can_confirm());
         assert!(dialog.expanded.contains("src/app.ts"));
+        assert_eq!(
+            state.snapshot(0, true, Some("sess-1")),
+            Some(TurnUndoSnapshot {
+                session_ix: 0,
+                visible: true,
+                stage: TurnUndoViewStage::Preview,
+                can_confirm: true,
+                has_handle: true,
+                conflict_count: 0,
+                stale_count: 0,
+            })
+        );
+        // Switching away to another row or page immediately hides reachability.
+        let other_row = state.snapshot(1, true, Some("sess-2")).unwrap();
+        assert!(!other_row.visible);
+        assert!(!other_row.can_confirm);
+        let other_page = state.snapshot(0, false, Some("sess-1")).unwrap();
+        assert!(!other_page.visible);
+        assert!(!other_page.can_confirm);
     }
 
     #[test]
@@ -967,8 +1392,11 @@ mod tests {
         let mut bad = ready_preview_json(&anchor, &handle);
         bad["incomplete"] = json!(true);
         assert_eq!(
-            state.apply_response(0, 21, Some("sess-1"), Some(4), Ok(bad)),
-            ApplyOutcome::Updated
+            state.apply_response(0, 21, Some("sess-1"), Some(4), true, Ok(bad)),
+            ApplyOutcome::Updated {
+                background_feedback: None,
+                discard_handle: None,
+            }
         );
         let dialog = state.dialog.as_ref().unwrap();
         assert!(!dialog.can_confirm());
@@ -987,6 +1415,7 @@ mod tests {
             30,
             Some("sess-1"),
             Some(4),
+            true,
             Ok(ready_preview_json(&anchor, &handle1)),
         );
 
@@ -1010,8 +1439,11 @@ mod tests {
             "preview": ready_preview_json(&anchor, &handle2),
         });
         assert_eq!(
-            state.apply_response(0, 31, Some("sess-1"), Some(4), Ok(stale_payload)),
-            ApplyOutcome::Updated
+            state.apply_response(0, 31, Some("sess-1"), Some(4), true, Ok(stale_payload)),
+            ApplyOutcome::Updated {
+                background_feedback: None,
+                discard_handle: None,
+            }
         );
         let dialog = state.dialog.as_mut().unwrap();
         assert_eq!(dialog.stale_paths, vec!["src/app.ts".to_owned()]);
@@ -1027,8 +1459,18 @@ mod tests {
         dialog.pending_token = Some(32);
         dialog.pending_op = Some(PendingOp::Apply);
         assert_eq!(
-            state.apply_response(0, 32, Some("sess-1"), Some(4), Err("session_busy".into())),
-            ApplyOutcome::Updated
+            state.apply_response(
+                0,
+                32,
+                Some("sess-1"),
+                Some(4),
+                true,
+                Err("session_busy".into())
+            ),
+            ApplyOutcome::Updated {
+                background_feedback: None,
+                discard_handle: None,
+            }
         );
         let dialog = state.dialog.as_mut().unwrap();
         assert_eq!(dialog.apply_error.as_deref(), Some("session_busy"));
@@ -1043,19 +1485,24 @@ mod tests {
                 33,
                 Some("sess-1"),
                 Some(4),
+                true,
                 Ok(json!({
                     "kind": "applied",
                     "anchor": anchor,
                     "totalCount": 2
                 }))
             ),
-            ApplyOutcome::Applied { total_count: 2 }
+            ApplyOutcome::Applied {
+                session_ix: 0,
+                total_count: 2,
+            }
         );
         assert!(state.dialog.is_none());
+        assert!(state.restore_focus);
     }
 
     #[test]
-    fn switching_session_or_losing_anchor_clears_dialog() {
+    fn switching_session_or_page_dismisses_unapplied_preview_and_releases_handle() {
         let anchor = hex64('f');
         let handle = hex48('3');
         let mut state = loading_state(0, "sess-1", &anchor, 40);
@@ -1063,14 +1510,25 @@ mod tests {
             state.apply_response(
                 0,
                 40,
-                Some("sess-2"),
+                Some("sess-1"),
                 Some(4),
+                true,
                 Ok(ready_preview_json(&anchor, &handle))
             ),
-            ApplyOutcome::Updated
+            ApplyOutcome::Updated {
+                background_feedback: None,
+                discard_handle: None,
+            }
+        );
+        // Dismissing an unapplied preview closes the dialog and returns the handle to discard.
+        assert_eq!(state.dismiss_unapplied(Some(1)), None);
+        assert_eq!(
+            state.dismiss_unapplied(None),
+            Some((0, Some(handle.clone())))
         );
         assert!(state.dialog.is_none());
 
+        // Late preview arriving after switching away clears dialog and returns handle to discard.
         let mut state = loading_state(0, "sess-1", &anchor, 41);
         assert_eq!(
             state.apply_response(
@@ -1078,11 +1536,134 @@ mod tests {
                 41,
                 Some("sess-1"),
                 None,
+                false,
                 Ok(ready_preview_json(&anchor, &handle))
             ),
-            ApplyOutcome::Updated
+            ApplyOutcome::Updated {
+                background_feedback: None,
+                discard_handle: Some(handle),
+            }
         );
         assert!(state.dialog.is_none());
+    }
+
+    #[test]
+    fn in_flight_apply_survives_navigation_and_preserves_target_feedback() {
+        let anchor = hex64('9');
+        let handle1 = hex48('7');
+        let handle2 = hex48('8');
+        let mut state = loading_state(0, "sess-1", &anchor, 50);
+        state.apply_response(
+            0,
+            50,
+            Some("sess-1"),
+            Some(4),
+            true,
+            Ok(ready_preview_json(&anchor, &handle1)),
+        );
+        let dialog = state.dialog.as_mut().unwrap();
+        let _ = dialog.take_handle();
+        if let TurnUndoPhase::Preview(preview) =
+            std::mem::replace(&mut dialog.phase, TurnUndoPhase::Loading)
+        {
+            dialog.phase = TurnUndoPhase::Applying(preview);
+        }
+        dialog.pending_token = Some(51);
+        dialog.pending_op = Some(PendingOp::Apply);
+
+        // Switching page/session must NOT drop an in-flight apply.
+        assert_eq!(state.dismiss_unapplied(None), None);
+        let away = state.snapshot(1, true, Some("sess-2")).unwrap();
+        assert_eq!(away.session_ix, 0);
+        assert!(!away.visible);
+        assert_eq!(away.stage, TurnUndoViewStage::Applying);
+        assert!(!away.can_confirm);
+
+        // Stale response while user is on another row surfaces background feedback
+        // and discards the newly minted handle instead of keeping a hidden dialog alive.
+        assert_eq!(
+            state.apply_response(
+                0,
+                51,
+                Some("sess-1"),
+                None,
+                false,
+                Ok(json!({
+                    "kind": "stale",
+                    "anchor": anchor,
+                    "changedPaths": ["src/app.ts"],
+                    "preview": ready_preview_json(&anchor, &handle2),
+                }))
+            ),
+            ApplyOutcome::Updated {
+                background_feedback: Some(BackgroundFeedback::Stale { session_ix: 0 }),
+                discard_handle: Some(handle2),
+            }
+        );
+        assert!(state.dialog.is_none());
+
+        // Applied response while user is away still delivers target session feedback.
+        let mut state = loading_state(0, "sess-1", &anchor, 52);
+        state.apply_response(
+            0,
+            52,
+            Some("sess-1"),
+            Some(4),
+            true,
+            Ok(ready_preview_json(&anchor, &handle1)),
+        );
+        let dialog = state.dialog.as_mut().unwrap();
+        let _ = dialog.take_handle();
+        if let TurnUndoPhase::Preview(preview) =
+            std::mem::replace(&mut dialog.phase, TurnUndoPhase::Loading)
+        {
+            dialog.phase = TurnUndoPhase::Applying(preview);
+        }
+        dialog.pending_token = Some(53);
+        dialog.pending_op = Some(PendingOp::Apply);
+        assert_eq!(
+            state.apply_response(
+                0,
+                53,
+                Some("sess-1"),
+                None,
+                false,
+                Ok(json!({
+                    "kind": "applied",
+                    "anchor": anchor,
+                    "totalCount": 1
+                }))
+            ),
+            ApplyOutcome::Applied {
+                session_ix: 0,
+                total_count: 1,
+            }
+        );
+        assert!(state.dialog.is_none());
+        assert!(!state.restore_focus);
+    }
+
+    #[test]
+    fn dialog_key_guard_blocks_enter_and_closes_on_escape_only_when_idle() {
+        assert_eq!(
+            classify_dialog_key(&key_event("escape", false), false),
+            KeyAction::Close
+        );
+        assert_eq!(
+            classify_dialog_key(&key_event("escape", false), true),
+            KeyAction::Block
+        );
+        assert_eq!(
+            classify_dialog_key(&key_event("escape", true), false),
+            KeyAction::Block
+        );
+        for spec in ["enter", "ctrl-enter", "space", "tab", "ctrl-w"] {
+            assert_eq!(
+                classify_dialog_key(&key_event(spec, false), false),
+                KeyAction::Block,
+                "key {spec} must never penetrate or auto-confirm"
+            );
+        }
     }
 
     #[test]

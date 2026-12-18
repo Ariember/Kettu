@@ -16,7 +16,7 @@ use crate::{
         TurnUndoDialogState, TurnUndoPhase, UndoAction, UndoFilePreview, UndoFileStatus,
         UndoPreview, UndoReason, error_label, session_idle_for_undo,
     },
-    ui::{Theme, col, dialog_shadow, elevated_card_shadow, icon, row},
+    ui::{Theme, col, dialog_shadow, elevated_card_shadow, icon, row, test_target},
 };
 
 struct RootGroup<'a> {
@@ -149,15 +149,20 @@ fn group_meta_label(file_count: usize, conflict_count: usize, t: Theme) -> Strin
 
 fn dialog_button(
     id: impl Into<ElementId>,
+    target_id: Option<&str>,
     label: SharedString,
     enabled: bool,
     t: Theme,
 ) -> Stateful<Div> {
-    row()
-        .id(id)
+    let base = match target_id {
+        Some(target) => test_target(row(), target),
+        None => row(),
+    };
+    base.id(id)
         .role(Role::Button)
         .aria_label(label)
         .rounded(px(7.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when(enabled, |d| {
             d.focusable()
                 .tab_stop(true)
@@ -308,7 +313,7 @@ fn render_file_card(
     let blocked = file.status != UndoFileStatus::Ready;
     let tip = shown.clone();
     let toggle_key = key.clone();
-    let head = dialog_button(("turn-undo-file", index), shown, true, t)
+    let head = dialog_button(("turn-undo-file", index), None, shown, true, t)
         .aria_expanded(open)
         .w_full()
         .min_w_0()
@@ -631,26 +636,32 @@ fn render_body(
                     )
                     .child(
                         row().justify_end().child(
-                            dialog_button("turn-undo-retry", retry_label.into(), can_retry, t)
-                                .h(px(26.))
-                                .px(px(10.))
-                                .gap(px(5.))
-                                .bg(t.c("bg-surface"))
-                                .border(px(0.5))
-                                .border_color(t.c("border-default"))
-                                .text_size(px((t.ui - 1.).max(11.)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("text-primary"))
-                                .when(can_retry, |d| {
-                                    d.hover(|s| s.bg(t.c("bg-hover"))).on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.recheck_live_turn_undo(cx);
-                                        },
-                                    ))
-                                })
-                                .child(icon("RefreshIcon", 13., t.c("text-secondary")))
-                                .child(retry_label),
+                            dialog_button(
+                                "turn-undo-retry",
+                                Some("turn-undo-retry"),
+                                retry_label.into(),
+                                can_retry,
+                                t,
+                            )
+                            .h(px(26.))
+                            .px(px(10.))
+                            .gap(px(5.))
+                            .bg(t.c("bg-surface"))
+                            .border(px(0.5))
+                            .border_color(t.c("border-default"))
+                            .text_size(px((t.ui - 1.).max(11.)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-primary"))
+                            .when(can_retry, |d| {
+                                d.hover(|s| s.bg(t.c("bg-hover"))).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.recheck_live_turn_undo(cx);
+                                    },
+                                ))
+                            })
+                            .child(icon("RefreshIcon", 13., t.c("text-secondary")))
+                            .child(retry_label),
                         ),
                     ),
             );
@@ -904,14 +915,17 @@ impl Turn {
 }
 
 impl Workbench {
-    #[allow(dead_code)]
     pub(crate) fn render_turn_undo_dialog(
         &self,
         width: f32,
         height: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.live.is_none() || self.page != Page::Chat {
+        if self.live.is_none()
+            || self.onboarding.is_some()
+            || self.overlay.is_some()
+            || self.page != Page::Chat
+        {
             return None;
         }
         let session = self.sessions.get(self.active)?;
@@ -978,20 +992,25 @@ impl Workbench {
                     ),
             )
             .child(
-                dialog_button("turn-undo-close", close_label.into(), can_close, t)
-                    .size(px(26.))
-                    .flex_none()
-                    .justify_center()
-                    .when(can_close, |d| {
-                        d.hover(|s| s.bg(t.c("bg-hover"))).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_live_turn_undo(cx);
-                            },
-                        ))
-                    })
-                    .tooltip(move |window, cx| Tooltip::new(close_label).build(window, cx))
-                    .child(icon("Cancel01Icon", 14., t.c("text-secondary"))),
+                dialog_button(
+                    "turn-undo-close",
+                    Some("turn-undo-close"),
+                    close_label.into(),
+                    can_close,
+                    t,
+                )
+                .size(px(26.))
+                .flex_none()
+                .justify_center()
+                .when(can_close, |d| {
+                    d.hover(|s| s.bg(t.c("bg-hover")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_live_turn_undo(cx);
+                        }))
+                })
+                .tooltip(move |window, cx| Tooltip::new(close_label).build(window, cx))
+                .child(icon("Cancel01Icon", 14., t.c("text-secondary"))),
             );
 
         let footer = row()
@@ -1004,27 +1023,32 @@ impl Workbench {
             .border_t_1()
             .border_color(t.c("border-subtle"))
             .child(
-                dialog_button("turn-undo-recheck", recheck_label.into(), can_recheck, t)
-                    .h(px(28.))
-                    .px(px(10.))
-                    .gap(px(5.))
-                    .bg(t.c("button-outline-bg"))
-                    .border(px(0.5))
-                    .border_color(t.c("border-default"))
-                    .text_size(px((t.ui - 1.).max(11.)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("button-outline-fg"))
-                    .whitespace_nowrap()
-                    .when(can_recheck, |d| {
-                        d.hover(|s| s.bg(t.c("bg-subtle"))).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.recheck_live_turn_undo(cx);
-                            },
-                        ))
-                    })
-                    .child(icon("RefreshIcon", 13., t.c("button-outline-fg")))
-                    .child(recheck_label),
+                dialog_button(
+                    "turn-undo-recheck",
+                    Some("turn-undo-recheck"),
+                    recheck_label.into(),
+                    can_recheck,
+                    t,
+                )
+                .h(px(28.))
+                .px(px(10.))
+                .gap(px(5.))
+                .bg(t.c("button-outline-bg"))
+                .border(px(0.5))
+                .border_color(t.c("border-default"))
+                .text_size(px((t.ui - 1.).max(11.)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("button-outline-fg"))
+                .whitespace_nowrap()
+                .when(can_recheck, |d| {
+                    d.hover(|s| s.bg(t.c("bg-subtle")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.recheck_live_turn_undo(cx);
+                        }))
+                })
+                .child(icon("RefreshIcon", 13., t.c("button-outline-fg")))
+                .child(recheck_label),
             )
             .child(
                 row()
@@ -1032,47 +1056,59 @@ impl Workbench {
                     .flex_wrap()
                     .gap(px(6.))
                     .child(
-                        dialog_button("turn-undo-cancel", cancel_label.into(), can_close, t)
-                            .h(px(28.))
-                            .px(px(10.))
-                            .bg(t.c("button-outline-bg"))
-                            .border(px(0.5))
-                            .border_color(t.c("border-default"))
-                            .text_size(px((t.ui - 1.).max(11.)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("button-outline-fg"))
-                            .whitespace_nowrap()
-                            .when(can_close, |d| {
-                                d.hover(|s| s.bg(t.c("bg-subtle"))).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_live_turn_undo(cx);
-                                    },
-                                ))
-                            })
-                            .child(cancel_label),
+                        dialog_button(
+                            "turn-undo-cancel",
+                            Some("turn-undo-cancel"),
+                            cancel_label.into(),
+                            can_close,
+                            t,
+                        )
+                        .h(px(28.))
+                        .px(px(10.))
+                        .bg(t.c("button-outline-bg"))
+                        .border(px(0.5))
+                        .border_color(t.c("border-default"))
+                        .text_size(px((t.ui - 1.).max(11.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("button-outline-fg"))
+                        .whitespace_nowrap()
+                        .when(can_close, |d| {
+                            d.hover(|s| s.bg(t.c("bg-subtle"))).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_live_turn_undo(cx);
+                                },
+                            ))
+                        })
+                        .child(cancel_label),
                     )
                     .child(
-                        dialog_button("turn-undo-confirm", confirm_label.into(), can_confirm, t)
-                            .h(px(28.))
-                            .px(px(11.))
-                            .gap(px(5.))
-                            .bg(t.c("danger-tint"))
-                            .border(px(0.5))
-                            .border_color(t.c("danger-border"))
-                            .text_size(px((t.ui - 1.).max(11.)))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("danger"))
-                            .whitespace_nowrap()
-                            .when(can_confirm, |d| {
-                                d.hover(|s| s.bg(t.c("danger-border")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.confirm_live_turn_undo(cx);
-                                    }))
-                            })
-                            .child(icon("ArrowTurnBackwardIcon", 13., t.c("danger")))
-                            .child(confirm_label),
+                        dialog_button(
+                            "turn-undo-confirm",
+                            Some("turn-undo-confirm"),
+                            confirm_label.into(),
+                            can_confirm,
+                            t,
+                        )
+                        .h(px(28.))
+                        .px(px(11.))
+                        .gap(px(5.))
+                        .bg(t.c("danger-tint"))
+                        .border(px(0.5))
+                        .border_color(t.c("danger-border"))
+                        .text_size(px((t.ui - 1.).max(11.)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("danger"))
+                        .whitespace_nowrap()
+                        .when(can_confirm, |d| {
+                            d.hover(|s| s.bg(t.c("danger-border")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_live_turn_undo(cx);
+                                }))
+                        })
+                        .child(icon("ArrowTurnBackwardIcon", 13., t.c("danger")))
+                        .child(confirm_label),
                     ),
             );
 
@@ -1080,48 +1116,59 @@ impl Workbench {
         let max_h = (height - 40.).clamp(280., 680.);
         let code_family = self.settings.code_family();
 
-        let modal = col()
-            .id("turn-undo-dialog")
-            .role(Role::AlertDialog)
-            .aria_label(title)
-            .focusable()
-            .w_full()
-            .max_w(px(max_w))
-            .max_h(px(max_h))
-            .min_w_0()
-            .min_h_0()
-            .rounded(px(11.))
-            .shadow(dialog_shadow(t))
-            .bg(t.c("shell-card"))
-            .border(px(0.5))
-            .border_color(t.c("border-default"))
-            .text_color(t.c("shell-ink"))
-            .text_size(px(t.ui))
-            .line_height(px(18.))
-            .overflow_hidden()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && !ev.keystroke.is_ime_in_progress() {
-                    cx.stop_propagation();
-                    this.close_live_turn_undo(cx);
-                }
-            }))
-            .child(header)
-            .child(
-                div()
-                    .id("turn-undo-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .child(render_body(dialog, can_recheck, t, code_family, cx)),
-            )
-            .child(footer);
+        let modal_base = test_target(col(), "turn-undo-dialog").id("turn-undo-dialog");
+        let modal = match self.live_turnundo.focus_handle() {
+            Some(focus) => modal_base.track_focus(focus),
+            None => modal_base.focusable(),
+        }
+        .role(Role::AlertDialog)
+        .aria_label(title)
+        .w_full()
+        .max_w(px(max_w))
+        .max_h(px(max_h))
+        .min_w_0()
+        .min_h_0()
+        .rounded(px(11.))
+        .shadow(dialog_shadow(t))
+        .bg(t.c("shell-card"))
+        .border(px(0.5))
+        .border_color(t.c("border-default"))
+        .text_color(t.c("shell-ink"))
+        .text_size(px(t.ui))
+        .line_height(px(18.))
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            if !crate::keys::is_ime_preedit(&ev.keystroke) && ev.keystroke.key == "escape" {
+                cx.stop_propagation();
+                this.close_live_turn_undo(cx);
+            }
+        }))
+        .child(header)
+        .child(
+            div()
+                .id("turn-undo-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(render_body(dialog, can_recheck, t, code_family, cx)),
+        )
+        .child(footer);
 
-        let backdrop = row()
+        let backdrop = test_target(row(), "turn-undo-backdrop")
             .id("turn-undo-backdrop")
             .absolute()
             .inset_0()
+            .size_full()
             .justify_center()
+            .items_center()
             .p(px(14.))
             .occlude()
             .bg(t.c("shell-scrim"))
@@ -1131,9 +1178,14 @@ impl Workbench {
             })
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(modal);
 
-        Some(deferred(backdrop).with_priority(200).into_any_element())
+        Some(deferred(backdrop).with_priority(190).into_any_element())
     }
 }

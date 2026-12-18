@@ -65,6 +65,7 @@ impl Render for Workbench {
         if self.onboarding.is_none() && self.services_ready() {
             self.ensure_live_inbox_loaded(cx);
         }
+        self.sync_turn_undo_dialog(window, cx);
         let viewport = window.viewport_size();
         let (w, h) = (viewport.width.as_f32(), viewport.height.as_f32());
         let t = self.theme;
@@ -79,9 +80,17 @@ impl Render for Workbench {
             .bg(t.c("bg-sidebar"))
             .text_color(t.c("shell-row"))
             .track_focus(&self.focus)
-            .when(self.links.showing(), |d| d.key_context("LinkConfirmation"))
+            .when(
+                self.links.showing() || self.turn_undo_blocking_chat(),
+                |d| d.key_context("LinkConfirmation"),
+            )
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.tab_strip.used = false))
-            .capture_key_down(cx.listener(Self::handle_key))
+            .capture_key_down(cx.listener(|this, event, window, cx| {
+                if this.turn_undo_key(event, window, cx) {
+                    return;
+                }
+                this.handle_key(event, window, cx);
+            }))
             .on_drag_move::<ColumnEdge>(cx.listener(Self::drag_column))
             .on_drag_move::<Divider>(cx.listener(Self::drag_divider));
 
@@ -228,6 +237,9 @@ impl Render for Workbench {
             }
             if let Some(overlay) = self.overlay {
                 root = root.child(self.render_overlay(overlay, w, h, window, cx));
+            }
+            if let Some(dialog) = self.render_turn_undo_dialog(w, h, cx) {
+                root = root.child(dialog);
             }
             if let Some(prompt) = self.link_dialog(cx) {
                 root = root.child(prompt);
