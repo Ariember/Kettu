@@ -22,7 +22,7 @@ import { matchesShortcutEvent, type ShortcutKeyEventLike } from './shortcuts'
 import { BOT_DRAFT_PREFIX } from './sidebar-drafts'
 import { isAgentId, isAttachment, type AgentId, type Attachment } from './thread'
 
-/** LocalStorage key shared across desktop and web (kept v1 for 100% backward compatibility). */
+/** Storage key kept at v1 for backward compatibility. */
 export const PROMPT_STASH_STORAGE_KEY = 'kettu.prompt-stash.v1'
 
 /** Dual-purpose shortcut: stash active draft when non-empty, or toggle this composer's stash tray when empty. */

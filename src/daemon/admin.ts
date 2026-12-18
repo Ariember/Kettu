@@ -15,7 +15,6 @@ import { Avatars } from '../host-services/avatars'
 import {
   AdminError,
   HostAdmin,
-  type AdminRemote,
   type AdminUpdates,
   type HostAdminDeps,
 } from '../host-services/host-admin'
@@ -94,12 +93,6 @@ export interface DaemonAdminOptions {
   /** 可选：本 daemon 托管的 E2EE 配置云同步服务，供已配对客户端远程管理。 */
   sync?: HostAdminDeps['sync']
   /** Checks the owner's own relay and switches to it once it passed. */
-  useOwnRelay: AdminRemote['useOwnRelay']
-  addOwnRelay?: AdminRemote['addOwnRelay']
-  updateOwnRelay?: AdminRemote['updateOwnRelay']
-  removeOwnRelay?: AdminRemote['removeOwnRelay']
-  reorderRelays?: AdminRemote['reorderRelays']
-  setRelayMode?: AdminRemote['setRelayMode']
 }
 
 /** A server has no trash, so a folder Kettu made moves into one of the daemon's own. */
@@ -138,12 +131,6 @@ export async function startDaemonAdmin({
   sshAudit = null,
   themes: sharedThemes,
   sync = null,
-  useOwnRelay,
-  addOwnRelay,
-  updateOwnRelay,
-  removeOwnRelay,
-  reorderRelays,
-  setRelayMode,
 }: DaemonAdminOptions): Promise<HostAdmin> {
   const canUpdate = Boolean(updates && updates.supported !== false)
   const themesDir = path.join(dataPath, 'themes')
@@ -227,12 +214,6 @@ export async function startDaemonAdmin({
       retryDirect: () => hosts.retryDirect(),
       retryRelay: () => hosts.retryRelay(),
       measureRelays: () => hosts.measureRelays(),
-      useOwnRelay,
-      ...(addOwnRelay ? { addOwnRelay } : {}),
-      ...(updateOwnRelay ? { updateOwnRelay } : {}),
-      ...(removeOwnRelay ? { removeOwnRelay } : {}),
-      ...(reorderRelays ? { reorderRelays } : {}),
-      ...(setRelayMode ? { setRelayMode } : {}),
     },
     remoteStatus: () => hosts.remoteAccess(),
     info: async () => {
@@ -249,7 +230,6 @@ export async function startDaemonAdmin({
         remoteUpdateFlow: canUpdate,
         remoteSwitch: false,
         remotePair: true,
-        webRemoteAdmin: settings.get().remote.webRemoteAdmin,
         remoteReset: true,
         ownRelay: true,
         dualRelay: true,
@@ -299,7 +279,6 @@ export async function startDaemonAdmin({
     png: null,
     remoteAlwaysOn: true,
     remotePair: true,
-    allowWebRemoteAdmin: true,
     cloudAlwaysOn: true,
     report,
     submitReport,

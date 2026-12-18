@@ -307,9 +307,7 @@
   "empty": {
     "title": "还没有用量",
     "description": "从现在起，Kettu 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从本机的智能体日志统计。",
-    "description_web": "从现在起，Kettu 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从 {{host}} 上的智能体日志统计。",
     "fromComputer": "统计本机用量",
-    "fromComputer_web": "统计 {{host}} 上的用量",
     "waiting": "从现在起，Kettu 会记下它运行的每一轮对话的 token。"
   },
   "error": {
@@ -358,9 +356,7 @@
     },
     "fromComputer": {
       "name": "统计本机用量",
-      "name_web": "统计 {{host}} 上的用量",
       "description": "同时统计 Claude Code、Codex、opencode、Pi 和 Google Antigravity 在 Kettu 之外的日志。只读 token 数、模型和时间，不读内容。",
-      "description_web": "同时统计 Claude Code、Codex、opencode、Pi 和 Google Antigravity 在 {{host}} 上、Kettu 之外的日志。只读 token 数、模型和时间，不读内容。",
       "keywords": "日志 历史 导入 token 统计"
     },
     "notFound": "没有找到日志",

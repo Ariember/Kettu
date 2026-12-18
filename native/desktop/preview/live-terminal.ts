@@ -224,7 +224,7 @@ export class TerminalService {
         import('@xterm/xterm'),
         import('../../../src/terminal-host/terminals'),
         import('../../../src/terminal-host/windows-kill'),
-        import('../../../src/renderer/src/features/terminal/unicode-provider'),
+        import('./unicode-provider'),
       ])
     if (!this.opening.has(scope)) throw new PreviewError('session_closed')
     const projects = new ProjectRegistry(process.platform)

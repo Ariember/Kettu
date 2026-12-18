@@ -210,7 +210,7 @@ async function createHarness(options?: {
     appVersion: '0.1.74',
     privateKey: hostPrivateKey.toString('base64'),
     plainTextKey: true,
-    direct: { enabled: false, web: false, port: null, addresses: [] },
+    direct: { enabled: false, port: null, addresses: [] },
     relay: {
       url: MAIN,
       enabled: true,

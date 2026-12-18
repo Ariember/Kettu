@@ -65,7 +65,7 @@ fn mark(name: &str) -> Option<&'static [u8]> {
 
 macro_rules! artwork {
     ($name:literal) => {
-        include_bytes!(concat!("../../../src/renderer/src/assets/", $name))
+        include_bytes!(concat!("../assets/", $name))
     };
 }
 

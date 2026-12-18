@@ -1,7 +1,7 @@
 // A device's side of the relay: asks each of a host's relays in turn to join it to the host, the
 // next one starting when the one before has not joined in a moment, and keeps the first that
 // does. It asks each to say when its region drains, which it may later do on the joined socket.
-// Runs on the standard WebSocket API alone, so the desktop app and the web client share it.
+// Runs on the standard WebSocket API alone.
 
 import {
   CONNECT_TIMEOUT_MS,

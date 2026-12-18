@@ -194,7 +194,7 @@ export interface DeviceLiveUpdate {
 export interface DevicePushTiming {
   device: string
   /** 推送通道与类型，不含正文或令牌。 */
-  kind: 'alert' | 'background' | 'activity' | 'web-push'
+  kind: 'alert' | 'background' | 'activity'
   /** 从入队到网关返回接收的总耗时（毫秒）。 */
   ms: number
   /** 最终成功那次请求发送到网关返回接收的耗时（毫秒）。 */

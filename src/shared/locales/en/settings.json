@@ -229,8 +229,8 @@
     },
     "cloud": {
       "name": "Use Kettu cloud",
-      "note": "The services Kettu runs, with a free Kettu account: the relay that reaches this computer from anywhere, iPhone notifications, the web app, sharing to Kettu and problem reports.",
-      "keywords": "kettu cloud account sign in relay anywhere push notifications web app sharing publish reports local self-hosted offline",
+      "note": "The services Kettu runs, with a free Kettu account: the relay that reaches this computer from anywhere, iPhone notifications, sharing to Kettu and problem reports.",
+      "keywords": "kettu cloud account sign in relay anywhere push notifications sharing publish reports local self-hosted offline",
       "signedIn": "Signed in as {{email}}.",
       "signedOut": "Not signed in.",
       "off": "Off. Nothing goes to Kettu’s servers: devices reach this computer over your own network, and artifacts publish to your own Cloudflare.",
@@ -939,8 +939,7 @@
     "sent": "Sent",
     "previewTitle": "Claude Code needs your approval",
     "previewBody": "kettu · run {{command}}",
-    "previewTime": "now",
-    "footerWeb": "Shows only while this page is not in front. While it is, a session you are not looking at says on the page when its turn ends or it needs you."
+    "previewTime": "now"
   },
   "account": {
     "name": "Kettu account",
@@ -1197,7 +1196,6 @@
     "groups": {
       "use": "Computer use",
       "permissions": "This computer",
-      "permissions_web": "{{host}}",
       "permissionsRemote": "Host",
       "allowedApps": "Always allowed"
     },
@@ -1296,9 +1294,7 @@
     },
     "enabled": {
       "name": "Let agents use this computer",
-      "name_web": "Let agents use {{host}}",
       "description": "Agents read the windows of your apps and click and type in them, in the background, for turns you send from this computer. Each app asks you before its first use in a session.",
-      "description_web": "Agents read the windows of apps on {{host}} and click and type in them, in the background, for turns sent from {{host}}. Each app asks before its first use in a session.",
       "keywords": "computer use desktop apps screen mouse keyboard accessibility automation"
     },
     "allowRemoteAgentAutomation": {
@@ -1556,7 +1552,6 @@
     },
     "groups": {
       "list": "On this computer",
-      "list_web": "On {{host}}",
       "sessions": "Sessions & runtime",
       "commandsAndRoles": "Custom commands",
       "limits": "Plan limits"
@@ -2391,21 +2386,8 @@
     "version": {
       "description": "A desktop workbench for Claude Code, Codex, opencode and Pi.",
       "line": "Version {{version}} · {{system}}",
-      "webLine": "Web client {{version}} · {{mode}}",
       "hostLine": "Host · Version {{version}} · {{system}}",
-      "hostLineNamed": "{{host}} · Version {{version}} · {{system}}",
-      "modes": {
-        "hosted": "Hosted",
-        "relay": "Relay",
-        "direct": "Direct"
-      }
-    },
-    "webCache": {
-      "name": "Refresh web cache",
-      "description": "Reloads the latest web files without clearing paired computers, sign-in, settings, or notifications.",
-      "keywords": "refresh reload web cache clear static files stale version update",
-      "button": "Refresh web cache",
-      "refreshing": "Refreshing…"
+      "hostLineNamed": "{{host}} · Version {{version}} · {{system}}"
     },
     "updates": {
       "name": "Updates",
@@ -2441,9 +2423,7 @@
       "downloadDetail": "Kettu downloads the installer and opens it. Drag Kettu to Applications to update.",
       "whatsNew": "What’s new",
       "none": "Kettu on this computer is not updated from here",
-      "none_web": "Kettu on {{host}} is not updated from here",
       "noneDetail": "Kettu on this computer is updated the way it was installed.",
-      "noneDetail_web": "Kettu on {{host}} is updated the way it was installed.",
       "readyDetail": "Restart to finish. Your sessions come back.",
       "readyWaiting_one": "Restarts by itself once {{count}} working session finishes.",
       "readyWaiting_other": "Restarts by itself once {{count}} working sessions finish.",
@@ -2518,7 +2498,6 @@
       "open": "Join"
     },
     "groups": {
-      "web": "Web client",
       "updates": "Updates",
       "preferences": "Preferences",
       "contact": "Contact us"
@@ -2530,52 +2509,34 @@
     "appearance": "Theme, color mode, zoom and text size. Changes apply at once.",
     "shortcuts": "Customize keyboard shortcuts for frequent actions. Recording pauses global shortcuts, and terminal or form inputs are isolated automatically.",
     "notifications": "How Kettu reaches you when an agent needs you or finishes.",
-    "notifications_web": "How this page reaches you when an agent on {{host}} needs you or finishes.",
     "account": "Your Kettu account, cloud storage, Kettu cloud services and cloud sync.",
     "sync": "End-to-end encrypted workspace sync across official Kettu Cloud, your own self-hosted relay, or storage plugins; keys stay on your own devices.",
     "agents": "An agent runs on a harness with one account and configuration. Kettu adds one for each harness it finds on first start and for each one you install in Kettu; add any other you want to use.",
-    "agents_web": "An agent on {{host}} runs there on a harness with one account and configuration. Kettu adds one there for each harness it finds when {{host}} first starts and for each one you install on it; add any other you want to use.",
     "roles": "Reusable role personas with custom instructions, suggested agent/model defaults, and optional Skills or MCP tools.",
-    "roles_web": "Reusable role personas on {{host}} with custom instructions, suggested agent/model defaults, and optional Skills or MCP tools.",
     "terminal": "Which shell the side panel’s terminal runs, and how it looks.",
     "git": "The top bar’s branch and changes, pull requests and their checks all come from these two tools.",
     "advanced": "Network proxy and diagnostics.",
-    "advanced_web": "Network proxy and diagnostics on {{host}}.",
     "updates": "Manage Kettu and agent harness updates across this computer and paired computers, plus update preferences.",
-    "updates_web": "View Kettu version and update status on {{host}}.",
     "about": "Kettu’s version, repository and how to reach us.",
     "archived": "Off the sidebar but kept. Restore a project or session to put it back where it was.",
     "artifacts": "Pages ask before they read project files or ask your agent. Pages that only keep their own data don’t ask.",
     "sharing": "Publish artifacts to links, on Kettu or through your own Cloudflare account; choose who can open a page on Kettu.",
     "remote": "Let phones and other computers reach this computer: devices, relays, direct connections, port tunnels and the file inbox.",
-    "remote_web": "Let phones and other computers reach {{host}}: devices, relays, direct connections, port tunnels and the file inbox.",
     "browser": "The built-in browser, the desktop browser connection, sign-ins, how links open and site data.",
-    "browserWeb": "Links in agents’ replies open in a new tab.",
     "harnesses": "The programs agents run on: Claude Code, Codex and the rest. Kettu uses what is already on your computer, and installs a copy only when there is none.",
     "providers": "Third-party APIs and local proxies live here. Turn one on inside an agent to show its models in the menu.",
-    "providers_web": "Connect third-party APIs or local proxies on {{host}}. Define them once for every agent there; API keys stay encrypted on {{host}}.",
     "memory": "What agents learn about you and about each project, kept on this computer and handed to every agent.",
-    "memory_web": "What agents learn about you and about each project, kept on {{host}} and handed to every agent there.",
     "hosts": "Other computers running Kettu that this one connects to. Their sessions show up in your sidebar.",
-    "hostsWeb": "The computer this page connects to. Its sessions, projects and agents stay on it; here is only how this browser reaches it.",
     "devices": "Simulators and phones agents may use without asking.",
     "ssh-servers": "Host-local SSH inventory with isolated credentials, host-key pinning, and per-session approval cards.",
     "computer-use": "Lets agents read and drive the desktop apps of this computer, one app and one session at a time.",
-    "computer-use_web": "Lets agents read and drive the desktop apps on {{host}}, one app and one session at a time.",
     "system-permissions": "What macOS lets Kettu do on this Mac. Agents and terminals in Kettu get the same.",
-    "system-permissions_web": "What macOS lets Kettu do on {{host}}. Agents and terminals in Kettu get the same.",
     "project-config": "Your allow or skip decisions for project-level settings, skills, hooks, and MCP servers in each folder. Switch to allow or reset any time.",
-    "project-config_web": "Your allow or skip decisions for project-level settings, skills, hooks, and MCP servers on {{host}}. Switch to allow or reset any time.",
     "workflows": "Whether agents may start workflows, how their steps run, and which agents Auto may pick.",
-    "workflows_web": "Whether agents on {{host}} may start workflows, how their steps run, and which agents Auto may pick.",
     "bots": "The Bots on this computer and the work sessions they start.",
-    "bots_web": "The Bots on {{host}} and the work sessions they start.",
     "devtools": "The Git, worktrees, terminal and SSH servers agents work with.",
-    "devtools_web": "The Git, worktrees, terminal and SSH servers agents work with on {{host}}.",
     "permissions": "What Kettu and its agents may do on this computer, and what they may use without asking.",
-    "permissions_web": "What Kettu and its agents may do on {{host}}, and what they may use without asking.",
     "storage": "Archived sessions, where sessions without a project keep their files, and the space Kettu takes on this computer.",
-    "storage_web": "Archived sessions, where sessions without a project keep their files, and the space Kettu takes on {{host}}.",
     "artifactsSection": "Documents agents write into projects, and pages published to links."
   },
   "archived": {
@@ -2739,10 +2700,8 @@
     "kettu": {
       "name": "Kettu account",
       "description": "Artifacts publish to Kettu with the Kettu account this computer is signed in to.",
-      "description_web": "Artifacts publish to Kettu with the Kettu account {{host}} is signed in to.",
       "keywords": "share publish link kettu account cloud storage",
       "signedOut": "Sign in to a Kettu account to publish artifacts to Kettu.",
-      "signedOut_web": "Sign in to a Kettu account on {{host}} to publish artifacts to Kettu.",
       "signIn": "Sign in",
       "signedIn": "Signed in",
       "storage": "Cloud storage",
@@ -2760,7 +2719,6 @@
       "connect": "Connect",
       "checking": "Checking…",
       "kept": "Kept encrypted by the system, only on this computer.",
-      "kept_web": "Kept encrypted by the system, only on {{host}}.",
       "refused": "Cloudflare refused the API token. Check that it has Workers Scripts Edit and hasn’t expired.",
       "account": "Account",
       "choose": "Choose an account",
@@ -2773,8 +2731,7 @@
       "removed": "The Cloudflare account is removed",
       "plainText": "This system has no keyring, so the token is stored without the system’s encryption.",
       "dashboard": "Choose a subdomain in Cloudflare",
-      "keptConnected": "The token is kept encrypted by the system, only on this computer.",
-      "keptConnected_web": "The token is kept encrypted by the system, only on {{host}}."
+      "keptConnected": "The token is kept encrypted by the system, only on this computer."
     },
     "published": {
       "version": "version {{version}}, published {{ago}}",
@@ -3202,30 +3159,6 @@
         "communitySkippedShort": "Excludes Remote Desktop video"
       }
     },
-    "web": {
-      "self": "This browser on {{name}}",
-      "nameDescription": "{{name}} lists this browser under this name.",
-      "nameOffline": "{{name}} lists this browser under this name, which can be changed while this page is connected.",
-      "forget": {
-        "name": "Forget {{name}} in this browser",
-        "description": "Clears what this browser keeps to connect to {{name}} and goes back to pairing; the sessions and projects on {{name}} stay as they are.",
-        "keywords": "forget remove disconnect pair again",
-        "button": "Forget…",
-        "title": "Forget “{{name}}” in this browser?",
-        "body": "This page disconnects and goes back to pairing. Nothing changes on {{name}}, which lists this browser among its devices until it is removed there.",
-        "confirm": "Forget"
-      },
-      "others": {
-        "name": "Other computers",
-        "description": "The other computers this browser is paired with for this account. Open one to use it here in place of {{name}}.",
-        "keywords": "computers hosts switch open other add pair",
-        "open": "Open",
-        "add": "Add a computer…",
-        "addDescription": "Pair this browser with another computer signed in to this account.",
-        "descriptionRelay": "The other computers this browser is paired with through this relay. Open one to use it here in place of {{name}}.",
-        "addDescriptionRelay": "Pair this browser with another computer that uses this relay."
-      }
-    },
     "account": {
       "group": "Other computers on your account",
       "description": "Your other computers signed in to the same Kettu account, to connect to with one click.",
@@ -3440,10 +3373,6 @@
       "noteDaemonGeneric": "Remote access settings, device pairing, and device management can only be changed on that host (for example with kettu pair).",
       "noteDaemonPairable": "You can add new devices to {{host}} right from here. Other remote access settings and removing other devices can only be changed on {{host}}.",
       "noteDaemonPairableGeneric": "You can add new devices to this server right from here. Other remote access settings and removing other devices can only be changed on that host.",
-      "noteDaemonWebAdmin": "Web management is enabled on {{host}}: you can configure relays, toggle discovery, and add devices here. Direct connections, removing other devices, and resetting remote access still require {{host}}.",
-      "noteDaemonWebAdminGeneric": "Web management is enabled on this host: you can configure relays, toggle discovery, and add devices here. Direct connections, removing other devices, and resetting remote access still require the host itself.",
-      "noteDaemonWebLocked": "Read-only on the web by default. Run kettu web-admin on (or set KETTU_WEB_REMOTE_ADMIN=1) on {{host}} to manage relays, discovery, and device pairing here.",
-      "noteDaemonWebLockedGeneric": "Read-only on the web by default. Run kettu web-admin on (or set KETTU_WEB_REMOTE_ADMIN=1) on this host to manage relays, discovery, and device pairing here.",
       "devicesNote": "To add or remove other devices, open Settings › Remote access on {{host}}.",
       "devicesNoteGeneric": "To add or remove other devices, open Settings › Remote access on that computer.",
       "devicesNoteDaemon": "To add or remove other devices, run kettu pair or manage devices on {{host}}.",
@@ -3459,26 +3388,16 @@
       "removeOtherDaemon": "Manage or remove other devices on {{host}} using the kettu CLI.",
       "removeOtherDaemonGeneric": "Manage or remove other devices on that host using the kettu CLI."
     },
-    "webAdmin": {
-      "badge": "Manageable"
-    },
     "cliGuide": {
       "copy": "Copy",
-      "relayWeb": "Read-only on the web by default. Run these commands on {{host}} to manage relays, or authorize web management:",
-      "relayWebGeneric": "Read-only on the web by default. Run these commands on this host to manage relays, or authorize web management:",
       "relayDaemon": "Relay settings can only be changed on {{host}}. Run these commands in its terminal:",
       "relayDaemonGeneric": "Relay settings can only be changed on this host. Run these commands in its terminal:",
       "relayDesktop": "Relay settings stay read-only for desktop hosts. Open Settings › Remote access on {{host}} to change them.",
       "relayDesktopGeneric": "Relay settings stay read-only for desktop hosts. Open Settings › Remote access on that computer to change them.",
-      "pairWeb": "Adding devices from the web is not authorized yet. Run kettu pair on {{host}}, or authorize web management:",
-      "pairWebGeneric": "Adding devices from the web is not authorized yet. Run kettu pair on this host, or authorize web management:",
       "pairDaemon": "Run kettu pair in the terminal on {{host}} to add a new device:",
       "pairDaemonGeneric": "Run kettu pair in the terminal on this host to add a new device:",
-      "discoverableWeb": "Run kettu web-admin on on {{host}} to toggle discovery from the web.",
-      "discoverableWebGeneric": "Run kettu web-admin on on this host to toggle discovery from the web.",
       "discoverableHost": "Discovery can only be changed on {{host}}.",
       "discoverableHostGeneric": "Discovery can only be changed on that host.",
-      "cmdWebAdmin": "Authorize web management for relays, discovery, and pairing",
       "cmdRelayUse": "Configure or replace self-hosted relay",
       "cmdRelayKettuOn": "Turn on the Kettu relay",
       "cmdRelayKettuOff": "Turn off the Kettu relay",
@@ -3510,9 +3429,7 @@
       "changePort": "Change port",
       "retry": "Retry",
       "plainTextKey": "This computer’s key is kept in a file only your user can read, because the system has no keyring.",
-      "plainTextKey_web": "{{host}}’s key is kept in a file only its user can read, because the system has no keyring.",
       "serviceKey": "This computer’s key is kept in a file only your user can read, because a service that starts with the computer cannot count on an unlocked keyring.",
-      "serviceKey_web": "{{host}}’s key is kept in a file only its user can read, because a service that starts with the computer cannot count on an unlocked keyring.",
       "offLine": "Off",
       "firewall": "Devices on your local network connect to it directly, so the system may ask once whether Kettu can accept incoming connections.",
       "relay": "reachable from anywhere",
@@ -3523,7 +3440,6 @@
     },
     "hostName": {
       "name": "This computer’s name",
-      "name_web": "The host’s name",
       "description": "What your devices show for it."
     },
     "remoteDesktop": {
@@ -3569,11 +3485,6 @@
       "description": "Always on while devices have no relay to use. Plain TCP, so a tunnel that only forwards HTTPS can’t carry them.",
       "descriptionFree": "On the same network, a VPN or a port you forward. Plain TCP, so a tunnel that only forwards HTTPS can’t carry them.",
       "keywords": "direct connection port address lan network vpn tailscale frp forward forwarding",
-      "web": {
-        "name": "LAN HTTP web client",
-        "description": "Serve the web client over cleartext HTTP (no HTTPS) on the direct port. Only enable on a trusted private network or VPN such as Tailscale.",
-        "keywords": "lan http web client browser cleartext direct port tailscale vpn"
-      },
       "port": {
         "name": "Port",
         "description": "Picked at random the first time, then kept.",
@@ -3586,7 +3497,6 @@
       "found": {
         "name": "Addresses devices try",
         "description": "Private and VPN addresses found on this computer.",
-        "description_web": "Private and VPN addresses found on {{host}}.",
         "none": "No private or VPN address found yet.",
         "notListening": "Shown once the port is listening."
       },
@@ -3607,7 +3517,6 @@
     "terminal": {
       "name": "Allow terminal",
       "description": "Devices can open a terminal and run any command on this computer.",
-      "description_web": "Devices can open a terminal and run any command on {{host}}.",
       "keywords": "terminal shell command console"
     },
     "kinds": {
@@ -3619,16 +3528,12 @@
     "reset": {
       "name": "Reset remote access",
       "description": "Removes every device and gives this computer a new identity.",
-      "description_web": "Removes every device and gives {{host}} a new identity.",
       "keywords": "identity key forget devices",
       "button": "Reset…",
       "title": "Reset remote access?",
       "body_one": "{{count}} device disconnects and is removed at once, and this computer gets a new identity. Every device then has to scan a code to be added again.",
-      "body_web_one": "{{count}} device disconnects and is removed at once, and {{host}} gets a new identity. Every device then has to scan a code to be added again.",
       "body_other": "{{count}} devices disconnect and are removed at once, and this computer gets a new identity. Every device then has to scan a code to be added again.",
-      "body_web_other": "{{count}} devices disconnect and are removed at once, and {{host}} gets a new identity. Every device then has to scan a code to be added again.",
       "bodyNone": "This computer gets a new identity. Every device then has to scan a code to be added.",
-      "bodyNone_web": "{{host}} gets a new identity. Every device then has to scan a code to be added.",
       "confirm": "Reset"
     },
     "pair": {
@@ -3638,14 +3543,6 @@
       "otherComputer": "Or enter the 8-character code or paste the link in the app or Settings › Computers › Add computer.",
       "shortCodeLabel": "8-character pairing code {{code}}",
       "copyCode": "Copy code",
-      "target": "Open with",
-      "targets": {
-        "app": "App",
-        "browser": "Browser"
-      },
-      "browserScan": "Scan this code with the device’s camera to open Kettu in its browser.",
-      "browserHint": "Or open the link in a browser on a device on the same network or VPN.",
-      "browserHintHosted": "Or open the link in a browser on any network, signed in to the Kettu account this computer uses.",
       "address": "Address",
       "copy": "Copy",
       "copied": "Copied",
@@ -3695,11 +3592,8 @@
       },
       "added": "“{{name}}” is added",
       "description": "It adds one device. Anyone who sees the code before then could use it.",
-      "description_web": "It adds one device. Anyone who sees the code before then could use it.",
       "expiresIn": "Expires in {{time}}",
       "ownRelay": "It goes through {{host}}: the code carries your relay, so the device needs no account and nothing set up.",
-      "browserHintOwnRelay": "Or open the link in a browser on any network: your relay serves the web client.",
-      "browserUnavailable": "Browser pairing over cleartext LAN HTTP is off by default. Enable a relay for encrypted HTTPS browser access, or turn on “LAN HTTP web client” under Settings › Remote access › Direct connections on a trusted private network or VPN.",
       "ownRelaysMany": "Pairing also includes your {{count}} enabled self-hosted relays."
     },
     "device": {
@@ -3711,7 +3605,6 @@
       "joinedLink": "{{date}}, from a pasted link",
       "lastConnected": "Last connected",
       "otherAccount": "It last connected signed in to another Kettu account than this computer’s, so it cannot connect. It works again once this computer signs in to that account. You can also remove it.",
-      "otherAccount_web": "It last connected signed in to another Kettu account than {{host}}’s, so it cannot connect. It works again once {{host}} signs in to that account. You can also remove it.",
       "onlineSince": "Online now, connected at {{time}}",
       "never": "Never",
       "activity": "Activity",
@@ -3725,11 +3618,8 @@
       },
       "events": {
         "paired": "Added to this computer from a scanned code",
-        "paired_web": "Added to {{host}} from a scanned code",
         "pairedLink": "Added to this computer from a pasted link",
-        "pairedLink_web": "Added to {{host}} from a pasted link",
         "pairedAccount": "Added to this computer through your Kettu account",
-        "pairedAccount_web": "Added to {{host}} through your Kettu account",
         "connected": "Connected",
         "renamed": "Renamed: {{from}} → {{to}}",
         "renamedOnDevice": "Renamed on the device: {{from}} → {{to}}",
@@ -3745,18 +3635,14 @@
         "terminalOpened": "Opened a terminal",
         "terminalClosed": "Closed a terminal",
         "pairedSsh": "Added to this computer over SSH",
-        "pairedSsh_web": "Added to {{host}} over SSH",
-        "pairedReverse": "Added when this computer was added to it",
-        "pairedReverse_web": "Added when {{host}} was added to it"
+        "pairedReverse": "Added when this computer was added to it"
       },
       "remove": {
         "name": "Remove this device",
         "description": "Its key stops working and it disconnects at once; what it cached of this computer is cleared the next time it connects. To use it again, add it again.",
-        "description_web": "Its key stops working and it disconnects at once; what it cached of {{host}} is cleared the next time it connects. To use it again, add it again.",
         "button": "Remove…",
         "title": "Remove “{{name}}”?",
         "body": "It disconnects at once and can no longer reach this computer; the session list it cached is cleared the next time it connects. To use it again, scan a code to add it again.",
-        "body_web": "It disconnects at once and can no longer reach {{host}}; the session list it cached is cleared the next time it connects. To use it again, scan a code to add it again.",
         "confirm": "Remove"
       },
       "joinedSsh": "{{date}}, over SSH",
@@ -3766,16 +3652,6 @@
       "today": "Today {{time}}",
       "yesterday": "Yesterday {{time}}",
       "date": "{{date}}, {{time}}"
-    },
-    "web": {
-      "thisBrowser": "This browser",
-      "offTitle": "Turn off remote access?",
-      "offBody": "Every device disconnects at once, this page too. It connects again only once remote access is turned on again on {{host}}.",
-      "offConfirm": "Turn off",
-      "resetBody": "This browser is one of them, so this page goes back to pairing.",
-      "portBody": "This page uses the old port, so it disconnects, and a browser keeps its pairing per address: add this browser again at the new port.",
-      "removeTitle": "Remove this browser?",
-      "removeBody": "This page disconnects at once and goes back to pairing. To use Kettu in this browser again, add it again from Add device."
     },
     "other": {
       "offBody": "Every device disconnects at once, this computer too. It connects again only once remote access is turned on again on {{host}}.",
@@ -3791,7 +3667,6 @@
       "keywords": "relay cloud anywhere internet region node latency speed account kettu quality sponsor pool self-hosted own server access key",
       "regions": "Kettu relay regions",
       "regionsDescription": "For phones or other computers to reach this computer. Automatically connects to the main relay, the fastest regions here, and regions preferred by paired devices.",
-      "regionsDescription_web": "For phones or other computers to reach {{host}}. Automatically connects to the main relay, the fastest regions there, and regions preferred by paired devices.",
       "regionsNone": "Shown once signed in to the relay.",
       "regionMain": "Main relay",
       "region": "Region {{id}}",
@@ -3826,31 +3701,26 @@
       },
       "conflict": "Another copy of Kettu uses this identity",
       "conflictHint": "Another copy of Kettu signs in to the relay as this computer, as one started from a copied data folder. Quit it, then retry.",
-      "conflictHint_web": "Another copy of Kettu signs in to the relay as {{host}}, as one started from a copied data folder. Quit it, then retry.",
       "errorHint": {
         "unreachable": "Devices on your own network can still connect directly. Kettu keeps trying.",
         "refused": "The relay refused the sign-in. Kettu tries again in a moment; signing out and in again also helps.",
         "busy": "Too many connections for now. Kettu tries again in a moment."
       },
       "signInHint": "Sign in to your Kettu account to reach this computer from anywhere. Direct connections still work.",
-      "signInHint_web": "Sign in to a Kettu account on {{host}} to reach it from anywhere. Direct connections still work.",
       "group": "Relay",
       "groupDescription": "How your devices reach this computer from other networks: Kettu relay, a relay you run yourself, or both at once.",
-      "groupDescription_web": "How your devices reach {{host}} from other networks: Kettu relay, a relay you run yourself, or both at once.",
       "onlyKettu": "Only while the Kettu relay is on.",
       "needAnyRelay": "Turn on the Kettu relay or your own relay to let devices find this computer.",
       "official": {
         "name": "Use Kettu relay",
         "description": "Run by Kettu using your Kettu account. Works alongside your own relay with automatic fastest-path switching.",
-        "description_web": "Run by Kettu using your Kettu account on {{host}}. Works alongside your own relay automatically.",
         "descriptionLocal": "Unavailable in Local mode. Turn on Kettu services in General to use cloud relays."
       },
       "choice": {
         "kettu": {
           "name": "Kettu relay",
           "short": "Kettu relay",
-          "description": "Run by Kettu. This computer and your devices sign in to one Kettu account.",
-          "description_web": "Run by Kettu. {{host}} and your devices sign in to one Kettu account."
+          "description": "Run by Kettu. This computer and your devices sign in to one Kettu account."
         },
         "own": {
           "name": "Your own relay",
@@ -3869,32 +3739,22 @@
         "switch": "Kettu checks the relay and the key before it switches. Devices online now move over at once; offline devices follow the next time they connect on your local network, or when you paste a new pairing link on the device.",
         "own": "Your own relay works alone or alongside the Kettu relay. Your Kettu account still sends this computer’s notifications to your iPhone.",
         "dual": "With both relays on, generated QR codes and pairing links automatically carry both Kettu relay and own relay routes.",
-        "dual_web": "With both relays on for {{host}}, generated QR codes and pairing links automatically carry both Kettu relay and own relay routes.",
         "pinned": "The Kettu apps on computers, iPhones, iPads and Android phones reach it. Browsers can’t check a pinned certificate, so they need a relay with a domain.",
         "local": "In Local mode Kettu sends nothing to its own services. Your relay is yours, so it stays.",
-        "switch_web": "Kettu checks the relay and the key before it switches. Devices online now move over at once; offline devices follow the next time they connect to {{host}} on your local network, or when you paste a new pairing link on the device.",
-        "own_web": "Your own relay works alone or alongside the Kettu relay. Your Kettu account still sends {{host}}’s notifications to your iPhone.",
-        "multi": "Devices on your local network always connect directly first. Online devices receive relay updates immediately; offline devices follow next time they reconnect.",
-        "multi_web": "Devices on {{host}}’s local network always connect directly first. Online devices receive relay updates immediately; offline devices follow next time they reconnect."
+        "multi": "Devices on your local network always connect directly first. Online devices receive relay updates immediately; offline devices follow next time they reconnect."
       },
       "confirm": {
         "offTitle": "Switch to no relay?",
         "offBody_one": "Your paired device will only be able to connect to this computer directly on the same network, over a VPN or SSH. Offline devices won’t automatically follow later relay changes.",
         "offBody_other": "Your {{count}} paired devices will only be able to connect to this computer directly on the same network, over a VPN or SSH. Offline devices won’t automatically follow later relay changes.",
-        "offBody_web_one": "Your paired device will only be able to connect to {{host}} directly on the same network, over a VPN or SSH. Offline devices won’t automatically follow later relay changes.",
-        "offBody_web_other": "Your {{count}} paired devices will only be able to connect to {{host}} directly on the same network, over a VPN or SSH. Offline devices won’t automatically follow later relay changes.",
         "offConfirm": "Switch to no relay",
         "kettuTitle": "Turn off your own relay?",
         "kettuBody_one": "1 offline device won’t automatically follow the switch to the Kettu relay. It will need to reconnect on your local network to sync, or get a new pairing link.",
         "kettuBody_other": "{{count}} offline devices won’t automatically follow the switch to the Kettu relay. They will need to reconnect on your local network to sync, or get a new pairing link.",
-        "kettuBody_web_one": "1 offline device won’t automatically follow the switch to the Kettu relay. It will need to reconnect to {{host}} on your local network to sync, or get a new pairing link.",
-        "kettuBody_web_other": "{{count}} offline devices won’t automatically follow the switch to the Kettu relay. They will need to reconnect to {{host}} on your local network to sync, or get a new pairing link.",
         "kettuConfirm": "Turn off anyway",
         "ownOnlyTitle": "Turning off the Kettu relay may affect offline devices",
         "ownOnlyBody_one": "1 offline device may only know the Kettu relay and won’t follow automatically. It will need to reconnect on your local network to sync, or get a new pairing link.",
         "ownOnlyBody_other": "{{count}} offline devices may only know the Kettu relay and won’t follow automatically. They will need to reconnect on your local network to sync, or get a new pairing link.",
-        "ownOnlyBody_web_one": "1 offline device may only know the Kettu relay and won’t follow automatically. It will need to reconnect to {{host}} on your local network to sync, or get a new pairing link.",
-        "ownOnlyBody_web_other": "{{count}} offline devices may only know the Kettu relay and won’t follow automatically. They will need to reconnect to {{host}} on your local network to sync, or get a new pairing link.",
         "ownOnlyConfirm": "Turn off anyway",
         "ownOffTitle": "Turning off your own relay may affect offline devices",
         "offlineNamed_one": "1 paired device ({{names}}) is currently offline.",
@@ -3904,9 +3764,7 @@
         "offlineTitle_one": "1 offline device won’t follow automatically",
         "offlineTitle_other": "{{count}} offline devices won’t follow automatically",
         "offlineBody_one": "Only devices online now learn the new relay right away. Offline devices will need a direct connection to this computer on the same network, or a new pairing link pasted on the device.",
-        "offlineBody_other": "Only devices online now learn the new relay right away. Offline devices will need a direct connection to this computer on the same network, or a new pairing link pasted on each device.",
-        "offlineBody_web_one": "Only devices online now learn the new relay right away. Offline devices will need a direct connection to {{host}} on the same network, or a new pairing link pasted on the device.",
-        "offlineBody_web_other": "Only devices online now learn the new relay right away. Offline devices will need a direct connection to {{host}} on the same network, or a new pairing link pasted on each device."
+        "offlineBody_other": "Only devices online now learn the new relay right away. Offline devices will need a direct connection to this computer on the same network, or a new pairing link pasted on each device."
       },
       "own": {
         "toggleName": "Use your own relay",
@@ -3959,12 +3817,10 @@
           "limit_reached": "The maximum number of self-hosted relays has been reached.",
           "not_found": "That self-hosted relay could not be found.",
           "invalid_name": "Relay name must be at most 64 characters without control characters."
-        },
-        "keyHint_web": "Kept on {{host}} only. Devices, this one included, never get it back."
+        }
       },
       "comboGroup": "Relay combination & failover",
       "comboDescription": "Combine Quality Relay Pool, Sponsor Relay Pool, and your own self-hosted relays. Drag to set failover priority.",
-      "comboDescription_web": "Combine Quality Relay Pool, Sponsor Relay Pool, and self-hosted relays on {{host}}.",
       "measureAll": "Test all speeds",
       "drawerRegions": "Active & standby regions",
       "combo": {
@@ -4027,8 +3883,6 @@
         "disableOneTitle": "Turn off this relay?",
         "disableOneBody_one": "{{count}} paired device is offline and will keep trying this relay until it reconnects through another active relay or your local network.",
         "disableOneBody_other": "{{count}} paired devices are offline and will keep trying this relay until they reconnect through another active relay or your local network.",
-        "disableOneBody_web_one": "{{count}} paired device is offline and will keep trying this relay until it reconnects to {{host}} through another active relay or the local network.",
-        "disableOneBody_web_other": "{{count}} paired devices are offline and will keep trying this relay until they reconnect to {{host}} through another active relay or the local network.",
         "disableOneWarning": "Other enabled relays stay connected. Online devices update immediately; offline devices sync automatically after reconnecting.",
         "disableOneConfirm": "Turn off relay",
         "removeTitle": "Remove self-hosted relay?",
@@ -4039,15 +3893,12 @@
     "discoverable": {
       "name": "Let devices on your account find this computer",
       "description": "Devices signed in to the same Kettu account, or using the same self-hosted relay link, can list this computer and ask to connect. You still approve each one here.",
-      "description_web": "Devices signed in to the same Kettu account, or using the same self-hosted relay link, can list {{host}} and ask to connect. You still approve each one on {{host}}.",
       "ownDescription": "Devices using the same self-hosted relay link can list this computer and ask to connect — no Kettu account required. You still approve each one here.",
-      "ownDescription_web": "Devices using the same self-hosted relay link can list {{host}} and ask to connect — no Kettu account required. You still approve each one on {{host}}.",
       "keywords": "discover find account devices connect pair list"
     },
     "preventSleep": {
       "name": "Prevent idle sleep",
       "description": "Keep this computer from sleeping while remote access is on so paired devices stay connected after the screen locks. Releases automatically when remote access turns off or Kettu quits.",
-      "description_web": "Keep {{host}} from sleeping while remote access is on so paired devices stay connected after the screen locks. Releases automatically when remote access turns off or Kettu quits.",
       "off": "Off",
       "ac": "On power",
       "always": "Always",
@@ -4469,7 +4320,6 @@
       "kettuMcp": "Without it, this agent loses Kettu’s tools and the guide that comes with them.",
       "remote": "Paired devices will be able to connect to this computer and use its sessions.",
       "direct": "Devices on the same network, a VPN or a forwarded port will reach this computer directly.",
-      "directWeb": "The web client will be served over cleartext HTTP without HTTPS on the direct port.",
       "terminal": "Paired devices will be able to run any command on this computer.",
       "discoverable": "Devices signed in to your Kettu account will be able to find this computer and ask to be added.",
       "relay": "Changes which relay your devices reach this computer through from other networks.",
@@ -4930,7 +4780,6 @@
     },
     "list": {
       "group": "On this computer",
-      "group_web": "On {{host}}",
       "addProvider": "Add provider",
       "addShort": "Add",
       "colProvider": "Provider",
@@ -5462,7 +5311,7 @@
       },
       "clientPrefs": {
         "name": "Cross-platform client preferences",
-        "description": "Compact theme, font, language and interaction preferences synced to Web, iOS, Android and HarmonyOS clients."
+        "description": "Compact theme, font, language and interaction preferences synced to iOS, Android and HarmonyOS clients."
       }
     },
     "optional": {
@@ -5552,7 +5401,6 @@
       "startFresh": "Start new cloud sync",
       "handoffFromPeer": "Transfer key from online computer",
       "restoreWithCode": "Restore with recovery code",
-      "webHostOnlyNote": "To create a brand-new master key or restore a recovery code, run `kettu sync init` on the host or open Settings on the desktop app.",
       "syncedTitle": "Synced with end-to-end encryption",
       "syncedItem1": "Preferences, themes, skills, slash commands and agent roles",
       "syncedItem2": "Global, project and Bot memories plus project metadata",

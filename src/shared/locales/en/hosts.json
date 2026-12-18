@@ -29,8 +29,7 @@
     "pageUnreadable": "Kettu could not read this file.",
     "uploadUnwritable": "An upload could not be written",
     "uploadStalled": "An upload got no bytes for {{seconds}} s",
-    "uploadUnclaimed": "An upload was not named by a request for {{seconds}} s",
-    "pageNoWebClient": "This Kettu has no web client."
+    "uploadUnclaimed": "An upload was not named by a request for {{seconds}} s"
   },
   "terminal": {
     "notAllowed": "This computer does not allow devices to use its terminal",

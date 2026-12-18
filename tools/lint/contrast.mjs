@@ -302,7 +302,7 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
   const args = process.argv.slice(2)
   const file =
     args.find((arg) => !arg.startsWith('--')) ??
-    fileURLToPath(new URL('../../src/renderer/src/styles/tokens.css', import.meta.url))
+    fileURLToPath(new URL('../../native/desktop/assets/tokens.css', import.meta.url))
   const { rows, problems } = checkTokens(readFileSync(file, 'utf8'))
   if (args.includes('--table')) console.log(formatTable(rows).join('\n'))
   for (const problem of problems) console.log(problem)

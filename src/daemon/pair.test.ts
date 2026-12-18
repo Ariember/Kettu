@@ -1,11 +1,9 @@
 // Daemon `kettu pair` 非交互 `-y`/`--yes` 确认、二维码/链接输出及参数解析单元测试。
 
-import { mkdtemp, rm } from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PAIRING_VERSION, pairingLink, type PairingDevice } from '@shared/remote/pairing'
+import { privateSocketPath } from '@shared/socket-port'
 import { HELP, parseCommand } from './args'
 import {
   connectControl,
@@ -49,8 +47,8 @@ function sampleDevice(overrides: Partial<PairingDevice> = {}): PairingDevice {
 }
 
 async function startControl(overrides: Partial<ControlHandlers>): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-pair-yes-'))
-  const socketPath = path.join(dir, 'control.sock')
+  const { path: socketPath, remove } = await privateSocketPath('pair-control')
+  cleanups.push(remove)
   const stub = async () => {
     throw new Error('unexpected call')
   }
@@ -69,9 +67,6 @@ async function startControl(overrides: Partial<ControlHandlers>): Promise<string
     'direct.port': stub,
     'direct.add': stub,
     'direct.remove': stub,
-    'direct.web': stub,
-    'web-admin.get': stub,
-    'web-admin.set': stub,
     'terminal.get': stub,
     'terminal.set': stub,
     'relay.get': stub,
@@ -112,10 +107,7 @@ async function startControl(overrides: Partial<ControlHandlers>): Promise<string
     ...overrides,
   }
   const server = await serveControl(socketPath, handlers, () => {})
-  cleanups.push(async () => {
-    await server.close()
-    await rm(dir, { recursive: true, force: true })
-  })
+  cleanups.push(() => server.close())
   return socketPath
 }
 
@@ -130,6 +122,12 @@ describe('kettu pair 与 direct port 的 -y/--yes 参数解析', () => {
       noQr: true,
       yes: true,
     })
+  })
+
+  it('rejects the retired HTTP listener command', () => {
+    expect(parseCommand(['direct', 'web', 'on'])).toMatchObject({ kind: 'usage' })
+    expect(HELP).not.toContain('direct web')
+    expect(parseCommand(['web-admin', 'on'])).toMatchObject({ kind: 'usage' })
   })
 
   it('保持原有 direct port 的 -y/--yes 参数解析不变', () => {
@@ -254,6 +252,7 @@ describe('pairDevice 非交互 --yes 模式与二维码保留', () => {
     expect(revoked).toEqual(['ABCD-EFGH'])
 
     const output = written.join('')
+    expect(output).not.toMatch(/open .*browser|direct web|app\.kettu\.sh/i)
     // 非 TTY 环境下依然保留终端二维码、8 位短码与配对链接，且不使用 ANSI 清行刷屏。
     expect(output).toContain(terminalQr(link))
     expect(output).toContain('ABCD-EFGH')

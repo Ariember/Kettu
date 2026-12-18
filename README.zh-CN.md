@@ -10,12 +10,11 @@
 <h3>颜值也是生产力。</h3>
 
 <p>
-  并排运行 <b>Claude Code</b>、<b>Codex</b>、<b>OpenCode</b>、<b>Pi</b> 等 49 款编码 Agent，桌面专注协作，手机与网页随时接力。
+  并排运行 <b>Claude Code</b>、<b>Codex</b>、<b>OpenCode</b>、<b>Pi</b> 等 49 款编码 Agent，在桌面上协作。
 </p>
 
 <p>
   <a href="#安装"><b>立即下载</b></a> &nbsp;·&nbsp;
-  <a href="https://app.kettu.sh">网页版</a> &nbsp;·&nbsp;
   <a href="https://www.kettu.sh/zh-CN/docs/">文档</a> &nbsp;·&nbsp;
   <a href="https://www.kettu.sh/zh-CN/">官网</a> &nbsp;·&nbsp;
   <a href="https://www.kettu.sh/zh-CN/community/">交流群</a> &nbsp;·&nbsp;
@@ -50,7 +49,7 @@
 
 ## 下载与安装
 
-**`rust` 分支使用原生桌面端。** 按[开发环境说明](./native/desktop/README.md#run)装好工具，执行 `pnpm install --frozen-lockfile`，再运行 `pnpm dev --zh`。Rust 和 GPUI 负责桌面界面，Node.js 服务连接本机智能体。执行 `pnpm package:gpui` 可生成自带运行时的独立目录。桌面端使用独立配置，暂不支持侧边浏览器。详见[本分支的桌面功能和验证说明](./docs/gpui-desktop.md)。
+**`rust` 分支仅提供原生桌面客户端。** 按[开发环境说明](./native/desktop/README.md#run)装好工具，执行 `pnpm install --frozen-lockfile`，再运行 `pnpm dev --zh`。Rust 和 GPUI 负责桌面界面，Node.js 服务连接本机智能体。执行 `pnpm package:gpui` 可生成自带运行时的独立目录。桌面端使用独立配置，暂不支持侧边浏览器。详见[本分支的桌面功能和验证说明](./docs/gpui-desktop.md)。
 
 ### 上游版本下载
 
@@ -64,7 +63,6 @@ Kettu 开源免费。本机与局域网内的全部功能**无需注册账号**�
 | **iOS & iPad** | 原生 SwiftUI · iOS 18+ · 公开测试（需配对电脑端）                       | [**TestFlight**](https://testflight.apple.com/join/zsbFyAPQ) · [源码](https://github.com/KettuAI/ios)                                                                                                                   |
 | **Android**    | 原生 Kotlin，支持应用内更新 · Android 8.0+                              | [**`Kettu.apk`**](https://download.kettu.sh/android/latest/download/Kettu.apk) · [Releases](https://github.com/KettuAI/android/releases/latest)                                                                         |
 | **HarmonyOS**  | 社区共建原生 ArkTS / ArkUI · HarmonyOS NEXT（API 23+）                  | [**`KettuAI/harmonyos`**](https://github.com/KettuAI/harmonyos)                                                                                                                                                         |
-| **Web 客户端** | 任意现代浏览器 · 跨网络端到端加密连回电脑                               | [**`app.kettu.sh`**](https://app.kettu.sh)                                                                                                                                                                              |
 
 <details>
 <summary><b>远程开发机 Daemon、Docker 与开源自建中继部署</b></summary>
@@ -87,9 +85,7 @@ docker exec kettu kettu direct add <服务器地址>:4567
 docker exec -it kettu kettu pair
 ```
 
-_（在无头 NAS 或 Docker 主机上，可通过 `-e KETTU_WEB_REMOTE_ADMIN=1` 或运行 `kettu web-admin on` 显式授权已认证网页客户端在「设置 › 远程访问」管理中继、设备发现开关与添加设备。）_
-
-**私有化自建中继**（[`KettuAI/relay`](https://github.com/KettuAI/relay) —— 在你自己的服务器上运行端到端加密中继与网页版，无需 Kettu 账号）：
+**私有化自建中继**（[`KettuAI/relay`](https://github.com/KettuAI/relay) —— 在你自己的服务器上运行端到端加密中继，无需 Kettu 账号）：
 
 ```sh
 curl -fsSL https://kettu.sh/relay/install | sudo sh -s -- --domain relay.example.com
@@ -148,7 +144,7 @@ curl -fsSL https://kettu.sh/relay/install | sudo sh -s -- --domain relay.example
   </picture>
 </p>
 
-- **原生移动端与 Web 客户端**：iOS、Android、HarmonyOS 与 [`app.kettu.sh`](https://app.kettu.sh) 随时连回你的电脑，待处理请求置顶，随时审批 Diff、回答提问或发起任务。
+- **原生移动端**：iOS、Android、HarmonyOS 随时连回你的电脑，待处理请求置顶，随时审批 Diff、回答提问或发起任务。
 - **局域网、SSH 或自建中继**：局域网 / Tailscale / SSH 免账号扫码直连，或用开源 [`kettu-relay`](https://github.com/KettuAI/relay) 一条命令私有化部署。
 - **本地优先与端到端加密**：代码、会话与凭据始终留在本地、零对话遥测；远程连接与可选工作区配置同步均采用端到端加密。_（下载服务仅记录版本、系统、地区和 IP 用于统计；可在「设置 › 关于 › 下载来源」切为「仅 GitHub」关闭。）_
 
@@ -184,16 +180,16 @@ curl -fsSL https://kettu.sh/relay/install | sudo sh -s -- --domain relay.example
 
 ## 开源生态
 
-| 仓库                                                          | 说明                                                                 |
-| :------------------------------------------------------------ | :------------------------------------------------------------------- |
-| [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu)         | 桌面工作台（macOS、Windows、Linux）、服务端无头 Daemon 与 Web 客户端 |
-| [**KettuAI/ios**](https://github.com/KettuAI/ios)             | 原生 SwiftUI iPhone & iPad 应用（iOS 18+）                           |
-| [**KettuAI/android**](https://github.com/KettuAI/android)     | 原生 Kotlin & Jetpack Compose Android 应用（Android 8.0+）           |
-| [**KettuAI/harmonyos**](https://github.com/KettuAI/harmonyos) | 社区共建原生 ArkTS & ArkUI 应用（HarmonyOS NEXT，API 23+）           |
-| [**KettuAI/relay**](https://github.com/KettuAI/relay)         | 轻量级 Go 自建中继服务（`kettu-relay`），用于端到端加密远程连接      |
-| [**KettuAI/plugins**](https://github.com/KettuAI/plugins)     | 发布于 Kettu Marketplace（`@kettu-labs`）的官方沙箱插件源码          |
-| [**KettuAI/workflows**](https://github.com/KettuAI/workflows) | 发布于 Kettu Marketplace 的官方多 Agent 工作流模板                   |
-| [**KettuAI/themes**](https://github.com/KettuAI/themes)       | 官方与社区配色主题库                                                 |
+| 仓库                                                          | 说明                                                            |
+| :------------------------------------------------------------ | :-------------------------------------------------------------- |
+| [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu)         | 桌面工作台（macOS、Windows、Linux）与无头 Daemon                |
+| [**KettuAI/ios**](https://github.com/KettuAI/ios)             | 原生 SwiftUI iPhone & iPad 应用（iOS 18+）                      |
+| [**KettuAI/android**](https://github.com/KettuAI/android)     | 原生 Kotlin & Jetpack Compose Android 应用（Android 8.0+）      |
+| [**KettuAI/harmonyos**](https://github.com/KettuAI/harmonyos) | 社区共建原生 ArkTS & ArkUI 应用（HarmonyOS NEXT，API 23+）      |
+| [**KettuAI/relay**](https://github.com/KettuAI/relay)         | 轻量级 Go 自建中继服务（`kettu-relay`），用于端到端加密远程连接 |
+| [**KettuAI/plugins**](https://github.com/KettuAI/plugins)     | 发布于 Kettu Marketplace（`@kettu-labs`）的官方沙箱插件源码     |
+| [**KettuAI/workflows**](https://github.com/KettuAI/workflows) | 发布于 Kettu Marketplace 的官方多 Agent 工作流模板              |
+| [**KettuAI/themes**](https://github.com/KettuAI/themes)       | 官方与社区配色主题库                                            |
 
 ## 贡献者
 

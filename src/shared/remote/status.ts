@@ -113,13 +113,11 @@ export interface OwnRelayReport {
   version: string | null
   /** The host's round trip to it in milliseconds, null before the first. */
   rtt: number | null
-  /** It serves the web client, which a browser pairs on. */
-  web: boolean
   /** The access key's last four characters, for telling keys apart; never the key. */
   keyEnd: string | null
   /** Independent connection state of the own relay socket. */
   connection?: RelayConnection
-  /** Optional discovered feature flags (e.g. `['web', 'sync', 'webhooks']`). */
+  /** Optional discovered feature flags (e.g. `['sync', 'webhooks']`). */
   features?: string[]
 }
 
@@ -145,7 +143,6 @@ export function relayReport(options: {
   ownStatus: {
     version: string | null
     rtt: number | null
-    web: boolean
     connection?: RelayConnection
     features?: string[]
   } | null
@@ -164,7 +161,6 @@ export function relayReport(options: {
           pinned: own.pin !== null,
           version: options.ownStatus?.version ?? null,
           rtt: options.ownStatus?.rtt ?? null,
-          web: options.ownStatus?.web ?? false,
           keyEnd: options.keyEnd,
           ...(options.ownStatus?.connection ? { connection: options.ownStatus.connection } : {}),
           ...(options.ownStatus?.features ? { features: options.ownStatus.features } : {}),

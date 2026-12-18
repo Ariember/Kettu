@@ -280,7 +280,7 @@ export interface ClientRelayOwnNode {
   inUse: boolean
 }
 
-/** Client-side relay selection snapshot for Settings › Hosts on desktop and hosted web. */
+/** Client-side relay selection snapshot for Settings › Hosts. */
 export interface ClientRelayNodes {
   /** Serialized `RelayPreference` (`'auto'`, `'official:<id>'`, or `'own:<origin>'`). */
   preference: string

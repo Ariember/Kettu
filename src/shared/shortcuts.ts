@@ -33,7 +33,7 @@ export interface CustomizableShortcutDef {
   group: ShortcutGroupName
   /** 规范格式的默认按键串，例如 `Mod+K`、`Mod+Shift+[`、`Alt+S`、`Ctrl+\``。 */
   defaultKeys: string
-  /** 是否仅在桌面端有效（Web 客户端不展示、不参与冲突检测）。 */
+  /** 是否仅在桌面端有效。 */
   desktopOnly?: boolean
   /** 是否在 macOS 原生应用菜单中存在对应菜单项。 */
   macMenu?: boolean
@@ -1023,17 +1023,4 @@ export function menuRegistersAcceleratorOnMac(
   if (isCustomizedShortcut(id, overrides, 'darwin')) return false
   const parsed = parseShortcut(def.defaultKeys)
   return Boolean(parsed?.mod && !parsed.ctrl)
-}
-
-/** 判断指定菜单项快捷键当前是否应由渲染进程页面接管。 */
-export function pageHandlesCustomizableShortcut(
-  id: CustomizableShortcutId,
-  overrides: CustomShortcutOverrides | null | undefined,
-  platform: string,
-  client: 'desktop' | 'web',
-): boolean {
-  if (client === 'web' || platform !== 'darwin') return true
-  const def = CUSTOMIZABLE_SHORTCUT_MAP[id]
-  if (!def.macMenu) return true
-  return !menuRegistersAcceleratorOnMac(id, overrides)
 }

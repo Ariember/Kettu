@@ -1968,47 +1968,6 @@ const ENTRIES = {
     part: 'desktop',
     kind: 'info',
   },
-  // The web client's own page: the host that served it, and this browser's name there.
-  'hosts.web-host': {
-    section: 'hosts',
-    row: 'host',
-    name: 'sections.hosts',
-    description: 'pages.hostsWeb',
-    keywords: 'hosts.keywords',
-    part: 'desktop',
-    kind: 'info',
-    on: () => false,
-  },
-  'hosts.device-name': {
-    section: 'hosts',
-    row: 'device-name',
-    name: 'hosts.page.name',
-    part: 'desktop',
-    kind: 'info',
-    on: () => false,
-  },
-  'hosts.forget': {
-    section: 'hosts',
-    row: 'forget',
-    name: 'hosts.web.forget.name',
-    description: 'hosts.web.forget.description',
-    keywords: 'hosts.web.forget.keywords',
-    part: 'desktop',
-    kind: 'action',
-    on: () => false,
-  },
-  'hosts.others': {
-    section: 'hosts',
-    row: 'others',
-    group: 'hosts.web.others.name',
-    name: 'hosts.web.others.name',
-    description: 'hosts.web.others.description',
-    keywords: 'hosts.web.others.keywords',
-    part: 'desktop',
-    kind: 'list',
-    on: () => false,
-  },
-
   // ---- Browser
   'browser.default-engine': {
     section: 'browser',
@@ -3314,21 +3273,6 @@ const ENTRIES = {
     get: (file) => file.remote.direct.enabled,
     patch: (value) => ({ remote: { direct: { enabled: value === true } } }),
   },
-  'remote.direct-web': {
-    section: 'remote',
-    row: 'direct-web',
-    group: 'remote.direct.group',
-    name: 'remote.direct.web.name',
-    description: 'remote.direct.web.description',
-    keywords: 'remote.direct.web.keywords',
-    part: 'host',
-    access: 'ask',
-    warning: 'agentSettings.warning.directWeb',
-    kind: 'switch',
-    options: ON_OFF,
-    get: (file) => file.remote.direct.web,
-    patch: (value) => ({ remote: { direct: { web: value === true } } }),
-  },
   'remote.direct-port': {
     section: 'remote',
     row: 'direct-port',
@@ -3655,18 +3599,6 @@ const ENTRIES = {
   },
 
   // ---- About
-  // Browser-only action to pull fresh static web assets without clearing pairing or sign-in state.
-  'about.web-cache': {
-    section: 'about',
-    row: 'web-cache',
-    group: 'about.groups.web',
-    name: 'about.webCache.name',
-    description: 'about.webCache.description',
-    keywords: 'about.webCache.keywords',
-    part: 'desktop',
-    kind: 'action',
-    on: () => false,
-  },
   'about.update': {
     section: 'updates',
     row: 'update',

@@ -103,7 +103,7 @@ describe('sync provider whitelist & sanitization', () => {
       remote: {
         enabled: true,
         name: 'My MacBook',
-        direct: { enabled: true, web: false, port: 44123, addresses: [] },
+        direct: { enabled: true, port: 44123, addresses: [] },
       },
       agents: {
         'claude-code': {

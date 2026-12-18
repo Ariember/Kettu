@@ -52,29 +52,6 @@ function vitestStub(): Plugin {
   }
 }
 
-function hugeiconsStub(): Plugin {
-  const IMPORT_RE = /^\s*import\s*\{([^}]+)\}\s*from\s*['"]@hugeicons\/core-free-icons['"]\s*;?/gm
-  return {
-    name: 'kettu:preview-hugeicons-stub',
-    enforce: 'pre',
-    transform(code, id) {
-      if (!code.includes('@hugeicons/core-free-icons') || id.includes('node_modules')) return null
-      return code.replace(IMPORT_RE, (_match, specifiers: string) => {
-        const names = specifiers
-          .split(',')
-          .map((part) => part.trim())
-          .filter(Boolean)
-          .map((part) => {
-            const parts = part.split(/\s+as\s+/)
-            return (parts[1] ?? parts[0]!).trim()
-          })
-          .filter((name) => !name.startsWith('type '))
-        return names.map((name) => `const ${name} = [];`).join(' ')
-      })
-    },
-  }
-}
-
 export default defineConfig({
   root,
   logLevel: 'warn',
@@ -83,7 +60,6 @@ export default defineConfig({
   plugins: [
     noElectron(),
     vitestStub(),
-    hugeiconsStub(),
     ssh2PureJs(),
     csstreeInlineData(),
     pageRuntime(resolve(root, 'src/shared/artifact-runtime/runtime.ts')),

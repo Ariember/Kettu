@@ -29,8 +29,7 @@
     "pageUnreadable": "Kettu 读不了这个文件。",
     "uploadUnwritable": "没能写入上传的文件",
     "uploadStalled": "上传的文件 {{seconds}} 秒没有收到新数据",
-    "uploadUnclaimed": "上传的文件 {{seconds}} 秒内没有被任何请求用到",
-    "pageNoWebClient": "这个 Kettu 没有网页版。"
+    "uploadUnclaimed": "上传的文件 {{seconds}} 秒内没有被任何请求用到"
   },
   "terminal": {
     "notAllowed": "这台电脑不允许设备使用它的终端",

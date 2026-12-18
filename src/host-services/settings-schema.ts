@@ -2152,7 +2152,6 @@ function checkRemote(value: unknown, problems: string[]): void {
       key === 'autoUpdateSshDaemons' ||
       key === 'ownRelayEnabled' ||
       key === 'discoverable' ||
-      key === 'webRemoteAdmin' ||
       key === 'allowUserForwards' ||
       key === 'allowLanForwards'
     ) {
@@ -2183,7 +2182,7 @@ function checkRemote(value: unknown, problems: string[]): void {
       for (const [directKey, directValue] of Object.entries(fieldValue)) {
         const path = `remote.direct.${directKey}`
         const problem =
-          directKey === 'enabled' || directKey === 'web'
+          directKey === 'enabled'
             ? isBoolean(directValue, path)
             : directKey === 'port'
               ? isOwnPort(directValue, path)
@@ -2655,7 +2654,6 @@ export function mergeSettings(
       autoUpdateSshDaemons,
       ownRelayEnabled,
       discoverable,
-      webRemoteAdmin,
       preventSleep,
       allowUserForwards,
       allowLanForwards,
@@ -2727,7 +2725,6 @@ export function mergeSettings(
       remote.webhookRelayId = webhookRelayId
     }
     if (discoverable !== undefined) remote.discoverable = discoverable
-    if (webRemoteAdmin !== undefined) remote.webRemoteAdmin = webRemoteAdmin
     if (preventSleep !== undefined) remote.preventSleep = preventSleep
     if (allowUserForwards !== undefined) remote.allowUserForwards = allowUserForwards
     if (allowLanForwards !== undefined) remote.allowLanForwards = allowLanForwards
@@ -2739,7 +2736,6 @@ export function mergeSettings(
       if (inbox.minFreeBytes !== undefined) remote.inbox.minFreeBytes = inbox.minFreeBytes
     }
     if (direct?.enabled !== undefined) remote.direct.enabled = direct.enabled
-    if (direct?.web !== undefined) remote.direct.web = direct.web
     if (direct?.port !== undefined) remote.direct.port = direct.port
     if (direct?.addresses) {
       remote.direct.addresses = direct.addresses.map(({ host, port }) => ({ host, port }))
@@ -3435,12 +3431,6 @@ function readRemote(raw: Record<string, unknown>, problems: string[]): SettingsF
     () => (remote.discoverable = raw.discoverable as boolean),
   )
   read(
-    raw.webRemoteAdmin,
-    'remote.webRemoteAdmin',
-    isBoolean,
-    () => (remote.webRemoteAdmin = raw.webRemoteAdmin as boolean),
-  )
-  read(
     raw.preventSleep,
     'remote.preventSleep',
     oneOf(...REMOTE_PREVENT_SLEEP_MODES),
@@ -3482,9 +3472,6 @@ function readRemote(raw: Record<string, unknown>, problems: string[]): SettingsF
   }
   read(direct.enabled, 'remote.direct.enabled', isBoolean, () => {
     remote.direct.enabled = direct.enabled as boolean
-  })
-  read(direct.web, 'remote.direct.web', isBoolean, () => {
-    remote.direct.web = direct.web as boolean
   })
   const isStoredPort: Check = (value, path) =>
     value === null || isPort(value) ? null : `"${path}" must be a port from 1 to 65535 or null`

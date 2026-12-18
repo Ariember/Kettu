@@ -1,7 +1,6 @@
 // Direct connections on the same network or a VPN: TCP on every interface, IPv4 and IPv6, each
 // connection a stream transport the remote host answers as any other. No TLS: the channel inside
-// is the encryption. Browsers reach the same port: a connection that starts with an HTTP request
-// goes to the web server, which serves the web client and its channel as a WebSocket.
+// is the encryption.
 // connectTransport is the other side, for a device or the desktop app.
 
 import { connect, createServer, isIPv4, isIPv6, type Server, type Socket } from 'node:net'
@@ -15,7 +14,6 @@ import { directAddresses, findAddresses, type Interfaces } from './addresses'
 import { CLOSE_GRACE_MS, HandshakeLimits, sourceOf } from './limits'
 import type { RemoteServer } from './server'
 import { streamTransport } from './stream-transport'
-import { WebServer } from './web'
 
 /** How often the interfaces are read again, as when the computer joins another network. */
 export const CHECK_ADDRESSES_MS = 30_000
@@ -41,7 +39,7 @@ export const MAX_UNREAD_PER_SOURCE = 8
 const SOCKET_OPTIONS = { noDelay: true, keepAlive: true, keepAliveInitialDelay: KEEPALIVE_MS }
 
 export interface DirectListenerOptions {
-  server: Pick<RemoteServer, 'accept' | 'refusedOne' | 'setAddresses' | 'frameFile'>
+  server: Pick<RemoteServer, 'accept' | 'refusedOne' | 'setAddresses'>
   /** The status changed. */
   changed(): void
   log: LogFn
@@ -49,8 +47,6 @@ export interface DirectListenerOptions {
   host?: string
   interfaces?: () => Interfaces
   limits?: HandshakeLimits
-  /** The folder of the web client's built files, for browsers; null in a build without one. */
-  webRoot?: string | null
   firstBytesTimeoutMs?: number
   /** Backoff delays (ms) for retrying transient `EADDRINUSE` binds; defaults to `PORT_IN_USE_RETRY_DELAYS_MS`. */
   retryDelaysMs?: readonly number[]
@@ -63,7 +59,6 @@ export class DirectListener {
   private port: number | null = null
   private boundPort = 0
   private own: unknown[] = []
-  private webEnabled = false
   private lastSettings: DirectSettings | undefined
   private failure: Extract<DirectStatus, { state: 'failed' }> | null = null
   private current: DirectStatus = { state: 'off' }
@@ -72,7 +67,6 @@ export class DirectListener {
   private readonly unread = new Set<Socket>()
   private readonly unreadBySource = new Map<string, number>()
   private readonly limits: HandshakeLimits
-  private readonly web: WebServer
   private timer: ReturnType<typeof setInterval> | null = null
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private retryAttempt = 0
@@ -82,12 +76,6 @@ export class DirectListener {
 
   constructor(private readonly options: DirectListenerOptions) {
     this.limits = options.limits ?? new HandshakeLimits()
-    this.web = new WebServer({
-      root: options.webRoot ?? null,
-      server: options.server,
-      limits: this.limits,
-      log: options.log,
-    })
   }
 
   get status(): DirectStatus {
@@ -119,10 +107,7 @@ export class DirectListener {
     this.refresh()
   }
 
-  /**
-   * Stops listening; the channels stay for the remote host to end with a reason, and the browsers'
-   * requests end.
-   */
+  /** Stop accepting connections and let the remote host close channels with a reason. */
   stop(): void {
     this.stopped = true
     this.retryGeneration++
@@ -155,7 +140,6 @@ export class DirectListener {
     if (this.stopped || generation !== this.retryGeneration) return
     const port = settings?.enabled === true ? settings.port : null
     if (!settings || port === null || !Number.isSafeInteger(port) || port < 0 || port > 65535) {
-      this.webEnabled = false
       this.clearRetryTimer()
       this.closeListener()
       this.endUnclaimed()
@@ -166,10 +150,6 @@ export class DirectListener {
       return this.refresh()
     }
     this.own = Array.isArray(settings.addresses) ? settings.addresses : []
-    const nextWeb = settings.web === true
-    const webTurnedOff = this.webEnabled && !nextWeb
-    this.webEnabled = nextWeb
-    if (webTurnedOff) this.web.endAll()
     if (this.listener && this.port === port) return this.refresh()
     this.clearRetryTimer()
     this.closeListener()
@@ -231,10 +211,9 @@ export class DirectListener {
     this.listener = null
   }
 
-  /** Ends the connections no channel has: those that sent nothing yet and the HTTP ones. */
+  /** Close sockets that have not sent their handshake yet. */
   private endUnclaimed(): void {
     for (const socket of this.unread) socket.destroy()
-    this.web.endAll()
   }
 
   /** Waits for a connection's first bytes, which say whether it is a channel or a browser's. */
@@ -270,21 +249,15 @@ export class DirectListener {
     }
     const first = (chunk: Buffer): void => {
       read()
+      // A Noise handshake starts with a short big-endian length. Reject HTTP methods
+      // before allocating a handshake slot, including requests from older clients.
+      if (chunk[0]! >= 0x41 && chunk[0]! <= 0x5a) {
+        socket.destroy()
+        return
+      }
       socket.pause()
       socket.unshift(chunk)
-      // A channel starts with the 2-byte big-endian length of the device's first handshake
-      // message, about a hundred bytes and far below the 0x4100 an uppercase first byte would
-      // mean, so only an HTTP request starts with a method's letter.
-      const byte = chunk[0]!
-      if (byte >= 0x41 && byte <= 0x5a) {
-        if (!this.webEnabled) {
-          socket.destroy()
-          return
-        }
-        this.web.take(socket)
-      } else {
-        this.channel(socket)
-      }
+      this.channel(socket)
       socket.resume()
     }
     socket.on('data', first)

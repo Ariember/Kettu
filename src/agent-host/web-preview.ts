@@ -1,5 +1,4 @@
 // Automatic Open Graph and HTML `<meta>` preview for ordinary public web links in replies.
-// Runs on the agent host so both the desktop app and the web client share one implementation.
 // Strict SSRF boundaries: only public ICANN domains over http/https on default ports, filtered
 // through `publicLookup`, bounded HTML read, bounded zlib inflation, magic-byte image checks,
 // and silent fallback to `{ ok: false }` on any error or unusable page.

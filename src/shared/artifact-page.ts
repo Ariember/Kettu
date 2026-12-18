@@ -1,5 +1,4 @@
-// What a frame asks of an artifact's origin, and what Kettu serves for it: shared by main's
-// artifact protocol and the frames the direct port serves the web client.
+// Paths and runtime injection for artifact pages.
 
 import runtimeScript from 'virtual:kettu-page-runtime'
 import { ARTIFACT_ENTRY, ARTIFACT_RESERVED } from './artifact-files'

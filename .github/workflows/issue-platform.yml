@@ -40,11 +40,10 @@ jobs:
               while read -r option; do
                 case "$option" in
                   desktop*) echo desktop ;;
-                  web*) echo web ;;
                   iphone* | ipad*) echo ios ;;
                   android*) echo android ;;
                   daemon* | docker*) echo daemon ;;
-                  all*) printf '%s\n' desktop web ios android ;;
+                  all*) printf '%s\n' desktop ios android ;;
                 esac
               done |
               sort -u

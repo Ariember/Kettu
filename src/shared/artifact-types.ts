@@ -107,9 +107,8 @@ export const VIEWER_CONFIG_ID = 'kettu-viewer'
 
 /**
  * The page served in place of a typed artifact's entry: the viewer of its format, loaded from
- * `base`, the way back to the origin's root from the page, so it works under a version's path and
- * under a web client frame's folder alike. Null for a format this build has no viewer for. Every
- * value in it is a checked name or number.
+ * the origin's root relative to the page. Null for a format with no viewer. Every value
+ * in it is a checked name or number.
  */
 export function viewerPage(
   type: ArtifactTypeInfo,

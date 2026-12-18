@@ -24,8 +24,6 @@
     "tools/build/third-party-notices.ts",
     "vitest.config.mts",
     "vite.daemon.config.mts",
-    "vite.web.config.mts",
-    "vite.viewers.config.mts",
     "src/host-services/**/*",
     "native/bridge/version.json",
     "src/shared/**/*",
@@ -36,7 +34,7 @@
     "src/remote-host/**/*",
     "src/daemon/**/*"
   ],
-  // The page runtime runs in an artifact's page, and the web project checks it with the DOM's types.
+  // The page runtime runs in an artifact's page, checked separately with DOM types.
   // The shared package's own globals are for its own check alone; Node's types replace them here.
   "exclude": [
     "src/shared/artifact-runtime/runtime.ts",

@@ -2057,7 +2057,7 @@ export type BotWorkPermissionDisplay =
       mode: 'bot_handling'
     }
 
-/** 决定桌面端/Web 端在 `bot_work` 会话内如何展示待处理权限请求并路由审批操作。 */
+/** 决定桌面端在 `bot_work` 会话内如何展示待处理权限请求并路由审批操作。 */
 export function resolveBotWorkPermissionDisplay(params: {
   workSessionId: string
   workRequest: BotRequest | undefined
@@ -2396,7 +2396,7 @@ export interface BotWorkspaceFileContent {
 
 /**
  * `bots.workspaceRead` as a paired device receives it from `agent-host`: media is described rather
- * than granted on main's media scheme; main (`HostSessions`) or the web client upgrades `mediaFile`
+ * than granted on main's media scheme; the receiving device upgrades `mediaFile`
  * into a `media` grant streamed through `media.read`.
  */
 export interface DeviceBotWorkspaceFileContent extends Omit<BotWorkspaceFileContent, 'media'> {

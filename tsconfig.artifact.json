@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.node.json",
+  "compilerOptions": {
+    "composite": false,
+    "lib": ["ES2025", "DOM", "DOM.Iterable"],
+    "types": []
+  },
+  "include": [
+    "src/shared/artifact-runtime/runtime.ts",
+    "src/shared/artifact-runtime/runtime.test.ts"
+  ],
+  "exclude": []
+}

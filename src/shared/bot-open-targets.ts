@@ -108,14 +108,13 @@ export interface BotFileOpenInput {
   path: string
   root?: string
   agent?: boolean
-  web: boolean
 }
 
 /**
  * Pure routing decision when opening a file from a Bot page:
  * - Files strictly inside the Bot's workspace route to the Bot Files column inline preview.
  * - External local files on desktop open in the system default app.
- * - Remote or web external files report an explicit non-dead fallback with their path.
+ * - Remote external files return their path for display.
  */
 export function resolveBotFileOpenTarget(input: BotFileOpenInput): BotFileOpenResolution {
   const targetRoot = input.root ?? input.projectPath
@@ -138,7 +137,7 @@ export function resolveBotFileOpenTarget(input: BotFileOpenInput): BotFileOpenRe
     : isAbsoluteHostPath(input.path)
       ? stripHost(input.path)
       : joinHostFilePath(targetRoot, input.path)
-  if (!input.web && hostOf(targetRoot) === null && isAbsoluteHostPath(hostFile)) {
+  if (hostOf(targetRoot) === null && isAbsoluteHostPath(hostFile)) {
     return { kind: 'default-app', localPath: hostFile }
   }
   return { kind: 'unsupported-remote', hostFile }
@@ -171,7 +170,7 @@ export function resolveBotFolderRevealTarget(
   const hostFile = isAbsoluteHostPath(input.path)
     ? stripHost(input.path)
     : joinHostFilePath(targetRoot, input.path)
-  if (!input.web && hostOf(targetRoot) === null && isAbsoluteHostPath(hostFile)) {
+  if (hostOf(targetRoot) === null && isAbsoluteHostPath(hostFile)) {
     return { kind: 'file-manager', localPath: hostFile }
   }
   return { kind: 'unsupported-remote', hostFile }

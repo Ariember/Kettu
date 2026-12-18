@@ -129,7 +129,7 @@ export const isRegionId = (value: unknown): value is string =>
   typeof value === 'string' && REGION_ID.test(value)
 
 /**
- * Cross-platform relay preference model shared by desktop, web, and mobile clients.
+ * Cross-platform relay preference model shared by desktop and mobile clients.
  * Serialized as `'auto'`, `'official:<id>'`, or `'own:<origin>'`.
  */
 export type RelayPreference =

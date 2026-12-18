@@ -170,10 +170,15 @@ describe("a device's notifications", () => {
     })
     expect(parseNotificationsUpdate({ target: { apns: {} } })).toBeNull()
     expect(parseNotificationsUpdate(null)).toBeNull()
+    expect(parseNotificationsUpdate({ web: null })).toBeNull()
   })
 
   it('are read back from storage with the defaults for what they leave out', () => {
     const target = vectors.targets.valid[1]!
+    expect(parseDevicePush({ target, web: { endpoint: 'retired' }, choices: {} })).toEqual({
+      target,
+      choices: DEFAULT_CHOICES,
+    })
     expect(parseDevicePush({ target, choices: { details: false } })).toEqual({
       target,
       choices: { ...DEFAULT_CHOICES, details: false },

@@ -362,6 +362,22 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
     expect(h.readFile().bots.maxConcurrent).toBe(10)
   })
 
+  it('refuses the retired web setting without prompting or applying a change', async () => {
+    const h = makeBotSettingsTools({ directAccess: true, askDecision: 'change' })
+    const res = await h.tools.call(caller, CHANGE_SETTINGS, {
+      changes: [{ id: 'remote.direct-web', value: true }],
+    })
+    expect(res.isError).toBe(true)
+    expect(res.content).toEqual([
+      {
+        type: 'text',
+        text: expect.stringContaining('remote.direct-web: there is no such setting'),
+      },
+    ])
+    expect(h.askSpy).not.toHaveBeenCalled()
+    expect(h.applySpy).not.toHaveBeenCalled()
+  })
+
   it('still requires confirmation card for high-risk security boundary settings even when directAccess is true', async () => {
     const highRiskCases: Array<{ id: string; value: boolean | string }> = [
       { id: 'general.agent-passwords', value: true },
@@ -372,7 +388,6 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
       { id: 'agents.pi-permission-modes:pi', value: true },
       { id: 'remote.remote', value: true },
       { id: 'remote.direct', value: false },
-      { id: 'remote.direct-web', value: true },
       { id: 'remote.discoverable', value: false },
       { id: 'remote.relay', value: false },
       { id: 'remote.own-relay', value: true },

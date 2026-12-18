@@ -1,8 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { request as httpRequest } from 'node:http'
 import { connect, createServer, type Server, type Socket } from 'node:net'
-import os from 'node:os'
-import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Transport } from '@shared/remote/transport'
 import { DirectListener, MAX_UNREAD, MAX_UNREAD_PER_SOURCE } from './direct'
@@ -18,11 +14,7 @@ interface Harness {
   cleanup(): Promise<void>
 }
 
-async function startListener(options?: {
-  firstBytesTimeoutMs?: number
-  web?: boolean
-  webRoot?: string | null
-}): Promise<Harness> {
+async function startListener(options?: { firstBytesTimeoutMs?: number }): Promise<Harness> {
   const accepted: Transport[] = []
   let refused = 0
   const direct = new DirectListener({
@@ -34,18 +26,16 @@ async function startListener(options?: {
         refused++
       },
       setAddresses: () => {},
-      frameFile: async () => null,
     },
     changed: () => {},
     log: () => {},
     host: '127.0.0.1',
     interfaces: () => ({}),
     limits: new HandshakeLimits(),
-    webRoot: options?.webRoot ?? null,
     firstBytesTimeoutMs: options?.firstBytesTimeoutMs ?? 30_000,
   })
 
-  await direct.apply({ enabled: true, web: options?.web ?? false, port: 0, addresses: [] })
+  await direct.apply({ enabled: true, port: 0, addresses: [] })
   const status = direct.status
   if (status.state !== 'listening') throw new Error(`Expected listening, got ${status.state}`)
   const port = status.port
@@ -211,119 +201,23 @@ describe('DirectListener unread connection limits', () => {
   })
 })
 
-describe('DirectListener cleartext LAN HTTP web toggle', () => {
-  function httpGet(port: number, pathname = '/'): Promise<{ status: number; body: string }> {
-    return new Promise((resolve, reject) => {
-      const req = httpRequest(
-        {
-          host: '127.0.0.1',
-          port,
-          path: pathname,
-          agent: false,
-          headers: { Connection: 'close' },
-        },
-        (res) => {
-          const chunks: Buffer[] = []
-          res.on('data', (chunk: Buffer) => chunks.push(chunk))
-          res.on('end', () =>
-            resolve({
-              status: res.statusCode ?? 0,
-              body: Buffer.concat(chunks).toString('utf8'),
-            }),
-          )
-        },
+describe('DirectListener protocol', () => {
+  it('rejects HTTP and WebSocket upgrades while accepting binary Noise channels', async () => {
+    harness = await startListener()
+    for (const request of ['GET / HTTP/1.1', 'GET /channel HTTP/1.1\r\nUpgrade: websocket']) {
+      const peer = await harness.openIdle()
+      const closed = new Promise<void>((resolve) =>
+        peer.serverSocket.once('close', () => resolve()),
       )
-      req.on('error', reject)
-      req.end()
-    })
-  }
-
-  function makeWebRoot(): string {
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'kettu-direct-web-'))
-    mkdirSync(path.join(dir, 'assets'), { recursive: true })
-    writeFileSync(
-      path.join(dir, 'index.html'),
-      '<!doctype html><html><body>kettu-lan</body></html>',
-    )
-    return dir
-  }
-
-  it('rejects HTTP connections immediately while accepting native binary Noise channels when direct.web is false', async () => {
-    const webRoot = makeWebRoot()
-    try {
-      harness = await startListener({ web: false, webRoot })
-
-      // An HTTP request starting with an uppercase method letter is rejected immediately.
-      await expect(httpGet(harness.port, '/')).rejects.toThrow()
+      peer.client.write(request + '\r\nHost: localhost\r\n\r\n')
+      await closed
       expect(harness.accepted).toHaveLength(0)
-
-      // Native binary Noise connections (2-byte length prefix) continue to work normally.
-      const peer = await harness.openIdle('192.0.2.50')
-      peer.client.write(Buffer.from([0x00, 0x04, 0xde, 0xad, 0xbe, 0xef]))
-      await expect.poll(() => harness!.accepted.length).toBe(1)
-      expect(peer.serverSocket.destroyed).toBe(false)
-    } finally {
-      rmSync(webRoot, { recursive: true, force: true })
     }
-  })
 
-  it('serves the web client over HTTP when direct.web is true', async () => {
-    const webRoot = makeWebRoot()
-    try {
-      harness = await startListener({ web: true, webRoot })
-      const res = await httpGet(harness.port, '/pair')
-      expect(res.status).toBe(200)
-      expect(res.body).toContain('kettu-lan')
-    } finally {
-      rmSync(webRoot, { recursive: true, force: true })
-    }
-  })
-
-  it('toggles direct.web at runtime without breaking existing Noise channels and closes active HTTP sockets when turned off', async () => {
-    const webRoot = makeWebRoot()
-    try {
-      harness = await startListener({ web: false, webRoot })
-
-      // Establish a native Noise channel first.
-      const noisePeer = await harness.openIdle('192.0.2.60')
-      const receivedOnNoise: Uint8Array[] = []
-      noisePeer.client.write(Buffer.from([0x00, 0x02, 0xaa, 0xbb]))
-      await expect.poll(() => harness!.accepted.length).toBe(1)
-      harness.accepted[0]!.onMessage((msg) => receivedOnNoise.push(msg))
-      await expect.poll(() => receivedOnNoise.length).toBe(1)
-
-      // HTTP is rejected while direct.web is false.
-      await expect(httpGet(harness.port, '/')).rejects.toThrow()
-
-      // Enable direct.web at runtime: HTTP works and the existing Noise channel stays alive.
-      await harness.direct.apply({ enabled: true, web: true, port: 0, addresses: [] })
-      const page = await httpGet(harness.port, '/')
-      expect(page.status).toBe(200)
-      expect(page.body).toContain('kettu-lan')
-
-      // Open an active partial HTTP connection that stays open inside WebServer.
-      const httpPeer = await harness.openIdle('192.0.2.61')
-      httpPeer.client.write('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n')
-      const httpClosed = new Promise<void>((resolve) =>
-        httpPeer.serverSocket.once('close', () => resolve()),
-      )
-      await new Promise((resolve) => setTimeout(resolve, 20))
-      expect(httpPeer.serverSocket.destroyed).toBe(false)
-
-      // Disable direct.web at runtime: active HTTP sockets close, new HTTP requests are rejected,
-      // and the existing Noise channel continues carrying frames uninterrupted.
-      await harness.direct.apply({ enabled: true, web: false, port: 0, addresses: [] })
-      await httpClosed
-      expect(httpPeer.serverSocket.destroyed).toBe(true)
-      await expect(httpGet(harness.port, '/')).rejects.toThrow()
-
-      expect(noisePeer.serverSocket.destroyed).toBe(false)
-      noisePeer.client.write(Buffer.from([0x00, 0x02, 0xcc, 0xdd]))
-      await expect.poll(() => receivedOnNoise.length).toBe(2)
-      expect(Array.from(receivedOnNoise[1]!)).toEqual([0xcc, 0xdd])
-    } finally {
-      rmSync(webRoot, { recursive: true, force: true })
-    }
+    const peer = await harness.openIdle()
+    peer.client.write(Buffer.from([0x00, 0x04, 0xde, 0xad, 0xbe, 0xef]))
+    await expect.poll(() => harness!.accepted.length).toBe(1)
+    expect(peer.serverSocket.destroyed).toBe(false)
   })
 })
 
@@ -341,7 +235,6 @@ describe('DirectListener EADDRINUSE recovery after restart', () => {
         accept: () => {},
         refusedOne: () => {},
         setAddresses: (addresses) => reportedAddresses.push(addresses),
-        frameFile: async () => null,
       },
       changed: () => {},
       log: () => {},
@@ -362,7 +255,7 @@ describe('DirectListener EADDRINUSE recovery after restart', () => {
     })
 
     try {
-      await direct.apply({ enabled: true, web: false, port, addresses: [] })
+      await direct.apply({ enabled: true, port, addresses: [] })
       expect(direct.status).toEqual({ state: 'failed', port, reason: 'port_in_use' })
 
       // Release the occupied port as the previous app instance finishes exiting.
@@ -395,7 +288,6 @@ describe('DirectListener EADDRINUSE recovery after restart', () => {
         accept: () => {},
         refusedOne: () => {},
         setAddresses: () => {},
-        frameFile: async () => null,
       },
       changed: () => {},
       log: () => {},
@@ -405,7 +297,7 @@ describe('DirectListener EADDRINUSE recovery after restart', () => {
     })
 
     try {
-      await direct.apply({ enabled: true, web: false, port, addresses: [] })
+      await direct.apply({ enabled: true, port, addresses: [] })
       expect(direct.status).toEqual({ state: 'failed', port, reason: 'port_in_use' })
 
       await new Promise<void>((resolve) => blocker.close(() => resolve()))

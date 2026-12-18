@@ -1,9 +1,8 @@
 {
   "files": [],
-  "references": [{ "path": "./tsconfig.node.json" }, { "path": "./tsconfig.web.json" }],
+  "references": [{ "path": "./tsconfig.node.json" }, { "path": "./tsconfig.artifact.json" }],
   "compilerOptions": {
     "paths": {
-      "@renderer/*": ["./src/renderer/src/*"],
       "@shared/*": ["./src/shared/*"]
     }
   }

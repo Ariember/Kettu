@@ -1,4 +1,4 @@
-// A transport over a WebSocket to a host's direct port, as the web client opens one: each binary
+// A transport over a WebSocket to a relay: each binary
 // message is one Noise message. It takes a standard WebSocket, a browser's or Node.js's, and
 // imports no Node.js module, since browsers run it.
 

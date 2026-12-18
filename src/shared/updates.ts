@@ -574,7 +574,7 @@ export function shouldDismissUpdatedNoticeOnReleaseNotesClose(
 
 /**
  * Whether the Settings > Updates page header should render its action bar (including the
- * "Check for updates" button). Applies to both desktop and web clients whenever the connected
+ * "Check for updates" button). Applies whenever the connected
  * host supports updates and its updater is not turned off.
  */
 export function shouldShowUpdatesHeroActions(input: {

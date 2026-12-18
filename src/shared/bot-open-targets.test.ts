@@ -86,7 +86,6 @@ describe('bot open-target containment & browser visibility (#4660, #4751)', () =
         workspacePath: workspace,
         projectPath: workspace,
         path: 'notes/review.md',
-        web: false,
       }),
     ).toEqual({ kind: 'bot-space', botId: 'bot-1', path: 'notes/review.md' })
 
@@ -96,7 +95,6 @@ describe('bot open-target containment & browser visibility (#4660, #4751)', () =
         workspacePath: workspace,
         projectPath: '/Users/dev/repos/app',
         path: `${workspace}/tmp/output.json`,
-        web: false,
       }),
     ).toEqual({ kind: 'bot-space', botId: 'bot-1', path: 'tmp/output.json' })
 
@@ -106,7 +104,6 @@ describe('bot open-target containment & browser visibility (#4660, #4751)', () =
         workspacePath: remoteWorkspace,
         projectPath: remoteWorkspace,
         path: 'notes/plan.md',
-        web: false,
       }),
     ).toEqual({ kind: 'bot-space', botId: 'bot-1', path: 'notes/plan.md' })
 
@@ -117,18 +114,16 @@ describe('bot open-target containment & browser visibility (#4660, #4751)', () =
         workspacePath: workspace,
         projectPath: workspace,
         path: '../secret.txt',
-        web: false,
       }).kind,
     ).not.toBe('bot-space')
 
-    // Local external file opens in system default app; remote or web external file reports unsupported-remote.
+    // Local external file opens in system default app; remote external file reports unsupported-remote.
     expect(
       resolveBotFileOpenTarget({
         botId: 'bot-1',
         workspacePath: workspace,
         projectPath: '/Users/dev/repos/app',
         path: 'src/index.ts',
-        web: false,
       }),
     ).toEqual({ kind: 'default-app', localPath: '/Users/dev/repos/app/src/index.ts' })
 
@@ -136,19 +131,8 @@ describe('bot open-target containment & browser visibility (#4660, #4751)', () =
       resolveBotFileOpenTarget({
         botId: 'bot-1',
         workspacePath: workspace,
-        projectPath: '/Users/dev/repos/app',
-        path: 'src/index.ts',
-        web: true,
-      }),
-    ).toEqual({ kind: 'unsupported-remote', hostFile: '/Users/dev/repos/app/src/index.ts' })
-
-    expect(
-      resolveBotFileOpenTarget({
-        botId: 'bot-1',
-        workspacePath: workspace,
         projectPath: `kettu-host:${remoteHost}:/srv/repo`,
         path: 'README.md',
-        web: false,
       }),
     ).toEqual({ kind: 'unsupported-remote', hostFile: '/srv/repo/README.md' })
 
@@ -159,7 +143,6 @@ describe('bot open-target containment & browser visibility (#4660, #4751)', () =
         workspacePath: workspace,
         projectPath: `kettu-host:${remoteHost}:${workspace}`,
         path: 'notes/review.md',
-        web: false,
       }),
     ).toEqual({
       kind: 'unsupported-remote',
@@ -173,7 +156,6 @@ describe('bot open-target containment & browser visibility (#4660, #4751)', () =
         workspacePath: workspace,
         projectPath: workspace,
         path: 'inbox',
-        web: false,
       }),
     ).toEqual({ kind: 'bot-space-folder', botId: 'bot-1', path: 'inbox' })
 
@@ -183,7 +165,6 @@ describe('bot open-target containment & browser visibility (#4660, #4751)', () =
         workspacePath: workspace,
         projectPath: '/Users/dev/repos/app',
         path: 'src/components',
-        web: false,
       }),
     ).toEqual({ kind: 'file-manager', localPath: '/Users/dev/repos/app/src/components' })
 
@@ -193,7 +174,6 @@ describe('bot open-target containment & browser visibility (#4660, #4751)', () =
         workspacePath: workspace,
         projectPath: `kettu-host:${remoteHost}:/srv/repo`,
         path: 'packages/core',
-        web: false,
       }),
     ).toEqual({ kind: 'unsupported-remote', hostFile: '/srv/repo/packages/core' })
   })

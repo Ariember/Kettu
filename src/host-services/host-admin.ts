@@ -14,7 +14,6 @@ import {
   DEVICE_ID,
   isDesktopPairingDevice,
   isDiscoveryApprovalDevice,
-  isWebAdminDevice,
   normalizeDeviceName,
   type PairedDevice,
 } from '@shared/remote/device'
@@ -122,20 +121,6 @@ import { createLogger } from './log'
 import { MarketKeysError } from './market-keys'
 import type { SettingsStore } from './settings'
 import { assertSafeScratchRootOnDisk, SettingsError } from './settings-schema'
-import {
-  parseAddOwnRelayInput,
-  parseOwnRelayInput,
-  parseRelayModeInput,
-  parseRelayOrderInput,
-  parseUpdateOwnRelayInput,
-} from './own-relay'
-import type {
-  AddOwnRelayInput,
-  OwnRelayCheck,
-  OwnRelayInput,
-  UpdateOwnRelayInput,
-} from '@shared/remote/own-relay'
-import { isOwnRelayId, type RelayRoutingMode } from '@shared/remote/relay'
 import type { SshAuditLog } from './ssh-audit'
 import { inspectLocalSshKeyFile } from './ssh-key-file'
 import type { SshVault } from './ssh-vault'
@@ -245,18 +230,6 @@ export interface AdminRemote {
   retryDirect(): void
   retryRelay(): void
   measureRelays(): Promise<void>
-  /** Checks the owner's own relay and switches to it once it passed; the key is never answered. */
-  useOwnRelay(input: OwnRelayInput): Promise<OwnRelayCheck>
-  /** Adds a new verified self-hosted relay entry under its own ID. */
-  addOwnRelay?(input: AddOwnRelayInput): Promise<OwnRelayCheck>
-  /** Updates an existing self-hosted relay entry by ID. */
-  updateOwnRelay?(input: UpdateOwnRelayInput): Promise<OwnRelayCheck>
-  /** Removes a saved self-hosted relay entry and purges its key. */
-  removeOwnRelay?(id: string): Promise<void>
-  /** Updates the host relay slot priority order. */
-  reorderRelays?(order: string[]): Promise<void>
-  /** Updates the host relay routing mode (`'priority'` or `'auto'`). */
-  setRelayMode?(mode: RelayRoutingMode): Promise<void>
 }
 
 /** Publishing artifacts, whose methods check their own arguments. */
@@ -390,7 +363,7 @@ export interface HostAdminDeps {
   sshVault?: SshVault | null
   /** Host-local Managed SSH audit log; optional for hosts or tests without it. */
   sshAudit?: SshAuditLog | null
-  /** Fetches trusted GitHub/Gravatar avatar images as data URLs for web clients. */
+  /** Fetches trusted GitHub/Gravatar avatar images as data URLs for paired devices. */
   avatars?: Pick<Avatars, 'load'> | null
   /** Remote management of port forwards and discovered loopback ports; optional for older setups/tests. */
   forwards?: {
@@ -436,11 +409,6 @@ export interface HostAdminDeps {
   remoteAlwaysOn?: boolean
   /** Allows paired native desktop apps to open pairing codes for this headless daemon host. */
   remotePair?: boolean
-  /**
-   * Headless daemon capability: honors `settings.remote.webRemoteAdmin` so authenticated web
-   * clients can manage relays, discoverability, and device pairing. Never enabled on desktop hosts.
-   */
-  allowWebRemoteAdmin?: boolean
   /** Kettu's cloud services have no switch on this host, as under the daemon, so they stay on. */
   cloudAlwaysOn?: boolean
   /** Tells every owner's device but `except`, or only `deviceId`. */
@@ -496,9 +464,9 @@ export class HostAdmin {
 
   /** The settings changed: devices hear the host's part when it is not what they last heard. */
   settingsChanged(file: SettingsFile): void {
-    // Revoke any open pairing code whose caller lost pairing authorization (e.g. webRemoteAdmin turned off).
+    // Revoke any open pairing code whose caller lost pairing authorization.
     for (const [codeId, deviceId] of [...this.codes]) {
-      if (this.canPairDevice(deviceId, file)) continue
+      if (this.canPairDevice(deviceId)) continue
       this.codes.delete(codeId)
       this.deps.remote.closePairing(codeId)
     }
@@ -656,7 +624,6 @@ export class HostAdmin {
     const part = hostSettingsPart(file)
     // The file keeps the desktop app's default, which a host that always serves never reads.
     if (this.deps.remoteAlwaysOn) part.remote.enabled = true
-    if (!this.deps.allowWebRemoteAdmin) part.remote.webRemoteAdmin = false
     if (this.deps.cloudAlwaysOn) part.cloud = { enabled: true }
     if (!this.deps.computerStatus) delete part.computerUse
     if (this.deps.remoteDesktopSupported === false) delete part.remoteDesktop
@@ -668,29 +635,13 @@ export class HostAdmin {
     return this.deps.remoteStatus().devices.find((entry) => entry.id === deviceId)
   }
 
-  /** Whether headless web remote administration is both supported by this host and enabled. */
-  private isWebRemoteAdminEnabled(file: SettingsFile = this.deps.settings.get()): boolean {
-    return this.deps.allowWebRemoteAdmin === true && file.remote.webRemoteAdmin === true
-  }
-
-  /** Whether `deviceId` is an authenticated web client currently authorized to manage this host. */
-  private canWebAdminDevice(deviceId: string, file?: SettingsFile): boolean {
-    return this.isWebRemoteAdminEnabled(file) && isWebAdminDevice(this.deviceOf(deviceId))
-  }
-
   /** Whether `deviceId` is a paired native client allowed to approve discovery requests. */
   private canApproveDiscovery(deviceId: string): boolean {
     return isDiscoveryApprovalDevice(this.deviceOf(deviceId))
   }
 
-  /** Whether `deviceId` may open pairing codes on this daemon (paired desktop, or authorized web). */
-  private canPairDevice(deviceId: string, file?: SettingsFile): boolean {
-    if (this.deps.remotePair !== true) return false
-    const device = this.deviceOf(deviceId)
-    return (
-      isDesktopPairingDevice(device) ||
-      (this.isWebRemoteAdminEnabled(file) && isWebAdminDevice(device))
-    )
+  private canPairDevice(deviceId: string): boolean {
+    return this.deps.remotePair === true && isDesktopPairingDevice(this.deviceOf(deviceId))
   }
 
   /** The pairing code id if `deviceId` opened it, otherwise null. */
@@ -755,12 +706,11 @@ export class HostAdmin {
       case 'settings.update': {
         const { patch } = fields(params)
         const record = fields(patch)
-        const webRemoteAdmin = this.canWebAdminDevice(deviceId)
-        const readOnly = readOnlyHostKeys(record, { webRemoteAdmin })
+        const readOnly = readOnlyHostKeys(record)
         if (readOnly.length > 0) {
           throw invalid(`Only the host itself can change these settings: ${readOnly.join(', ')}`)
         }
-        const { client } = splitSettingsPatch(record as SettingsPatch, { webRemoteAdmin })
+        const { client } = splitSettingsPatch(record as SettingsPatch)
         if (client) {
           const keys = Object.keys(client).join(', ')
           throw invalid(`A device keeps these settings itself, not the host: ${keys}`)
@@ -942,78 +892,13 @@ export class HostAdmin {
       case 'remote.measureRelays':
         await remote.measureRelays()
         return null
-      case 'remote.useOwnRelay': {
-        if (!this.canWebAdminDevice(deviceId)) {
-          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
-        }
-        const input = parseOwnRelayInput(params)
-        if (!input) {
-          throw invalid('Own relay input must specify a relay URL and optional key or pin')
-        }
-        return remote.useOwnRelay(input)
-      }
-      case 'remote.addOwnRelay': {
-        if (!this.canWebAdminDevice(deviceId)) {
-          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
-        }
-        if (!remote.addOwnRelay) {
-          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
-        }
-        const input = parseAddOwnRelayInput(params)
-        if (!input) {
-          throw invalid('Add own relay input must specify a relay URL and valid key/pin/name')
-        }
-        return remote.addOwnRelay(input)
-      }
-      case 'remote.updateOwnRelay': {
-        if (!this.canWebAdminDevice(deviceId)) {
-          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
-        }
-        if (!remote.updateOwnRelay) {
-          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
-        }
-        const input = parseUpdateOwnRelayInput(params)
-        if (!input) {
-          throw invalid('Update own relay input must specify a valid own relay id and fields')
-        }
-        return remote.updateOwnRelay(input)
-      }
-      case 'remote.removeOwnRelay': {
-        if (!this.canWebAdminDevice(deviceId)) {
-          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
-        }
-        if (!remote.removeOwnRelay) {
-          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
-        }
-        const id = fields(params).id
-        if (!isOwnRelayId(id)) throw invalid('"id" must be a valid own relay identifier')
-        await remote.removeOwnRelay(id)
-        return null
-      }
-      case 'remote.reorderRelays': {
-        if (!this.canWebAdminDevice(deviceId)) {
-          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
-        }
-        if (!remote.reorderRelays) {
-          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
-        }
-        const order = parseRelayOrderInput(fields(params).order)
-        if (!order) throw invalid('"order" must be an array of relay slot identifiers')
-        await remote.reorderRelays(order)
-        return null
-      }
-      case 'remote.setRelayMode': {
-        if (!this.canWebAdminDevice(deviceId)) {
-          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
-        }
-        if (!remote.setRelayMode) {
-          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
-        }
-        const mode = parseRelayModeInput(fields(params).mode)
-        if (!mode) throw invalid('"mode" must be "priority" or "auto"')
-        await remote.setRelayMode(mode)
-        return null
-      }
+      case 'remote.useOwnRelay':
+      case 'remote.addOwnRelay':
+      case 'remote.updateOwnRelay':
+      case 'remote.removeOwnRelay':
+      case 'remote.reorderRelays':
+      case 'remote.setRelayMode':
+        throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
       case 'host.info':
         return this.deps.info()
       case 'host.restart': {

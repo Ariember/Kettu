@@ -60,9 +60,6 @@ export type Command =
   | { kind: 'direct-port'; port: number; yes: boolean }
   | { kind: 'direct-add'; address: DirectAddress }
   | { kind: 'direct-remove'; address: DirectAddress }
-  | { kind: 'direct-web'; enabled: boolean }
-  | { kind: 'web-admin' }
-  | { kind: 'web-admin-set'; enabled: boolean }
   | { kind: 'terminal' }
   | { kind: 'terminal-set'; allowed: boolean }
   | { kind: 'relay' }
@@ -159,11 +156,6 @@ Commands:
   direct port <port>           Listen on another port, from 1024 to 65535
   direct add <host>:<port>     Add an address of your own, such as a forwarded port
   direct remove <host>:<port>  Remove an address of your own
-  direct web on|off            Serve the web client over cleartext HTTP on the direct port
-                               (off by default; trusted private network or VPN only)
-  web-admin [status]           Say whether paired web clients may manage relays and pairing
-  web-admin on|off             Allow or disallow paired web clients to manage this host's
-                               relays, discovery and device pairing (off by default)
   terminal                     Say whether devices may use this computer's terminal
   terminal on                  Let devices use the terminal, which runs any command
   terminal off                 Stop it; devices' terminals close but keep running here
@@ -261,11 +253,9 @@ Environment:
   KETTU_RELAY_LINK             The link your own relay printed, checked and used at every start
   KETTU_RELAY_LINKS            Comma- or newline-separated self-hosted relay links applied at start
   KETTU_RELAY_MODE             Host relay routing mode (priority or auto), applied at start
-  KETTU_WEB_REMOTE_ADMIN       Allow paired web clients to manage relays, discovery and device
-                               pairing (on/off or 1/0, applied at every start)
 
 Write an IPv6 address in brackets, as [fd00::1]:4567.
-kettu status and the devices, hosts, requests, pair, direct, web-admin, terminal, relay and verbose commands exit
+kettu status and the devices, hosts, requests, pair, direct, terminal, relay and verbose commands exit
 with 3 when the daemon is not running. kettu direct exits with 1 when direct connections cannot
 listen. kettu report without a running daemon saves the logs and settings alone. On Linux,
 kettu.service keeps KillMode=mixed to prevent orphan leaks, so restarting terminates active built-in
@@ -655,14 +645,6 @@ function parseWords(words: string[], yes: boolean): Command {
       return extra(2) ?? { kind: 'requests-add', name: rest[1] ?? null }
     case 'direct':
       return parseDirect(rest, yes)
-    case 'web-admin':
-      if (rest[0] === undefined || rest[0] === 'status') {
-        return extra(rest[0] ? 1 : 0) ?? { kind: 'web-admin' }
-      }
-      if (rest[0] === 'on' || rest[0] === 'off') {
-        return extra(1) ?? { kind: 'web-admin-set', enabled: rest[0] === 'on' }
-      }
-      return { kind: 'usage', message: `Unknown web-admin command ${quote(rest[0])}` }
     case 'terminal':
       if (rest[0] === undefined) return { kind: 'terminal' }
       if (rest[0] !== 'on' && rest[0] !== 'off') {
@@ -993,27 +975,16 @@ function parseSync(rest: string[], yes: boolean): Command {
 function parseDirect(rest: string[], yes: boolean): Command {
   const [action, value, extra] = rest
   if (action === undefined) return { kind: 'direct' }
-  if (action !== 'port' && action !== 'add' && action !== 'remove' && action !== 'web') {
+  if (action !== 'port' && action !== 'add' && action !== 'remove') {
     return { kind: 'usage', message: `Unknown direct command ${quote(action)}` }
   }
   if (value === undefined) {
     return {
       kind: 'usage',
-      message:
-        action === 'port'
-          ? 'Name the port to listen on'
-          : action === 'web'
-            ? 'Name on or off'
-            : 'Name the address, as host:port',
+      message: action === 'port' ? 'Name the port to listen on' : 'Name the address, as host:port',
     }
   }
   if (extra !== undefined) return { kind: 'usage', message: `Unexpected argument ${quote(extra)}` }
-  if (action === 'web') {
-    if (value !== 'on' && value !== 'off') {
-      return { kind: 'usage', message: `Unknown direct web command ${quote(value)}` }
-    }
-    return { kind: 'direct-web', enabled: value === 'on' }
-  }
   if (action === 'port') {
     const port = parsePort(value)
     return port === null

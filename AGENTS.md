@@ -6,7 +6,7 @@ Guidance for coding agents working in this repository. `CLAUDE.md` imports this 
 
 This repository is an independently maintained fork of Kettu. The project owner sets priorities, approves changes and chooses branches here. The upstream issue, approval, CLA, release and pull request workflows in the contributing guides apply only when contributing upstream. Preserve the licenses, notices and attribution of the code, fonts and artwork.
 
-Kettu is a workbench for terminal coding agents. The [native desktop](./native/desktop) uses Rust and GPUI. The web client uses React. See [README.md](./README.md), [ROADMAP.md](./ROADMAP.md) and [the desktop guide](./docs/gpui-desktop.md).
+Kettu is a workbench for terminal coding agents. The [native desktop](./native/desktop) uses Rust and GPUI. See [README.md](./README.md), [ROADMAP.md](./ROADMAP.md) and [the desktop guide](./docs/gpui-desktop.md).
 
 ### Native desktop work
 
@@ -15,7 +15,6 @@ Kettu is a workbench for terminal coding agents. The [native desktop](./native/d
 - Reuse the existing TypeScript services and their host contract. The side browser remains out of scope for the native desktop.
 - Keep the demo and `--test-host` isolated. Real service access must be explicit. Let the host own credentials and persisted sessions, surface connection failures and never substitute a simulated answer for a failed request.
 - Keep I/O and expensive parsing off the UI thread. Virtualize long lists, preserve scroll anchors across updates and respect native input methods, keyboard focus and accessibility preferences.
-- Scope the React, DOM, CSS and IPC implementation rules below to the clients that use them. Match their visible behavior in GPUI.
 
 Kettu is only a GUI: it implements no agent. It drives Claude Code through the Claude Agent SDK, Codex through `codex app-server`, DeepSeek Harness through its SDK interface, Pi through its RPC mode, OpenCode through its own server and Cline through Cline's SDK, the last two with the Agent Client Protocol (ACP) as their fallback, and every other agent over ACP.
 
@@ -24,17 +23,16 @@ Kettu is only a GUI: it implements no agent. It drives Claude Code through the C
 ### Performance
 
 - Never block the UI or host event loop: no synchronous file system, child process or network calls there. Move heavy work off the UI thread.
-- Keep the renderer smooth: stream agent output incrementally, virtualize long lists (sessions, transcripts, diffs), and subscribe to Zustand through narrow selectors so a change re-renders only what uses it.
+- Stream agent output incrementally and virtualize long lists of sessions, transcripts and diffs.
 - Never animate properties that trigger layout, except disclosures. Prefer `transform` and `opacity`, and hold the display's frame rate (60 Hz, or 120 Hz on ProMotion displays).
 - Keep startup fast: load heavy modules (syntax highlighting, diff engines, terminals) lazily with dynamic `import()`.
-- Measure before and after with the DevTools Performance panel. An optimization without a measurement is a guess.
+- Measure before and after with a profiler. An optimization without a measurement is a guess.
 
 ### Interface
 
 - Design every state: loading (`Skeleton`), empty (`Empty`), error, and hover, focus, active and disabled.
 - Check every screen in both light and dark themes, at small and large window sizes.
-- Take colors, radii, sizes and timings from the theme tokens in `src/renderer/src/styles/tokens.css` and `globals.css`; no raw colors or magic numbers. `pnpm lint` rejects a color literal outside the tokens.
-- Motion is purposeful and restrained, and always honors reduce-motion. Micro-interactions are CSS; Motion handles springs, layout, exits and gestures.
+- Use the desktop theme roles in `native/desktop/assets/tokens.css` and the shared GPUI theme. Honor reduced motion.
 - Respect platform conventions: macOS traffic lights and `Cmd` shortcuts, `Ctrl` on Windows and Linux.
 
 ### Reusing code from other projects
@@ -47,9 +45,7 @@ Kettu is only a GUI: it implements no agent. It drives Claude Code through the C
 
 The native desktop crate pins its Rust toolchain and GPUI versions in `native/desktop`. Use `pnpm dev` for a local agent session. See [native/desktop/README.md](./native/desktop/README.md) for isolated test scenes and visual checks.
 
-The web client and services use Vite 8, React 19, TypeScript 6 in strict mode, Tailwind CSS v4 and pnpm 10. TypeScript stays on 6.0 until typescript-eslint supports 7.
-
-Beyond the UI stack: `@agentclientprotocol/sdk` for ACP (protocol v1 through the SDK's `unstable` entrypoint, whose schema carries the subagent updates), `@modelcontextprotocol/sdk` for the artifacts service's MCP server, Vitest for tests, `react-day-picker` for the usage page's date range picker, `uqr` for the pairing QR code in Settings › Remote access, `perfect-freehand` for the strokes of the artifact canvas's pen, `tldts` for the registrable domain the link confirmation names and the public names a link's site icon is asked for, `country-flag-icons` for the flags of the interface languages in Settings › General, `pdfjs-dist` for PDF previews in the Files pane, `docx-preview` for Word previews there, SheetJS Community Edition (`xlsx`, installed from SheetJS's own distribution since npm's copy is old) for Excel previews, `semver` for matching harness versions against the npm ranges of Kettu's signed harness compatibility manifest, `jsonc-parser` and `@decimalturn/toml-patch` for changing one key of a harness's JSONC or TOML configuration file while keeping the user's comments, and the Inter, Manrope, Source Serif 4 and JetBrains Mono faces from `@fontsource-variable`: the built-in theme sets the interface and replies in Inter, page and dialog titles in Manrope and code in JetBrains Mono, and a theme may choose others.
+The Node.js services use Vite 8, strict TypeScript 6, Vitest and pnpm 10. The desktop asset compiler uses Hugeicons and the fonts from `@fontsource-variable`. Keep artwork and license notices together in `native/desktop/assets`.
 
 Plugins' scripts run in the plugin host on QuickJS compiled to WebAssembly (`quickjs-emscripten-core` with `@jitl/quickjs-wasmfile-release-sync`), one instance per plugin. A script reaches only the host functions listed in `src/plugin-host/host-functions.ts` and `src/agent-host/plugin-runtime/functions.ts`; nothing else of the host is passed in, and every value crosses as JSON.
 
@@ -58,29 +54,6 @@ Computer use runs Cua Driver's `cua-driver` program (MIT) as a child of the agen
 Claude Code's `@anthropic-ai/claude-agent-sdk` is never a dependency: Kettu installs it into its data folder on first use and loads it at runtime, because the SDK's license grants no right to redistribute it. Codex's `@openai/codex` is not one either: Kettu runs the user's own `codex`. The repository holds only its own types for the parts of the SDK it uses, and lint rejects a value import of the package.
 
 Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs into its data folder brings it, and a process of Kettu's own (`src/agent-host/cline/cline-host.ts`) loads it from there, so the SDK always has its CLI's version. It is Cline's preferred interface: a version outside the range the catalog takes it on that the harness compatibility manifest does not let through, one the manifest holds back, or a start over it that fails, runs `cline --acp` instead.
-
-### Web UI stack
-
-| Concern                     | Library                                                               |
-| --------------------------- | --------------------------------------------------------------------- |
-| Components and visual style | shadcn/ui, `base-nova` style on Base UI                               |
-| AI, agent and team views    | affectUI, in `components/affect`                                      |
-| Icons                       | Hugeicons' free icons (`@hugeicons/react`), at a 1.9 stroke           |
-| Animation                   | Motion (`motion/react`)                                               |
-| Resizable layout            | react-resizable-panels, through `components/ui/resizable.tsx`         |
-| Drag and drop               | dnd-kit, the new `@dnd-kit/react` API only                            |
-| Node graphs                 | React Flow (`@xyflow/react`): the task Flowchart's canvas             |
-| State management            | Zustand, stores in `src/renderer/src/stores`, one store per domain    |
-| Markdown                    | Streamdown and its code, CJK and Mermaid plugins; KaTeX for maths     |
-| Syntax highlighting         | Shiki                                                                 |
-| Diffs                       | `@pierre/diffs`                                                       |
-| Code editing                | CodeMirror 6 (`codemirror`): the Files pane's editor and the composer |
-| Terminal                    | xterm.js in the renderer, `node-pty` in the terminal host             |
-| Localization                | i18next with react-i18next, catalogs in `src/shared/locales`          |
-
-affectUI items come from its registry with `pnpm shadcn add @affectui/<item> -p src/renderer/src/components/affect`, which needs `AFFECTUI_TOKEN` for Pro items. Pro files keep the license notice at their top and are not under this project's license; change them only where wiring and translated copy need it, and point their color variables at the theme's tokens in `styles/affect.css`.
-
-Reuse these libraries in the web client. Read the UI guidance in [CONTRIBUTING.md](./CONTRIBUTING.md) before UI work.
 
 ## Architecture
 
@@ -94,7 +67,6 @@ Reuse these libraries in the web client. Read the UI guidance in [CONTRIBUTING.m
 | `src/plugin-host`                    | Plugins in isolated QuickJS engines                                      |
 | `src/device-host`, `src/remote-host` | Device and remote connections                                            |
 | `src/daemon`                         | The headless CLI and host coordinator                                    |
-| `src/renderer/src`                   | React web client and standalone viewers                                  |
 | `src/shared`                         | Shared models, protocols and translations                                |
 | `tools/fake-agent`                   | Scripted ACP agent for development and tests                             |
 | `tools/workflow`                     | Release packaging and signing                                            |
@@ -102,55 +74,50 @@ Reuse these libraries in the web client. Read the UI guidance in [CONTRIBUTING.m
 ### Service boundaries
 
 - Keep UI requests narrow and typed. Validate untrusted arguments, project paths, permissions and responses at the service boundary. Use scoped channels for each session.
-- Keep the host process responsible for credentials and persistent state. Do not expose Node APIs, filesystem handles or secrets to the web client.
-- Preserve the web client's origin checks, content security policies and external link restrictions. Review any new permission explicitly.
+- Keep the host process responsible for credentials and persistent state. Keep credentials out of client messages. Review any new permission explicitly.
 - Run the live service under Node.js. Bundle its workers with the native package and test them without a development checkout.
 
 ## Commands
 
-| Command                      | What it does                                                           |
-| ---------------------------- | ---------------------------------------------------------------------- |
-| `pnpm dev` or `pnpm desktop` | Run the native desktop with local services                             |
-| `pnpm dev:gpui`              | Run isolated debug scenes                                              |
-| `pnpm dev:web`               | Run the web client with hot reload                                     |
-| `pnpm format:check`          | Check formatting (`pnpm format` fixes it)                              |
-| `pnpm lint`                  | ESLint                                                                 |
-| `pnpm typecheck`             | Check services, clients, shared packages and tools                     |
-| `pnpm typecheck:fast`        | Fast local type-check using `tsgo` (CI gates on `tsc`)                 |
-| `pnpm test`                  | Run full test suite (capped locally to 50% cores)                      |
-| `pnpm test:unit`             | Run fast unit & isolated unit tests                                    |
-| `pnpm test:integration`      | Run heavy forked integration tests                                     |
-| `pnpm test:changed`          | Run tests affected by local git changes                                |
-| `pnpm build`                 | Type-check and build the native client, daemon, web client and viewers |
-| `pnpm build:only`            | Run the same builds without rechecking types                           |
-| `pnpm build:services`        | Build the daemon, web client and viewers into `out/`                   |
-| `pnpm package`               | Build an unpacked app into `dist/`                                     |
-| `pnpm shadcn add x`          | Add a shadcn/ui component                                              |
+| Command                      | What it does                                                |
+| ---------------------------- | ----------------------------------------------------------- |
+| `pnpm dev` or `pnpm desktop` | Run the native desktop with local services                  |
+| `pnpm dev:gpui`              | Run isolated debug scenes                                   |
+| `pnpm format:check`          | Check formatting (`pnpm format` fixes it)                   |
+| `pnpm lint`                  | ESLint                                                      |
+| `pnpm typecheck`             | Check services, desktop adapters, shared packages and tools |
+| `pnpm typecheck:fast`        | Fast local type-check using `tsgo` (CI gates on `tsc`)      |
+| `pnpm test`                  | Run full test suite (capped locally to 50% cores)           |
+| `pnpm test:unit`             | Run fast unit & isolated unit tests                         |
+| `pnpm test:integration`      | Run heavy forked integration tests                          |
+| `pnpm test:changed`          | Run tests affected by local git changes                     |
+| `pnpm build`                 | Type-check and build the native client and daemon           |
+| `pnpm build:only`            | Run the same builds without rechecking types                |
+| `pnpm build:services`        | Build the daemon and hosts into `out/`                      |
+| `pnpm package`               | Build an unpacked app into `dist/`                          |
 
 `pnpm dev` uses `Kettu GPUI Dev` in the platform application data directory. For isolated checkouts, set `KETTU_GPUI_DATA_DIR` to a separate absolute parent directory for each checkout. The local agent CLI still uses its own authentication.
 
 ## Definition of done
 
 - For native desktop changes run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` and `cargo build --locked` from `native/desktop`. Exercise the changed interactions and add tests for new behavior and regressions. Compare both themes and languages at narrow and wide sizes. Report any unverified platforms or differences.
-- For service, web or shared code run `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and `pnpm test`. Also run `pnpm build` when you touch config, services or entry points.
+- For services, adapters or shared code run `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and `pnpm test`. Also run `pnpm build` when you touch config, services or entry points.
 - The TypeScript test suite covers security boundaries, stored data and agent protocols. Follow `tools/lint/test-hygiene.mjs` for test placement and `tools/testing/projects.mjs` for isolation. Keep failures visible and fix their causes.
 - For UI changes, run the app and inspect light and dark themes. Use `pnpm test:gpui:visual --matrix` for the native workbench.
 
 ## Conventions
 
 - **Formatting**: Prettier (single quotes, no semicolons, 100 columns) and ESLint own the style; do not format against them.
-- **Imports**: use the `@renderer/*` and `@shared/*` aliases instead of deep relative paths.
+- **Imports**: use the `@shared/*` alias instead of deep relative paths.
 - **Shared code**: `src/shared` is a workspace package that clients outside the browser and Node.js run too. It uses only the globals `src/shared/runtime.d.ts` declares, and `pnpm typecheck` checks it against them; its Node.js-only and page-only files are listed in its `tsconfig.json`.
 - **Comments**: English and ASCII only, and only when they say what the code cannot, such as the reason for a workaround or an edge case. No commented-out code.
-- Choose maintained, license-compatible dependencies that serve the task. Check existing packages first and keep lockfiles in sync. Put native desktop dependencies in `native/desktop/Cargo.toml`, renderer-only packages in `devDependencies` and modules loaded at runtime outside the bundle in `dependencies`.
+- Choose maintained, license-compatible dependencies that serve the task. Check existing packages first and keep lockfiles in sync. Put native desktop dependencies in `native/desktop/Cargo.toml`, build-time packages in `devDependencies` and modules loaded at runtime outside the bundle in `dependencies`.
 - **Docs**: `README.md` and `README.zh-CN.md` are kept in sync, and so are `ROADMAP.md` and `ROADMAP.zh-CN.md`; change both of a pair together. The README is for users; setup and commands live in `CONTRIBUTING.md`, and plans in the roadmap.
 - When asked to commit, stage only the requested changes and check `git diff --cached`. Use English Conventional Commits with an imperative subject of at most 50 characters. Omit tool-generated trailers and attribution lines.
 - **Language**: everything written into the repository is English (code, comments, commits, pull requests), except Chinese product copy, `README.zh-CN.md` and `ROADMAP.zh-CN.md`.
 
 ## Gotchas
 
-- shadcn/ui here is built on Base UI, not Radix: components take a `render` prop instead of `asChild`. To make a link look like a button, put `buttonVariants()` on a plain `<a>` rather than `<Button render={<a />}>`.
 - Match native window colors to `--bg-sidebar` in `tokens.css` to avoid flashes on load or theme changes. Keep native window controls and interactive title bar elements out of the drag region.
-- `@dnd-kit/react` is still 0.x; read its changelog before bumping the minor version, and never mix in the legacy `@dnd-kit/core` packages.
-- Enter-to-send handlers must ignore IME composition (`event.nativeEvent.isComposing`, or `keyCode` 229), or Chinese, Japanese and Korean input sends half-typed text.
+- Enter-to-send handlers must ignore IME composition, or Chinese, Japanese and Korean input sends half-typed text.
 - macOS, Windows and Linux are equal targets. Code that spawns processes, resolves executables or compares paths handles each: a minimal `PATH` when the app starts from the macOS or Linux desktop, `PATHEXT` and `.cmd` shims on Windows, and paths compared only after `path.resolve` and `fs.realpath.native`, case-insensitively on Windows.

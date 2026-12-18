@@ -1,6 +1,6 @@
 // Pure UI view-model helpers for multi-relay combinations, priority/auto route previews,
 // host-detail route classification, Remote Desktop data-path summaries, and cloud relay tiers.
-// Imports nothing of React, DOM, or i18n so desktop, web, and unit tests share one source of truth.
+// Imports nothing of React, DOM, or i18n so the desktop and tests share one source of truth.
 
 import type { OwnRelayConfig } from '../settings'
 import { normalizeRelayOrder } from '../settings'

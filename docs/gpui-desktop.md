@@ -68,7 +68,6 @@ The [service adapter](../native/desktop/preview/live-services.ts) and [GPUI disp
 | GPUI                      | Window, sidebar, split panes, conversation, Markdown, tools, permission cards, composer, files, Git views and menus |
 | Bundled Node.js runtime   | Local adapter, workers, terminal and agent services                                                                 |
 | Existing TypeScript hosts | Agent protocols, session state, persistence, search, terminal processes, plugins and remote connections             |
-| React                     | Web client and standalone viewers                                                                                   |
 
 ## Later interface work
 
@@ -76,16 +75,16 @@ Repeat input and accessibility checks on Windows, macOS and Linux. Verify each p
 
 ### Match the current workbench
 
-Use the [light](../assets/workbench-light.webp) and [dark](../assets/workbench-dark.webp) workbench images for layout reference. They show a slide preview. Capture the browser tab separately in the current app with the same local page, viewport, display scale and fonts as the prototype.
+Use the [light](../assets/workbench-light.webp) and [dark](../assets/workbench-dark.webp) workbench images for layout reference. They show a slide preview.
 
-- Map the [theme tokens](./themes.md) and [built-in defaults](../src/renderer/src/styles/tokens.css) to native styles. Preserve user font sizes, reduced motion and reduced transparency. Inventory themes that rely on DOM selectors and document any missing equivalents before switching clients.
+- Map the [theme tokens](./themes.md) and [built-in defaults](../native/desktop/assets/tokens.css) to native styles. Preserve user font sizes, reduced motion and reduced transparency. Inventory themes that rely on DOM selectors and document any missing equivalents before switching clients.
 - Compare small and large windows in both languages and themes. Check line breaks, baselines, icon sizes, selected rows, spacing, shadows, focus rings and panel transitions. Review font rasterization differences separately from layout shifts.
 - Use a variable-height list for the conversation. Keep the visible message anchored when loading older pages or resizing. Update the active Markdown block as text arrives, and invalidate earlier blocks when a later definition changes their meaning. Preserve text selection, copying, keyboard navigation and follow-at-bottom behavior.
 - Move focus between native fields during Chinese input. Check composition, candidate placement, submission and cancellation.
 
 ### Deferred side browser
 
-The native desktop does not embed a browser. Leave the side browser outside the desktop build and acceptance checks. The standalone web client remains available for remote connections.
+The native desktop does not embed a browser. Leave the side browser outside the desktop build and acceptance checks.
 
 ## Performance and release checks
 

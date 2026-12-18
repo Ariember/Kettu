@@ -52,7 +52,6 @@ import {
 import { isAccessKey, ownRelayProblem } from '@shared/remote/own-relay'
 import {
   MAX_ENABLED_OWN_RELAYS,
-  WEB_FEATURE,
   hostProfile,
   importRelayKey,
   isOwnRelayId,
@@ -116,7 +115,6 @@ import {
   parseHostActivity,
   parseWaiting,
 } from './notifications'
-import { webPushStoreKey } from './web-push'
 import type {
   RemoteDesktopBinaryViewerOpenParams,
   RemoteDesktopViewerInbound,
@@ -440,10 +438,7 @@ export function startRemoteHost(
     account === null || relayToken === null ? null : relayTokenFamily(relayOnlyToken)
   // Self-hosted relays (up to MAX_ENABLED_OWN_RELAYS) run independently alongside or instead of cloud relays.
   let ownRelays: OwnRelayInit[] = []
-  const ownInfoMap = new Map<
-    string,
-    { version: string | null; web: boolean; features?: string[] }
-  >()
+  const ownInfoMap = new Map<string, { version: string | null; features?: string[] }>()
   const ownInfoKey = (own: OwnRelayInit): string =>
     `${own.id ?? 'default'}\0${own.url}\0${own.pin ?? ''}`
   const ownTargetKey = (own: OwnRelayInit): string =>
@@ -1038,7 +1033,6 @@ export function startRemoteHost(
           url: entry.url,
           pinned: entry.pin !== null,
           version: info?.version ?? null,
-          web: info?.web ?? false,
           rtt: sw.current.legs()[0]?.hostRtt ?? null,
           ...(sw.current.status[0]?.connection
             ? { connection: sw.current.status[0].connection }
@@ -1174,8 +1168,6 @@ export function startRemoteHost(
             showing: (deviceId, sessionId) => server.showing(deviceId, sessionId),
             foreground: (deviceId) => server.foreground(deviceId),
             focusedSessions: (deviceId) => server.focusedSessions(deviceId),
-            tell: (deviceId, message) => server.withdrawn(deviceId, message),
-            storeKey: webPushStoreKey(Buffer.from(options.privateKey, 'base64')),
             log,
           })
         : null
@@ -1338,7 +1330,7 @@ export function startRemoteHost(
         if (!validInfoKeys.has(key)) ownInfoMap.delete(key)
       }
     }
-    const direct = new DirectListener({ server, changed, log, webRoot: init!.webRoot ?? null })
+    const direct = new DirectListener({ server, changed, log })
     // Ready once direct connections listen or have failed, so the first status says which.
     await direct.apply(options.direct)
     const sshPort = init!.sshPort
@@ -1493,7 +1485,7 @@ export function startRemoteHost(
     return relayMoves
   }
 
-  /** What an own relay says of itself: its version, features, and whether it serves the web client. */
+  /** What an own relay says of itself: its version and features. */
   async function readOwnInfo(own: OwnRelayInit, changed: () => void): Promise<void> {
     try {
       const info = parseRelayInfo(
@@ -1503,7 +1495,6 @@ export function startRemoteHost(
       if (!info || !ownRelays.some((entry) => ownInfoKey(entry) === key)) return
       ownInfoMap.set(key, {
         version: info.version,
-        web: info.features.includes(WEB_FEATURE),
         features: info.features,
       })
       changed()

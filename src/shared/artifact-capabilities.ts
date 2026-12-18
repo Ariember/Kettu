@@ -1,6 +1,5 @@
 // What an artifact's page may ask of Kettu through `kettu.use`: the capabilities a version
-// declares, the page runtime's wire format, and the consents the user gives. Shared by the host
-// that answers, main and the web client that relay, and the clients that ask for consent.
+// declares, the page runtime's wire format, and the consents the user gives.
 
 /** The page runtime's interface, which a version records it was written for. */
 export const RUNTIME_VERSION = 1
@@ -147,7 +146,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<RuntimeErrorCode>([
   'failed',
 ])
 
-/** An answer from the host checked for shape, as main and the web client pass it on. */
+/** An answer from the host checked for shape before forwarding. */
 export function isRuntimeAnswer(value: unknown): value is RuntimeAnswer {
   if (typeof value !== 'object' || value === null) return false
   const answer = value as Record<string, unknown>

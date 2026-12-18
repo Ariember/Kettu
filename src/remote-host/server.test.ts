@@ -138,8 +138,6 @@ async function setup(
         token: () => null,
         showing: () => false,
         foreground: () => false,
-        tell: () => {},
-        storeKey: new Uint8Array(32),
         log,
       })
     : null
@@ -467,7 +465,7 @@ describe('a paired device', () => {
     )
   })
 
-  it("opens an artifact's frame, whose token alone names its files to the direct port", async () => {
+  it('lists artifacts without exposing their files or runtime directly', async () => {
     const t = await setup({ withAgent: true })
     const device = await t.connect()
     await device.first
@@ -487,48 +485,12 @@ describe('a paired device', () => {
     await expect(call(device)('artifacts.content', { id: artifact!.id })).rejects.toMatchObject({
       code: 'forbidden',
     })
-    const { path: folder } = (await call(device)('artifacts.openFrame', { id: artifact!.id })) as {
-      path: string
-    }
-    const token = /^\/frame\/([A-Za-z0-9_-]{43})\/$/.exec(folder)![1]!
-    const runtime = (message: unknown, at = folder) =>
-      call(device)('artifacts.frameRuntime', { path: at, message })
-    const readOne = { v: 1, id: 'c1', kind: 'call', cap: 'files', op: 'read', args: {} }
-    // The artifact declares nothing, so the agent host offers it nothing.
-    expect(await runtime({ v: 1, id: 'u1', kind: 'use', cap: 'db' })).toEqual({
-      v: 1,
-      id: 'u1',
-      ok: true,
-      value: null,
-    })
-    expect(await runtime(readOne)).toMatchObject({ ok: false, error: { code: 'not_declared' } })
-    await expect(
-      runtime({ v: 1, id: 'u1', kind: 'use', cap: 'db' }, `/frame/${'A'.repeat(43)}/`),
-    ).rejects.toMatchObject({ code: 'not_found' })
     await expect(
       call(device)('artifacts.runtime', {
         artifactId: artifact!.id,
         message: { v: 1, id: 'u1', kind: 'use', cap: 'db' },
       }),
     ).rejects.toMatchObject({ code: 'forbidden' })
-    const image = await t.server.frameFile(token, 1, 'assets/logo.png')
-    expect(await readFile(image!.file)).toEqual(Buffer.from([0x89, 0x50]))
-    expect(await t.server.frameFile(token, null, 'index.html')).toMatchObject({ strict: false })
-    // A page served with the CDNs in its policy could send out what it reads.
-    expect(await runtime(readOne)).toMatchObject({ ok: false, error: { code: 'not_allowed' } })
-    expect(await runtime({ v: 1, id: 'u2', kind: 'use', cap: 'sample' })).toEqual({
-      v: 1,
-      id: 'u2',
-      ok: true,
-      value: null,
-    })
-    expect(await t.server.frameFile(token, 1, 'missing.css')).toBeNull()
-    expect(await t.server.frameFile('A'.repeat(43), 1, 'index.html')).toBeNull()
-    await call(device)('artifacts.closeFrame', { path: folder })
-    expect(await t.server.frameFile(token, 1, 'index.html')).toBeNull()
-    await expect(
-      call(device)('artifacts.openFrame', { id: 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3' }),
-    ).rejects.toMatchObject({ code: 'not_found' })
   })
 
   it('adds a project by the folder it names', async () => {
@@ -607,7 +569,6 @@ describe("a device's notifications", () => {
         'file-transfer',
         'host-fs',
         'push',
-        'web-push',
         'standby',
       ],
     })

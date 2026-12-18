@@ -1,5 +1,4 @@
-// A device's connection to a host, which the web client and the other clients share: the encrypted
-// channel over what the caller dials (a WebSocket to the host's direct port, or the relay), then
+// A device's encrypted connection to a host over the transport the caller dials, then
 // hello and welcome, then the host protocol as a window's port carries it, with binary values going
 // as byte streams both ways. It reconnects with backoff while the client is visible, and stops for
 // good once the host says this device may not connect.
@@ -64,7 +63,6 @@ import {
 } from './protocol'
 import { AsideConnection } from './standby'
 import type { Transport } from './transport'
-import { webSocketTransport } from './websocket-transport'
 
 /** What a transport may hold before an upload waits for it to drain, as the host's downloads do. */
 const HIGH_WATER = 256 * 1024
@@ -86,9 +84,6 @@ const MAX_DEPTH = 64
  * was removed while away; one alone can be a host busy with other handshakes.
  */
 const DROPS_UNKNOWN = 2
-
-/** The path the host takes the channel's WebSocket on. */
-export const CHANNEL_PATH = '/channel'
 
 /** `other_account`: the host is signed in to another Kettu account than the one the hello named. */
 export type LinkStop = 'removed' | 'update_client' | 'update_host' | 'other_account'
@@ -127,11 +122,6 @@ function aborted(): DOMException {
   return new DOMException('The request was aborted', 'AbortError')
 }
 
-/** The WebSocket address of the channel on this page's own origin. */
-export function channelUrl(location: { protocol: string; host: string }): string {
-  return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${CHANNEL_PATH}`
-}
-
 /** About 1 s after the first failure, doubling to 30 s, give or take a fifth. */
 export function retryDelay(failures: number): number {
   const base = Math.min(MAX_RETRY_MS, 1000 * 2 ** Math.max(0, failures - 1))
@@ -148,26 +138,6 @@ export interface LinkRoute {
   /** Optional server-reported load penalty in ms for relay routes. */
   penaltyMs?: number
   dial: Dial
-}
-
-export function dialWebSocket(url: string, signal?: AbortSignal): Dial {
-  return async () => {
-    if (signal?.aborted) throw aborted()
-    const socket = new WebSocket(url)
-    const onAbort = (): void => {
-      try {
-        socket.close(1000)
-      } catch {
-        // Already closing.
-      }
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-    try {
-      return await webSocketTransport(socket)
-    } finally {
-      signal?.removeEventListener('abort', onAbort)
-    }
-  }
 }
 
 interface Pending {
@@ -317,7 +287,7 @@ export function hello(
     protocol: { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION },
     client,
     ...(device ? { device } : {}),
-    // The web client loads stored images by hash, expands digested tool calls on demand,
+    // The device loads stored images by hash, expands digested tool calls on demand,
     // applies incremental tool outputs, renders structured diff hunks natively, and watches
     // the device list only while a device list view is visible.
     features: [

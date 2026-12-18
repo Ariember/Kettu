@@ -28,9 +28,6 @@ export const INTEGRATION_TESTS = [
   'src/agent-host/ssh/ssh.test.ts',
   'src/daemon/plugin-host.test.ts',
   'src/daemon/service.test.ts',
-  // Runs a real Vite build of vite.viewers.config.mts and evaluates the emitted ESM viewer bundles
-  // in fresh Node subprocesses to catch circular chunk back-refs and missing-host-bridge crashes.
-  'src/host-services/artifacts/viewers.test.ts',
   'src/plugin-host/plugins.test.ts',
   'src/remote-host/client-forwards.test.ts',
   'src/remote-host/data-lane.test.ts',
@@ -41,7 +38,6 @@ export const INTEGRATION_TESTS = [
   'src/remote-host/server.test.ts',
   'src/remote-host/ssh-install.test.ts',
   'src/remote-host/user-forwards.test.ts',
-  'src/remote-host/web.test.ts',
   'src/terminal-host/shell.test.ts',
 ]
 
@@ -67,18 +63,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/remote-host/client-relay-preference.test.ts',
   'src/remote-host/relay-regions-rules.test.ts',
   'src/remote-host/start.test.ts',
-  'src/renderer/src/features/remote-desktop/remote-desktop-client.test.ts',
-  'src/renderer/src/stores/artifacts-isolation.test.ts',
-  'src/renderer/src/stores/media-grants.test.ts',
-  'src/renderer/src/stores/store-sync.test.ts',
-  'src/renderer/src/stores/web-previews.test.ts',
-  'src/renderer/src/web/api.test.ts',
-  'src/renderer/src/web/hosted/hosts.test.ts',
-  'src/renderer/src/web/relay/start.test.ts',
-  'src/renderer/src/web/sandbox-html.test.ts',
-  'src/renderer/src/web/sandbox-shim.test.ts',
   'src/shared/artifact-runtime/runtime.test.ts',
   'src/shared/log/requests.test.ts',
   'src/shared/remote/noise.test.ts',
-  'src/shared/url-parse-polyfill.test.ts',
 ]

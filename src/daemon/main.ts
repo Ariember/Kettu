@@ -54,7 +54,7 @@ import {
 } from './host-cli'
 import { NO_SYSTEM_ENCRYPTION, prepareDataFolder, privateFolder } from './key'
 import { followLogs, parseTime, readLogs, type LogFilter } from './logs'
-import { pairDevice, sshTarget } from './pair'
+import { pairDevice } from './pair'
 import { downloadVerifiedPackage, RESUME_CACHE_DIR_NAME } from './package-download'
 import { daemonPart, logsOnlyReport, reportsFolder, submitBundle } from './problem-report'
 import { runRequestCommand, watchRequests } from './requests'
@@ -63,13 +63,7 @@ import { ownRelayBypassUrls, proxiedFetch, type OwnRelayBypassInput } from './pr
 import { runProxyCommand, type ProxyCliCommand } from './proxy-cli'
 import { controlSocketPath, DATA_ENV, dataPath, logFolderPath } from './paths'
 import { terminalQuestions } from './questions'
-import {
-  devicesReport,
-  runningReport,
-  stoppedReport,
-  terminalReport,
-  webAdminReport,
-} from './report'
+import { devicesReport, runningReport, stoppedReport, terminalReport } from './report'
 import { syncInitReport, syncStatusReport } from './sync-cli'
 import { confirmDaemonRestart, type RestartGuardAction } from './restart-guard'
 import {
@@ -224,18 +218,8 @@ async function pair(
   process.once('SIGINT', abort)
   const questions = terminalQuestions(process.stdin, process.stdout)
   try {
-    const { status, web } = await client.call('direct.get', undefined)
     const relay = await waitForRelay(client, stop.signal)
     if (stop.signal.aborted) return 130
-    const own = relay.own
-    const directWeb = web === true
-    const ssh =
-      directWeb && status?.state === 'listening'
-        ? {
-            port: status.port,
-            target: sshTarget(process.env, os.userInfo().username, os.hostname()),
-          }
-        : null
     const settings = await readSettings(data)
     const shortConfig = settings.cloud.enabled
       ? shortPairingConfig(settings.proxy, ownRelayBypassUrls(settings))
@@ -245,9 +229,6 @@ async function pair(
       { write: out, live: process.stdout.isTTY === true, ask: questions.ask },
       stop.signal,
       {
-        ssh,
-        ownRelayWeb: own?.web ? own.url : null,
-        directWeb,
         noQr: command.noQr,
         yes: command.yes,
         relayWarning: relayPairingWarning(relay),
@@ -287,10 +268,7 @@ async function pair(
 /** A command of `kettu direct`, which goes through the running daemon's control socket. */
 async function direct(
   socket: string,
-  command: Extract<
-    Command,
-    { kind: 'direct' | 'direct-port' | 'direct-add' | 'direct-remove' | 'direct-web' }
-  >,
+  command: Extract<Command, { kind: 'direct' | 'direct-port' | 'direct-add' | 'direct-remove' }>,
 ): Promise<number> {
   try {
     switch (command.kind) {
@@ -328,11 +306,6 @@ async function direct(
         await callControl(socket, 'direct.remove', command.address)
         out(`Removed ${addressText(command.address)}.\n`)
         return 0
-      case 'direct-web': {
-        const report = await callControl(socket, 'direct.web', { enabled: command.enabled })
-        out(directReport(report))
-        return 0
-      }
     }
   } catch (error) {
     if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
@@ -383,25 +356,6 @@ async function externalMcp(
           ? await callControl(socket, 'mcp.external.set', command.patch)
           : await callControl(socket, 'mcp.external.rotateToken', undefined)
     out(externalMcpReport(status))
-    return 0
-  } catch (error) {
-    if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
-    if (error instanceof ControlError) throw new Failure(error.message)
-    throw error
-  }
-}
-
-/** `kettu web-admin`, with `on` or `off` to change it, through the running daemon. */
-async function webAdmin(
-  socket: string,
-  command: Extract<Command, { kind: 'web-admin' | 'web-admin-set' }>,
-): Promise<number> {
-  try {
-    const report =
-      command.kind === 'web-admin'
-        ? await callControl(socket, 'web-admin.get', undefined)
-        : await callControl(socket, 'web-admin.set', { enabled: command.enabled })
-    out(webAdminReport(report.enabled))
     return 0
   } catch (error) {
     if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
@@ -1111,12 +1065,7 @@ async function run(
     case 'direct-port':
     case 'direct-add':
     case 'direct-remove':
-    case 'direct-web':
       return direct(socket, command)
-
-    case 'web-admin':
-    case 'web-admin-set':
-      return webAdmin(socket, command)
 
     case 'terminal':
     case 'terminal-set':

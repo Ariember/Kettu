@@ -11,11 +11,7 @@ import { randomBytes } from 'node:crypto'
 import { open, realpath, stat, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 import { deflateRawSync } from 'node:zlib'
-import type { ArtifactTypeInfo } from '@shared/artifact-types'
 import type { HostMethod, HostResult } from '@shared/agent-host'
-import { errorAnswer, messageHeader } from '@shared/artifact-capabilities'
-import { isHtmlPath } from '@shared/artifact-files'
-import { ARTIFACT_ID } from '@shared/artifacts'
 import type { AdminAnswer } from '@shared/host-control'
 import { loggedPortError, t } from '@shared/hosts-text'
 import type { PortChannel } from '@shared/port-channel'
@@ -113,7 +109,6 @@ import {
   PUSH_VERSION,
   parseNotificationsUpdate,
 } from '@shared/remote/push'
-import { WEB_PUSH_FEATURE, type NotificationsWithdrawn } from '@shared/remote/web-push'
 import { removalAt } from '@shared/remote/status'
 import { sanitizeInboxFilename } from '@shared/remote/inbox'
 import {
@@ -151,7 +146,6 @@ import { bytesSource, chunkStreamSource, Downloads, fileSource } from './downloa
 import { defaultArchiveFilename, resolveHostPath } from './file-transfer'
 import { collectZipEntries, streamZipEntries, type ZipInputTarget } from './zip-stream'
 import { HostForwards } from './forwards'
-import { ArtifactFrames, FRAME_PATH } from './frames'
 import type { DeviceNotifications } from './notifications'
 import { isReadMethod, logDeviceDelivery, logDeviceLiveUpdate } from '@shared/log/requests'
 import {
@@ -195,9 +189,6 @@ const REMOTE_HOST_ONLY: ReadonlySet<string> = new Set<HostMethod>([
   'artifacts.content',
   'artifacts.runtime',
 ])
-
-/** The longest name a device may give a frame's stream. */
-const STREAM_CHARS = 128
 
 /** A device hears the host's round trips again at most this often when nothing else changed. */
 const REGIONS_RTT_MS = 60_000
@@ -350,8 +341,6 @@ export class RemoteServer {
   private readonly now: () => number
   /** Each device's uploads in flight and their bytes not yet written, over all its connections. */
   readonly uploads: UploadCounts
-  /** The artifact frames devices' sessions opened, which the direct port serves. */
-  readonly frames = new ArtifactFrames<DeviceSession>()
 
   constructor(readonly options: RemoteServerOptions) {
     this.now = options.now ?? Date.now
@@ -478,13 +467,6 @@ export class RemoteServer {
       }
     }
     this.setFocusedSessions(deviceId, [...active])
-  }
-
-  /** Tells the device's sessions that go on which notifications it should close. */
-  withdrawn(deviceId: string, message: NotificationsWithdrawn): void {
-    for (const session of this.sessions) {
-      if (session.device.id === deviceId) session.withdrawn(message)
-    }
   }
 
   /** The ids of the devices connected to a session now. */
@@ -739,39 +721,8 @@ export class RemoteServer {
     this.connections.delete(connection)
   }
 
-  /**
-   * Where the file a frame's request names lies: the frame's artifact, the version it asks for
-   * or the latest, as the agent host answers its session. Null when there is no such frame, or
-   * the version has no such file.
-   */
-  async frameFile(
-    token: string,
-    version: number | null,
-    path: string,
-  ): Promise<{ file: string; size: number; strict: boolean } | null> {
-    const frame = this.frames.find(token)
-    if (!frame) return null
-    const content = await frame.session.artifactContent(frame.artifactId, version)
-    const found = content?.files.find((file) => file.path === path)
-    if (!content || !found) return null
-    if (isHtmlPath(path) && !content.strict) frame.lax = true
-    return { file: found.file, size: found.size, strict: content.strict }
-  }
-
-  /** The type of the version a frame's token names, or null for a plain artifact or none. */
-  async frameType(
-    token: string,
-    version: number | null,
-  ): Promise<{ type: ArtifactTypeInfo; version: number } | null> {
-    const frame = this.frames.find(token)
-    if (!frame) return null
-    const content = await frame.session.artifactContent(frame.artifactId, version)
-    return content?.type ? { type: content.type, version: content.version } : null
-  }
-
   sessionEnded(session: DeviceSession): void {
     this.sessions.delete(session)
-    this.frames.closeAll(session)
     // Last connected is when the session ended, so a device online for months is not unseen.
     this.options.devices.connected(session.device.id)
     this.options.activity.closed(session.device.id)
@@ -1866,10 +1817,6 @@ class DeviceSession {
     if (this.live) this.send({ type: 'host.renamed', name } satisfies HostRenamed)
   }
 
-  withdrawn(message: NotificationsWithdrawn): void {
-    if (this.live) this.send(message)
-  }
-
   /** The device's name changed: its sessions hear the new one. */
   renamed(name: string): void {
     this.device = { ...this.device, name }
@@ -1931,7 +1878,7 @@ class DeviceSession {
         FILE_TRANSFER_FEATURE,
         HOST_FS_FEATURE,
         ...(this.version >= PUSH_VERSION && this.server.options.notifications?.()
-          ? [PUSH_FEATURE, WEB_PUSH_FEATURE]
+          ? [PUSH_FEATURE]
           : []),
         ...(this.regionsOffered ? [REGIONS_CHANNEL_FEATURE] : []),
         ...(this.standbys ? [STANDBY_FEATURE] : []),
@@ -2113,9 +2060,6 @@ class DeviceSession {
     if (method === 'media.read') return void this.readMedia(id, params)
     if (method === 'file.read') return void this.readFile(id, params)
     if (method === 'file.archive') return void this.archiveFiles(id, params)
-    if (method === 'artifacts.openFrame') return void this.openFrame(id, params)
-    if (method === 'artifacts.closeFrame') return this.closeFrame(id, params)
-    if (method === 'artifacts.frameRuntime') return this.frameRuntime(id, params)
     const named = findPlaces(value as Record<string, unknown>, 'params', isUploadRef)
     if (named.length === 0) return this.forward(value)
     void this.withUploads(value, id, named)
@@ -2142,7 +2086,6 @@ class DeviceSession {
     const update = parseNotificationsUpdate(params)
     if (!update) return fail('invalid_params', 'The target or the choices are not ones')
     const state = await notifications.update(this.device.id, update)
-    if (state === 'invalid') return fail('invalid_params', 'The subscription keys are not ones')
     if (!state) return fail('not_found', t('remote.notPaired'))
     reply({ type: 'response', id, result: state })
   }
@@ -2538,101 +2481,6 @@ class DeviceSession {
       fail(isPortError(error) ? error : { code: 'internal', message: t('remote.fileUnreadable') })
     } finally {
       if (!streaming) this.fileReads--
-    }
-  }
-
-  /**
-   * A device's `artifacts.openFrame`: the path under which the direct port serves its frame the
-   * artifact's files, once the agent host finds the artifact for this session.
-   */
-  private async openFrame(id: unknown, params: unknown): Promise<void> {
-    if (typeof id !== 'number') return
-    const reply = (message: unknown): void => {
-      if (this.live) this.send(message)
-    }
-    const artifactId = (params as { id?: unknown } | null)?.id
-    if (typeof artifactId !== 'string' || !ARTIFACT_ID.test(artifactId)) {
-      const error = { code: 'invalid_params', message: 'id must be an artifact id' }
-      return reply({ type: 'error', id, error })
-    }
-    try {
-      await this.ask('artifacts.content', { id: artifactId })
-    } catch (error) {
-      const failed = isPortError(error) ? error : ended()
-      return reply({ type: 'error', id, error: onWire(failed) })
-    }
-    if (!this.live) return
-    const token = this.server.frames.open(this, artifactId)
-    reply({ type: 'response', id, result: { path: `${FRAME_PATH}${token}/` } })
-  }
-
-  /** A device's `artifacts.closeFrame`: the frame at `path` is gone, and its token with it. */
-  private closeFrame(id: unknown, params: unknown): void {
-    const path = (params as { path?: unknown } | null)?.path
-    if (typeof path === 'string' && path.startsWith(FRAME_PATH) && path.endsWith('/')) {
-      this.server.frames.close(this, path.slice(FRAME_PATH.length, -1))
-    }
-    if (typeof id === 'number') this.send({ type: 'response', id, result: null })
-  }
-
-  /**
-   * A device's `artifacts.frameRuntime`: a page's message from the frame at `path`, which goes to
-   * the agent host as the runtime request of the frame's artifact, untouched. A stream's events
-   * come back as the agent host's `artifacts.runtime` events under `stream`.
-   */
-  private frameRuntime(id: unknown, params: unknown): void {
-    if (typeof id !== 'number') return
-    const fail = (error: PortError): void => this.send({ type: 'error', id, error })
-    const { path, message, stream } = (params ?? {}) as Record<string, unknown>
-    const token =
-      typeof path === 'string' && path.startsWith(FRAME_PATH) && path.endsWith('/')
-        ? path.slice(FRAME_PATH.length, -1)
-        : ''
-    const frame = this.server.frames.find(token)
-    if (!frame || frame.session !== this) {
-      return fail({ code: 'not_found', message: t('remote.noFrame') })
-    }
-    if (stream !== undefined && (typeof stream !== 'string' || stream.length > STREAM_CHARS)) {
-      return fail({ code: 'invalid_params', message: 'stream must be a short name' })
-    }
-    const { kind, cap } = (typeof message === 'object' && message !== null ? message : {}) as {
-      kind?: unknown
-      cap?: unknown
-    }
-    if (frame.lax && (cap === 'files' || cap === 'sample')) {
-      const header = messageHeader(message)
-      const result =
-        kind === 'use'
-          ? { ...header, ok: true, value: null }
-          : errorAnswer(header, 'not_allowed', t('remote.reopenArtifact'))
-      return this.send({ type: 'response', id, result })
-    }
-    this.forward({
-      type: 'request',
-      id,
-      method: 'artifacts.runtime',
-      params: {
-        artifactId: frame.artifactId,
-        message,
-        ...(stream === undefined ? {} : { stream }),
-      },
-    })
-  }
-
-  /** Where the files of a version of the artifact lie, or null when the agent host has none. */
-  async artifactContent(
-    artifactId: string,
-    version: number | null,
-  ): Promise<HostResult<'artifacts.content'> | null> {
-    if (!this.live) return null
-    try {
-      return await this.ask('artifacts.content', {
-        id: artifactId,
-        ...(version === null ? {} : { version }),
-      })
-    } catch (error) {
-      if (isPortError(error) && error.code === 'not_found') return null
-      throw error
     }
   }
 

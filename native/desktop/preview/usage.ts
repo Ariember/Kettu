@@ -1,10 +1,38 @@
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { AgentStatus, PlanLimit } from '@shared/agent-host'
-import type { ContextList } from '@shared/context'
+import type { ContextBreakdown, ContextList } from '@shared/context'
 import { limitsForModel, windowParts, type WindowParts } from '@shared/plan-limits'
-import type { SessionView } from '@shared/thread'
-import { joinPlanTier } from '../../../src/renderer/src/lib/plan-tier'
+import type { SessionUsage, SessionView } from '@shared/thread'
+
+const MAX_PLAN = /^(.*\b)max(?:\s+(\d+x))?$/i
+const MAX_TIER_NAMES: Record<string, string> = { '5x': 'Max', '10x': 'Ultra', '20x': 'Ultra' }
+
+/**
+ * A plan with its tier once. Claude's Max is named by its tier: 5x is "Max" and 10x is "Ultra",
+ * and so is 20x, which older data still reports for it. A plan that already names its tier is
+ * left as it is.
+ */
+function joinPlanTier(plan: string, tier: string | undefined): string {
+  const extra = tier?.trim().toLowerCase()
+  const max = MAX_PLAN.exec(plan)
+  const named = MAX_TIER_NAMES[max?.[2]?.toLowerCase() ?? extra ?? '']
+  if (max && named) return `${max[1]}${named}`
+  if (!extra || plan.toLowerCase().includes(extra) || /\bultra$/i.test(plan)) return plan
+  return `${plan} ${tier!.trim()}`
+}
+
+/**
+ * The session's usage, or what the agent's own read counted while the session has none: some
+ * providers report no context at all and leave the count at zero.
+ */
+export function shownUsage(
+  usage: SessionUsage | null,
+  breakdown: ContextBreakdown | null,
+): SessionUsage | null {
+  if (!usage || usage.pending || usage.used > 0 || !breakdown || breakdown.size <= 0) return usage
+  return { ...usage, used: breakdown.used, size: breakdown.size }
+}
 
 function count(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null

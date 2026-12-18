@@ -1,5 +1,5 @@
 // Title bar toolbar layout: movable button ids, defaults, validation and lenient normalization
-// shared by the settings store and the web client.
+// for the settings store.
 
 /** Movable buttons that can sit in the toolbar's left or right group, in catalog order. */
 export const TOOLBAR_ITEMS = [

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { parseRgba, parseTokens } from '../../tools/lint/contrast.mjs'
 import { CUSTOMIZABLE_SHORTCUTS, builtinReservedShortcuts } from '../../src/shared/shortcuts.ts'
-import { NO_PROJECT_ICON } from '../../src/renderer/src/features/shell/no-project-icon.ts'
+import Folder01Icon from '@hugeicons/core-free-icons/Folder01Icon'
 
 const output = process.argv[2]
 const shortcutLabels = (lang) =>
@@ -76,11 +76,10 @@ const moments = ['first', 'back', ...Object.keys(greetingEn.lines)].map((key) =>
 })
 writeFileSync(join(output, 'greetings.rs'), 'match self {\n' + moments.join('\n') + '\n}\n')
 
-const renderer = (path) => readFileSync(join('../../src/renderer/src', path), 'utf8')
 // GPUI rasterizes SVG images at twice the intrinsic size. The largest mark
 // on the board is 38 logical pixels. Preserve the viewBox and bound the
 // offscreen filter surfaces, including the edge highlight and its erosion.
-const fox = renderer('assets/kettu-fox.svg')
+const fox = readFileSync('assets/kettu-fox.svg', 'utf8')
 if (!/^<svg [^>]*width="\d+" height="\d+"[^>]*viewBox=/.test(fox)) {
   throw new Error('Missing fox artwork dimensions')
 }
@@ -119,61 +118,38 @@ for (const name of [...names].sort()) {
   const { default: paths } = await import('@hugeicons/core-free-icons/' + name)
   addGlyph(name, paths)
 }
-addGlyph('NoProjectMark', NO_PROJECT_ICON)
+// The dashed outline distinguishes No project from a regular folder.
+addGlyph(
+  'NoProjectMark',
+  Folder01Icon.map(([tag, attrs]) => [
+    tag,
+    {
+      ...attrs,
+      strokeDasharray: '1.75 3.708',
+      strokeDashoffset: 2,
+    },
+  ]),
+)
 
-// Reuse the actual monochrome paths and view boxes from the renderer's agent marks.
-function constant(source, name) {
-  const match = source.match(new RegExp('const ' + name + " =\\s*'([^']+)'"))
-  if (!match) throw new Error('Missing artwork constant ' + name)
-  return match[1]
-}
-const path = (d) => '<path d="' + d + '"/>'
-for (const [name, file, key] of [
-  ['ClaudeMark', 'claude-code', 'CLAUDE'],
-  ['CodexMark', 'codex', 'CODEX'],
-  ['OpenCodeMark', 'opencode', 'OPENCODE_FRAME'],
-  ['AntigravityMark', 'antigravity', 'SWOOSH'],
-  ['DevinMark', 'devin', 'DEVIN'],
-]) {
-  const mark = renderer('components/agents/marks/' + file + '.tsx')
-  add(name, constant(mark, 'viewBox'), path(constant(mark, key)))
-}
-const fakeAgent = renderer('components/agents/marks/fake-agent.tsx')
-const placeholder = fakeAgent.match(/<rect[\s\S]*?\/>/)?.[0]
-if (!placeholder) throw new Error('Missing Fake agent mark')
-add(
+for (const name of [
+  'ClaudeMark',
+  'CodexMark',
+  'OpenCodeMark',
+  'AntigravityMark',
+  'DevinMark',
   'FakeAgentMark',
-  constant(fakeAgent, 'viewBox'),
-  placeholder
-    .replace('strokeDasharray', 'stroke-dasharray')
-    .replace('strokeWidth={2}', 'stroke-width="2"')
-    .replace('currentColor', 'black'),
-)
-const copilot = renderer('components/agents/marks/copilot.tsx')
-add(
   'CopilotMark',
-  constant(copilot, 'viewBox'),
-  '<g fill-rule="evenodd">' +
-    ['COPILOT_BODY', 'COPILOT_EYE_LEFT', 'COPILOT_EYE_RIGHT']
-      .map((key) => path(constant(copilot, key)))
-      .join('') +
-    '</g>',
-)
-const folder = renderer('features/shell/project-icon.tsx')
-add(
   'FolderMark',
-  '0 0 24 24',
-  path(constant(folder, 'FOLDER_TAB_PATH')) + path(constant(folder, 'FOLDER_BODY_PATH')),
-)
-const system = renderer('components/system-logo.tsx')
-for (const name of ['windows', 'linux', 'apple']) {
-  const shape = system.split('  ' + name + ': {')[1].split('},')[0]
-  const box = shape.match(/viewBox: '([^']+)'/)?.[1] ?? constant(system, 'PADDED')
-  add(name[0].toUpperCase() + name.slice(1) + 'Mark', box, path(shape.match(/d: '([^']+)'/)[1]))
+  'WindowsMark',
+  'LinuxMark',
+  'AppleMark',
+]) {
+  const svg = readFileSync('assets/marks/' + name + '.svg', 'utf8').trim()
+  entries.push(JSON.stringify(name) + ' => Some(br##"' + svg + '"##),')
 }
 writeFileSync(join(output, 'icons.rs'), 'match name {\n' + entries.join('\n') + '\n_ => None\n}\n')
 
-const css = renderer('styles/tokens.css')
+const css = readFileSync('assets/tokens.css', 'utf8')
 const { light, dark } = parseTokens(css)
 const roles = css
   .split('\n[data-theme] {')

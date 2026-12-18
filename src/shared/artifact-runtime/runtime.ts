@@ -2,7 +2,7 @@
 // gives the page `kettu.use`, and for the editor outlines and reports the element the client
 // points at and previews a style or text on it. The page only ever receives the client's messages;
 // what it sends goes through one transport, which the server chose: a POST to its own origin on the
-// desktop, or the port the web client hands it. Bundled on its own, it reaches nothing of Kettu's.
+// desktop, or a message port passed by the parent frame. Bundled on its own, it reaches nothing of Kettu's.
 
 import type { RuntimeError } from '../artifact-capabilities'
 import {
@@ -39,8 +39,6 @@ const TEXT_CHARS = 200
 const ANCHOR_SYNC_MIN_MS = 16
 /** How long after the old page left the next version takes its scroll. */
 const SCROLL_KEPT_MS = 10_000
-/** Delay before revoking temporary download Blob URLs in opaque-origin direct web frames. */
-const DOWNLOAD_URL_REVOKE_MS = 60_000
 /** Maximum UTF-8 body size for `fetch(..., { keepalive: true })` (under Chromium's 64 KiB cap). */
 const KEEPALIVE_MAX_BYTES = 60 * 1024
 
@@ -1404,7 +1402,7 @@ export function start(config: RuntimeConfig): void {
 
   // A page told that its next version replaces it, as an edit saves one, hands its scroll to that
   // version through the session's storage of the artifact's origin, read once and only shortly
-  // after. A frame on an opaque origin, as the web client's are, has no storage and starts at top.
+  // after. A frame on an opaque origin has no storage and starts at top.
   const KEPT = 'kettu-scroll'
   const file = location.pathname.replace(/\/v\/\d+\//, '/')
   const scrollTo = window.scrollTo.bind(window)
@@ -1445,95 +1443,6 @@ export function start(config: RuntimeConfig): void {
       // Storage full or turned off: the next version starts at the top.
     }
   })
-
-  // Direct web frames run on an opaque origin (`window.origin === 'null'`), so browsers ignore
-  // `<a download>` on the frame's own `/frame/<token>/...` HTTP URLs and navigate the iframe
-  // instead. Intercept those clicks and re-trigger the download through a temporary Blob URL.
-  const directFramePrefix =
-    config.transport === 'port' && window.origin === 'null'
-      ? (/^\/frame\/[^/]+\//.exec(location.pathname)?.[0] ?? null)
-      : null
-  if (
-    directFramePrefix &&
-    typeof document.addEventListener === 'function' &&
-    typeof URL !== 'undefined' &&
-    typeof URL.createObjectURL === 'function' &&
-    typeof URL.revokeObjectURL === 'function'
-  ) {
-    const createObjectUrl = URL.createObjectURL.bind(URL)
-    const revokeObjectUrl = URL.revokeObjectURL.bind(URL)
-    let pageOrigin: string | null = null
-    try {
-      pageOrigin = new URL(location.href).origin
-    } catch {
-      pageOrigin = null
-    }
-    if (pageOrigin) {
-      document.addEventListener(
-        'click',
-        (event) => {
-          if (event.defaultPrevented || event.button !== 0) return
-          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-          const target = event.target as {
-            closest?: Element['closest']
-            parentElement?: Element | null
-          } | null
-          const anchor =
-            target?.closest?.('a[href]') ?? target?.parentElement?.closest?.('a[href]') ?? null
-          if (!anchor || !anchor.hasAttribute('download')) return
-          const href = anchor.getAttribute('href')?.trim()
-          if (
-            !href ||
-            href.startsWith('#') ||
-            /^(?:data:|blob:|javascript:|mailto:|tel:|about:)/i.test(href)
-          ) {
-            return
-          }
-          let resolved: URL
-          try {
-            resolved = new URL(href, location.href)
-          } catch {
-            return
-          }
-          if (resolved.origin !== pageOrigin || !resolved.pathname.startsWith(directFramePrefix)) {
-            return
-          }
-          event.preventDefault()
-          const rawDownload = anchor.getAttribute('download')?.trim() ?? ''
-          const lastSegment = resolved.pathname.slice(resolved.pathname.lastIndexOf('/') + 1)
-          let fallbackName = 'index.html'
-          if (lastSegment) {
-            try {
-              fallbackName = decodeURIComponent(lastSegment)
-            } catch {
-              fallbackName = lastSegment
-            }
-          }
-          const filename = rawDownload || fallbackName
-          void fetch(resolved.href)
-            .then((res) => (res.ok ? res.blob() : null))
-            .then((blob) => {
-              if (!blob) return
-              const url = createObjectUrl(blob)
-              const link = document.createElement('a')
-              link.href = url
-              link.download = filename
-              link.rel = 'noopener'
-              if (link.style) link.style.display = 'none'
-              ;(document.body ?? document.documentElement)?.append(link)
-              try {
-                link.click()
-              } finally {
-                link.remove()
-                setTimeout(() => revokeObjectUrl(url), DOWNLOAD_URL_REVOKE_MS)
-              }
-            })
-            .catch(() => {})
-        },
-        false,
-      )
-    }
-  }
 
   window.addEventListener('message', (event) => {
     // Only the client that holds the frame drives it; the page's own messages are ignored.

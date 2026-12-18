@@ -42,12 +42,7 @@ fn main() {
         "../../src/shared/locales/zh-CN/session.json",
         "../../src/shared/locales/en/shell.json",
         "../../src/shared/locales/zh-CN/shell.json",
-        "../../src/renderer/src/styles/tokens.css",
-        "../../src/renderer/src/assets/kettu-fox.svg",
-        "../../src/renderer/src/components/agents/marks",
-        "../../src/renderer/src/components/system-logo.tsx",
-        "../../src/renderer/src/features/shell/project-icon.tsx",
-        "../../src/renderer/src/features/shell/no-project-icon.ts",
+        "assets",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -55,6 +50,6 @@ fn main() {
         .arg("assets.mjs")
         .arg(out)
         .status()
-        .expect("Node.js is required to compile the renderer assets");
-    assert!(status.success(), "Could not compile the renderer assets");
+        .expect("Node.js is required to compile desktop assets");
+    assert!(status.success(), "Could not compile desktop assets");
 }

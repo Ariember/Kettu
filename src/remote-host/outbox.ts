@@ -633,7 +633,6 @@ const HIGH_CONTROL_TYPES: ReadonlySet<string> = new Set([
   'terminal',
   'renamed',
   'host.renamed',
-  'notifications.withdrawn',
 ])
 
 /** 根据消息种类与大小判定发件箱调度优先级。 */

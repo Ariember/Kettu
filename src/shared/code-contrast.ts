@@ -5,7 +5,7 @@ import { contrastRatio, MIN_CONTRAST, parseColor, toHex, type Rgba, type ThemeMo
 const WHITE: Rgba = { r: 1, g: 1, b: 1, a: 1 }
 const BLACK: Rgba = { r: 0, g: 0, b: 0, a: 1 }
 
-// Built-in --bg-code-block fallback colors (matching src/renderer/src/styles/tokens.css).
+// Built-in --bg-code-block fallback colors (matching native/desktop/assets/tokens.css).
 export const DEFAULT_CODE_BLOCK_BG: Record<ThemeMode, Rgba> = {
   light: { r: 245 / 255, g: 245 / 255, b: 247 / 255, a: 1 },
   dark: { r: 27 / 255, g: 27 / 255, b: 31 / 255, a: 1 },

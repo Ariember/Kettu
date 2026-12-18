@@ -66,7 +66,7 @@ jobs:
           else
             echo "go=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -qE '^(native/desktop/.*\.(rs|toml|lock|rc)|tools/workflow/gpui-linux-deps\.sh|build/icon\.ico|src/renderer/src/(assets/kettu-fox\.svg|styles/tokens\.css))$' <<< "$changed"; then
+          if grep -qE '^(native/desktop/.*\.(rs|toml|lock|rc)|tools/workflow/gpui-linux-deps\.sh|build/icon\.ico|native/desktop/(assets/.*|assets\.mjs))$' <<< "$changed"; then
             echo "gpui=true" >> "$GITHUB_OUTPUT"
           else
             echo "gpui=false" >> "$GITHUB_OUTPUT"
@@ -126,10 +126,8 @@ jobs:
           }
 
           pids=()
-          # The renderer type check needs ~4.4 GB and node exceeds 2 GB in constrained containers.
-          run_check web env NODE_OPTIONS=--max-old-space-size=8192 pnpm exec tsc --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile .tsbuildinfo/web.tsbuildinfo
           run_check node env NODE_OPTIONS=--max-old-space-size=4096 pnpm exec tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile .tsbuildinfo/node.tsbuildinfo
-          run_check other bash -c 'pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:plugin-api && pnpm typecheck:gpui'
+          run_check other bash -c 'pnpm typecheck:artifact && pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:plugin-api && pnpm typecheck:gpui'
 
           failed=0
           for entry in "${pids[@]}"; do
@@ -174,8 +172,6 @@ jobs:
       - name: Run lint
         run: |
           pnpm exec eslint --cache --cache-strategy content --concurrency=auto .
-          node tools/lint/css-colors.mjs
-          node tools/lint/css-vars.mjs
           node tools/lint/contrast.mjs
           node tools/lint/test-hygiene.mjs
       # Runs even when ESLint failed, so one run reports both.

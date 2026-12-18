@@ -139,9 +139,9 @@ export function readNotice(dir: string): Notice {
   return { name, version, license, files, lines: [] }
 }
 
-/** The licenses of the adapted SVG marks shipped by the renderer. */
+/** The licenses of the adapted SVG marks shipped by the desktop. */
 export function agentMarkNotice(root: string): Notice {
-  const file = 'src/renderer/src/components/agents/marks/LICENSES.txt'
+  const file = 'native/desktop/assets/LICENSES.txt'
   return {
     name: 'Harness artwork',
     version: '',

@@ -1,8 +1,7 @@
 // A client's region list and what it measured: the main relay's signed list for this client's
 // location, read again every 10 minutes with its ETag and at once when a region fails; the round
 // trip to each region, measured while the client is in the foreground; and, as a device, the
-// regions each host is signed in to with the host's leg, ranked by the whole path. Shared by the
-// remote host, the web client and their tests; the caller brings the network.
+// regions each host is signed in to with the host's leg, ranked by the whole path. The caller brings the network.
 
 import { PathTimes } from './paths'
 import { pingPath, regionsPath, type RelayRegion } from './relay'

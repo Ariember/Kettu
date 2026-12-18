@@ -660,8 +660,6 @@ export class Hosts {
         privateKey: this.privateKey,
         plainTextKey: true,
         direct: this.initDirect(),
-        // out/web, beside the daemon's build in out/daemon.
-        webRoot: path.join(options.bundleDir, '../web'),
         terminal: this.initTerminal(),
         allowUserForwards: this.initAllowUserForwards(),
         allowLanForwards: this.initAllowLanForwards(),
@@ -843,7 +841,6 @@ export class Hosts {
         pinned: config.pin !== null,
         version: live?.version ?? null,
         rtt: live?.rtt ?? null,
-        web: live?.web ?? false,
         keyEnd: accessKeyEnd(keys[config.id] ?? null),
         ...(live?.connection ? { connection: live.connection } : {}),
         ...(features ? { features } : {}),

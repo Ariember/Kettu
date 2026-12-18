@@ -1,6 +1,5 @@
 // The HTTP interface of the Kettu account service that Kettu's clients speak: the OAuth 2.0
-// endpoints of its public clients (RFC 6749, 7009, 8252, 8628) and the account. Imports nothing of
-// Node.js, since the hosted web client speaks it too.
+// endpoints of its public clients (RFC 6749, 7009, 8252, 8628) and the account.
 
 import type { AccountPlan, AccountUsage, SignedOutReason, SignInFailure } from '@shared/account'
 import { parseAccountRelayGroups, relayTokenGroups, type RelayGroup } from '@shared/remote/relay'
@@ -20,7 +19,6 @@ export const ACCOUNT_URL = 'https://www.kettu.sh'
 
 export const DESKTOP_CLIENT = 'kettu-desktop'
 export const DAEMON_CLIENT = 'kettu-daemon'
-export const WEB_CLIENT = 'kettu-web'
 
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 const TIMEOUT_MS = 15_000
@@ -57,7 +55,7 @@ export type AccountFetch = (url: string, init: RequestInit) => Promise<Response>
 
 /** How the account page lists this client. */
 export interface ClientInfo {
-  kind: 'desktop' | 'daemon' | 'web'
+  kind: 'desktop' | 'daemon'
   name: string
   os: string
   arch: string

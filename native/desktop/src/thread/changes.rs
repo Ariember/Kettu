@@ -522,7 +522,7 @@ fn actions(turn: Turn, compact: bool, live: bool, t: Theme, cx: &mut Context<Wor
     buttons
 }
 
-// The built-in Material Icon Theme is already a pinned renderer dependency.
+// The built-in Material Icon Theme is already a pinned desktop dependency.
 // Load only common types, once each. Never resolve a host-supplied file URL.
 fn file_icon(path: &str, t: Theme) -> impl IntoElement {
     macro_rules! svg {

@@ -10,12 +10,11 @@
 <h3>Beauty is productivity.</h3>
 
 <p>
-  One native-feeling workbench for <b>Claude Code</b>, <b>Codex</b>, <b>OpenCode</b>, <b>Pi</b>, and 45 more coding agents — side by side on your desktop, and in your pocket wherever you go.
+  One native-feeling workbench for <b>Claude Code</b>, <b>Codex</b>, <b>OpenCode</b>, <b>Pi</b>, and 45 more coding agents — side by side on your desktop.
 </p>
 
 <p>
   <a href="#install"><b>Download</b></a> &nbsp;·&nbsp;
-  <a href="https://app.kettu.sh">Web App</a> &nbsp;·&nbsp;
   <a href="https://www.kettu.sh/docs/">Docs</a> &nbsp;·&nbsp;
   <a href="https://www.kettu.sh">Website</a> &nbsp;·&nbsp;
   <a href="https://www.kettu.sh/community/">Community</a> &nbsp;·&nbsp;
@@ -50,7 +49,7 @@
 
 ## Download & Install
 
-**Native desktop on the `rust` branch.** Install [the prerequisites](./native/desktop/README.md#run), run `pnpm install --frozen-lockfile`, then `pnpm dev`. The desktop uses Rust and GPUI with a Node.js host for local agents. Build an unpacked desktop for this computer with `pnpm package:gpui`. It uses a separate profile. The side browser is deferred. See [desktop features and checks](./docs/gpui-desktop.md) for this branch.
+**The `rust` branch ships only the native desktop client.** Install [the prerequisites](./native/desktop/README.md#run), run `pnpm install --frozen-lockfile`, then `pnpm dev`. The desktop uses Rust and GPUI with a Node.js host for local agents. Build an unpacked desktop for this computer with `pnpm package:gpui`. It uses a separate profile. The side browser is deferred. See [desktop features and checks](./docs/gpui-desktop.md) for this branch.
 
 ### Upstream downloads
 
@@ -64,7 +63,6 @@ Kettu is free and open source. Everything on your own computers and local networ
 | **iOS & iPad** | Native SwiftUI · iOS 18+ · Public beta (pairs with desktop)        | [**TestFlight**](https://testflight.apple.com/join/zsbFyAPQ) · [Source](https://github.com/KettuAI/ios)                                                                                                                 |
 | **Android**    | Native Kotlin with in-app updates · Android 8.0+                   | [**`Kettu.apk`**](https://download.kettu.sh/android/latest/download/Kettu.apk) · [Releases](https://github.com/KettuAI/android/releases/latest)                                                                         |
 | **HarmonyOS**  | Community-driven native ArkTS & ArkUI · HarmonyOS NEXT (API 23+)   | [**`KettuAI/harmonyos`**](https://github.com/KettuAI/harmonyos)                                                                                                                                                         |
-| **Web**        | Any modern browser · End-to-end encrypted remote access            | [**`app.kettu.sh`**](https://app.kettu.sh)                                                                                                                                                                              |
 
 <details>
 <summary><b>Headless servers, Docker & self-hosted relay</b></summary>
@@ -87,9 +85,7 @@ docker exec kettu kettu direct add <your-server-address>:4567
 docker exec -it kettu kettu pair
 ```
 
-_(On a headless NAS or Docker host, pass `-e KETTU_WEB_REMOTE_ADMIN=1` or run `kettu web-admin on` to let paired web clients manage relays, discovery, and adding devices from **Settings › Remote access**.)_
-
-**Self-hosted relay** ([`KettuAI/relay`](https://github.com/KettuAI/relay) — run your own end-to-end encrypted relay and web client with no Kettu account):
+**Self-hosted relay** ([`KettuAI/relay`](https://github.com/KettuAI/relay) — run your own end-to-end encrypted relay with no Kettu account):
 
 ```sh
 curl -fsSL https://kettu.sh/relay/install | sudo sh -s -- --domain relay.example.com
@@ -148,7 +144,7 @@ curl -fsSL https://kettu.sh/relay/install | sudo sh -s -- --domain relay.example
   </picture>
 </p>
 
-- **Native mobile & web clients**: Keep every computer's sessions in your pocket on iOS, Android, HarmonyOS, or [`app.kettu.sh`](https://app.kettu.sh) — approve diffs, answer questions, or kick off tasks from anywhere.
+- **Native mobile clients**: Keep every computer's sessions in your pocket on iOS, Android, or HarmonyOS — approve diffs, answer questions, or kick off tasks from anywhere.
 - **LAN, SSH, or self-hosted relay**: Pair over Wi-Fi, Tailscale, or SSH without an account, or deploy [`kettu-relay`](https://github.com/KettuAI/relay) on your own server in one command.
 - **Local-first & E2EE**: Code, sessions, and credentials stay on your machines with zero conversation telemetry; remote traffic and optional workspace config sync are end-to-end encrypted. _(Download counts log version, OS, region, and IP; switch **Settings › About › Download source** to **GitHub only** to opt out.)_
 
@@ -186,7 +182,7 @@ Missing an agent you use? [Request it in an issue](https://github.com/KettuAI/Ke
 
 | Repository                                                    | Description                                                                      |
 | :------------------------------------------------------------ | :------------------------------------------------------------------------------- |
-| [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu)         | Desktop workbench (macOS, Windows, Linux), headless daemon, and web client       |
+| [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu)         | Desktop workbench (macOS, Windows, Linux) and headless daemon                    |
 | [**KettuAI/ios**](https://github.com/KettuAI/ios)             | Native SwiftUI app for iPhone and iPad (iOS 18+)                                 |
 | [**KettuAI/android**](https://github.com/KettuAI/android)     | Native Kotlin & Jetpack Compose app for Android (Android 8.0+)                   |
 | [**KettuAI/harmonyos**](https://github.com/KettuAI/harmonyos) | Community-driven native ArkTS & ArkUI app for HarmonyOS NEXT (API 23+)           |

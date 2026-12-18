@@ -1,5 +1,5 @@
 // Pure formatting and row-action helpers for Model Provider model lists.
-// Shared across desktop/web UI and tests without DOM or Node dependencies.
+// Shared across desktop UI and tests without DOM or Node dependencies.
 
 import type { ModelPrice, ProviderModel } from './providers'
 

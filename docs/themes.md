@@ -1,10 +1,8 @@
-# Theme Tokens and Selectors Reference
+# Desktop theme tokens
 
-This reference documents the tokens and stable DOM selectors exposed by the Kettu renderer for themes.
+The [GPUI asset compiler](../native/desktop/assets.mjs) reads the built-in light and dark colors from [tokens.css](../native/desktop/assets/tokens.css). It resolves aliases and color mixes at build time. GPUI uses the resulting color roles directly. It does not apply DOM selectors or load custom CSS.
 
-- Non-color value tokens are defined in `src/shared/theme-tokens.ts` (`THEME_VALUE_TOKENS`) with their CSS custom property defaults in `src/renderer/src/styles/theme.css` and `src/renderer/src/styles/tokens.css`.
-- Color tokens are defined in `src/shared/themes.ts` (`THEME_TOKENS`) with light and dark defaults in `src/renderer/src/styles/tokens.css`.
-- Tailwind theme mappings live in `src/renderer/src/styles/theme.css`.
+The following reference describes the shared theme file format. See [color tokens](../src/shared/themes.ts) and [non-color tokens](../src/shared/theme-tokens.ts) for the keys that the host validates.
 
 ## Precedence and Boundaries
 
@@ -247,78 +245,3 @@ Each component slot exposes both non-color geometry tokens (`THEME_VALUE_TOKENS`
   - `status-dot-halo` (`length`, `0..8`, default `3`)
 - **Color tokens**: `status-dot-running` (`control-on`), `status-dot-active` (`send`), `status-dot-waiting` (`attention-dot`), `status-dot-done` (`success`), `status-dot-error` (`danger`), `status-dot-warning` (`warning`), `status-dot-idle` (`border-strong`), `status-dot-live` (`success`), `status-dot-unread` (`control-on`).
 - **Selectors**: `[data-kettu-slot="status-dot"]` with `[data-status]` where applicable (`running`, `active`, `waiting`, `done`, `error`, `warning`, `idle`, `live`, `unread`).
-
-## Stable DOM Selectors
-
-Theme stylesheets should target these documented `data-kettu-region` and `data-kettu-slot` attributes rather than internal layout classes.
-
-### Main Regions (`data-kettu-region`)
-
-| Selector                              | Area                                                               |
-| ------------------------------------- | ------------------------------------------------------------------ |
-| `[data-kettu-region="app"]`           | Root window container                                              |
-| `[data-kettu-region="workbench"]`     | Main shell frame containing sidebar and sheets                     |
-| `[data-kettu-region="sidebar"]`       | Left navigation and session list sidebar                           |
-| `[data-kettu-region="main"]`          | Main sheet frame beside the sidebar                                |
-| `[data-kettu-region="sheet"]`         | Individual workbench sheet or split pane                           |
-| `[data-kettu-region="topbar"]`        | Top bar header inside a sheet                                      |
-| `[data-kettu-region="thread"]`        | Session message thread scroller                                    |
-| `[data-kettu-region="composer"]`      | Prompt composer container                                          |
-| `[data-kettu-region="side-panel"]`    | Right side panel (files, terminal, browser, git, board, artifacts) |
-| `[data-kettu-region="bottom-dock"]`   | Bottom-docked terminal sheet                                       |
-| `[data-kettu-region="settings"]`      | Settings modal container                                           |
-| `[data-kettu-region="settings-nav"]`  | Settings left navigation rail                                      |
-| `[data-kettu-region="settings-body"]` | Settings active section scroller                                   |
-
-### Component Slots (`data-kettu-slot`)
-
-| Selector                                  | Component                                            | State Attributes                                                                      |
-| ----------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `[data-kettu-slot="message-user"]`        | User turn wrapper                                    | -                                                                                     |
-| `[data-kettu-slot="message-user-bubble"]` | User message bubble                                  | `[data-run-notice]`                                                                   |
-| `[data-kettu-slot="message-agent"]`       | Agent reply container                                | `[data-entry-id]`                                                                     |
-| `[data-kettu-slot="link"]`                | Inline web or file link in replies                   | -                                                                                     |
-| `[data-kettu-slot="link-icon"]`           | Site icon tile inside a link                         | `[data-local]`                                                                        |
-| `[data-kettu-slot="code-block"]`          | Code block or command bar frame                      | `[data-transcript]`, `[data-run]`                                                     |
-| `[data-kettu-slot="code-block-header"]`   | Code block header bar                                | -                                                                                     |
-| `[data-kettu-slot="composer-tray"]`       | Expandable tray above the composer                   | `[data-open]`, `[data-alone]`                                                         |
-| `[data-kettu-slot="composer-send"]`       | Composer send, queue, or stop button                 | `[data-stop]`, `[aria-busy="true"]`                                                   |
-| `[data-kettu-slot="sidebar-item"]`        | Sidebar navigation, folder, or session row           | `[aria-current="page"]`, `[data-multi-selected]`                                      |
-| `[data-kettu-slot="sidebar-group"]`       | Sidebar section label                                | -                                                                                     |
-| `[data-kettu-slot="tabs"]`                | Tab bar or segmented tab list                        | `[data-variant]`                                                                      |
-| `[data-kettu-slot="tab"]`                 | Individual tab button or surface tab                 | `[data-selected]`, `[data-active]`, `[aria-selected="true"]`                          |
-| `[data-kettu-slot="button"]`              | Button primitive                                     | `[data-variant]`, `[data-size]`                                                       |
-| `[data-kettu-slot="switch"]`              | Toggle switch track                                  | `[data-checked]`, `[data-unchecked]`, `[data-size]`                                   |
-| `[data-kettu-slot="switch-thumb"]`        | Toggle switch thumb                                  | -                                                                                     |
-| `[data-kettu-slot="scrollbar"]`           | Custom ScrollArea bar track                          | `[data-orientation]`                                                                  |
-| `[data-kettu-slot="scrollbar-thumb"]`     | Custom ScrollArea thumb                              | -                                                                                     |
-| `[data-kettu-slot="subagent-result"]`     | Subagent progress card or ended row                  | `[data-state="done" \| "stopped" \| "failed" \| "running" \| "waiting" \| "pending"]` |
-| `[data-kettu-slot="status-dot"]`          | Status indicator dot                                 | `[data-status]`                                                                       |
-| `[data-kettu-slot="dialog"]`              | Dialog popup surface                                 | -                                                                                     |
-| `[data-kettu-slot="popover"]`             | Popover, menu, select, combobox, or hover card popup | -                                                                                     |
-| `[data-kettu-slot="tooltip"]`             | Tooltip popup                                        | -                                                                                     |
-| `[data-kettu-slot="toast"]`               | Toast stack container                                | -                                                                                     |
-
-### Example Theme CSS
-
-```css
-/* Sharp-cornered, low-motion workspace with custom user bubbles and link icons. */
-:root {
-  --radius: 2px;
-  --motion-scale: 0.5;
-  --link-underline: hover;
-  --message-user-radius: 4px;
-  --message-user-border-width: 1px;
-  --switch-radius: 9999px;
-}
-
-[data-kettu-slot='subagent-result'][data-state='failed'] {
-  border-left: 2px solid var(--subagent-failed);
-}
-```
-
-## Selector Renames and Changelog
-
-Any change to a documented `data-kettu-region` or `data-kettu-slot` name, or its state attribute values, must be recorded here alongside the release that changes it.
-
-- **Initial stable contract**: Introduced `data-kettu-region` (`app`, `workbench`, `sidebar`, `main`, `sheet`, `topbar`, `thread`, `composer`, `side-panel`, `bottom-dock`, `settings`, `settings-nav`, `settings-body`) and `data-kettu-slot` (`message-user`, `message-user-bubble`, `message-agent`, `link`, `link-icon`, `code-block`, `code-block-header`, `composer-tray`, `composer-send`, `sidebar-item`, `sidebar-group`, `tabs`, `tab`, `button`, `switch`, `switch-thumb`, `scrollbar`, `scrollbar-thumb`, `subagent-result`, `status-dot`, `dialog`, `popover`, `tooltip`, `toast`).

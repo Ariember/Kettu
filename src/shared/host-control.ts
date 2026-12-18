@@ -983,11 +983,6 @@ export type MainToRemoteHost =
       plainTextKey: boolean
       /** Direct connections on the same network or a VPN; off when absent. */
       direct?: DirectSettings
-      /**
-       * The folder of the web client's built files the direct port serves; absent in a build
-       * without one.
-       */
-      webRoot?: string
       /** Whether devices may use the terminal; `remote-host:terminal` says when it changes. */
       terminal: boolean
       /**
@@ -1420,8 +1415,6 @@ export interface OwnRelayStatus {
   version: string | null
   /** The host's round trip to it in milliseconds, null before the first. */
   rtt: number | null
-  /** It serves the web client, which a browser pairs on. */
-  web: boolean
   /** Independent connection state of the own relay socket. */
   connection?: RelayConnection
   /** Discovered features from `GET /v1`, when known. */

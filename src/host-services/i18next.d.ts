@@ -1,6 +1,4 @@
-// Node-only i18next namespaces (`host`, `island`, `main`), registered via i18next's
-// ResourceNamespaceMap so tsconfig.node.json checks them without inflating renderer <Trans> types
-// in tsconfig.web.json.
+// Node-only namespaces extend the shared i18next resource map.
 
 import 'i18next'
 import type host from '@shared/locales/en/host.json'

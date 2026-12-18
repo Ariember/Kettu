@@ -134,7 +134,7 @@ A manifest declares views under `extensions["sh.kettu"].views`, each with an `id
 A plugin that declares views needs a script. Opening a view wakes the script, which answers the
 `view.data` hook with the data of the declared kind, and an action the user runs reaches its
 `view.action` hook. Neither needs a permission. Kettu checks the answer and draws it with its own
-components, in the desktop app and in the web client, so a script only gives data and never
+components, so a script only gives data and never
 draws; an answer that does not fit, a script that throws or one that is not done in 30 seconds
 shows as an error in that view and nothing else. A script that throws is shown its own message,
 as plain text cut at 300 characters, so a thrown `Error` should say what the user can do. A request

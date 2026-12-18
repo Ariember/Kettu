@@ -1,6 +1,5 @@
 // What a host says needs the user, as a notification shows it: which setting allows it, what it
-// replaces, what a click opens, and its text held to what a notification shows. The desktop app's
-// notifications and the web client's both follow it.
+// replaces, what a click opens, and its text held to what a notification shows.
 
 import type { HostToMain } from './host-control'
 import type { AppCommand } from './ipc'

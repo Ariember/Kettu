@@ -1,19 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
-  browserPairingLink,
   decodePairing,
   DUAL_RELAY_PAIRING_VERSION,
   encodePairing,
-  hostedPairingLink,
   isPairingState,
   MAX_PAIRING_ADDRESSES,
   MULTI_RELAY_PAIRING_VERSION,
   pairingCode,
   pairingLink,
-  parseBrowserPairingLink,
   parsePairingLink,
   DIRECT_PAIRING_VERSION,
-  ownRelayPairingLink,
   PAIRING_VERSION,
   PINNED_PAIRING_VERSION,
   type PairingPayload,
@@ -156,23 +152,6 @@ describe('pairing codes', () => {
     expect(() => encodePairing({ ...pinned, relay: { ...vector.relay, pin: 'AAAA' } })).toThrow()
   })
 
-  it('give a browser the own relay’s web client, unless the relay is pinned', () => {
-    const vector = vectors.ownRelay.pairing
-    const code: PairingPayload = {
-      version: PAIRING_VERSION,
-      hostKey: hex(vector.hostKey),
-      secret: hex(vector.secret),
-      relay: { id: vector.relay.id, urls: ['https://relay.example.com'] },
-      addresses: [],
-    }
-    const link = ownRelayPairingLink(code, 'https://relay.example.com')
-    expect(link?.startsWith('https://relay.example.com/pair#')).toBe(true)
-    expect(parseBrowserPairingLink(link!)).toEqual(code)
-    expect(
-      ownRelayPairingLink({ ...code, relay: vector.relay }, 'https://203.0.113.7:7443'),
-    ).toBeNull()
-  })
-
   it('carries both official and own relays as version 4 with exact binary layout', () => {
     const vector = vectors.ownRelay.pairing
     const pin = vector.relay.pin
@@ -272,16 +251,6 @@ describe('pairing codes', () => {
     })
     expect(decodeRaw(ownOnlyPinned)[0]).toBe(PINNED_PAIRING_VERSION)
     expect(ownOnlyPinned).toBe(vector.text)
-
-    // ownRelayPairingLink produces an own-only v2 link for unpinned dual relay and null for pinned.
-    const ownLink = ownRelayPairingLink(dualUnpinned, 'https://relay.example.com')
-    expect(ownLink?.startsWith('https://relay.example.com/pair#')).toBe(true)
-    expect(parseBrowserPairingLink(ownLink!)).toEqual({
-      ...dualUnpinned,
-      version: PAIRING_VERSION,
-      relay: { id: relayId, urls: ['https://relay.example.com'] },
-    })
-    expect(ownRelayPairingLink(dualPinned, 'https://203.0.113.7:7443')).toBeNull()
 
     // Rejects invalid v4 binary encodings and inputs.
     const encodeRaw = (b: Uint8Array) =>
@@ -460,49 +429,6 @@ describe('pairing codes', () => {
       encodePairing({ ...payload, addresses: [{ host: 'https://x', port: 1 }] }),
     ).toThrow()
     expect(() => encodePairing({ ...payload, addresses: [{ host: 'x', port: 0 }] })).toThrow()
-  })
-})
-
-describe('browser pairing links', () => {
-  it('open the web client at a host address, the code in the fragment', () => {
-    const link = browserPairingLink({ host: '192.168.1.8', port: 47821 }, payload)!
-    expect(link.startsWith('http://192.168.1.8:47821/pair#')).toBe(true)
-    expect(parseBrowserPairingLink(link)).toEqual(payload)
-  })
-
-  it('put an IPv6 address in brackets and leave out one with a zone', () => {
-    const link = browserPairingLink({ host: 'fd3c:9a1e:5b20::8', port: 47821 }, payload)!
-    expect(new URL(link).host).toBe('[fd3c:9a1e:5b20::8]:47821')
-    expect(parseBrowserPairingLink(link)).toEqual(payload)
-    expect(browserPairingLink({ host: 'fe80::1%en0', port: 47821 }, payload)).toBeNull()
-  })
-
-  it("take the app's link and a link through another address or https", () => {
-    expect(parseBrowserPairingLink(`  ${pairingLink(payload)} `)).toEqual(payload)
-    const code = encodePairing(payload)
-    expect(parseBrowserPairingLink(`http://localhost:47821/pair#${code}`)).toEqual(payload)
-    expect(parseBrowserPairingLink(`https://mac.tail1.ts.net/pair#${code}`)).toEqual(payload)
-  })
-
-  it('open the hosted web client only for a code with the relay', () => {
-    expect(hostedPairingLink(payload)).toBeNull()
-    const relayed: PairingPayload = {
-      ...payload,
-      version: PAIRING_VERSION,
-      relay: { id: 'aeiscmkbkfqxdamrugy4dupb6e', urls: ['https://relay.kettu.sh'] },
-    }
-    const link = hostedPairingLink(relayed)!
-    expect(link.startsWith('https://app.kettu.sh/pair#')).toBe(true)
-    expect(parseBrowserPairingLink(link)).toEqual(relayed)
-  })
-
-  it('refuse other pages, schemes and broken codes', () => {
-    const code = encodePairing(payload)
-    expect(parseBrowserPairingLink(`http://localhost:47821/#${code}`)).toBeNull()
-    expect(parseBrowserPairingLink(`ftp://localhost/pair#${code}`)).toBeNull()
-    expect(parseBrowserPairingLink('http://localhost:47821/pair#')).toBeNull()
-    expect(parseBrowserPairingLink('http://localhost:47821/pair#abc')).toBeNull()
-    expect(parseBrowserPairingLink('not a link')).toBeNull()
   })
 })
 

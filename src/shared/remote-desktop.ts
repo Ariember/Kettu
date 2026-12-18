@@ -613,7 +613,7 @@ export interface RemoteDesktopBinaryViewerOpenParams extends RemoteDesktopOpenPa
   bypassP2pBackoff?: boolean
 }
 
-/** Messages flowing from the binary viewer bridge (`remote-host` or `WebDataLane`) to the viewer UI. */
+/** Messages flowing from the binary viewer bridge (`remote-host`) to the viewer UI. */
 export type RemoteDesktopViewerInbound =
   | {
       type: 'phase'

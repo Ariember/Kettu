@@ -469,9 +469,6 @@ export interface SettingsFile {
     ownRelay: OwnRelaySettings | null
     // Devices of the same Kettu account find this computer on the official relay and ask to be added.
     discoverable: boolean
-    // Explicit opt-in on headless daemons: lets authenticated web clients manage this host's
-    // relays, discoverability, and device pairing from Settings > Remote access. Ignored on desktop.
-    webRemoteAdmin: boolean
     // Whether this desktop computer blocks idle system sleep while remote access is on.
     preventSleep: RemotePreventSleep
     // 默认开启：允许已配对设备经独立数据面转发本机回环端口与探测回环监听端口。
@@ -652,8 +649,6 @@ export function syncLegacyRelayFields(remote: SettingsFile['remote']): void {
 /** Devices connecting over TCP on the same network or a VPN, without the relay. */
 export interface DirectSettings {
   enabled: boolean
-  /** Serve the web client over cleartext HTTP on the direct port (opt-in; off by default). */
-  web: boolean
   // Picked at random the first time direct connections turn on, then kept, so firewall rules and
   // forwarded ports stay valid.
   port: number | null
@@ -1192,7 +1187,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   remote: {
     enabled: false,
     name: null,
-    direct: { enabled: true, web: false, port: null, addresses: [] },
+    direct: { enabled: true, port: null, addresses: [] },
     terminal: true,
     relay: true,
     relayMode: 'priority',
@@ -1207,7 +1202,6 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     ownRelayEnabled: false,
     ownRelay: null,
     discoverable: true,
-    webRemoteAdmin: false,
     preventSleep: 'off',
     allowUserForwards: true,
     allowLanForwards: false,
@@ -1329,7 +1323,7 @@ export interface SettingsPatch {
     enabled?: boolean
     name?: string | null
     // `port` from 1024: below it a port may need privileges; the list is replaced whole.
-    direct?: { enabled?: boolean; web?: boolean; port?: number; addresses?: DirectAddress[] }
+    direct?: { enabled?: boolean; port?: number; addresses?: DirectAddress[] }
     terminal?: boolean
     // Boolean switches cloud relay pools; legacy choice strings remain accepted.
     relay?: RelayChoice | boolean
@@ -1352,7 +1346,6 @@ export interface SettingsPatch {
     // Enables or disables the saved own relay without touching the official relay toggle.
     ownRelayEnabled?: boolean
     discoverable?: boolean
-    webRemoteAdmin?: boolean
     preventSleep?: RemotePreventSleep
     allowUserForwards?: boolean
     allowLanForwards?: boolean

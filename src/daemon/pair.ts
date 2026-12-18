@@ -1,5 +1,5 @@
 // `kettu pair`: unified pairing command in the terminal. Shows a QR code, an 8-character short
-// code, and a copyable link (with browser links when available), while also listening for live
+// code, and a copyable link, while also listening for live
 // same-account discovery requests so a phone tapping Connect under the account can be approved in
 // the same terminal.
 
@@ -7,13 +7,9 @@ import { platformName } from '@shared/platform'
 import { normalizeDeviceName } from '@shared/remote/device'
 import type { DiscoveryEnd, DiscoveryRequestEvent } from '@shared/remote/discovery'
 import {
-  browserPairingLink,
-  hostedPairingLink,
-  ownRelayPairingLink,
   parsePairingLink,
   type PairingDevice,
   type PairingEnd,
-  type PairingPayload,
   type PairingState,
 } from '@shared/remote/pairing'
 import type { ControlClient } from './control'
@@ -46,21 +42,8 @@ const DISCOVERY_ENDS: Record<Exclude<DiscoveryEnd, 'added'>, string> = {
   stopped: 'remote access stopped',
 }
 
-/** Where a browser on the owner's own computer reaches this one through an SSH forward. */
-export interface SshForward {
-  /** The direct port, forwarded to the same port on the owner's computer. */
-  port: number
-  /** What the owner types after `ssh`, such as lin@192.168.1.8. */
-  target: string
-}
-
 export interface PairOptions {
   now?: () => number
-  ssh?: SshForward | null
-  /** The owner's own relay when it serves the web client, which a browser pairs on. */
-  ownRelayWeb?: string | null
-  /** Whether the cleartext LAN HTTP web client is enabled on the direct port. */
-  directWeb?: boolean
   /** Omit the terminal QR code (`kettu pair --link` or `--no-qr`). */
   noQr?: boolean
   /** 仅对本次一次性配对生效：跳过终端交互确认与命名询问，使用设备默认名称自动添加（`kettu pair -y` / `--yes`）。 */
@@ -91,67 +74,6 @@ const REVOKE_WAIT_MS = 1_500
 function timeLeft(ms: number): string {
   const seconds = Math.max(0, Math.ceil(ms / 1000))
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
-}
-
-/**
- * How the owner reaches this computer over SSH: the address their session came in on when the
- * command runs in one, else this computer's name.
- */
-export function sshTarget(
-  env: Record<string, string | undefined>,
-  user: string,
-  name: string,
-): string {
-  // SSH_CONNECTION is "client-ip client-port server-ip server-port".
-  const server = env.SSH_CONNECTION?.trim().split(/\s+/)[2]
-  return `${user}@${server || name}`
-}
-
-/**
- * The browser links: the hosted HTTPS web client when an official relay is active, the owner's own
- * relay when it serves the web client, then cleartext LAN HTTP links and the SSH forward only when
- * `directWeb` is explicitly enabled.
- */
-export function browserText(
-  payload: PairingPayload,
-  ssh: SshForward | null,
-  ownRelayWeb: string | null = null,
-  directWeb = false,
-): string {
-  const hasOfficial = payload.relay?.urls.some((url) => url !== ownRelayWeb) ?? false
-  const hostedLink = hasOfficial ? hostedPairingLink(payload) : null
-  const relayLink = ownRelayWeb && payload.relay ? ownRelayPairingLink(payload, ownRelayWeb) : null
-  let text = ''
-  if (hostedLink) {
-    text +=
-      'Or open this link in a browser on any network (HTTPS, signed in to your Kettu account):\n\n' +
-      `  ${hostedLink}\n\n`
-  }
-  if (relayLink) {
-    text +=
-      'Or open this link in a browser on any network; your relay serves the web client:\n\n' +
-      `  ${relayLink}\n\n`
-  }
-  if (directWeb) {
-    const links = payload.addresses.flatMap((address) => browserPairingLink(address, payload) ?? [])
-    if (links.length > 0) {
-      text +=
-        'Or open one of these links in a browser on a device on the same network or VPN:\n\n' +
-        links.map((link) => `  ${link}\n`).join('') +
-        '\n'
-    }
-    if (ssh) {
-      const local = browserPairingLink({ host: 'localhost', port: ssh.port }, payload)
-      text +=
-        'Over SSH, run this on your own computer, then open the link below in its browser:\n\n' +
-        `  ssh -L ${ssh.port}:localhost:${ssh.port} ${ssh.target}\n  ${local}\n\n`
-    }
-  } else if (!hostedLink && !relayLink) {
-    text +=
-      'Browser pairing over cleartext LAN HTTP is off by default. Enable a relay for HTTPS\n' +
-      'browser access, or run `kettu direct web on` on a trusted private network or VPN.\n\n'
-  }
-  return text
 }
 
 export function deviceLine(device: PairingDevice): string {
@@ -192,9 +114,6 @@ export function pairDevice(
   signal: AbortSignal,
   {
     now = Date.now,
-    ssh = null,
-    ownRelayWeb = null,
-    directWeb = false,
     noQr = false,
     yes = false,
     relayWarning = null,
@@ -297,7 +216,6 @@ export function pairDevice(
         (relayWarning ? `${relayWarning.trimEnd()}\n\n` : '') +
           (noQr ? shortCodeBlock : '') +
           appBlock +
-          (payload ? browserText(payload, ssh, ownRelayWeb, directWeb) : '') +
           (payload?.relay
             ? 'It adds one device, which reaches this computer through the relay, or directly on the\n' +
               'same network, the same VPN or at an address of your own.\n\n'

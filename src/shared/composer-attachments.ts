@@ -82,7 +82,7 @@ export type RemoteFolderPathResult = RemoteHostPathResult
  * - When `targetHostId` is a remote host id (desktop controlling a paired host), `rawPath` MUST
  *   carry that exact `kettu-host:<hostId>:` qualifier; local unqualified paths and other hosts'
  *   paths are rejected so controlling-device paths can never leak to a remote session.
- * - When `targetHostId` is null (web client talking to its connected host), `rawPath` MUST be
+ * - When `targetHostId` is null, `rawPath` MUST be
  *   an unqualified non-empty host path.
  */
 export function resolveRemoteHostAttachmentPath(

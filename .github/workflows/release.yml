@@ -148,18 +148,7 @@ jobs:
       - name: Check types and build services
         run: pnpm typecheck && pnpm build:services
         env:
-          # The web type check needs ~4.4 GB, over Node's default 4 GB V8 heap.
           NODE_OPTIONS: --max-old-space-size=8192
-      # The hosted web client and the one a self-hosted relay serves are the same on every runner,
-      # so one of them builds both; the relay downloads its own and checks it against this list.
-      - name: Package the web clients
-        if: matrix.target == 'linux-x64'
-        run: |
-          pnpm build:web:hosted
-          tar -czf kettu-web.tar.gz -C out/web-hosted .
-          pnpm build:web:relay
-          tar -czf kettu-web-relay.tar.gz -C out/web-relay .
-          sha256sum kettu-web.tar.gz kettu-web-relay.tar.gz > kettu-web-sha256sums.txt
       # The daemon ships the device helpers and the MCP bridge in its helpers directory.
       - name: Fetch and build the device helpers
         run: node tools/install/device-helpers.mjs
@@ -193,15 +182,6 @@ jobs:
         with:
           name: release-daemon-${{ matrix.os }}
           path: daemon-package/kettu-daemon-*
-          if-no-files-found: error
-      - if: matrix.target == 'linux-x64'
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-web
-          path: |
-            kettu-web.tar.gz
-            kettu-web-relay.tar.gz
-            kettu-web-sha256sums.txt
           if-no-files-found: error
 
   # The protocol bridge downloads on demand. One macOS runner builds every target and handles
@@ -338,9 +318,6 @@ jobs:
             echo "The checksums list $packages daemon packages, expected 3" >&2
             exit 1
           fi
-          # The web clients, the hosted one and the relays', with their checksums.
-          cp artifacts/release-web/kettu-web.tar.gz artifacts/release-web/kettu-web-relay.tar.gz \
-            artifacts/release-web/kettu-web-sha256sums.txt release/
           # The protocol bridge's build for every target, which the app downloads on demand.
           find artifacts/release-protocol-bridge -name 'kettu-protocol-bridge-*' \
             ! -name '*.meta.json' -exec cp {} release/ \;

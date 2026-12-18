@@ -13,12 +13,6 @@ const TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/
 // Directories where tests are disallowed by AGENTS.md (UI rendering, layout/view-models, desktop
 // chrome, copy, vendor scrapers, harness installers, request inspectors, tooling).
 const FORBIDDEN_TEST_PREFIXES = [
-  'src/renderer/src/features/',
-  'src/renderer/src/components/',
-  'src/renderer/src/app/',
-  'src/renderer/src/viewers/',
-  'src/renderer/src/lib/',
-  'src/renderer/src/stores/',
   'src/host-services/island/',
   'src/agent-host/vendor-usage/',
   'src/agent-host/harnesses/',
@@ -29,14 +23,6 @@ const FORBIDDEN_TEST_PREFIXES = [
 // Audited security, isolation, privacy, or sign-in boundary tests explicitly permitted inside
 // otherwise UI/non-core directories. Keep this list tight; new entries require a real boundary.
 const ALLOWED_CORE_EXCEPTIONS = new Set([
-  'src/renderer/src/features/remote-desktop/remote-desktop-client.test.ts',
-  'src/renderer/src/lib/host.test.ts',
-  'src/renderer/src/lib/markdown-reader-safe-html.test.ts',
-  'src/renderer/src/lib/protected-surface-core.test.ts',
-  'src/renderer/src/stores/artifacts-isolation.test.ts',
-  'src/renderer/src/stores/media-grants.test.ts',
-  'src/renderer/src/stores/store-sync.test.ts',
-  'src/renderer/src/stores/web-previews.test.ts',
   'src/agent-host/harnesses/sign-in-refresh.test.ts',
   'src/agent-host/vendor-usage/stored-sign-in.test.ts',
 ])
@@ -45,8 +31,6 @@ const ALLOWED_CORE_EXCEPTIONS = new Set([
 // forked tests must be listed explicitly so pure unit tests are never pulled into cold forks.
 const ALLOWED_INTEGRATION_GLOBS = new Set(['src/agent-host/integration/**/*.test.ts'])
 
-const REACT_DOM_IMPORT_RE = /\bfrom\s+['"]react-dom(?:\/[^'"]+)?['"]/
-const RENDERER_LOCALE_IMPORT_RE = /\bfrom\s+['"]@shared\/locales\//
 const SOURCE_CSS_TSX_READ_RE = /\breadFile(?:Sync)?\([^)\n]*['"`][^'"`\n]*\.(?:tsx|css)['"`]/
 const START_TEST_HOST_RE = /\bstartTestHost\s*\(/
 const GLOBAL_MUTATION_RE =
@@ -143,13 +127,7 @@ for (const rel of files) {
 
   const text = readFileSync(join(ROOT, rel), 'utf8')
 
-  // 4. Disallow React DOM rendering tests and renderer locale copy assertions.
-  if (REACT_DOM_IMPORT_RE.test(text)) {
-    errors.push(`${rel}: React DOM rendering tests are disallowed by AGENTS.md`)
-  }
-  if (rel.startsWith('src/renderer/') && RENDERER_LOCALE_IMPORT_RE.test(text)) {
-    errors.push(`${rel}: locale copy assertions in renderer tests are disallowed by AGENTS.md`)
-  }
+  // 4. Disallow source-text assertions on UI files.
   if (SOURCE_CSS_TSX_READ_RE.test(text)) {
     errors.push(`${rel}: source-text assertions on .tsx/.css files are disallowed`)
   }
