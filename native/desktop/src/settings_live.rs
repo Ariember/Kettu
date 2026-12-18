@@ -591,6 +591,18 @@ pub(crate) struct LiveSettingsAgent {
     #[serde(default)]
     pub(crate) cli_checkable: bool,
     #[serde(default)]
+    pub(crate) can_install: bool,
+    #[serde(default)]
+    pub(crate) can_update: bool,
+    pub(crate) managed_update_version: Option<String>,
+    #[serde(default)]
+    pub(crate) update_downgrade: bool,
+    pub(crate) task_kind: Option<String>,
+    pub(crate) task_state: Option<String>,
+    pub(crate) task_method: Option<String>,
+    #[serde(default)]
+    pub(crate) task_has_error: bool,
+    #[serde(default)]
     pub(crate) can_be_light_task: bool,
 }
 
@@ -1232,13 +1244,20 @@ impl Workbench {
             }
             return;
         }
-        if self.handle_agents_extra_response(token, &result, cx) {
+        if self.handle_agents_extra_response(token, &result, cx)
+            || self.handle_task_confirm_response(token, &result, cx)
+            || self.handle_task_lifecycle_response(token, &result, cx)
+        {
             return;
         }
         if self.live_settings.agents_action_token == Some(token) {
             self.live_settings.agents_action_token = None;
             let kind = self.live_settings.agents_action_kind.take();
             let target = self.live_settings.agents_extra.action_target.take();
+            if let Some(task_kind @ ("skipUpdate" | "unskipUpdate")) = kind {
+                self.handle_agent_task_action_result(task_kind, target, result, cx);
+                return;
+            }
             match result {
                 Ok(data) => {
                     if kind == Some("add") {

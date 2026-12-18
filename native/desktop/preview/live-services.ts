@@ -173,9 +173,25 @@ export class LiveServices {
 
   process({ id, service, token, data }: ServiceRequest): void {
     // Serialize writes in a service, across rows for shared project and profile
-    // state. OAuth cancellation must be able to pass an outstanding login.
+    // state. OAuth cancellation must be able to pass an outstanding login, and
+    // long-running agent install/update tasks use their own serial lane so
+    // overview polling and task cancellation on settings remain responsive.
+    const agentTask =
+      service === 'settings' &&
+      data !== null &&
+      typeof data === 'object' &&
+      !Array.isArray(data) &&
+      Object.prototype.hasOwnProperty.call(data, 'action') &&
+      ((data as { action?: unknown }).action === 'agentInstall' ||
+        (data as { action?: unknown }).action === 'agentUpdate')
     const key =
-      service === 'account' ? service + token : service === 'terminal' ? service + id : service
+      service === 'account'
+        ? service + token
+        : service === 'terminal'
+          ? service + id
+          : agentTask
+            ? 'settings:agent-task'
+            : service
     const header = { v: 1, op: 'service', id, service, token } as const
     const task = (this.pending.get(key) ?? Promise.resolve())
       .then(async () => {

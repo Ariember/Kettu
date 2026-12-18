@@ -1,8 +1,8 @@
 //! Settings > Agents: faithful GPUI port of the upstream Agents settings page,
 //! agent detail subpage, and add-agent flow for both `--live` and isolated preview.
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, Entity, FontWeight, Hsla, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, BoxShadow, Context, Div, Entity, FontWeight, Hsla, MouseButton, SharedString,
+    Window, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 use serde_json::json;
@@ -11,10 +11,10 @@ use crate::{
     Workbench,
     host::live::mark,
     settings_live::{
-        DEFAULT_MAX_PINNED_MODELS, LiveAddableHarness, LiveAgentConfigPlace, LiveAutoCompactLoad,
-        LiveAutoCompactSettings, LiveEnvironmentInfo, LiveIdleReleaseState, LiveSettingsAgent,
-        LiveSettingsChoice, LiveSettingsLimit, format_compact_value, move_pinned_model,
-        toggle_pinned_model,
+        DEFAULT_MAX_PINNED_MODELS, LiveAddableHarness, LiveAgentConfigPlace, LiveAgentTaskConfirm,
+        LiveAutoCompactLoad, LiveAutoCompactSettings, LiveEnvironmentInfo, LiveIdleReleaseState,
+        LiveSettingsAgent, LiveSettingsChoice, LiveSettingsLimit, format_compact_value,
+        format_size_bytes, move_pinned_model, toggle_pinned_model,
     },
     sidebar::agent_mark_color,
     ui::{Theme, col, icon, row},
@@ -77,6 +77,14 @@ struct AgentViewItem {
     cli_problem: Option<String>,
     cli_minimum_version: Option<String>,
     cli_checkable: bool,
+    can_install: bool,
+    can_update: bool,
+    managed_update_version: Option<String>,
+    update_downgrade: bool,
+    task_kind: Option<String>,
+    task_state: Option<String>,
+    task_method: Option<String>,
+    task_has_error: bool,
     can_be_light_task: bool,
     preview_model_idx: Option<usize>,
     preview_compact_pct: Option<u8>,
@@ -126,6 +134,14 @@ impl From<&LiveSettingsAgent> for AgentViewItem {
             cli_problem: a.cli_problem.clone(),
             cli_minimum_version: a.cli_minimum_version.clone(),
             cli_checkable: a.cli_checkable,
+            can_install: a.can_install,
+            can_update: a.can_update,
+            managed_update_version: a.managed_update_version.clone(),
+            update_downgrade: a.update_downgrade,
+            task_kind: a.task_kind.clone(),
+            task_state: a.task_state.clone(),
+            task_method: a.task_method.clone(),
+            task_has_error: a.task_has_error,
             can_be_light_task: a.can_be_light_task,
             preview_model_idx: None,
             preview_compact_pct: None,
@@ -281,6 +297,14 @@ fn preview_item(p: &PreviewAgentProfile, pinned: &[String]) -> AgentViewItem {
         cli_problem: None,
         cli_minimum_version: None,
         cli_checkable: false,
+        can_install: false,
+        can_update: false,
+        managed_update_version: None,
+        update_downgrade: false,
+        task_kind: None,
+        task_state: None,
+        task_method: None,
+        task_has_error: false,
         can_be_light_task: !p.disabled,
         preview_model_idx: Some(p.model_idx),
         preview_compact_pct: Some(p.autocompact_pct),
@@ -954,7 +978,15 @@ fn render_agents_common(
                 None
             };
 
-            let right_el: Option<AnyElement> = if agent.disabled {
+            let list_action_el: Option<AnyElement> = if live {
+                render_list_row_task_action(this, t, idx, agent, cx)
+            } else {
+                None
+            };
+
+            let right_el: Option<AnyElement> = if list_action_el.is_some() {
+                list_action_el
+            } else if agent.disabled {
                 None
             } else if agent.state == "sign_in" {
                 Some(status_pill(t, PillTone::Warning, t.tr("Sign in", "登录")).into_any_element())
@@ -1059,12 +1091,25 @@ fn render_agents_common(
                                         .when(
                                             agent.update_available
                                                 && !agent.update_skipped
-                                                && !agent.disabled,
+                                                && !agent.disabled
+                                                && !agent.can_update,
                                             |el| {
                                                 el.child(status_pill(
                                                     t,
                                                     PillTone::Accent,
                                                     t.tr("Update", "有更新"),
+                                                ))
+                                            },
+                                        )
+                                        .when(
+                                            agent.can_update
+                                                && agent.update_skipped
+                                                && !agent.disabled,
+                                            |el| {
+                                                el.child(status_pill(
+                                                    t,
+                                                    PillTone::Neutral,
+                                                    t.tr("Skipped", "已跳过"),
                                                 ))
                                             },
                                         ),
@@ -1516,6 +1561,12 @@ fn render_agents_common(
         None
     };
 
+    let task_confirm_panel = if live && this.live_settings.agents_extra.task_confirm.is_some() {
+        Some(render_agent_task_confirm_card(this, cx))
+    } else {
+        None
+    };
+
     col()
         .child(page_header(
             t,
@@ -1528,6 +1579,7 @@ fn render_agents_common(
         .child(list_header)
         .when_some(add_panel, |el, panel| el.child(panel))
         .when_some(host_cli_bar, |el, bar| el.child(bar))
+        .when_some(task_confirm_panel, |el, panel| el.child(panel))
         .child(list_section)
         .child(footer)
         .child(group_head(
@@ -2840,6 +2892,15 @@ fn render_agent_detail_page(
             .child(t.tr("Agents", "智能体")),
     );
 
+    let local_run = this.live_settings.agents_extra.running_task_for(&agent.id);
+    let effective_running = agent.task_state.as_deref() == Some("running") || local_run.is_some();
+    let effective_is_update = match (agent.task_kind.as_deref(), local_run) {
+        (Some(k), _) => k == "update",
+        (None, Some(r)) => r.is_update,
+        (None, None) => false,
+    };
+    let cancelling_this = this.live_settings.agents_extra.cancelling_for(&agent.id);
+
     let header = row()
         .mt(px(12.))
         .justify_between()
@@ -2923,6 +2984,54 @@ fn render_agent_detail_page(
         )
         .when(live, |el| {
             let mut actions = row().flex_shrink_0().flex_wrap().gap(px(6.));
+            if effective_running {
+                let cancel_id = agent.id.clone();
+                actions = actions.child(secondary_btn(
+                    t,
+                    "btn-agent-cancel-task",
+                    if cancelling_this {
+                        t.tr("Cancelling…", "正在取消…")
+                    } else {
+                        t.tr("Cancel task", "取消任务")
+                    },
+                    None,
+                    cx,
+                    move |this, _, cx| {
+                        if !cancelling_this {
+                            this.cancel_live_agent_task(
+                                &cancel_id,
+                                "running",
+                                effective_is_update,
+                                cx,
+                            );
+                        }
+                    },
+                ));
+            } else if agent.can_install {
+                let install_id = agent.id.clone();
+                actions = actions.child(primary_btn(
+                    t,
+                    "btn-agent-install-head",
+                    t.tr("Install", "安装"),
+                    None,
+                    cx,
+                    move |this, _, cx| this.open_live_agent_install_confirm(&install_id, cx),
+                ));
+            } else if agent.can_update {
+                let update_id = agent.id.clone();
+                actions = actions.child(primary_btn(
+                    t,
+                    "btn-agent-update-head",
+                    if agent.update_downgrade {
+                        t.tr("Switch version", "切换版本")
+                    } else {
+                        t.tr("Update", "更新")
+                    },
+                    None,
+                    cx,
+                    move |this, _, cx| this.open_live_agent_update_confirm(&update_id, cx),
+                ));
+            }
             if agent.state == "failed" {
                 actions = actions.child(secondary_btn(
                     t,
@@ -3719,10 +3828,37 @@ fn render_agent_detail_page(
         remove_ctrl,
     ));
 
+    let detail_confirm_panel = if live
+        && this
+            .live_settings
+            .agents_extra
+            .task_confirm
+            .as_ref()
+            .is_some_and(|c| c.agent_id() == agent.id)
+    {
+        Some(render_agent_task_confirm_card(this, cx))
+    } else {
+        None
+    };
+    let detail_task_notice = if live && (effective_running || agent.task_has_error) {
+        Some(render_agent_task_notice_card(
+            t,
+            agent,
+            effective_running,
+            effective_is_update,
+            cancelling_this,
+            cx,
+        ))
+    } else {
+        None
+    };
+
     col()
         .child(back_row)
         .child(header)
         .when_some(rename_bar, |el, bar| el.child(bar))
+        .when_some(detail_confirm_panel, |el, panel| el.child(panel))
+        .when_some(detail_task_notice, |el, notice| el.child(notice))
         .child(enable_card)
         .when_some(account_section, |el, sec| el.child(sec))
         .when_some(usage_section, |el, sec| el.child(sec))
@@ -4063,28 +4199,65 @@ fn render_agent_cli_update_row(
         status_pill(t, PillTone::Neutral, t.tr("Installed", "已检测")).into_any_element()
     };
 
-    let control = row().flex_wrap().gap(px(6.)).child(status_badge).when(
-        agent.cli_checkable || agent.update_checked_at.is_some(),
-        |el| {
+    let update_id = agent.id.clone();
+    let unskip_id = agent.id.clone();
+    let managed_ver = agent.managed_update_version.clone();
+    let control = row()
+        .flex_wrap()
+        .gap(px(6.))
+        .child(status_badge)
+        .when(agent.can_update && !agent.update_skipped, |el| {
+            let label = match managed_ver.as_deref() {
+                Some(ver) if !agent.update_downgrade => {
+                    if t.zh {
+                        format!("更新至 v{ver}")
+                    } else {
+                        format!("Update to v{ver}")
+                    }
+                }
+                _ if agent.update_downgrade => t.tr("Switch version", "切换版本").to_owned(),
+                _ => t.tr("Update", "更新").to_owned(),
+            };
+            el.child(secondary_btn(
+                t,
+                "btn-detail-open-update",
+                &label,
+                None,
+                cx,
+                move |this, _, cx| this.open_live_agent_update_confirm(&update_id, cx),
+            ))
+        })
+        .when(agent.can_update && agent.update_skipped, |el| {
             el.child(ghost_btn(
                 t,
-                "btn-detail-check-updates",
-                if checking_updates {
-                    t.tr("Checking…", "检查中…")
-                } else {
-                    t.tr("Check updates", "检查更新")
-                },
+                "btn-detail-unskip-update",
+                t.tr("Restore update", "恢复更新提示"),
                 cx,
-                |this, _, cx| {
-                    this.run_live_agent_action(
-                        "checkUpdates",
-                        json!({"action": "agentCheckUpdates"}),
-                        cx,
-                    );
-                },
+                move |this, _, cx| this.unskip_live_agent_update(&unskip_id, cx),
             ))
-        },
-    );
+        })
+        .when(
+            agent.cli_checkable || agent.update_checked_at.is_some(),
+            |el| {
+                el.child(ghost_btn(
+                    t,
+                    "btn-detail-check-updates",
+                    if checking_updates {
+                        t.tr("Checking…", "检查中…")
+                    } else {
+                        t.tr("Check updates", "检查更新")
+                    },
+                    cx,
+                    |this, _, cx| {
+                        this.run_live_agent_action(
+                            "checkUpdates",
+                            json!({"action": "agentCheckUpdates"}),
+                            cx,
+                        );
+                    },
+                ))
+            },
+        );
 
     setting_row(
         t,
@@ -4095,6 +4268,953 @@ fn render_agent_cli_update_row(
         Some(&cli_desc),
         control,
     )
+}
+
+fn task_method_label(method: &str, t: Theme) -> &'static str {
+    match method {
+        "copy" => t.tr("Kettu-managed package", "Kettu 托管包"),
+        "archive" => t.tr("Kettu-managed archive", "Kettu 托管发行包"),
+        "npm" => "npm",
+        "brew" => "Homebrew",
+        "winget" => "WinGet",
+        "pnpm" => "pnpm",
+        "bun" => "bun",
+        "yarn" => "yarn",
+        _ => t.tr("Managed route", "受管方式"),
+    }
+}
+
+fn source_kind_label(source: &str, t: Theme) -> &'static str {
+    match source {
+        "registry" => t.tr("ACP Registry", "ACP Registry"),
+        "kettu" => t.tr("Kettu compatibility manifest", "Kettu 托管清单"),
+        "npm" => t.tr("npm registry", "npm 仓库"),
+        "brew" => "Homebrew",
+        "winget" => "WinGet",
+        "pypi" => "PyPI (uvx)",
+        _ => t.tr("Vendor release", "官方发行源"),
+    }
+}
+
+fn render_list_row_task_action(
+    this: &Workbench,
+    t: Theme,
+    idx: usize,
+    agent: &AgentViewItem,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
+    let local_run = this.live_settings.agents_extra.running_task_for(&agent.id);
+    let effective_running = agent.task_state.as_deref() == Some("running") || local_run.is_some();
+    let cancelling_this = this.live_settings.agents_extra.cancelling_for(&agent.id);
+    if effective_running {
+        let cancel_id = agent.id.clone();
+        let is_update = match (agent.task_kind.as_deref(), local_run) {
+            (Some(kind), _) => kind == "update",
+            (None, Some(run)) => run.is_update,
+            (None, None) => false,
+        };
+        let label = if is_update {
+            t.tr("Updating…", "更新中…")
+        } else {
+            t.tr("Installing…", "安装中…")
+        };
+        return Some(
+            row()
+                .flex_shrink_0()
+                .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(status_pill(t, PillTone::Accent, label))
+                .child(ghost_btn(
+                    t,
+                    ("btn-row-cancel-task", idx),
+                    if cancelling_this {
+                        t.tr("Cancelling…", "取消中…")
+                    } else {
+                        t.tr("Cancel", "取消")
+                    },
+                    cx,
+                    move |this, _, cx| {
+                        cx.stop_propagation();
+                        if !cancelling_this {
+                            this.cancel_live_agent_task(&cancel_id, "running", is_update, cx);
+                        }
+                    },
+                ))
+                .into_any_element(),
+        );
+    }
+    if agent.task_has_error {
+        let retry_id = agent.id.clone();
+        let dismiss_id = agent.id.clone();
+        let is_update = agent.task_kind.as_deref() == Some("update");
+        let badge = if is_update {
+            t.tr("Update failed", "更新失败")
+        } else {
+            t.tr("Install failed", "安装失败")
+        };
+        return Some(
+            row()
+                .flex_shrink_0()
+                .flex_wrap()
+                .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(status_pill(t, PillTone::Warning, badge))
+                .child(secondary_btn(
+                    t,
+                    ("btn-row-retry-task", idx),
+                    t.tr("Retry", "重试"),
+                    Some("RefreshIcon"),
+                    cx,
+                    move |this, _, cx| {
+                        cx.stop_propagation();
+                        if is_update {
+                            this.open_live_agent_update_confirm(&retry_id, cx);
+                        } else {
+                            this.open_live_agent_install_confirm(&retry_id, cx);
+                        }
+                    },
+                ))
+                .child(ghost_btn(
+                    t,
+                    ("btn-row-dismiss-task", idx),
+                    if cancelling_this {
+                        t.tr("Clearing…", "清除中…")
+                    } else {
+                        t.tr("Dismiss", "清除")
+                    },
+                    cx,
+                    move |this, _, cx| {
+                        cx.stop_propagation();
+                        if !cancelling_this {
+                            this.cancel_live_agent_task(&dismiss_id, "failed", is_update, cx);
+                        }
+                    },
+                ))
+                .into_any_element(),
+        );
+    }
+    if agent.can_install {
+        let install_id = agent.id.clone();
+        return Some(
+            row()
+                .flex_shrink_0()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(secondary_btn(
+                    t,
+                    ("btn-row-install", idx),
+                    t.tr("Install", "安装"),
+                    None,
+                    cx,
+                    move |this, _, cx| {
+                        cx.stop_propagation();
+                        this.open_live_agent_install_confirm(&install_id, cx);
+                    },
+                ))
+                .into_any_element(),
+        );
+    }
+    if agent.can_update && !agent.update_skipped {
+        let update_id = agent.id.clone();
+        let label = match agent.managed_update_version.as_deref() {
+            Some(ver) if !agent.update_downgrade => {
+                if t.zh {
+                    format!("更新 v{ver}")
+                } else {
+                    format!("Update v{ver}")
+                }
+            }
+            _ if agent.update_downgrade => t.tr("Switch", "切换").to_owned(),
+            _ => t.tr("Update", "更新").to_owned(),
+        };
+        return Some(
+            row()
+                .flex_shrink_0()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(secondary_btn(
+                    t,
+                    ("btn-row-update", idx),
+                    &label,
+                    None,
+                    cx,
+                    move |this, _, cx| {
+                        cx.stop_propagation();
+                        this.open_live_agent_update_confirm(&update_id, cx);
+                    },
+                ))
+                .into_any_element(),
+        );
+    }
+    None
+}
+
+fn render_agent_task_notice_card(
+    t: Theme,
+    agent: &AgentViewItem,
+    running: bool,
+    is_update: bool,
+    cancelling: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let method_note = agent
+        .task_method
+        .as_deref()
+        .map(|m| task_method_label(m, t));
+
+    let title = if running {
+        if is_update {
+            t.tr("Updating Kettu-managed CLI…", "正在更新 Kettu 托管 CLI…")
+        } else {
+            t.tr("Installing CLI…", "正在安装 CLI…")
+        }
+    } else if is_update {
+        t.tr("Update failed", "更新失败")
+    } else {
+        t.tr("Install failed", "安装失败")
+    };
+
+    let body = if running {
+        if is_update {
+            t.tr(
+                "Installing side-by-side. Running sessions stay unaffected.",
+                "正在并排安装，运行中的会话不受影响。",
+            )
+            .to_owned()
+        } else if let Some(m) = method_note {
+            if t.zh {
+                format!("正在通过 {m} 安装，请稍候或随时取消。")
+            } else {
+                format!("Installing via {m}. You can cancel at any time.")
+            }
+        } else {
+            t.tr(
+                "Installing in background. You can cancel at any time.",
+                "正在后台安装，可随时取消。",
+            )
+            .to_owned()
+        }
+    } else if is_update {
+        t.tr(
+            "The previous version was kept untouched. You can retry after checking host status or dismiss this notice.",
+            "已保留原有版本。可重新检查主机状态后重试，或清除该提示。",
+        )
+        .to_owned()
+    } else {
+        t.tr(
+            "Install did not finish. Re-check host prerequisites before retrying, or dismiss this notice.",
+            "安装未完成。重试前会重新检查本机环境与方案，也可清除此提示。",
+        )
+        .to_owned()
+    };
+
+    let cancel_id = agent.id.clone();
+    let retry_id = agent.id.clone();
+    let controls = if running {
+        row().gap(px(6.)).child(secondary_btn(
+            t,
+            "btn-notice-cancel-task",
+            if cancelling {
+                t.tr("Cancelling…", "正在取消…")
+            } else {
+                t.tr("Cancel", "取消")
+            },
+            None,
+            cx,
+            move |this, _, cx| {
+                if !cancelling {
+                    this.cancel_live_agent_task(&cancel_id, "running", is_update, cx);
+                }
+            },
+        ))
+    } else {
+        row()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(secondary_btn(
+                t,
+                "btn-notice-retry-task",
+                t.tr("Retry", "重试"),
+                Some("RefreshIcon"),
+                cx,
+                move |this, _, cx| {
+                    if is_update {
+                        this.open_live_agent_update_confirm(&retry_id, cx);
+                    } else {
+                        this.open_live_agent_install_confirm(&retry_id, cx);
+                    }
+                },
+            ))
+            .child(ghost_btn(
+                t,
+                "btn-notice-dismiss-task",
+                if cancelling {
+                    t.tr("Clearing…", "清除中…")
+                } else {
+                    t.tr("Dismiss", "清除")
+                },
+                cx,
+                move |this, _, cx| {
+                    if !cancelling {
+                        this.cancel_live_agent_task(&cancel_id, "failed", is_update, cx);
+                    }
+                },
+            ))
+    };
+
+    card(t, false)
+        .p(px(14.))
+        .gap(px(8.))
+        .border_1()
+        .border_color(if running {
+            t.c("border-default")
+        } else {
+            t.c("danger-border")
+        })
+        .child(
+            row()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(t.ui))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if running {
+                                    t.c("shell-strong")
+                                } else {
+                                    t.c("danger")
+                                })
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(t.ui - 1.))
+                                .line_height(px(17.))
+                                .text_color(t.c("shell-muted"))
+                                .child(SharedString::from(body)),
+                        ),
+                )
+                .child(controls),
+        )
+}
+
+fn render_confirm_fact_row(t: Theme, label: &str, value: String) -> Div {
+    row()
+        .flex_wrap()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("shell-muted"))
+                .child(SharedString::from(label.to_owned())),
+        )
+        .child(
+            div()
+                .text_size(px(t.ui - 1.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("shell-ink"))
+                .child(SharedString::from(value)),
+        )
+}
+
+fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let busy = this.live_settings.agents_action_token.is_some();
+    let task_busy = this.live_settings.agents_extra.has_running_task();
+    let Some(confirm) = this.live_settings.agents_extra.task_confirm.clone() else {
+        return div();
+    };
+
+    let mut panel = card(t, false)
+        .p(px(16.))
+        .gap(px(10.))
+        .border_1()
+        .border_color(t.c("border-strong"));
+
+    match confirm {
+        LiveAgentTaskConfirm::LoadingInstall(_) | LiveAgentTaskConfirm::LoadingUpdate(_) => {
+            let is_update = matches!(confirm, LiveAgentTaskConfirm::LoadingUpdate(_));
+            panel = panel.child(
+                row()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(t.ui))
+                            .text_color(t.c("shell-muted"))
+                            .child(if is_update {
+                                t.tr(
+                                    "Re-reading host status and update plan…",
+                                    "正在从主机重读状态与更新计划…",
+                                )
+                            } else {
+                                t.tr(
+                                    "Re-reading host status and install offer…",
+                                    "正在从主机重读状态与安装方案…",
+                                )
+                            }),
+                    )
+                    .child(ghost_btn(
+                        t,
+                        "btn-confirm-loading-cancel",
+                        t.tr("Cancel", "取消"),
+                        cx,
+                        |this, _, cx| {
+                            this.live_settings.agents_extra.task_confirm = None;
+                            this.live_settings.agents_extra.task_confirm_token = None;
+                            cx.notify();
+                        },
+                    )),
+            );
+        }
+        LiveAgentTaskConfirm::Error {
+            agent_id,
+            is_update,
+            message,
+        } => {
+            let recheck_id = agent_id.clone();
+            panel = panel
+                .child(
+                    div()
+                        .text_size(px(t.ui + 0.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("danger"))
+                        .child(if is_update {
+                            t.tr("Update could not proceed", "无法继续更新")
+                        } else {
+                            t.tr("Install could not proceed", "无法继续安装")
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .line_height(px(18.))
+                        .text_color(t.c("shell-ink"))
+                        .child(SharedString::from(message)),
+                )
+                .child(
+                    row()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(ghost_btn(
+                            t,
+                            "btn-confirm-err-close",
+                            t.tr("Close", "关闭"),
+                            cx,
+                            |this, _, cx| {
+                                this.live_settings.agents_extra.task_confirm = None;
+                                cx.notify();
+                            },
+                        ))
+                        .child(secondary_btn(
+                            t,
+                            "btn-confirm-err-recheck",
+                            t.tr("Re-check", "重新检查"),
+                            Some("RefreshIcon"),
+                            cx,
+                            move |this, _, cx| {
+                                if is_update {
+                                    this.open_live_agent_update_confirm(&recheck_id, cx);
+                                } else {
+                                    this.open_live_agent_install_confirm(&recheck_id, cx);
+                                }
+                            },
+                        )),
+                );
+        }
+        LiveAgentTaskConfirm::InstallReady {
+            offer,
+            selected_route,
+        } => {
+            let title = if t.zh {
+                format!("安装 {}（{}）", offer.agent_name, offer.harness_name)
+            } else {
+                format!("Install {} ({})", offer.agent_name, offer.harness_name)
+            };
+            let refresh_id = offer.agent_id.clone();
+            panel = panel.child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(t.ui + 0.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("shell-strong"))
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        row()
+                            .gap(px(4.))
+                            .child(ghost_btn(
+                                t,
+                                "btn-install-offer-refresh",
+                                t.tr("Refresh", "重新检查"),
+                                cx,
+                                move |this, _, cx| {
+                                    this.open_live_agent_install_confirm(&refresh_id, cx);
+                                },
+                            ))
+                            .child(ghost_btn(
+                                t,
+                                "btn-install-offer-close",
+                                t.tr("Cancel", "取消"),
+                                cx,
+                                |this, _, cx| {
+                                    this.live_settings.agents_extra.task_confirm = None;
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
+
+            if offer.busy {
+                panel = panel.child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("warning"))
+                        .child(t.tr(
+                            "A task is currently running for this agent. Wait for it or cancel it first.",
+                            "该智能体当前已有运行中的任务，请等待完成或先取消。",
+                        )),
+                );
+            } else if !offer.eligible {
+                panel = panel.child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.tr(
+                            "This agent is already installed or disabled on the host.",
+                            "该智能体在主机上已安装或处于停用状态，无需安装。",
+                        )),
+                );
+            } else if offer.routes.is_empty() {
+                panel = panel.child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.tr(
+                            "No Kettu-managed or safe package-manager install route is offered by this host.",
+                            "当前主机未提供 Kettu 托管或受管包管理器安装方式，请按官方方式安装后再重新检测。",
+                        )),
+                );
+            } else {
+                let idx = selected_route.min(offer.routes.len().saturating_sub(1));
+                let route = &offer.routes[idx];
+
+                if offer.routes.len() > 1 {
+                    let mut picker = row().flex_wrap().gap(px(6.));
+                    for (ri, item) in offer.routes.iter().enumerate() {
+                        let picked = ri == idx;
+                        let r_label = task_method_label(&item.id, t);
+                        picker = picker.child(
+                            row()
+                                .id(("install-route-opt", ri))
+                                .role(gpui::Role::Button)
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| {
+                                    s.shadow(vec![
+                                        BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                                            .spread_radius(px(1.5))
+                                            .inset(),
+                                    ])
+                                })
+                                .cursor_pointer()
+                                .h(px(30.))
+                                .px(px(10.))
+                                .gap(px(6.))
+                                .rounded(px(7.))
+                                .bg(if picked {
+                                    t.c("shell-select")
+                                } else {
+                                    t.c("bg-app")
+                                })
+                                .border_1()
+                                .border_color(if picked {
+                                    t.c("border-strong")
+                                } else {
+                                    t.c("border-subtle")
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(LiveAgentTaskConfirm::InstallReady {
+                                        selected_route,
+                                        ..
+                                    }) = &mut this.live_settings.agents_extra.task_confirm
+                                    {
+                                        *selected_route = ri;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(t.ui - 0.5))
+                                        .text_color(t.c("shell-ink"))
+                                        .child(r_label),
+                                )
+                                .when(item.managed_by_kettu, |el| {
+                                    el.child(status_pill(
+                                        t,
+                                        PillTone::Success,
+                                        t.tr("Recommended", "推荐"),
+                                    ))
+                                }),
+                        );
+                    }
+                    panel = panel.child(picker);
+                }
+
+                let target_text = match (&route.target_name, &route.version) {
+                    (Some(name), Some(ver)) => format!("{name} v{ver}"),
+                    (Some(name), None) => name.clone(),
+                    (None, Some(ver)) => format!("{} v{ver}", route.target_kind),
+                    (None, None) => route.target_kind.clone(),
+                };
+                let impact = if route.first_start {
+                    t.tr(
+                        "Fetched automatically on first session start; no immediate install runs here.",
+                        "将在首次启动会话时自动拉取，无需立即安装。",
+                    )
+                } else if route.managed_by_kettu {
+                    t.tr(
+                        "Installs into Kettu’s managed folder without changing your login, credentials or system PATH.",
+                        "安装到 Kettu 托管目录，不修改现有登录、凭据或系统 PATH。",
+                    )
+                } else {
+                    t.tr(
+                        "Installs through your computer’s package manager without running custom shell scripts or touching login.",
+                        "通过本机包管理器安装，不执行自定义脚本，也不修改登录状态。",
+                    )
+                };
+
+                let mut facts = col()
+                    .p(px(12.))
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .bg(t.c("bg-app"))
+                    .child(render_confirm_fact_row(
+                        t,
+                        t.tr("Target", "目标"),
+                        target_text,
+                    ))
+                    .child(render_confirm_fact_row(
+                        t,
+                        t.tr("Source", "来源"),
+                        source_kind_label(&route.source_kind, t).to_owned(),
+                    ))
+                    .child(render_confirm_fact_row(
+                        t,
+                        t.tr("Method", "方式"),
+                        task_method_label(&route.id, t).to_owned(),
+                    ));
+                if let Some(bytes) = route.size_bytes {
+                    let size_str = if route.size_package_only {
+                        format!(
+                            "{} ({})",
+                            format_size_bytes(bytes),
+                            t.tr("package only", "仅主包")
+                        )
+                    } else {
+                        format_size_bytes(bytes)
+                    };
+                    facts = facts.child(render_confirm_fact_row(
+                        t,
+                        t.tr("Download size", "下载体积"),
+                        size_str,
+                    ));
+                }
+                for need in &route.needs {
+                    if !need.ok {
+                        let req = match (&need.minimum, &need.found) {
+                            (Some(min), Some(found)) => {
+                                if t.zh {
+                                    format!("{} 需要 ≥ {min}（当前 {found}）", need.kind)
+                                } else {
+                                    format!("{} >= {min} required (found {found})", need.kind)
+                                }
+                            }
+                            (Some(min), None) => {
+                                if t.zh {
+                                    format!("缺少 {}（最低要求 {min}）", need.kind)
+                                } else {
+                                    format!("Missing {} (minimum {min})", need.kind)
+                                }
+                            }
+                            _ => {
+                                if t.zh {
+                                    format!("缺少依赖 {}", need.kind)
+                                } else {
+                                    format!("Missing {}", need.kind)
+                                }
+                            }
+                        };
+                        facts = facts.child(
+                            div()
+                                .text_size(px(t.ui - 1.5))
+                                .text_color(t.c("danger"))
+                                .child(SharedString::from(req)),
+                        );
+                    }
+                }
+                facts = facts.child(
+                    div()
+                        .pt(px(2.))
+                        .text_size(px(t.ui - 1.5))
+                        .line_height(px(17.))
+                        .text_color(t.c("shell-muted"))
+                        .child(impact),
+                );
+                panel = panel.child(facts);
+
+                let mut footer = row()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(secondary_btn(
+                        t,
+                        "btn-install-confirm-cancel",
+                        t.tr("Cancel", "取消"),
+                        None,
+                        cx,
+                        |this, _, cx| {
+                            this.live_settings.agents_extra.task_confirm = None;
+                            cx.notify();
+                        },
+                    ));
+                if route.installable && route.available {
+                    let confirm_agent = offer.agent_id.clone();
+                    let confirm_route = route.id.clone();
+                    let confirm_fp = route.fingerprint.clone();
+                    footer = footer.child(primary_btn(
+                        t,
+                        "btn-install-confirm-go",
+                        if task_busy {
+                            t.tr("Task running…", "有任务进行中…")
+                        } else {
+                            t.tr("Confirm install", "确认安装")
+                        },
+                        None,
+                        cx,
+                        move |this, _, cx| {
+                            if !task_busy {
+                                this.confirm_live_agent_install(
+                                    &confirm_agent,
+                                    &confirm_route,
+                                    &confirm_fp,
+                                    cx,
+                                );
+                            }
+                        },
+                    ));
+                } else {
+                    footer = footer.child(secondary_btn(
+                        t,
+                        "btn-install-reload-env",
+                        t.tr("Reload env", "重载环境"),
+                        Some("RefreshIcon"),
+                        cx,
+                        move |this, _, cx| {
+                            if !busy {
+                                this.run_live_agent_action(
+                                    "reloadEnv",
+                                    json!({"action": "agentReloadEnvironment"}),
+                                    cx,
+                                );
+                            }
+                        },
+                    ));
+                }
+                panel = panel.child(footer);
+            }
+        }
+        LiveAgentTaskConfirm::UpdateReady(plan) => {
+            let title = if plan.downgrade {
+                if t.zh {
+                    format!("切换版本：{}（{}）", plan.agent_name, plan.harness_name)
+                } else {
+                    format!(
+                        "Switch version: {} ({})",
+                        plan.agent_name, plan.harness_name
+                    )
+                }
+            } else if t.zh {
+                format!("更新 {}（{}）", plan.agent_name, plan.harness_name)
+            } else {
+                format!("Update {} ({})", plan.agent_name, plan.harness_name)
+            };
+            let refresh_id = plan.agent_id.clone();
+            panel = panel.child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(t.ui + 0.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("shell-strong"))
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        row()
+                            .gap(px(4.))
+                            .child(ghost_btn(
+                                t,
+                                "btn-update-plan-refresh",
+                                t.tr("Refresh", "重新检查"),
+                                cx,
+                                move |this, _, cx| {
+                                    this.open_live_agent_update_confirm(&refresh_id, cx);
+                                },
+                            ))
+                            .child(ghost_btn(
+                                t,
+                                "btn-update-plan-close",
+                                t.tr("Cancel", "取消"),
+                                cx,
+                                |this, _, cx| {
+                                    this.live_settings.agents_extra.task_confirm = None;
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
+
+            if plan.busy {
+                panel = panel.child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("warning"))
+                        .child(t.tr(
+                            "An install or update task is already running for this agent.",
+                            "该智能体已有正在运行的安装或更新任务。",
+                        )),
+                );
+            } else if !plan.eligible {
+                panel = panel.child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.tr(
+                            "No Kettu-managed update is currently eligible for this agent.",
+                            "该智能体当前没有可由 Kettu 直接执行的托管更新。",
+                        )),
+                );
+            } else if let Some(fp) = plan.fingerprint.clone() {
+                let ver_flow = format!(
+                    "{} → {}",
+                    plan.current_version.as_deref().unwrap_or("—"),
+                    plan.target_version
+                        .as_deref()
+                        .or(plan.adapter_version.as_deref())
+                        .unwrap_or("—")
+                );
+                let target_pkg = match (&plan.package_name, plan.is_sdk) {
+                    (Some(pkg), true) => format!("{pkg} (SDK)"),
+                    (Some(pkg), false) => pkg.clone(),
+                    (None, _) => plan.harness_name.clone(),
+                };
+                let impact = if plan.downgrade {
+                    t.tr(
+                        "Switches Kettu’s managed copy to the recommended version; running sessions stay unaffected and login is untouched.",
+                        "将 Kettu 托管副本切换至兼容版本；运行中的会话和登录状态不受影响。",
+                    )
+                } else {
+                    t.tr(
+                        "Installs side-by-side in Kettu’s managed folder; running sessions keep going, new sessions use the new version, and failure keeps the current version.",
+                        "并排安装到 Kettu 托管目录；运行中的会话不受影响，新会话使用新版本，失败时保留当前版本且不改动登录。",
+                    )
+                };
+                let facts = col()
+                    .p(px(12.))
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .bg(t.c("bg-app"))
+                    .child(render_confirm_fact_row(
+                        t,
+                        t.tr("Target", "目标"),
+                        target_pkg,
+                    ))
+                    .child(render_confirm_fact_row(
+                        t,
+                        t.tr("Version", "版本变化"),
+                        ver_flow,
+                    ))
+                    .child(render_confirm_fact_row(
+                        t,
+                        t.tr("Source", "来源"),
+                        source_kind_label(&plan.source_kind, t).to_owned(),
+                    ))
+                    .child(
+                        div()
+                            .pt(px(2.))
+                            .text_size(px(t.ui - 1.5))
+                            .line_height(px(17.))
+                            .text_color(t.c("shell-muted"))
+                            .child(impact),
+                    );
+                panel = panel.child(facts);
+
+                let skip_agent = plan.agent_id.clone();
+                let skip_fp = fp.clone();
+                let confirm_agent = plan.agent_id.clone();
+                let mut footer = row().flex_wrap().justify_end().gap(px(8.));
+                if !plan.skipped {
+                    footer = footer.child(ghost_btn(
+                        t,
+                        "btn-update-confirm-skip",
+                        t.tr("Skip this update", "跳过此更新"),
+                        cx,
+                        move |this, _, cx| {
+                            if !busy {
+                                this.skip_live_agent_update(&skip_agent, &skip_fp, cx);
+                            }
+                        },
+                    ));
+                }
+                footer = footer
+                    .child(secondary_btn(
+                        t,
+                        "btn-update-confirm-cancel",
+                        t.tr("Cancel", "取消"),
+                        None,
+                        cx,
+                        |this, _, cx| {
+                            this.live_settings.agents_extra.task_confirm = None;
+                            cx.notify();
+                        },
+                    ))
+                    .child(primary_btn(
+                        t,
+                        "btn-update-confirm-go",
+                        if task_busy {
+                            t.tr("Task running…", "有任务进行中…")
+                        } else if plan.downgrade {
+                            t.tr("Confirm switch", "确认切换")
+                        } else {
+                            t.tr("Confirm update", "确认更新")
+                        },
+                        None,
+                        cx,
+                        move |this, _, cx| {
+                            if !task_busy {
+                                this.confirm_live_agent_update(&confirm_agent, &fp, cx);
+                            }
+                        },
+                    ));
+                panel = panel.child(footer);
+            }
+        }
+    }
+
+    panel
 }
 
 fn render_favorite_models_section(

@@ -46,6 +46,12 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
   let optionsReadError = null
   let autoCompactReadError = null
   let autoCompactWriteError = null
+  let installOfferVersion = '1.4.0'
+  let installOfferGate = null
+  let installGate = null
+  let installNextOutcome = 'succeeded'
+  let updateNextOutcome = 'succeeded'
+  let skipUpdateError = null
   const makePortError = (code) => {
     const err = new Error(canary)
     err.name = 'PortRequestError'
@@ -138,6 +144,166 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
           }
           return
         }
+        case 'agents.installOffer':
+          if (installOfferGate) await installOfferGate.promise
+          return {
+            guide: `https://example.invalid/${canary}`,
+            routes: [
+              {
+                id: 'script',
+                command: `curl https://example.invalid/${canary} | sh`,
+                available: true,
+                details: {
+                  what: { kind: 'command' },
+                  version: null,
+                  source: { kind: 'vendor', url: `https://example.invalid/${canary}` },
+                  folder: `/secret/${canary}/bin`,
+                  size: null,
+                  needs: [],
+                },
+              },
+              {
+                id: 'npm',
+                command: `npm i -g @vendor/cli --token=${canary}`,
+                available: true,
+                details: {
+                  what: { kind: 'npm', name: '@vendor/cli' },
+                  version: installOfferVersion,
+                  source: { kind: 'npm', registry: `https://registry.invalid/${canary}` },
+                  folder: `/secret/${canary}/global`,
+                  size: { bytes: 8_400_000, packageOnly: true },
+                  needs: [
+                    { kind: 'node', minimum: '20.0.0', found: '22.12.0', ok: true },
+                    { kind: 'npm', ok: true },
+                  ],
+                },
+              },
+              {
+                id: 'copy',
+                command: null,
+                available: true,
+                details: {
+                  what: { kind: 'npm', name: '@kettu/adapter-codex' },
+                  version: installOfferVersion,
+                  source: { kind: 'npm', registry: `https://registry.invalid/${canary}` },
+                  folder: `/secret/${canary}/adapters`,
+                  size: { bytes: 4_200_000, packageOnly: false },
+                  needs: [
+                    { kind: 'node', minimum: '20.0.0', found: '22.12.0', ok: true },
+                    { kind: 'npm', ok: true },
+                  ],
+                },
+              },
+            ],
+          }
+        case 'agents.install':
+          if (installGate) {
+            mockAgents = mockAgents.map((a) =>
+              a.id === params.agentId
+                ? {
+                    ...a,
+                    task: {
+                      kind: 'install',
+                      state: 'running',
+                      command: `npm i ${canary}`,
+                      method: params.method ?? null,
+                      progress: [`running ${canary}`],
+                      error: null,
+                    },
+                  }
+                : a,
+            )
+            await installGate.promise
+            // Real agents.ts runTask resolves without throwing when aborted via cancelTask.
+            if (installNextOutcome === 'aborted') {
+              mockAgents = mockAgents.map((a) =>
+                a.id === params.agentId ? { ...a, task: null } : a,
+              )
+              return
+            }
+          }
+          if (installNextOutcome === 'vanished') {
+            mockAgents = mockAgents.filter((a) => a.id !== params.agentId)
+            return
+          }
+          mockAgents = mockAgents.map((a) => {
+            if (a.id !== params.agentId) return a
+            if (installNextOutcome === 'failed') {
+              return {
+                ...a,
+                task: {
+                  kind: 'install',
+                  state: 'failed',
+                  command: `npm i ${canary}`,
+                  method: params.method ?? null,
+                  progress: [`stderr ${canary}`],
+                  error: `path ${canary}`,
+                },
+              }
+            }
+            return {
+              ...a,
+              state: 'ready',
+              version: installOfferVersion,
+              package: {
+                name: '@kettu/adapter-codex',
+                version: installOfferVersion,
+                installed: true,
+              },
+              task: null,
+            }
+          })
+          return
+        case 'agents.update':
+          mockAgents = mockAgents.map((a) => {
+            if (a.id !== params.agentId) return a
+            if (updateNextOutcome === 'stale') {
+              // Resolves without changing version (e.g., aborted or no-op); must NOT report succeeded.
+              return { ...a, task: null }
+            }
+            if (updateNextOutcome === 'failed') {
+              return {
+                ...a,
+                task: {
+                  kind: 'update',
+                  state: 'failed',
+                  command: `npm i ${canary}`,
+                  method: 'npm',
+                  progress: [`stderr ${canary}`],
+                  error: `path ${canary}`,
+                },
+              }
+            }
+            const nextVer = a.update?.cliVersion ?? a.update?.adapterVersion ?? '2.3.0'
+            return {
+              ...a,
+              version: nextVer,
+              package: a.package ? { ...a.package, version: nextVer } : a.package,
+              update: null,
+              updateSkipped: false,
+              task: null,
+            }
+          })
+          return
+        case 'agents.cancelTask':
+          if (installGate) {
+            installNextOutcome = 'aborted'
+            installGate.resolve()
+          }
+          mockAgents = mockAgents.map((a) => (a.id === params.agentId ? { ...a, task: null } : a))
+          return
+        case 'agents.skipUpdate':
+          if (skipUpdateError) throw skipUpdateError
+          mockAgents = mockAgents.map((a) =>
+            a.id === params.agentId ? { ...a, updateSkipped: true } : a,
+          )
+          return
+        case 'agents.unskipUpdate':
+          if (skipUpdateError) throw skipUpdateError
+          mockAgents = mockAgents.map((a) =>
+            a.id === params.agentId ? { ...a, updateSkipped: false } : a,
+          )
+          return
         case 'agents.lightAgents':
           return { agents: [] }
         case 'sessions.idleRelease':
@@ -747,6 +913,417 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     })
     assert.equal(startModeRes.error, undefined)
     assert.equal(applied.at(-1).startModes.codex, 'read-only')
+
+    // W13: Kettu-managed install & update confirmation, drift/busy rejection, skip/unskip & cancelTask.
+    mockAgents.push({
+      id: 'codex',
+      name: 'Codex',
+      harnessId: 'codex',
+      harnessName: 'Codex',
+      isDefault: true,
+      registered: true,
+      hidden: false,
+      disabled: false,
+      apiKey: null,
+      state: 'not-installed',
+      version: null,
+      package: { name: '@kettu/adapter-codex', version: '1.4.0', installed: false },
+      signIn: 'unknown',
+      authMethods: [],
+      canLogout: false,
+      account: null,
+      limits: [],
+      detail: null,
+      installUrl: null,
+      progress: [],
+      launchCommand: `codex ${canary}`,
+      binaryOverride: null,
+      binaryCommand: 'codex',
+      update: null,
+      updateCheckedAt: null,
+      updateSkipped: false,
+      task: null,
+      installMethods: [],
+      cli: null,
+      configDir: null,
+      kettuServer: { runs: true, active: null },
+      capabilities: {
+        loadSession: true,
+        listSessions: true,
+        resumeSession: true,
+        closeSession: true,
+        deleteSession: true,
+        forkSession: true,
+        forkAtMessage: false,
+        steering: true,
+        reports: false,
+        context: false,
+        liveContext: false,
+        account: false,
+        mcpHttp: true,
+        prompt: null,
+      },
+    })
+
+    // Disabled agents are not eligible for install until re-enabled.
+    const disabledOffer = await invoke({ action: 'agentInstallOffer', agentId: 'codex' })
+    assert.equal(disabledOffer.error, undefined)
+    assert.equal(disabledOffer.data.eligible, false)
+    await invoke({ action: 'agentToggle', agentId: 'codex', enabled: true })
+
+    const offerRes = await invoke({ action: 'agentInstallOffer', agentId: 'codex' })
+    assert.equal(offerRes.error, undefined)
+    assert.equal(offerRes.data.eligible, true)
+    assert.equal(offerRes.data.routes.length, 2)
+    assert.equal(offerRes.data.routes[0].id, 'copy')
+    assert.equal(offerRes.data.routes[0].managedByKettu, true)
+    assert.equal(offerRes.data.routes[1].id, 'npm')
+    assert(!offerRes.data.routes.some((r) => r.id === 'script'))
+    assert(!('command' in offerRes.data.routes[0]))
+    assert(!('folder' in offerRes.data.routes[0]))
+    const copyFp = offerRes.data.routes[0].fingerprint
+
+    // Reject unconfirmed, script route, custom args, busy, and version drift.
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentInstall',
+          agentId: 'codex',
+          routeId: 'copy',
+          fingerprint: copyFp,
+          confirmed: false,
+        })
+      ).error,
+      'invalid_request',
+    )
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentInstall',
+          agentId: 'codex',
+          routeId: 'script',
+          fingerprint: copyFp,
+          confirmed: true,
+        })
+      ).error,
+      'invalid_request',
+    )
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentInstall',
+          agentId: 'codex',
+          routeId: 'copy',
+          fingerprint: copyFp,
+          confirmed: true,
+          extraArg: canary,
+        })
+      ).error,
+      'invalid_request',
+    )
+    // Version drift between offer and confirm must reject with conflict.
+    installOfferVersion = '1.4.1'
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentInstall',
+          agentId: 'codex',
+          routeId: 'copy',
+          fingerprint: copyFp,
+          confirmed: true,
+        })
+      ).error,
+      'conflict',
+    )
+    const freshOffer = (await invoke({ action: 'agentInstallOffer', agentId: 'codex' })).data
+    const freshFp = freshOffer.routes[0].fingerprint
+
+    // Busy task must reject install with session_busy, and cancelTask clears it.
+    mockAgents = mockAgents.map((a) =>
+      a.id === 'codex'
+        ? {
+            ...a,
+            task: {
+              kind: 'install',
+              state: 'running',
+              command: `npm i ${canary}`,
+              method: 'npm',
+              progress: [`log ${canary}`],
+              error: null,
+            },
+          }
+        : a,
+    )
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentInstall',
+          agentId: 'codex',
+          routeId: 'copy',
+          fingerprint: freshFp,
+          confirmed: true,
+        })
+      ).error,
+      'session_busy',
+    )
+    // agentCancelTask rejects malformed params and verifies real host state & kind.
+    assert.equal(
+      (await invoke({ action: 'agentCancelTask', agentId: 'codex' })).error,
+      'invalid_request',
+    )
+    const cancelCountBefore = calls.filter(([m]) => m === 'agents.cancelTask').length
+    const mismatchDismiss = await invoke({
+      action: 'agentCancelTask',
+      agentId: 'codex',
+      expectedState: 'failed',
+      expectedKind: 'install',
+    })
+    assert.equal(mismatchDismiss.data.status, 'mismatch')
+    const mismatchKind = await invoke({
+      action: 'agentCancelTask',
+      agentId: 'codex',
+      expectedState: 'running',
+      expectedKind: 'update',
+    })
+    assert.equal(mismatchKind.data.status, 'mismatch')
+    assert.equal(calls.filter(([m]) => m === 'agents.cancelTask').length, cancelCountBefore)
+
+    const cancelledRes = await invoke({
+      action: 'agentCancelTask',
+      agentId: 'codex',
+      expectedState: 'running',
+      expectedKind: 'install',
+    })
+    assert.equal(cancelledRes.error, undefined)
+    assert.equal(cancelledRes.data.status, 'cancelled')
+    assert.equal(cancelledRes.data.overview.agents.find((a) => a.id === 'codex').taskState, null)
+
+    // Already-ended task returns already_ended without calling agents.cancelTask.
+    const cancelCountAfterRunning = calls.filter(([m]) => m === 'agents.cancelTask').length
+    const alreadyEnded = await invoke({
+      action: 'agentCancelTask',
+      agentId: 'codex',
+      expectedState: 'running',
+      expectedKind: 'install',
+    })
+    assert.equal(alreadyEnded.data.status, 'already_ended')
+    assert.equal(calls.filter(([m]) => m === 'agents.cancelTask').length, cancelCountAfterRunning)
+
+    // Concurrent in-flight install on dedicated lane does NOT block agentsOverview or cancelTask,
+    // and aborted install (which resolves cleanly in agents.ts) reports 'cancelled', never 'succeeded'.
+    installGate = Promise.withResolvers()
+    installNextOutcome = 'succeeded'
+    const runTok = send({
+      action: 'agentInstall',
+      agentId: 'codex',
+      routeId: 'copy',
+      fingerprint: freshFp,
+      confirmed: true,
+    })
+    await setImmediate()
+    await setImmediate()
+    const ovTok = send({ action: 'agentsOverview' })
+    await setImmediate()
+    await setImmediate()
+    const ovFrame = frames.find((f) => f.token === ovTok)
+    assert(ovFrame, 'agentsOverview must not be blocked by in-flight agentInstall')
+    assert.equal(ovFrame.data.agents.find((a) => a.id === 'codex').taskState, 'running')
+    frames.splice(frames.indexOf(ovFrame), 1)
+
+    const liveCancelTok = send({
+      action: 'agentCancelTask',
+      agentId: 'codex',
+      expectedState: 'running',
+      expectedKind: 'install',
+    })
+    await client.drain()
+    installGate = null
+    const liveCancelFrame = frames.find((f) => f.token === liveCancelTok)
+    const runFrame = frames.find((f) => f.token === runTok)
+    assert.equal(liveCancelFrame.data.status, 'cancelled')
+    assert.equal(runFrame.data.outcome, 'cancelled')
+    frames.length = 0
+
+    // Cancel arriving during precheck (before host started task) returns not_started and skips agents.install.
+    const installCallsBeforePre = calls.filter(([m]) => m === 'agents.install').length
+    installOfferGate = Promise.withResolvers()
+    const preRunTok = send({
+      action: 'agentInstall',
+      agentId: 'codex',
+      routeId: 'copy',
+      fingerprint: freshFp,
+      confirmed: true,
+    })
+    await setImmediate()
+    await setImmediate()
+    const preCancelTok = send({
+      action: 'agentCancelTask',
+      agentId: 'codex',
+      expectedState: 'running',
+      expectedKind: 'install',
+    })
+    await setImmediate()
+    await setImmediate()
+    const preCancelFrame = frames.find((f) => f.token === preCancelTok)
+    assert.equal(preCancelFrame.data.status, 'not_started')
+    installOfferGate.resolve()
+    await client.drain()
+    installOfferGate = null
+    const preRunFrame = frames.find((f) => f.token === preRunTok)
+    assert.equal(preRunFrame.data.outcome, 'cancelled')
+    assert.equal(calls.filter(([m]) => m === 'agents.install').length, installCallsBeforePre)
+    frames.length = 0
+
+    // Missing post-readback agent (updated === undefined) MUST report 'failed', never 'succeeded'.
+    const savedCodex = structuredClone(mockAgents.find((a) => a.id === 'codex'))
+    installNextOutcome = 'vanished'
+    const vanishedInstall = await invoke({
+      action: 'agentInstall',
+      agentId: 'codex',
+      routeId: 'copy',
+      fingerprint: freshFp,
+      confirmed: true,
+    })
+    assert.equal(vanishedInstall.error, undefined)
+    assert.equal(vanishedInstall.data.outcome, 'failed')
+    mockAgents.push(savedCodex)
+
+    // Failed install readback surfaces outcome 'failed' without leaking raw task error,
+    // and running-cancel does NOT clear failed state; only failed-dismiss returns 'cleared'.
+    installNextOutcome = 'failed'
+    const failedInstall = await invoke({
+      action: 'agentInstall',
+      agentId: 'codex',
+      routeId: 'copy',
+      fingerprint: freshFp,
+      confirmed: true,
+    })
+    assert.equal(failedInstall.error, undefined)
+    assert.equal(failedInstall.data.outcome, 'failed')
+    assert.equal(
+      failedInstall.data.overview.agents.find((a) => a.id === 'codex').taskHasError,
+      true,
+    )
+    const cancelFailedAsRunning = await invoke({
+      action: 'agentCancelTask',
+      agentId: 'codex',
+      expectedState: 'running',
+      expectedKind: 'install',
+    })
+    assert.equal(cancelFailedAsRunning.data.status, 'already_ended')
+    assert.equal(
+      cancelFailedAsRunning.data.overview.agents.find((a) => a.id === 'codex').taskHasError,
+      true,
+    )
+    const clearedFailed = await invoke({
+      action: 'agentCancelTask',
+      agentId: 'codex',
+      expectedState: 'failed',
+      expectedKind: 'install',
+    })
+    assert.equal(clearedFailed.data.status, 'cleared')
+    assert.equal(clearedFailed.data.overview.agents.find((a) => a.id === 'codex').taskState, null)
+
+    // Successful install readback confirms installed state and passes no method for 'copy'.
+    installNextOutcome = 'succeeded'
+    const okInstall = await invoke({
+      action: 'agentInstall',
+      agentId: 'codex',
+      routeId: 'copy',
+      fingerprint: freshFp,
+      confirmed: true,
+    })
+    assert.equal(okInstall.error, undefined)
+    assert.equal(okInstall.data.outcome, 'succeeded')
+    assert.equal(okInstall.data.overview.agents.find((a) => a.id === 'codex').canInstall, false)
+    assert.deepEqual(calls.filter(([m]) => m === 'agents.install').at(-1)[1], { agentId: 'codex' })
+
+    // Kettu-managed update plan, skip/unskip, drift rejection, and confirmed update with readback.
+    mockAgents = mockAgents.map((a) =>
+      a.id === 'codex'
+        ? {
+            ...a,
+            update: { adapterVersion: '1.5.0', cliVersion: '1.5.0' },
+            automatic: { on: false, moved: null, back: false, follows: 'kettu' },
+          }
+        : a,
+    )
+    const planRes = await invoke({ action: 'agentUpdatePlan', agentId: 'codex' })
+    assert.equal(planRes.error, undefined)
+    assert.equal(planRes.data.eligible, true)
+    assert.equal(planRes.data.targetVersion, '1.5.0')
+    assert.equal(planRes.data.sourceKind, 'kettu')
+    const updateFp = planRes.data.fingerprint
+
+    // Skip & unskip current update with drift protection.
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentSkipUpdate',
+          agentId: 'codex',
+          fingerprint: '0000000000000000',
+        })
+      ).error,
+      'conflict',
+    )
+    const skippedRes = await invoke({
+      action: 'agentSkipUpdate',
+      agentId: 'codex',
+      fingerprint: updateFp,
+    })
+    assert.equal(skippedRes.data.agents.find((a) => a.id === 'codex').updateSkipped, true)
+    const unskippedRes = await invoke({ action: 'agentUnskipUpdate', agentId: 'codex' })
+    assert.equal(unskippedRes.data.agents.find((a) => a.id === 'codex').updateSkipped, false)
+
+    skipUpdateError = makePortError('unknown_method')
+    assert.equal(
+      (await invoke({ action: 'agentUnskipUpdate', agentId: 'codex' })).error,
+      'unsupported_op',
+    )
+    skipUpdateError = null
+
+    // Version drift before update confirm rejects with conflict.
+    mockAgents = mockAgents.map((a) =>
+      a.id === 'codex' ? { ...a, update: { adapterVersion: '1.5.1', cliVersion: '1.5.1' } } : a,
+    )
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentUpdate',
+          agentId: 'codex',
+          fingerprint: updateFp,
+          confirmed: true,
+        })
+      ).error,
+      'conflict',
+    )
+
+    const freshPlan = (await invoke({ action: 'agentUpdatePlan', agentId: 'codex' })).data
+    // Update resolving without reaching target version must report 'failed', never 'succeeded'.
+    updateNextOutcome = 'stale'
+    const staleUpdate = await invoke({
+      action: 'agentUpdate',
+      agentId: 'codex',
+      fingerprint: freshPlan.fingerprint,
+      confirmed: true,
+    })
+    assert.equal(staleUpdate.error, undefined)
+    assert.equal(staleUpdate.data.outcome, 'failed')
+    updateNextOutcome = 'succeeded'
+
+    const okUpdate = await invoke({
+      action: 'agentUpdate',
+      agentId: 'codex',
+      fingerprint: freshPlan.fingerprint,
+      confirmed: true,
+    })
+    assert.equal(okUpdate.error, undefined)
+    assert.equal(okUpdate.data.outcome, 'succeeded')
+    assert.equal(okUpdate.data.overview.agents.find((a) => a.id === 'codex').version, '1.5.1')
+    assert.equal(okUpdate.data.overview.agents.find((a) => a.id === 'codex').canUpdate, false)
+    assert(!calls.some(([m]) => m === 'agents.uninstall' || m === 'agents.updateCli'))
+    // Restore disabledAgents=['codex'] expected by subsequent coexistence checks.
+    await invoke({ action: 'agentToggle', agentId: 'codex', enabled: false })
 
     // Internal plugin marketplace persistence coexists with agent fields, reloads strictly,
     // and never leaks commands/headers/env/URLs onto the GPUI wire.

@@ -98,6 +98,113 @@ impl WireAutoCompactResponse {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveInstallNeed {
+    pub(crate) kind: String,
+    pub(crate) minimum: Option<String>,
+    pub(crate) found: Option<String>,
+    pub(crate) ok: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveInstallRoute {
+    pub(crate) id: String,
+    pub(crate) managed_by_kettu: bool,
+    pub(crate) available: bool,
+    pub(crate) first_start: bool,
+    pub(crate) installable: bool,
+    pub(crate) target_kind: String,
+    pub(crate) target_name: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) source_kind: String,
+    pub(crate) size_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) size_package_only: bool,
+    #[serde(default)]
+    pub(crate) needs: Vec<LiveInstallNeed>,
+    pub(crate) fingerprint: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveInstallOffer {
+    pub(crate) agent_id: String,
+    pub(crate) agent_name: String,
+    pub(crate) harness_name: String,
+    pub(crate) eligible: bool,
+    pub(crate) busy: bool,
+    #[serde(default)]
+    pub(crate) routes: Vec<LiveInstallRoute>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveUpdatePlan {
+    pub(crate) agent_id: String,
+    pub(crate) agent_name: String,
+    pub(crate) harness_name: String,
+    pub(crate) eligible: bool,
+    pub(crate) busy: bool,
+    pub(crate) current_version: Option<String>,
+    pub(crate) target_version: Option<String>,
+    pub(crate) adapter_version: Option<String>,
+    pub(crate) package_name: Option<String>,
+    #[serde(default)]
+    pub(crate) is_sdk: bool,
+    pub(crate) source_kind: String,
+    #[serde(default)]
+    pub(crate) downgrade: bool,
+    #[serde(default)]
+    pub(crate) skipped: bool,
+    pub(crate) fingerprint: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LiveAgentTaskConfirm {
+    LoadingInstall(String),
+    InstallReady {
+        offer: LiveInstallOffer,
+        selected_route: usize,
+    },
+    LoadingUpdate(String),
+    UpdateReady(LiveUpdatePlan),
+    Error {
+        agent_id: String,
+        is_update: bool,
+        message: String,
+    },
+}
+
+impl LiveAgentTaskConfirm {
+    pub(crate) fn agent_id(&self) -> &str {
+        match self {
+            Self::LoadingInstall(id)
+            | Self::LoadingUpdate(id)
+            | Self::Error { agent_id: id, .. } => id,
+            Self::InstallReady { offer, .. } => &offer.agent_id,
+            Self::UpdateReady(plan) => &plan.agent_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LiveAgentTaskRun {
+    pub(crate) token: u32,
+    pub(crate) agent_id: String,
+    pub(crate) is_update: bool,
+    pub(crate) cancel_requested: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LiveAgentTaskCancel {
+    pub(crate) token: u32,
+    pub(crate) agent_id: String,
+    pub(crate) expected_state: &'static str,
+    pub(crate) expected_kind: &'static str,
+}
+
 #[derive(Default)]
 pub(crate) struct LiveAgentsExtra {
     pub(crate) action_target: Option<String>,
@@ -111,6 +218,10 @@ pub(crate) struct LiveAgentsExtra {
     pub(crate) last_updates_note: Option<String>,
     pub(crate) open_compact_menu: Option<String>,
     pub(crate) preview_pinned: HashMap<String, Vec<String>>,
+    pub(crate) task_confirm: Option<LiveAgentTaskConfirm>,
+    pub(crate) task_confirm_token: Option<(u32, String, bool)>,
+    pub(crate) task_run: Option<LiveAgentTaskRun>,
+    pub(crate) task_cancel: Option<LiveAgentTaskCancel>,
 }
 
 impl LiveAgentsExtra {
@@ -125,6 +236,270 @@ impl LiveAgentsExtra {
         self.last_env_error = None;
         self.last_updates_note = None;
         self.open_compact_menu = None;
+        self.task_confirm = None;
+        self.task_confirm_token = None;
+        self.task_run = None;
+        self.task_cancel = None;
+    }
+
+    pub(crate) fn has_running_task(&self) -> bool {
+        self.task_run.is_some()
+    }
+
+    pub(crate) fn running_task_for(&self, agent_id: &str) -> Option<&LiveAgentTaskRun> {
+        self.task_run
+            .as_ref()
+            .filter(|run| run.agent_id == agent_id)
+    }
+
+    pub(crate) fn cancelling_for(&self, agent_id: &str) -> bool {
+        self.task_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.agent_id == agent_id)
+            || self
+                .task_run
+                .as_ref()
+                .is_some_and(|run| run.agent_id == agent_id && run.cancel_requested)
+    }
+
+    pub(crate) fn begin_task_run(&mut self, token: u32, agent_id: String, is_update: bool) -> bool {
+        if self.task_run.is_some() {
+            return false;
+        }
+        self.task_run = Some(LiveAgentTaskRun {
+            token,
+            agent_id,
+            is_update,
+            cancel_requested: false,
+        });
+        true
+    }
+
+    pub(crate) fn begin_task_cancel(
+        &mut self,
+        token: u32,
+        agent_id: String,
+        expected_state: &'static str,
+        expected_kind: &'static str,
+    ) -> bool {
+        if self.task_cancel.is_some() {
+            return false;
+        }
+        if expected_state == "running"
+            && let Some(run) = &mut self.task_run
+            && run.agent_id == agent_id
+            && run.is_update == (expected_kind == "update")
+        {
+            run.cancel_requested = true;
+        }
+        self.task_cancel = Some(LiveAgentTaskCancel {
+            token,
+            agent_id,
+            expected_state,
+            expected_kind,
+        });
+        true
+    }
+
+    fn clear_confirm_for(&mut self, agent_id: &str) {
+        if self
+            .task_confirm
+            .as_ref()
+            .is_some_and(|confirm| confirm.agent_id() == agent_id)
+        {
+            self.task_confirm = None;
+        }
+    }
+
+    pub(crate) fn finish_task_run(
+        &mut self,
+        token: u32,
+        result: &Result<Value, String>,
+        t: Theme,
+    ) -> Option<(Option<LiveAgentsOverview>, bool)> {
+        let run = self.task_run.take_if(|r| r.token == token)?;
+        let kind = if run.is_update { "update" } else { "install" };
+        match result {
+            Ok(data) => {
+                let overview = data
+                    .get("overview")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<LiveAgentsOverview>(v).ok());
+                let outcome = data
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                match outcome {
+                    "succeeded" => {
+                        self.clear_confirm_for(&run.agent_id);
+                        self.last_env_error = None;
+                        self.last_updates_note = Some(if run.is_update {
+                            t.tr(
+                                "Update installed and verified.",
+                                "更新已完成并通过回读校验。",
+                            )
+                            .to_owned()
+                        } else {
+                            t.tr(
+                                "Install completed and verified.",
+                                "安装已完成并通过回读校验。",
+                            )
+                            .to_owned()
+                        });
+                        Some((overview, false))
+                    }
+                    "cancelled" => {
+                        self.clear_confirm_for(&run.agent_id);
+                        self.last_env_error = None;
+                        self.last_updates_note = Some(if run.is_update {
+                            t.tr(
+                                "Update cancelled. Previous version kept.",
+                                "已取消更新，已保留原版本。",
+                            )
+                            .to_owned()
+                        } else {
+                            t.tr("Install cancelled.", "已取消安装。").to_owned()
+                        });
+                        Some((overview, false))
+                    }
+                    "running" => {
+                        self.clear_confirm_for(&run.agent_id);
+                        Some((overview, false))
+                    }
+                    _ => {
+                        self.task_confirm = Some(LiveAgentTaskConfirm::Error {
+                            agent_id: run.agent_id,
+                            is_update: run.is_update,
+                            message: localize_agent_error("request_failed", Some(kind), t),
+                        });
+                        Some((overview, false))
+                    }
+                }
+            }
+            Err(code) => {
+                self.task_confirm = Some(LiveAgentTaskConfirm::Error {
+                    agent_id: run.agent_id,
+                    is_update: run.is_update,
+                    message: localize_agent_error(code, Some(kind), t),
+                });
+                Some((None, true))
+            }
+        }
+    }
+
+    pub(crate) fn finish_task_cancel(
+        &mut self,
+        token: u32,
+        result: &Result<Value, String>,
+        t: Theme,
+    ) -> Option<(Option<LiveAgentsOverview>, bool)> {
+        let cancel = self.task_cancel.take_if(|c| c.token == token)?;
+        match result {
+            Ok(data) => {
+                let overview = data
+                    .get("overview")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<LiveAgentsOverview>(v).ok());
+                let status = data
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                match status {
+                    "cancelled" => {
+                        self.clear_confirm_for(&cancel.agent_id);
+                        self.last_env_error = None;
+                        self.last_updates_note = Some(
+                            if cancel.expected_kind == "update" {
+                                t.tr(
+                                    "Update cancelled. Previous version kept.",
+                                    "已取消更新，已保留原版本。",
+                                )
+                            } else {
+                                t.tr("Install cancelled.", "已取消安装。")
+                            }
+                            .to_owned(),
+                        );
+                        Some((overview, false))
+                    }
+                    "not_started" => {
+                        self.clear_confirm_for(&cancel.agent_id);
+                        self.last_env_error = None;
+                        self.last_updates_note = Some(
+                            t.tr(
+                                "Cancelled before the host started the task.",
+                                "主机尚未开始执行，已取消该任务。",
+                            )
+                            .to_owned(),
+                        );
+                        Some((overview, false))
+                    }
+                    "already_ended" => {
+                        self.clear_confirm_for(&cancel.agent_id);
+                        self.last_env_error = None;
+                        self.last_updates_note = Some(
+                            if cancel.expected_state == "failed" {
+                                t.tr(
+                                    "Failed task notice was already cleared.",
+                                    "失败任务状态此前已清除。",
+                                )
+                            } else {
+                                t.tr(
+                                    "Task had already ended on the host.",
+                                    "该任务已在主机上结束。",
+                                )
+                            }
+                            .to_owned(),
+                        );
+                        Some((overview, false))
+                    }
+                    "cleared" => {
+                        self.last_env_error = None;
+                        self.last_updates_note = Some(
+                            t.tr("Cleared failed task status.", "已清除失败任务状态。")
+                                .to_owned(),
+                        );
+                        Some((overview, false))
+                    }
+                    "mismatch" => {
+                        self.last_env_error = Some(
+                            t.tr(
+                                "Task state changed before cancel arrived; no other task was cancelled.",
+                                "取消到达时任务状态已变化，未取消其他任务。",
+                            )
+                            .to_owned(),
+                        );
+                        Some((overview, false))
+                    }
+                    _ => {
+                        self.last_env_error = Some(localize_agent_error(
+                            "request_failed",
+                            Some("cancelTask"),
+                            t,
+                        ));
+                        Some((overview, true))
+                    }
+                }
+            }
+            Err(code) => {
+                self.last_env_error = Some(localize_agent_error(code, Some("cancelTask"), t));
+                Some((None, true))
+            }
+        }
+    }
+}
+
+pub(crate) fn format_size_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        let tenths = (bytes + 50_000) / 100_000;
+        if tenths.is_multiple_of(10) {
+            format!("{} MB", tenths / 10)
+        } else {
+            format!("{}.{} MB", tenths / 10, tenths % 10)
+        }
+    } else if bytes >= 1_000 {
+        format!("{} KB", (bytes + 500) / 1_000)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -207,6 +582,24 @@ pub(crate) fn localize_agent_error(code: &str, kind: Option<&str>, t: Theme) -> 
                 "最多只能固定 4 个常用模型。",
             )
             .to_owned(),
+        "conflict" if matches!(kind, Some("install" | "update" | "skipUpdate")) => t
+            .tr(
+                "Version or host status changed before confirmation. Refresh and review again.",
+                "确认前目标版本或主机状态已变化，请重新检查并确认。",
+            )
+            .to_owned(),
+        "session_busy" => t
+            .tr(
+                "Another install or update task is already running for this agent.",
+                "该智能体已有正在运行的安装或更新任务。",
+            )
+            .to_owned(),
+        "not_found" => t
+            .tr(
+                "This agent is no longer available on the host.",
+                "主机上已找不到该智能体。",
+            )
+            .to_owned(),
         "agent_check_failed" => match kind {
             Some("reloadEnv") => t
                 .tr(
@@ -250,6 +643,42 @@ pub(crate) fn localize_agent_error(code: &str, kind: Option<&str>, t: Theme) -> 
                 .tr(
                     "Could not save auto-compact configuration.",
                     "无法保存自动压缩配置。",
+                )
+                .to_owned(),
+            Some("installOffer") => t
+                .tr(
+                    "Could not read install options from this computer.",
+                    "无法从本机读取安装方案。",
+                )
+                .to_owned(),
+            Some("install") => t
+                .tr(
+                    "Install did not complete. Check the details and retry.",
+                    "安装未能完成，请检查后重试。",
+                )
+                .to_owned(),
+            Some("updatePlan") => t
+                .tr(
+                    "Could not read update details from this computer.",
+                    "无法从本机读取更新详情。",
+                )
+                .to_owned(),
+            Some("update") => t
+                .tr(
+                    "Update did not complete. Your previous version is kept.",
+                    "更新未能完成，已保留当前版本。",
+                )
+                .to_owned(),
+            Some("cancelTask") => t
+                .tr(
+                    "Could not cancel or clear the running task.",
+                    "无法取消或清除当前任务。",
+                )
+                .to_owned(),
+            Some("skipUpdate" | "unskipUpdate") => t
+                .tr(
+                    "Could not change the skipped update state.",
+                    "无法更改当前更新的跳过状态。",
                 )
                 .to_owned(),
             _ => t
@@ -496,6 +925,330 @@ impl Workbench {
         }
         false
     }
+
+    pub(crate) fn open_live_agent_install_confirm(
+        &mut self,
+        agent_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_settings.agents_extra.task_confirm =
+            Some(LiveAgentTaskConfirm::LoadingInstall(agent_id.to_owned()));
+        let payload = json!({"action": "agentInstallOffer", "agentId": agent_id});
+        if let Some(token) = self.send_service("settings", self.active, payload, cx) {
+            self.live_settings.agents_extra.task_confirm_token =
+                Some((token, agent_id.to_owned(), false));
+        } else {
+            self.live_settings.agents_extra.task_confirm = Some(LiveAgentTaskConfirm::Error {
+                agent_id: agent_id.to_owned(),
+                is_update: false,
+                message: localize_agent_error("request_failed", Some("installOffer"), self.theme),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_live_agent_update_confirm(
+        &mut self,
+        agent_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_settings.agents_extra.task_confirm =
+            Some(LiveAgentTaskConfirm::LoadingUpdate(agent_id.to_owned()));
+        let payload = json!({"action": "agentUpdatePlan", "agentId": agent_id});
+        if let Some(token) = self.send_service("settings", self.active, payload, cx) {
+            self.live_settings.agents_extra.task_confirm_token =
+                Some((token, agent_id.to_owned(), true));
+        } else {
+            self.live_settings.agents_extra.task_confirm = Some(LiveAgentTaskConfirm::Error {
+                agent_id: agent_id.to_owned(),
+                is_update: true,
+                message: localize_agent_error("request_failed", Some("updatePlan"), self.theme),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_live_agent_install(
+        &mut self,
+        agent_id: &str,
+        route_id: &str,
+        fingerprint: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_settings.agents_extra.has_running_task() {
+            return;
+        }
+        let payload = json!({
+            "action": "agentInstall",
+            "agentId": agent_id,
+            "routeId": route_id,
+            "fingerprint": fingerprint,
+            "confirmed": true
+        });
+        if let Some(token) = self.send_service("settings", self.active, payload, cx) {
+            if self
+                .live_settings
+                .agents_extra
+                .begin_task_run(token, agent_id.to_owned(), false)
+            {
+                self.live_settings.agents_extra.task_confirm = None;
+                self.live_settings.agents_extra.task_confirm_token = None;
+            }
+        } else {
+            self.live_settings.agents_extra.task_confirm = Some(LiveAgentTaskConfirm::Error {
+                agent_id: agent_id.to_owned(),
+                is_update: false,
+                message: localize_agent_error("request_failed", Some("install"), self.theme),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_live_agent_update(
+        &mut self,
+        agent_id: &str,
+        fingerprint: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_settings.agents_extra.has_running_task() {
+            return;
+        }
+        let payload = json!({
+            "action": "agentUpdate",
+            "agentId": agent_id,
+            "fingerprint": fingerprint,
+            "confirmed": true
+        });
+        if let Some(token) = self.send_service("settings", self.active, payload, cx) {
+            if self
+                .live_settings
+                .agents_extra
+                .begin_task_run(token, agent_id.to_owned(), true)
+            {
+                self.live_settings.agents_extra.task_confirm = None;
+                self.live_settings.agents_extra.task_confirm_token = None;
+            }
+        } else {
+            self.live_settings.agents_extra.task_confirm = Some(LiveAgentTaskConfirm::Error {
+                agent_id: agent_id.to_owned(),
+                is_update: true,
+                message: localize_agent_error("request_failed", Some("update"), self.theme),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_live_agent_task(
+        &mut self,
+        agent_id: &str,
+        expected_state: &'static str,
+        is_update: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_settings.agents_extra.task_cancel.is_some()
+            || (expected_state == "running"
+                && self
+                    .live_settings
+                    .agents_extra
+                    .running_task_for(agent_id)
+                    .is_some_and(|run| run.cancel_requested))
+        {
+            return;
+        }
+        let expected_kind = if is_update { "update" } else { "install" };
+        let payload = json!({
+            "action": "agentCancelTask",
+            "agentId": agent_id,
+            "expectedState": expected_state,
+            "expectedKind": expected_kind
+        });
+        if let Some(token) = self.send_service("settings", self.active, payload, cx) {
+            self.live_settings.agents_extra.begin_task_cancel(
+                token,
+                agent_id.to_owned(),
+                expected_state,
+                expected_kind,
+            );
+        } else {
+            self.live_settings.agents_extra.last_env_error = Some(localize_agent_error(
+                "request_failed",
+                Some("cancelTask"),
+                self.theme,
+            ));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn skip_live_agent_update(
+        &mut self,
+        agent_id: &str,
+        fingerprint: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_live_agent_action_for(
+            "skipUpdate",
+            Some(agent_id.to_owned()),
+            json!({
+                "action": "agentSkipUpdate",
+                "agentId": agent_id,
+                "fingerprint": fingerprint
+            }),
+            cx,
+        );
+    }
+
+    pub(crate) fn unskip_live_agent_update(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        self.run_live_agent_action_for(
+            "unskipUpdate",
+            Some(agent_id.to_owned()),
+            json!({"action": "agentUnskipUpdate", "agentId": agent_id}),
+            cx,
+        );
+    }
+
+    pub(super) fn handle_task_confirm_response(
+        &mut self,
+        token: u32,
+        result: &Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, agent_id, is_update)) = self
+            .live_settings
+            .agents_extra
+            .task_confirm_token
+            .take_if(|(id, _, _)| *id == token)
+        else {
+            return false;
+        };
+        let kind = if is_update {
+            Some("updatePlan")
+        } else {
+            Some("installOffer")
+        };
+        match result {
+            Ok(val) => {
+                if is_update {
+                    if let Ok(plan) = serde_json::from_value::<LiveUpdatePlan>(val.clone()) {
+                        self.live_settings.agents_extra.task_confirm =
+                            Some(LiveAgentTaskConfirm::UpdateReady(plan));
+                    } else {
+                        self.live_settings.agents_extra.task_confirm =
+                            Some(LiveAgentTaskConfirm::Error {
+                                agent_id,
+                                is_update: true,
+                                message: localize_agent_error("request_failed", kind, self.theme),
+                            });
+                    }
+                } else if let Ok(offer) = serde_json::from_value::<LiveInstallOffer>(val.clone()) {
+                    let selected_route =
+                        offer.routes.iter().position(|r| r.installable).unwrap_or(0);
+                    self.live_settings.agents_extra.task_confirm =
+                        Some(LiveAgentTaskConfirm::InstallReady {
+                            offer,
+                            selected_route,
+                        });
+                } else {
+                    self.live_settings.agents_extra.task_confirm =
+                        Some(LiveAgentTaskConfirm::Error {
+                            agent_id,
+                            is_update: false,
+                            message: localize_agent_error("request_failed", kind, self.theme),
+                        });
+                }
+            }
+            Err(code) => {
+                self.live_settings.agents_extra.task_confirm = Some(LiveAgentTaskConfirm::Error {
+                    agent_id,
+                    is_update,
+                    message: localize_agent_error(code, kind, self.theme),
+                });
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn handle_task_lifecycle_response(
+        &mut self,
+        token: u32,
+        result: &Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some((overview, should_refresh)) = self
+            .live_settings
+            .agents_extra
+            .finish_task_run(token, result, self.theme)
+        {
+            if let Some(overview) = overview {
+                self.live_settings.agents_overview = Some(overview);
+                self.live_settings.agents_overview_failed = false;
+            }
+            if should_refresh {
+                self.refresh_live_agents_overview(cx);
+            }
+            cx.notify();
+            return true;
+        }
+        if let Some((overview, should_refresh)) = self
+            .live_settings
+            .agents_extra
+            .finish_task_cancel(token, result, self.theme)
+        {
+            if let Some(overview) = overview {
+                self.live_settings.agents_overview = Some(overview);
+                self.live_settings.agents_overview_failed = false;
+            }
+            if should_refresh {
+                self.refresh_live_agents_overview(cx);
+            }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn handle_agent_task_action_result(
+        &mut self,
+        kind: &'static str,
+        target: Option<String>,
+        result: Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let agent_id = target.unwrap_or_default();
+        match result {
+            Ok(data) => {
+                if let Ok(overview) = serde_json::from_value::<LiveAgentsOverview>(data) {
+                    self.live_settings.agents_overview = Some(overview);
+                    self.live_settings.agents_overview_failed = false;
+                    self.live_settings.agents_extra.last_env_error = None;
+                    if kind == "skipUpdate" {
+                        self.live_settings.agents_extra.clear_confirm_for(&agent_id);
+                    }
+                } else {
+                    self.live_settings.agents_extra.last_env_error = Some(localize_agent_error(
+                        "request_failed",
+                        Some(kind),
+                        self.theme,
+                    ));
+                }
+            }
+            Err(code) => {
+                let msg = localize_agent_error(&code, Some(kind), self.theme);
+                if kind == "skipUpdate" {
+                    self.live_settings.agents_extra.task_confirm =
+                        Some(LiveAgentTaskConfirm::Error {
+                            agent_id,
+                            is_update: true,
+                            message: msg,
+                        });
+                    self.refresh_live_agents_overview(cx);
+                } else {
+                    self.live_settings.agents_extra.last_env_error = Some(msg);
+                }
+            }
+        }
+        cx.notify();
+    }
 }
 
 #[cfg(test)]
@@ -556,5 +1309,228 @@ mod tests {
         let malformed: WireAutoCompactResponse =
             serde_json::from_value(json!({"agentId": "claude-code", "status": "ready"})).unwrap();
         assert!(malformed.into_load().is_none());
+    }
+
+    #[test]
+    fn size_formatting_and_install_update_wire_models_parse() {
+        assert_eq!(format_size_bytes(512), "512 B");
+        assert_eq!(format_size_bytes(42_000), "42 KB");
+        assert_eq!(format_size_bytes(4_200_000), "4.2 MB");
+        assert_eq!(format_size_bytes(2_000_000), "2 MB");
+
+        let offer: LiveInstallOffer = serde_json::from_value(json!({
+            "agentId": "codex",
+            "agentName": "Codex",
+            "harnessName": "Codex",
+            "eligible": true,
+            "busy": false,
+            "routes": [{
+                "id": "copy",
+                "managedByKettu": true,
+                "available": true,
+                "firstStart": false,
+                "installable": true,
+                "targetKind": "npm",
+                "targetName": "@kettu/adapter-codex",
+                "version": "1.4.0",
+                "sourceKind": "npm",
+                "sizeBytes": 4_200_000,
+                "sizePackageOnly": false,
+                "needs": [{"kind": "node", "minimum": "20.0.0", "found": "22.12.0", "ok": true}],
+                "fingerprint": "0123456789abcdef"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(offer.routes.len(), 1);
+        assert!(offer.routes[0].managed_by_kettu);
+
+        let plan: LiveUpdatePlan = serde_json::from_value(json!({
+            "agentId": "codex",
+            "agentName": "Codex",
+            "harnessName": "Codex",
+            "eligible": true,
+            "busy": false,
+            "currentVersion": "1.4.0",
+            "targetVersion": "1.5.0",
+            "adapterVersion": "1.5.0",
+            "packageName": "@kettu/adapter-codex",
+            "isSdk": false,
+            "sourceKind": "kettu",
+            "downgrade": false,
+            "skipped": false,
+            "fingerprint": "fedcba9876543210"
+        }))
+        .unwrap();
+        assert!(plan.eligible);
+        assert_eq!(LiveAgentTaskConfirm::UpdateReady(plan).agent_id(), "codex");
+    }
+
+    fn test_theme(zh: bool) -> Theme {
+        Theme {
+            dark: false,
+            zh,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        }
+    }
+
+    #[test]
+    fn task_run_and_cancel_use_independent_tokens_and_prevent_duplicates() {
+        let mut extra = LiveAgentsExtra::default();
+        assert!(extra.begin_task_run(10, "codex".into(), false));
+        // Duplicate task run is rejected while in flight.
+        assert!(!extra.begin_task_run(11, "claude-code".into(), true));
+        // Independent cancel for the running agent succeeds without being blocked by task_run.
+        assert!(extra.begin_task_cancel(12, "codex".into(), "running", "install"));
+        assert!(extra.running_task_for("codex").unwrap().cancel_requested);
+        // Duplicate cancel is rejected while cancel is in flight.
+        assert!(!extra.begin_task_cancel(13, "codex".into(), "running", "install"));
+    }
+
+    #[test]
+    fn out_of_order_cancel_and_run_responses_do_not_misreport_or_clobber_other_agent() {
+        let t = test_theme(false);
+        let mut extra = LiveAgentsExtra::default();
+        assert!(extra.begin_task_run(20, "codex".into(), true));
+        assert!(extra.begin_task_cancel(21, "codex".into(), "running", "update"));
+        // User opens confirmation for another agent while codex is cancelling.
+        extra.task_confirm = Some(LiveAgentTaskConfirm::LoadingInstall("claude-code".into()));
+
+        // Cancel returns first, then update resolves with cancelled outcome.
+        let cancel_res = extra.finish_task_cancel(
+            21,
+            &Ok(json!({"agentId": "codex", "status": "cancelled"})),
+            t,
+        );
+        assert!(cancel_res.is_some());
+        assert_eq!(
+            extra
+                .task_confirm
+                .as_ref()
+                .map(LiveAgentTaskConfirm::agent_id),
+            Some("claude-code")
+        );
+
+        let run_res = extra.finish_task_run(
+            20,
+            &Ok(json!({"agentId": "codex", "outcome": "cancelled"})),
+            t,
+        );
+        assert!(run_res.is_some());
+        assert!(!extra.has_running_task());
+        assert_eq!(
+            extra
+                .task_confirm
+                .as_ref()
+                .map(LiveAgentTaskConfirm::agent_id),
+            Some("claude-code")
+        );
+        assert!(
+            extra
+                .last_updates_note
+                .as_deref()
+                .is_some_and(|s| s.contains("cancelled"))
+        );
+
+        // Reverse order: run succeeds first, then late cancel sees already_ended.
+        assert!(extra.begin_task_run(30, "codex".into(), false));
+        assert!(extra.begin_task_cancel(31, "codex".into(), "running", "install"));
+        assert!(
+            extra
+                .finish_task_run(
+                    30,
+                    &Ok(json!({"agentId": "codex", "outcome": "succeeded"})),
+                    t
+                )
+                .is_some()
+        );
+        assert!(
+            extra
+                .finish_task_cancel(
+                    31,
+                    &Ok(json!({"agentId": "codex", "status": "already_ended"})),
+                    t,
+                )
+                .is_some()
+        );
+        assert!(
+            extra
+                .last_updates_note
+                .as_deref()
+                .is_some_and(|s| s.contains("already ended"))
+        );
+    }
+
+    #[test]
+    fn disconnect_clears_tokens_and_ignores_stale_responses() {
+        let t = test_theme(false);
+        let mut extra = LiveAgentsExtra::default();
+        assert!(extra.begin_task_run(40, "codex".into(), false));
+        assert!(extra.begin_task_cancel(41, "codex".into(), "running", "install"));
+        extra.clear();
+        assert!(!extra.has_running_task());
+        assert!(!extra.cancelling_for("codex"));
+        assert!(
+            extra
+                .finish_task_run(
+                    40,
+                    &Ok(json!({"agentId": "codex", "outcome": "succeeded"})),
+                    t
+                )
+                .is_none()
+        );
+        assert!(
+            extra
+                .finish_task_cancel(
+                    41,
+                    &Ok(json!({"agentId": "codex", "status": "cancelled"})),
+                    t
+                )
+                .is_none()
+        );
+        assert!(extra.last_updates_note.is_none());
+    }
+
+    #[test]
+    fn cancel_status_distinguishes_not_started_cleared_and_mismatch() {
+        let t = test_theme(false);
+        let mut extra = LiveAgentsExtra::default();
+
+        assert!(extra.begin_task_cancel(50, "codex".into(), "running", "install"));
+        extra.finish_task_cancel(
+            50,
+            &Ok(json!({"agentId": "codex", "status": "not_started"})),
+            t,
+        );
+        assert!(
+            extra
+                .last_updates_note
+                .as_deref()
+                .is_some_and(|s| s.contains("before the host started"))
+        );
+
+        assert!(extra.begin_task_cancel(51, "codex".into(), "failed", "install"));
+        extra.finish_task_cancel(51, &Ok(json!({"agentId": "codex", "status": "cleared"})), t);
+        assert!(
+            extra
+                .last_updates_note
+                .as_deref()
+                .is_some_and(|s| s.contains("Cleared failed"))
+        );
+
+        assert!(extra.begin_task_cancel(52, "codex".into(), "failed", "install"));
+        extra.finish_task_cancel(
+            52,
+            &Ok(json!({"agentId": "codex", "status": "mismatch"})),
+            t,
+        );
+        assert!(
+            extra
+                .last_env_error
+                .as_deref()
+                .is_some_and(|s| s.contains("no other task was cancelled"))
+        );
     }
 }

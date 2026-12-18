@@ -41,10 +41,16 @@ import {
 } from '../../../src/host-services/settings-schema'
 import {
   buildAgentsOverview,
+  findActiveAgentStatus,
+  isSafeInstallRouteId,
   isUnsupportedPortError,
   mapAgentHostError,
   projectAgentDetails,
   projectAutoCompact,
+  projectInstallOffer,
+  projectUpdatePlan,
+  verifyInstallPostStatus,
+  verifyUpdatePostStatus,
 } from './live-settings-agents'
 import { PreviewError } from './protocol'
 import type { ServiceContext } from './live-services'
@@ -783,6 +789,12 @@ export class LiveSettings {
 // UsageStatus.logs or import errors verbatim to the client.
 export class SettingsService {
   private readonly unsubscribeExternal?: () => void
+  private activeTask: {
+    agentId: AgentId
+    kind: 'install' | 'update'
+    phase: 'precheck' | 'running' | 'postcheck'
+    cancelRequested: boolean
+  } | null = null
 
   constructor(
     private readonly ctx: ServiceContext,
@@ -1074,6 +1086,264 @@ export class SettingsService {
           throw mapAgentHostError(error, 'request_failed')
         }
       }
+      case 'agentInstallOffer': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        try {
+          const statuses = await this.ctx.port.request('agents.list', undefined)
+          const status = findActiveAgentStatus(statuses, agentId)
+          if (!status) throw new PreviewError('not_found')
+          const offer = await this.ctx.port.request('agents.installOffer', { agentId })
+          const disabled =
+            status.disabled === true || this.settings.snapshot().disabledAgents.includes(agentId)
+          return projectInstallOffer(agentId, status, offer, disabled)
+        } catch (error) {
+          throw mapAgentHostError(error, 'request_failed')
+        }
+      }
+      case 'agentInstall': {
+        if (
+          Object.keys(data).length !== 5 ||
+          data.confirmed !== true ||
+          !isSafeInstallRouteId(data.routeId) ||
+          typeof data.fingerprint !== 'string' ||
+          !/^[0-9a-f]{16}$/.test(data.fingerprint)
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        const routeId = data.routeId
+        const fingerprint = data.fingerprint
+        const task: {
+          agentId: AgentId
+          kind: 'install'
+          phase: 'precheck' | 'running' | 'postcheck'
+          cancelRequested: boolean
+        } = { agentId, kind: 'install', phase: 'precheck', cancelRequested: false }
+        this.activeTask = task
+        try {
+          // Re-read real host status and install offer immediately before executing.
+          const statuses = await this.ctx.port.request('agents.list', undefined)
+          const status = findActiveAgentStatus(statuses, agentId)
+          if (!status) throw new PreviewError('not_found')
+          if (status.task?.state === 'running') throw new PreviewError('session_busy')
+          const disabled =
+            status.disabled === true || this.settings.snapshot().disabledAgents.includes(agentId)
+          const offer = await this.ctx.port.request('agents.installOffer', { agentId })
+          const fresh = projectInstallOffer(agentId, status, offer, disabled)
+          const route = fresh.routes.find((item) => item.id === routeId)
+          if (
+            !fresh.eligible ||
+            !route ||
+            !route.installable ||
+            route.fingerprint !== fingerprint
+          ) {
+            throw new PreviewError('conflict')
+          }
+          if (task.cancelRequested) {
+            const postStatuses = await this.ctx.port.request('agents.list', undefined)
+            const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+              statuses: postStatuses,
+            })
+            return { agentId, outcome: 'cancelled', overview }
+          }
+          task.phase = 'running'
+          await this.ctx.port.request(
+            'agents.install',
+            routeId === 'copy' ? { agentId } : { agentId, method: routeId },
+          )
+          task.phase = 'postcheck'
+          const postStatuses = await this.ctx.port.request('agents.list', undefined)
+          const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+            statuses: postStatuses,
+          })
+          const postStatus = findActiveAgentStatus(postStatuses, agentId)
+          const updated = overview.agents.find((item) => item.id === agentId)
+          const outcome = verifyInstallPostStatus(postStatus, updated, route, task.cancelRequested)
+          return { agentId, outcome, overview }
+        } catch (error) {
+          throw mapAgentHostError(error, 'request_failed')
+        } finally {
+          if (this.activeTask === task) this.activeTask = null
+        }
+      }
+      case 'agentUpdatePlan': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        try {
+          const statuses = await this.ctx.port.request('agents.list', undefined)
+          const status = findActiveAgentStatus(statuses, agentId)
+          if (!status) throw new PreviewError('not_found')
+          const disabled =
+            status.disabled === true || this.settings.snapshot().disabledAgents.includes(agentId)
+          return projectUpdatePlan(agentId, status, disabled)
+        } catch (error) {
+          throw mapAgentHostError(error, 'request_failed')
+        }
+      }
+      case 'agentUpdate': {
+        if (
+          Object.keys(data).length !== 4 ||
+          data.confirmed !== true ||
+          typeof data.fingerprint !== 'string' ||
+          !/^[0-9a-f]{16}$/.test(data.fingerprint)
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        const fingerprint = data.fingerprint
+        const task: {
+          agentId: AgentId
+          kind: 'update'
+          phase: 'precheck' | 'running' | 'postcheck'
+          cancelRequested: boolean
+        } = { agentId, kind: 'update', phase: 'precheck', cancelRequested: false }
+        this.activeTask = task
+        try {
+          // Re-read real host status immediately before updating to reject busy or version drift.
+          const statuses = await this.ctx.port.request('agents.list', undefined)
+          const status = findActiveAgentStatus(statuses, agentId)
+          if (!status) throw new PreviewError('not_found')
+          if (status.task?.state === 'running') throw new PreviewError('session_busy')
+          const disabled =
+            status.disabled === true || this.settings.snapshot().disabledAgents.includes(agentId)
+          const plan = projectUpdatePlan(agentId, status, disabled)
+          if (!plan.eligible || plan.fingerprint !== fingerprint) {
+            throw new PreviewError('conflict')
+          }
+          if (task.cancelRequested) {
+            const postStatuses = await this.ctx.port.request('agents.list', undefined)
+            const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+              statuses: postStatuses,
+            })
+            return { agentId, outcome: 'cancelled', overview }
+          }
+          task.phase = 'running'
+          await this.ctx.port.request('agents.update', { agentId })
+          task.phase = 'postcheck'
+          const postStatuses = await this.ctx.port.request('agents.list', undefined)
+          const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+            statuses: postStatuses,
+          })
+          const postStatus = findActiveAgentStatus(postStatuses, agentId)
+          const updated = overview.agents.find((item) => item.id === agentId)
+          const outcome = verifyUpdatePostStatus(postStatus, updated, plan, task.cancelRequested)
+          return { agentId, outcome, overview }
+        } catch (error) {
+          throw mapAgentHostError(error, 'request_failed')
+        } finally {
+          if (this.activeTask === task) this.activeTask = null
+        }
+      }
+      case 'agentCancelTask': {
+        const expectedState = data.expectedState
+        const expectedKind = data.expectedKind
+        if (
+          Object.keys(data).length !== 4 ||
+          (expectedState !== 'running' && expectedState !== 'failed') ||
+          (expectedKind !== 'install' && expectedKind !== 'update')
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        try {
+          // Re-verify real host task state and kind before cancelling to avoid hitting a next task.
+          const statuses = await this.ctx.port.request('agents.list', undefined)
+          const status = findActiveAgentStatus(statuses, agentId)
+          if (!status) throw new PreviewError('not_found')
+          const hostTask = status.task
+          if (expectedState === 'running') {
+            if (hostTask?.state === 'running') {
+              if (hostTask.kind !== expectedKind) {
+                const overview = await buildAgentsOverview(
+                  this.ctx.port,
+                  this.settings.snapshot(),
+                  { statuses },
+                )
+                return { agentId, status: 'mismatch', overview }
+              }
+              if (
+                this.activeTask &&
+                this.activeTask.agentId === agentId &&
+                this.activeTask.kind === expectedKind
+              ) {
+                this.activeTask.cancelRequested = true
+              }
+              await this.ctx.port.request('agents.cancelTask', { agentId })
+              const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+              return { agentId, status: 'cancelled', overview }
+            }
+            if (hostTask?.state === 'failed') {
+              const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+                statuses,
+              })
+              return { agentId, status: 'already_ended', overview }
+            }
+            if (
+              this.activeTask &&
+              this.activeTask.agentId === agentId &&
+              this.activeTask.kind === expectedKind &&
+              this.activeTask.phase === 'precheck'
+            ) {
+              this.activeTask.cancelRequested = true
+              const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+                statuses,
+              })
+              return { agentId, status: 'not_started', overview }
+            }
+            const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+              statuses,
+            })
+            return { agentId, status: 'already_ended', overview }
+          }
+          // expectedState === 'failed': only clear a matching failed task, never cancel a running one.
+          if (hostTask?.state === 'failed' && hostTask.kind === expectedKind) {
+            await this.ctx.port.request('agents.cancelTask', { agentId })
+            const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+            return { agentId, status: 'cleared', overview }
+          }
+          if (hostTask === null) {
+            const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+              statuses,
+            })
+            return { agentId, status: 'already_ended', overview }
+          }
+          const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+            statuses,
+          })
+          return { agentId, status: 'mismatch', overview }
+        } catch (error) {
+          throw mapAgentHostError(error, 'request_failed')
+        }
+      }
+      case 'agentSkipUpdate': {
+        if (
+          Object.keys(data).length !== 3 ||
+          typeof data.fingerprint !== 'string' ||
+          !/^[0-9a-f]{16}$/.test(data.fingerprint)
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        try {
+          const statuses = await this.ctx.port.request('agents.list', undefined)
+          const status = findActiveAgentStatus(statuses, agentId)
+          if (!status) throw new PreviewError('not_found')
+          const disabled =
+            status.disabled === true || this.settings.snapshot().disabledAgents.includes(agentId)
+          const plan = projectUpdatePlan(agentId, status, disabled)
+          if (!plan.eligible || plan.fingerprint !== data.fingerprint) {
+            throw new PreviewError('conflict')
+          }
+          await this.ctx.port.request('agents.skipUpdate', { agentId })
+          return await buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+        } catch (error) {
+          throw mapAgentHostError(error, 'request_failed')
+        }
+      }
+      case 'agentUnskipUpdate': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        try {
+          await this.ctx.port.request('agents.unskipUpdate', { agentId })
+          return await buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+        } catch (error) {
+          throw mapAgentHostError(error, 'request_failed')
+        }
+      }
       case 'agentRemove': {
         if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
         await this.settings.mutate((current) => withoutAgent(current, agentId), true)
@@ -1106,6 +1376,13 @@ export class SettingsService {
         action === 'agentSetPinnedModels' ||
         action === 'agentAutoCompact' ||
         action === 'agentSetAutoCompact' ||
+        action === 'agentInstallOffer' ||
+        action === 'agentInstall' ||
+        action === 'agentUpdatePlan' ||
+        action === 'agentUpdate' ||
+        action === 'agentCancelTask' ||
+        action === 'agentSkipUpdate' ||
+        action === 'agentUnskipUpdate' ||
         action === 'agentRemove')
     // Registration installs settings.apply. Reads can restore the workspace while it runs.
     if (
