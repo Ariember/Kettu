@@ -15,7 +15,7 @@ import type {
 } from '@shared/usage'
 import { isAgyPlaceholderModel, resolveAgyModelName } from '../acp/agy-proto'
 import { transaction } from '../sqlite'
-import { normalizeModel, PRICES, type FileCursor, type UsageRow } from './model'
+import { normalizeModel, priceFor, PRICES, type FileCursor, type UsageRow } from './model'
 import { buildTurnUsage, parseTurnEntryId } from './record'
 import { keepsNewer } from './rows'
 
@@ -464,7 +464,7 @@ function upgradeToV8(db: DatabaseSync): void {
 }
 
 /** The price list the queries join, in a temporary table of this connection. */
-function fillPrices(db: DatabaseSync): void {
+function fillPrices(db: DatabaseSync): Set<string> {
   db.exec(`CREATE TEMP TABLE IF NOT EXISTS prices (
     model TEXT PRIMARY KEY,
     input REAL NOT NULL,
@@ -474,8 +474,9 @@ function fillPrices(db: DatabaseSync): void {
     cache_write_1h REAL
   )`)
   const insert = db.prepare(`
-    INSERT OR REPLACE INTO prices (model, input, output, cache_read, cache_write, cache_write_1h)
+    INSERT OR REPLACE INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
     VALUES (?, ?, ?, ?, ?, ?)`)
+  const checked = new Set<string>()
   for (const [model, price] of Object.entries(PRICES.models)) {
     insert.run(
       model,
@@ -485,7 +486,27 @@ function fillPrices(db: DatabaseSync): void {
       price.cacheWrite,
       price.cacheWrite1h ?? null,
     )
+    checked.add(model)
   }
+  // Resolve stored variant model names (effort/routing/preview suffixes) with `priceFor` so SQL
+  // aggregations match per-turn pricing without duplicating suffix rules in SQLite.
+  for (const row of db.prepare('SELECT DISTINCT model FROM buckets').all()) {
+    const model = String(row.model)
+    if (!model || checked.has(model)) continue
+    const price = priceFor(model)
+    if (price) {
+      insert.run(
+        model,
+        price.input,
+        price.output,
+        price.cacheRead,
+        price.cacheWrite,
+        price.cacheWrite1h ?? null,
+      )
+    }
+    checked.add(model)
+  }
+  return checked
 }
 
 // SQLite's primary result codes, the low byte of node:sqlite's `errcode`.
@@ -718,6 +739,9 @@ function prepareAll(db: DatabaseSync) {
     deleteCursorsLike: sql('DELETE FROM cursors WHERE agent_id LIKE ?'),
     deleteSourceRows: sql('DELETE FROM usage WHERE source = ?'),
     deleteSourceBuckets: sql('DELETE FROM buckets WHERE source = ?'),
+    insertPrice: sql(`
+      INSERT OR REPLACE INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
+      VALUES (?, ?, ?, ?, ?, ?)`),
   }
 }
 
@@ -726,6 +750,7 @@ type Statements = ReturnType<typeof prepareAll>
 export class UsageDb {
   private db: DatabaseSync | null = null
   private sql: Statements | null = null
+  private pricedModels = new Set<string>()
   private writesSinceReclaim = 0
   status: UsageDbStatus = 'ok'
 
@@ -776,7 +801,7 @@ export class UsageDb {
         this.reclaimDb(db)
       }
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;')
-      fillPrices(db)
+      this.pricedModels = fillPrices(db)
       this.sql = prepareAll(db)
       this.db = db
     } catch (error) {
@@ -873,12 +898,32 @@ export class UsageDb {
     }
   }
 
+  private ensureModelPrices(sql: Statements, rows: readonly UsageRow[]): void {
+    for (const row of rows) {
+      const { model } = row
+      if (!model || this.pricedModels.has(model)) continue
+      const price = priceFor(model)
+      if (price) {
+        sql.insertPrice.run(
+          model,
+          price.input,
+          price.output,
+          price.cacheRead,
+          price.cacheWrite,
+          price.cacheWrite1h ?? null,
+        )
+      }
+      this.pricedModels.add(model)
+    }
+  }
+
   /**
    * Stores rows, adding each new one to its bucket and moving a grown one by the difference,
    * and the cursor they were read up to, in one transaction. Returns how many rows changed.
    */
   write(rows: readonly UsageRow[], cursor: FileCursor | null = null): number {
     return this.guard((sql, db) => {
+      this.ensureModelPrices(sql, rows)
       let changed = 0
       this.transaction(db, () => {
         for (const row of rows) {
@@ -1270,6 +1315,7 @@ export class UsageDb {
     const db = this.db
     this.db = null
     this.sql = null
+    this.pricedModels.clear()
     if (!db) return
     try {
       if (checkpoint) {
