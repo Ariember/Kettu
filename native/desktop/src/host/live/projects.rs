@@ -100,20 +100,39 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn add_project(&mut self, project: Project) -> Result<(), &'static str> {
+    fn validate_add_project<F>(&self, project: &Project, mut ignore: F) -> Result<(), &'static str>
+    where
+        F: FnMut(&str) -> bool,
+    {
         if !project.valid()
-            || self
-                .projects
-                .iter()
-                .any(|p| p.path != project.path && p.handle.is_some() && p.handle == project.handle)
+            || self.projects.iter().any(|p| {
+                p.path != project.path
+                    && !ignore(&p.path)
+                    && p.handle.is_some()
+                    && p.handle == project.handle
+            })
         {
             return Err("invalid_request");
         }
+        Ok(())
+    }
+
+    fn insert_validated_project(&mut self, project: Project) {
         self.project_pins
             .retain(|_, target| target.path != project.path);
         self.projects.retain(|p| p.path != project.path);
         self.projects.insert(0, project);
+    }
+
+    pub(super) fn add_project(&mut self, project: Project) -> Result<(), &'static str> {
+        self.validate_add_project(&project, |_| false)?;
+        self.insert_validated_project(project);
         Ok(())
+    }
+
+    pub(super) fn remove_project(&mut self, path: &str) {
+        self.project_pins.retain(|_, target| target.path != path);
+        self.projects.retain(|p| p.path != path);
     }
 
     pub(crate) fn project(&self, path: &str) -> Option<&Project> {

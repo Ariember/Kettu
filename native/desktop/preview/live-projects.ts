@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
+import { platform } from 'node:process'
 import {
+  hasActiveBackgroundWork,
   isPinnedSessionSortMode,
   isSessionSortMode,
+  MAX_PINNED_PROJECT_ORDER,
+  PINNED_NO_PROJECT_KEY,
   type HostEvent,
   type NoProject,
   type PinnedSessionSortMode,
@@ -14,6 +19,7 @@ import {
   MAX_PROJECT_GROUPS,
   validateProjectGroupName,
 } from '@shared/project-groups'
+import { isAbsolutePath } from '../../../src/agent-host/paths'
 import { liveProject, projectPath } from './live-protocol'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
@@ -41,16 +47,37 @@ export interface SafeProjectMeta {
   lastActivityAt?: number
 }
 
+export interface SafeArchivedProject {
+  path: string
+  name: string
+  missing: boolean
+  archivedAt: number
+  handle: string
+}
+
 export interface SafeNoProjectMeta {
   pinnedAt: number | null
   sessionSort?: SessionSortMode
   pinnedSessionSort?: PinnedSessionSortMode
+  pinnedProjectOrder?: string[]
 }
 
 interface Snapshot {
   groups: SafeProjectGroup[]
   projects: SafeProjectMeta[]
+  archivedProjects: SafeArchivedProject[]
   noProject: SafeNoProjectMeta
+}
+
+export function projectKey(value: string): string {
+  const api = platform === 'win32' ? path.win32 : path.posix
+  const resolved = api.resolve(value)
+  return platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+export function sameProjectPath(a: string, b: string): boolean {
+  if (!a || !b || !isAbsolutePath(a, platform) || !isAbsolutePath(b, platform)) return false
+  return projectKey(a) === projectKey(b)
 }
 
 function validPin(value: unknown): value is number | null {
@@ -71,9 +98,14 @@ function checkFields(raw: Record<string, unknown>, allowed: readonly string[]): 
   }
 }
 
-function activeProject(projects: Project[], path: string): Project | undefined {
-  const matches = projects.filter((project) => project.path === path)
+function activeProject(projects: Project[], targetPath: string): Project | undefined {
+  const matches = projects.filter((project) => sameProjectPath(project.path, targetPath))
   return matches.length === 1 && matches[0]?.archivedAt == null ? matches[0] : undefined
+}
+
+function archivedProject(projects: Project[], targetPath: string): Project | undefined {
+  const matches = projects.filter((project) => sameProjectPath(project.path, targetPath))
+  return matches.length === 1 && validNonNegInt(matches[0]?.archivedAt) ? matches[0] : undefined
 }
 
 function projectGroup(raw: unknown): SafeProjectGroup {
@@ -140,7 +172,10 @@ function projectMeta(raw: Project, validGroupIds: ReadonlySet<string>): SafeProj
   }
 }
 
-function projectNoProject(raw: NoProject | unknown): SafeNoProjectMeta {
+function projectNoProject(
+  raw: NoProject | unknown,
+  activeByKey: ReadonlyMap<string, string>,
+): SafeNoProjectMeta {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new PreviewError('request_failed')
   }
@@ -152,10 +187,34 @@ function projectNoProject(raw: NoProject | unknown): SafeNoProjectMeta {
   const pinnedSessionSort = isPinnedSessionSortMode(record.pinnedSessionSort)
     ? record.pinnedSessionSort
     : undefined
+  let pinnedProjectOrder: string[] | undefined
+  if (Array.isArray(record.pinnedProjectOrder)) {
+    const seen = new Set<string>()
+    const filtered: string[] = []
+    for (const entry of record.pinnedProjectOrder) {
+      if (typeof entry !== 'string' || !entry) continue
+      if (entry === PINNED_NO_PROJECT_KEY) {
+        if (!seen.has(entry)) {
+          seen.add(entry)
+          filtered.push(entry)
+        }
+      } else if (isAbsolutePath(entry, platform)) {
+        const key = projectKey(entry)
+        const canonical = activeByKey.get(key)
+        if (canonical && !seen.has(key)) {
+          seen.add(key)
+          filtered.push(canonical)
+        }
+      }
+      if (filtered.length >= MAX_PINNED_PROJECT_ORDER) break
+    }
+    if (filtered.length > 0) pinnedProjectOrder = filtered
+  }
   return {
     pinnedAt: record.pinnedAt,
     ...(sessionSort !== undefined && { sessionSort }),
     ...(pinnedSessionSort !== undefined && { pinnedSessionSort }),
+    ...(pinnedProjectOrder !== undefined && { pinnedProjectOrder }),
   }
 }
 
@@ -179,38 +238,128 @@ function validateProjectNameInput(raw: unknown): string | null {
   return raw
 }
 
-// Only catalog, add and restore may register roots. A pin is host metadata, so a
-// missing folder can still be pinned without granting access to its files.
+interface ArchivedEntry {
+  path: string
+  archivedAt: number
+  handle: string
+}
+
+// Only catalog, add, restore and confirmed unarchive may register active roots.
+// Archived entries stay in a separate handle table and never grant folder access.
 export class ProjectDirectory {
   private readonly projects = new Map<string, ListedProject>()
+  private readonly archived = new Map<string, ArchivedEntry>()
 
-  get(path: string): ListedProject | undefined {
-    return this.projects.get(path)
+  get(targetPath: string): ListedProject | undefined {
+    if (!targetPath || !isAbsolutePath(targetPath, platform)) return undefined
+    const row = this.projects.get(projectKey(targetPath))
+    return row && row.archivedAt == null ? row : undefined
   }
 
   track(project: Project): ListedProject {
-    if (project.archivedAt != null || !project.path) throw new PreviewError('project_unavailable')
-    if (project.pinnedAt !== undefined && !validPin(project.pinnedAt))
+    if (project.archivedAt != null || !project.path || !isAbsolutePath(project.path, platform)) {
+      throw new PreviewError('project_unavailable')
+    }
+    if (project.pinnedAt !== undefined && !validPin(project.pinnedAt)) {
       throw new PreviewError('request_failed')
+    }
+    const key = projectKey(project.path)
+    this.archived.delete(key)
     const handle = project.pinnedAt === undefined ? undefined : randomUUID()
     const row = { ...project, handle }
-    this.projects.set(row.path, row)
+    this.projects.set(key, row)
     return row
   }
 
   catalog(projects: Project[]) {
     const seen = new Set<string>()
     return projects.flatMap((project) => {
-      if (seen.has(project.path)) throw new PreviewError('conflict')
-      seen.add(project.path)
+      if (!project.path || !isAbsolutePath(project.path, platform)) {
+        throw new PreviewError('request_failed')
+      }
+      const key = projectKey(project.path)
+      if (seen.has(key)) throw new PreviewError('conflict')
+      seen.add(key)
       return project.archivedAt == null ? [liveProject(this.track(project))] : []
     })
   }
 
   forPin(handle: string): ListedProject | undefined {
     for (const row of this.projects.values()) {
-      if (row.handle === handle) return row
+      if (row.archivedAt == null && row.handle === handle) return row
     }
+  }
+
+  revoke(targetPath: string): void {
+    if (!targetPath || !isAbsolutePath(targetPath, platform)) return
+    const key = projectKey(targetPath)
+    const row = this.projects.get(key)
+    if (row) {
+      row.handle = undefined
+      row.archivedAt = row.archivedAt ?? 0
+      this.projects.delete(key)
+    }
+  }
+
+  // Revokes already-tracked roots reported as archived; never adds unknown roots.
+  revokeArchived(projects: Project[]): void {
+    for (const project of projects) {
+      if (project && typeof project.path === 'string' && project.archivedAt != null) {
+        this.revoke(project.path)
+      }
+    }
+  }
+
+  // Tracks opaque connection-local handles for archived projects without registering active roots.
+  syncArchived(projects: Project[]): SafeArchivedProject[] {
+    const nextKeys = new Set<string>()
+    const out: SafeArchivedProject[] = []
+    for (const project of projects) {
+      if (!project || typeof project !== 'object' || project.archivedAt == null) continue
+      if (
+        typeof project.path !== 'string' ||
+        !isAbsolutePath(project.path, platform) ||
+        typeof project.name !== 'string' ||
+        typeof project.missing !== 'boolean' ||
+        !validNonNegInt(project.archivedAt)
+      ) {
+        throw new PreviewError('request_failed')
+      }
+      const key = projectKey(project.path)
+      if (nextKeys.has(key)) throw new PreviewError('conflict')
+      nextKeys.add(key)
+      this.revoke(project.path)
+      const prev = this.archived.get(key)
+      const entry: ArchivedEntry =
+        prev && prev.path === project.path && prev.archivedAt === project.archivedAt
+          ? prev
+          : { path: project.path, archivedAt: project.archivedAt, handle: randomUUID() }
+      this.archived.set(key, entry)
+      out.push({
+        path: project.path,
+        name: project.name,
+        missing: project.missing,
+        archivedAt: project.archivedAt,
+        handle: entry.handle,
+      })
+    }
+    for (const key of this.archived.keys()) {
+      if (!nextKeys.has(key)) this.archived.delete(key)
+    }
+    out.sort((a, b) => b.archivedAt - a.archivedAt || a.name.localeCompare(b.name))
+    return out
+  }
+
+  forUnarchive(handle: string): ArchivedEntry | undefined {
+    for (const [key, entry] of this.archived.entries()) {
+      if (entry.handle === handle) {
+        return this.projects.has(key) ? undefined : entry
+      }
+    }
+  }
+
+  clearArchived(): void {
+    this.archived.clear()
   }
 }
 
@@ -228,11 +377,13 @@ export class ProjectsService {
   async close(): Promise<void> {
     this.closed = true
     this.subscribed = false
+    this.ctx.projectDirectory?.clearArchived()
   }
 
   receive(event: HostEvent): void {
     if (this.closed || event.type !== 'projects.changed') return
     this.eventSeq += 1
+    this.ctx.projectDirectory?.revokeArchived(event.projects)
     if (this.reading) {
       const current = activeProject(event.projects, this.reading.path)
       if (!current || !validPin(current.pinnedAt)) this.reading.invalid = true
@@ -246,15 +397,15 @@ export class ProjectsService {
   private authorize(handle: unknown): { handle: string; row: ListedProject; path: string } {
     if (!validHandle(handle)) throw new PreviewError('invalid_request')
     const row = this.ctx.projectForPin(handle)
-    if (!row) throw new PreviewError('project_unavailable')
+    if (!row || row.archivedAt != null) throw new PreviewError('project_unavailable')
     return { handle, row, path: projectPath(row.path) }
   }
 
-  private async readPin(path: string) {
-    this.reading = { path }
+  private async readPin(targetPath: string) {
+    this.reading = { path: targetPath }
     try {
       const projects = await this.ctx.port.request('projects.list', undefined)
-      const current = activeProject(projects, path)
+      const current = activeProject(projects, targetPath)
       if (!current) throw new PreviewError('project_unavailable')
       if (!validPin(current.pinnedAt)) throw new PreviewError('request_failed')
       const { invalid, changed } = this.reading
@@ -273,6 +424,7 @@ export class ProjectsService {
   }): Promise<Project> {
     const seqBefore = this.eventSeq
     const projects = await this.ctx.port.request('projects.list', undefined)
+    if (this.closed) throw new PreviewError('operation_restricted')
     if (this.eventSeq !== seqBefore) throw new PreviewError('conflict')
     if (this.ctx.projectForPin(target.handle) !== target.row) {
       throw new PreviewError('conflict')
@@ -305,18 +457,29 @@ export class ProjectsService {
       const groups = projectGroups(rawGroups)
       const validGroupIds = new Set(groups.map((group) => group.id))
       const seen = new Set<string>()
+      const activeByKey = new Map<string, string>()
       const projects: SafeProjectMeta[] = []
       for (const project of rawProjects) {
-        if (!project || typeof project !== 'object' || typeof project.path !== 'string') {
+        if (
+          !project ||
+          typeof project !== 'object' ||
+          typeof project.path !== 'string' ||
+          !isAbsolutePath(project.path, platform)
+        ) {
           throw new PreviewError('request_failed')
         }
-        if (seen.has(project.path)) throw new PreviewError('conflict')
-        seen.add(project.path)
+        const key = projectKey(project.path)
+        if (seen.has(key)) throw new PreviewError('conflict')
+        seen.add(key)
         if (project.archivedAt != null) continue
+        activeByKey.set(key, project.path)
         projects.push(projectMeta(project, validGroupIds))
       }
-      const noProject = projectNoProject(rawNoProject)
-      return { groups, projects, noProject }
+      const archivedProjects = this.ctx.projectDirectory
+        ? this.ctx.projectDirectory.syncArchived(rawProjects)
+        : []
+      const noProject = projectNoProject(rawNoProject, activeByKey)
+      return { groups, projects, archivedProjects, noProject }
     }
     throw new PreviewError('conflict')
   }
@@ -348,6 +511,14 @@ export class ProjectsService {
           return await this.handleUpdate(raw)
         case 'setSessionSort':
           return await this.handleSetSessionSort(raw)
+        case 'setPinnedOrder':
+          return await this.handleSetPinnedOrder(raw)
+        case 'rescan':
+          return await this.handleRescan(raw)
+        case 'archive':
+          return await this.handleArchive(raw)
+        case 'unarchive':
+          return await this.handleUnarchive(raw)
         default:
           throw new PreviewError('unsupported_op')
       }
@@ -362,14 +533,14 @@ export class ProjectsService {
     if (!validHandle(handle) || typeof pinned !== 'boolean')
       throw new PreviewError('invalid_request')
     const row = this.ctx.projectForPin(handle)
-    if (!row) throw new PreviewError('project_unavailable')
-    const path = projectPath(row.path)
-    const before = await this.readPin(path)
+    if (!row || row.archivedAt != null) throw new PreviewError('project_unavailable')
+    const targetPath = projectPath(row.path)
+    const before = await this.readPin(targetPath)
     if (this.ctx.projectForPin(handle) !== row || before !== row.pinnedAt)
       throw new PreviewError('conflict')
-    await this.ctx.port.request('projects.pin', { path, pinned })
+    await this.ctx.port.request('projects.pin', { path: targetPath, pinned })
     // projects.pin returns void, and projects.changed can precede a failed reply.
-    const after = await this.readPin(path)
+    const after = await this.readPin(targetPath)
     if (this.ctx.projectForPin(handle) !== row || (after !== null) !== pinned)
       throw new PreviewError('conflict')
     row.pinnedAt = after
@@ -410,7 +581,7 @@ export class ProjectsService {
       if (this.ctx.projectForPin(target.handle) !== target.row) {
         throw new PreviewError('conflict')
       }
-      const moved = snapshot.projects.find((entry) => entry.path === target.path)
+      const moved = snapshot.projects.find((entry) => sameProjectPath(entry.path, target.path))
       if (!moved || moved.groupId !== group.id) {
         throw new PreviewError('conflict')
       }
@@ -498,7 +669,7 @@ export class ProjectsService {
       raw.beforeHandle === undefined || raw.beforeHandle === null
         ? null
         : this.authorize(raw.beforeHandle)
-    if (beforeTarget && beforeTarget.path === target.path) {
+    if (beforeTarget && sameProjectPath(beforeTarget.path, target.path)) {
       throw new PreviewError('invalid_request')
     }
     let groupId: string | null | undefined
@@ -536,7 +707,7 @@ export class ProjectsService {
     if (this.ctx.projectForPin(target.handle) !== target.row) {
       throw new PreviewError('conflict')
     }
-    const moved = snapshot.projects.find((entry) => entry.path === target.path)
+    const moved = snapshot.projects.find((entry) => sameProjectPath(entry.path, target.path))
     if (!moved) throw new PreviewError('conflict')
     if (groupId !== undefined && (moved.groupId ?? null) !== groupId) {
       throw new PreviewError('conflict')
@@ -579,7 +750,7 @@ export class ProjectsService {
     if (
       !updated ||
       typeof updated !== 'object' ||
-      updated.path !== target.path ||
+      !sameProjectPath(updated.path, target.path) ||
       updated.archivedAt != null ||
       typeof updated.name !== 'string'
     ) {
@@ -589,7 +760,7 @@ export class ProjectsService {
     if (this.ctx.projectForPin(target.handle) !== target.row) {
       throw new PreviewError('conflict')
     }
-    const confirmed = snapshot.projects.find((entry) => entry.path === target.path)
+    const confirmed = snapshot.projects.find((entry) => sameProjectPath(entry.path, target.path))
     if (!confirmed || confirmed.name !== updated.name) {
       throw new PreviewError('conflict')
     }
@@ -616,7 +787,7 @@ export class ProjectsService {
       if (this.ctx.projectForPin(target.handle) !== target.row) {
         throw new PreviewError('conflict')
       }
-      const confirmed = snapshot.projects.find((entry) => entry.path === target.path)
+      const confirmed = snapshot.projects.find((entry) => sameProjectPath(entry.path, target.path))
       if (!confirmed || (confirmed.sessionSort ?? 'activity') !== sort) {
         throw new PreviewError('conflict')
       }
@@ -645,5 +816,194 @@ export class ProjectsService {
       return { action: 'setSessionSort', ...snapshot }
     }
     throw new PreviewError('invalid_request')
+  }
+
+  private async handleSetPinnedOrder(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handles'])
+    const rawHandles = raw.handles
+    if (
+      !Array.isArray(rawHandles) ||
+      rawHandles.length === 0 ||
+      rawHandles.length > MAX_PINNED_PROJECT_ORDER
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    const seen = new Set<string>()
+    const resolved: Array<
+      { kind: 'noProject' } | { kind: 'project'; handle: string; row: ListedProject; path: string }
+    > = []
+    for (const item of rawHandles) {
+      if (item === PINNED_NO_PROJECT_KEY) {
+        if (seen.has(item)) throw new PreviewError('invalid_request')
+        seen.add(item)
+        resolved.push({ kind: 'noProject' })
+      } else {
+        const target = this.authorize(item)
+        const key = projectKey(target.path)
+        if (seen.has(key)) throw new PreviewError('invalid_request')
+        seen.add(key)
+        resolved.push({ kind: 'project', ...target })
+      }
+    }
+    const seqBefore = this.eventSeq
+    const currentList = await this.ctx.port.request('projects.list', undefined)
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (this.eventSeq !== seqBefore) throw new PreviewError('conflict')
+    const order: string[] = []
+    for (const entry of resolved) {
+      if (entry.kind === 'noProject') {
+        order.push(PINNED_NO_PROJECT_KEY)
+      } else {
+        if (this.ctx.projectForPin(entry.handle) !== entry.row) {
+          throw new PreviewError('conflict')
+        }
+        const current = activeProject(currentList, entry.path)
+        if (!current) throw new PreviewError('project_unavailable')
+        if (current.pinnedAt == null) throw new PreviewError('conflict')
+        order.push(current.path)
+      }
+    }
+    await this.ctx.port.request('projects.setPinnedOrder', { order })
+    const snapshot = await this.readSnapshot()
+    return { action: 'setPinnedOrder', ...snapshot }
+  }
+
+  private async handleRescan(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle'])
+    const target = this.authorize(raw.handle)
+    await this.verifyActive(target)
+    if (this.ctx.projectForPin(target.handle) !== target.row) {
+      throw new PreviewError('conflict')
+    }
+    const rescanned = await this.ctx.port.request('projects.rescan', { path: target.path })
+    if (
+      !rescanned ||
+      typeof rescanned !== 'object' ||
+      !sameProjectPath(rescanned.path, target.path) ||
+      rescanned.archivedAt != null ||
+      typeof rescanned.missing !== 'boolean'
+    ) {
+      throw new PreviewError('conflict')
+    }
+    if (this.closed || this.ctx.projectForPin(target.handle) !== target.row) {
+      throw new PreviewError('conflict')
+    }
+    target.row.missing = rescanned.missing
+    if (rescanned.repositories !== undefined) {
+      target.row.repositories = rescanned.repositories
+    }
+    const snapshot = await this.readSnapshot()
+    if (this.ctx.projectForPin(target.handle) !== target.row) {
+      throw new PreviewError('conflict')
+    }
+    return { action: 'rescan', project: liveProject(target.row), ...snapshot }
+  }
+
+  private async handleArchive(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle'])
+    const dir = this.ctx.projectDirectory
+    const isBusy = this.ctx.projectBusy
+    if (!dir || !isBusy) {
+      throw new PreviewError('operation_restricted')
+    }
+    const target = this.authorize(raw.handle)
+    if (isBusy(target.path)) throw new PreviewError('session_busy')
+    const current = await this.verifyActive(target)
+    const folders = current.folders?.length ? current.folders : [current.path]
+    if (folders.some((folder) => isBusy(folder))) {
+      throw new PreviewError('session_busy')
+    }
+    const sessions = await this.ctx.port.request('sessions.list', { excludeArchived: true })
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const ownSessions = sessions.filter(
+      (s) =>
+        s.archivedAt == null &&
+        !s.scratch &&
+        folders.some((folder) => sameProjectPath(s.projectPath, folder)),
+    )
+    if (
+      ownSessions.some(
+        (s) =>
+          s.status === 'starting' ||
+          s.status === 'running' ||
+          s.status === 'awaiting_permission' ||
+          s.permissionCount > 0 ||
+          hasActiveBackgroundWork(s) ||
+          s.workPending === true,
+      )
+    ) {
+      throw new PreviewError('session_busy')
+    }
+    if (ownSessions.length > 0) {
+      const work = await this.ctx.port.request('sessions.runningWork', {
+        sessionIds: ownSessions.map((s) => s.id),
+      })
+      if (this.closed) throw new PreviewError('operation_restricted')
+      if (work.sessions.length > 0) throw new PreviewError('session_busy')
+    }
+    if (
+      this.ctx.projectForPin(target.handle) !== target.row ||
+      folders.some((folder) => isBusy(folder))
+    ) {
+      throw new PreviewError('conflict')
+    }
+    const archived = await this.ctx.port.request('projects.archive', { path: current.path })
+    if (
+      !archived ||
+      typeof archived !== 'object' ||
+      !sameProjectPath(archived.path, current.path) ||
+      !validNonNegInt(archived.archivedAt)
+    ) {
+      throw new PreviewError('conflict')
+    }
+    dir.revoke(current.path)
+    const snapshot = await this.readSnapshot()
+    if (
+      snapshot.projects.some((p) => sameProjectPath(p.path, current.path)) ||
+      !snapshot.archivedProjects.some((p) => sameProjectPath(p.path, current.path))
+    ) {
+      throw new PreviewError('conflict')
+    }
+    return { action: 'archive', archivedPath: current.path, ...snapshot }
+  }
+
+  private async handleUnarchive(raw: Record<string, unknown>): Promise<unknown> {
+    checkFields(raw, ['action', 'handle'])
+    const dir = this.ctx.projectDirectory
+    if (!dir) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (!validHandle(raw.handle)) throw new PreviewError('invalid_request')
+    const entry = dir.forUnarchive(raw.handle)
+    if (!entry) throw new PreviewError('project_unavailable')
+    const targetPath = projectPath(entry.path)
+    const seqBefore = this.eventSeq
+    const beforeList = await this.ctx.port.request('projects.list', undefined)
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (this.eventSeq !== seqBefore) throw new PreviewError('conflict')
+    if (dir.forUnarchive(raw.handle) !== entry) throw new PreviewError('conflict')
+    const before = archivedProject(beforeList, targetPath)
+    if (!before || before.archivedAt !== entry.archivedAt) {
+      throw new PreviewError('project_unavailable')
+    }
+    const restored = await this.ctx.port.request('projects.unarchive', { path: before.path })
+    if (
+      !restored ||
+      typeof restored !== 'object' ||
+      !sameProjectPath(restored.path, before.path) ||
+      restored.archivedAt != null
+    ) {
+      throw new PreviewError('conflict')
+    }
+    const afterList = await this.ctx.port.request('projects.list', undefined)
+    if (this.closed) throw new PreviewError('operation_restricted')
+    const confirmed = activeProject(afterList, before.path)
+    if (!confirmed) throw new PreviewError('conflict')
+    const tracked = dir.track(confirmed)
+    const snapshot = await this.readSnapshot()
+    if (!snapshot.projects.some((p) => sameProjectPath(p.path, confirmed.path))) {
+      throw new PreviewError('conflict')
+    }
+    return { action: 'unarchive', project: liveProject(tracked), ...snapshot }
   }
 }

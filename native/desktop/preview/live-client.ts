@@ -2,7 +2,7 @@ import { realpath, stat } from 'node:fs/promises'
 import type { AgentStatus, HostEvent, SessionSummary } from '@shared/agent-host'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
 import { sendLiveMessage } from './live-attachments'
-import { ProjectDirectory } from './live-projects'
+import { ProjectDirectory, sameProjectPath } from './live-projects'
 import {
   liveProject,
   parseLiveRequest,
@@ -94,6 +94,23 @@ export class LiveClient {
       {
         port,
         sessionDirectory: this.sessions,
+        projectDirectory: this.projects,
+        projectBusy: (path) => {
+          if (this.closing) return true
+          const known = this.projects.get(path)
+          const roots = known?.folders?.length ? known.folders : [path]
+          const matches = (candidate: string) =>
+            roots.some((root) => sameProjectPath(candidate, root))
+          for (const [id, key] of this.bindings) {
+            if (!this.epochs.has(id)) continue
+            const s = this.sessions.get(key)
+            if (s && s.archivedAt == null && !s.scratch && matches(s.projectPath)) return true
+          }
+          for (const req of this.activeDraftChecks.values()) {
+            if (req.project && matches(req.project)) return true
+          }
+          return Boolean(this.preview?.req.project && matches(this.preview.req.project))
+        },
         projectForPin: (handle) => (this.closing ? undefined : this.projects.forPin(handle)),
         restoredProject: async (session) => {
           const row = this.sessions.get(session)
@@ -224,6 +241,7 @@ export class LiveClient {
 
   receive(event: HostEvent): void {
     if (this.closing) return
+    if (event.type === 'projects.changed') this.projects.revokeArchived(event.projects)
     this.services.receive(event)
     if (event.type === 'agent.status') {
       this.replicas.receiveAgentStatus(event.status)

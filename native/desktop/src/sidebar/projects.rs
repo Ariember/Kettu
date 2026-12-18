@@ -30,6 +30,16 @@ pub(crate) struct ProjectGroup {
     pub order: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ArchivedProject {
+    pub path: String,
+    pub name: String,
+    pub missing: bool,
+    pub archived_at: u64,
+    pub handle: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum LiveSessionSort {
@@ -74,6 +84,7 @@ pub(crate) struct ProjectMeta {
 pub(crate) struct NoProjectMeta {
     pub session_sort: LiveSessionSort,
     pub pinned_session_sort: LivePinnedSort,
+    pub pinned_project_order: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +116,19 @@ pub(crate) enum PendingOp {
     SetSessionSort {
         target: SortTarget,
     },
+    SetPinnedOrder,
+    RescanProject {
+        path: String,
+    },
+    ArchiveProject {
+        path: String,
+        name: String,
+    },
+    UnarchiveProject {
+        path: String,
+        name: String,
+        handle: String,
+    },
 }
 
 impl PendingOp {
@@ -117,6 +141,10 @@ impl PendingOp {
             Self::MoveProject { .. } => "move",
             Self::RenameProject { .. } => "update",
             Self::SetSessionSort { .. } => "setSessionSort",
+            Self::SetPinnedOrder => "setPinnedOrder",
+            Self::RescanProject { .. } => "rescan",
+            Self::ArchiveProject { .. } => "archive",
+            Self::UnarchiveProject { .. } => "unarchive",
         }
     }
 }
@@ -130,6 +158,7 @@ pub(crate) struct ProjectsMetaState {
     pub action_error: Option<String>,
     pub groups: Vec<ProjectGroup>,
     pub by_path: HashMap<String, ProjectMeta>,
+    pub archived_projects: Vec<ArchivedProject>,
     pub no_project: NoProjectMeta,
     pub reload_needed: bool,
     pub load_scheduled: Cell<bool>,
@@ -158,14 +187,21 @@ impl ProjectsMetaState {
     pub(crate) fn project_pending(&self, path: &str) -> bool {
         self.pending_ops.values().any(|op| match op {
             PendingOp::CreateGroup { assign_path } => assign_path.as_deref() == Some(path),
-            PendingOp::MoveProject { path: p, .. } | PendingOp::RenameProject { path: p } => {
-                p == path
-            }
+            PendingOp::MoveProject { path: p, .. }
+            | PendingOp::RenameProject { path: p }
+            | PendingOp::RescanProject { path: p }
+            | PendingOp::ArchiveProject { path: p, .. } => p == path,
             PendingOp::SetSessionSort {
                 target: SortTarget::Project(p),
             } => p == path,
             _ => false,
         })
+    }
+
+    pub(crate) fn unarchiving_handle(&self, handle: &str) -> bool {
+        self.pending_ops
+            .values()
+            .any(|op| matches!(op, PendingOp::UnarchiveProject { handle: h, .. } if h == handle))
     }
 
     pub(crate) fn group_pending(&self, group_id: &str) -> bool {
@@ -200,6 +236,7 @@ impl ProjectsMetaState {
         self.action_error = None;
         self.groups.clear();
         self.by_path.clear();
+        self.archived_projects.clear();
         self.no_project = NoProjectMeta::default();
         self.reload_needed = false;
         self.load_scheduled.set(false);
@@ -227,6 +264,7 @@ pub(super) enum ProjectEditor {
 pub(crate) struct SidebarProjectsState {
     pub(crate) meta: ProjectsMetaState,
     pub(crate) collapsed_groups: HashSet<String>,
+    pub(crate) confirm_archive: Option<String>,
     pub(super) editor: Option<ProjectEditor>,
     editor_sub: Option<Subscription>,
 }
@@ -239,6 +277,7 @@ impl SidebarProjectsState {
 
     pub(crate) fn disconnect(&mut self) {
         self.meta.disconnect();
+        self.confirm_archive = None;
         self.close_editor();
     }
 
@@ -246,6 +285,11 @@ impl SidebarProjectsState {
         let valid_groups: HashSet<&str> = self.meta.groups.iter().map(|g| g.id.as_str()).collect();
         self.collapsed_groups
             .retain(|id| valid_groups.contains(id.as_str()));
+        if let Some(path) = &self.confirm_archive
+            && !self.meta.by_path.contains_key(path)
+        {
+            self.confirm_archive = None;
+        }
         let close = match &self.editor {
             Some(ProjectEditor::RenameGroup { group_id, .. }) => {
                 !valid_groups.contains(group_id.as_str())
@@ -311,6 +355,14 @@ pub(crate) fn project_error_label(code: &str, t: Theme) -> &'static str {
         "conflict" => t.tr(
             "Projects changed while saving. Refreshing latest state.",
             "保存期间项目列表已变化，正在同步最新状态。",
+        ),
+        "session_busy" => t.tr(
+            "Wait for active or running sessions in this project to finish.",
+            "此项目存在活跃或运行中的会话，暂不可归档。",
+        ),
+        "operation_restricted" => t.tr(
+            "This project action is unavailable right now.",
+            "当前状态下无法执行此项目操作。",
         ),
         "invalid_request" => t.tr("Check the name and try again.", "请检查名称格式后重试。"),
         _ => t.tr(
@@ -383,6 +435,7 @@ impl Workbench {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
+        self.sidebar.projects.confirm_archive = None;
         self.sidebar.projects.editor_sub = Some(sub);
         entity
     }
@@ -753,6 +806,204 @@ impl Workbench {
             ));
             *child_ix += 1;
         }
+        scroller
+    }
+
+    pub(super) fn open_archive_project_confirm(&mut self, path: String, cx: &mut Context<Self>) {
+        self.sidebar.close_popups();
+        self.sidebar.projects.close_editor();
+        self.sidebar.projects.confirm_archive = Some(path);
+        cx.notify();
+    }
+
+    pub(super) fn append_project_archive_confirm_if_active(
+        &self,
+        mut scroller: Stateful<Div>,
+        project_key: &str,
+        child_ix: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if self.sidebar.projects.confirm_archive.as_deref() != Some(project_key) {
+            return scroller;
+        }
+        let Some(live) = &self.live else {
+            return scroller;
+        };
+        let t = self.theme;
+        let name = live.project_name(project_key);
+        let pinned = live
+            .project(project_key)
+            .is_some_and(|p| p.pinned_at().is_some());
+        let blocker = self.project_archive_blocker(project_key);
+        let path_confirm = project_key.to_owned();
+        let title = if t.zh {
+            format!("归档「{name}」？")
+        } else {
+            format!("Archive “{name}”?")
+        };
+        scroller = scroller.child(
+            col()
+                .id("projects-archive-confirm")
+                .w_full()
+                .mt(px(4.))
+                .mb(px(4.))
+                .p(px(8.))
+                .gap(px(5.))
+                .rounded(px(8.))
+                .bg(t.c("bg-surface"))
+                .border_1()
+                .border_color(t.c("border-default"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.sidebar.projects.confirm_archive = None;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("shell-ink"))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("shell-muted"))
+                        .whitespace_normal()
+                        .child(t.tr(
+                            "Hides this project from the sidebar. Its folder, settings and history stay kept and can be restored from Archived.",
+                            "项目将从侧栏隐藏，本地目录、设置与历史会话均会保留，可随时在「已归档」中恢复。",
+                        )),
+                )
+                .when(pinned, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("shell-muted"))
+                            .child(t.tr(
+                                "Its sidebar pin will be cleared.",
+                                "同时将解除此项目的侧栏置顶。",
+                            )),
+                    )
+                })
+                .when_some(blocker, |el, reason| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("danger"))
+                            .whitespace_normal()
+                            .child(reason),
+                    )
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .mt(px(2.))
+                        .gap(px(6.))
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("projects-archive-cancel")
+                                .role(Role::Button)
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                .text_size(px(11.5))
+                                .text_color(t.c("shell-muted"))
+                                .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sidebar.projects.confirm_archive = None;
+                                    cx.notify();
+                                }))
+                                .child(t.tr("Cancel", "取消")),
+                        )
+                        .child(
+                            div()
+                                .id("projects-archive-submit")
+                                .role(Role::Button)
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(blocker.is_none(), |btn| {
+                                    btn.cursor_pointer()
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .bg(t.c("shell-select"))
+                                        .text_color(t.c("shell-ink"))
+                                        .hover(|s| s.bg(t.c("shell-chip")))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.archive_live_project(&path_confirm, cx);
+                                        }))
+                                })
+                                .when(blocker.is_some(), |btn| {
+                                    btn.opacity(0.45)
+                                        .bg(t.c("shell-hover"))
+                                        .text_color(t.c("shell-faint"))
+                                })
+                                .child(t.tr("Archive", "归档项目")),
+                        ),
+                ),
+        );
+        *child_ix += 1;
+        scroller
+    }
+
+    pub(super) fn append_archived_projects_link(
+        &self,
+        mut scroller: Stateful<Div>,
+        m: Metrics,
+        child_ix: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if self.live.is_none() || self.sidebar.projects.meta.archived_projects.is_empty() {
+            return scroller;
+        }
+        let t = self.theme;
+        let count = self.sidebar.projects.meta.archived_projects.len();
+        let label = if t.zh {
+            format!("已归档项目（{count}）")
+        } else {
+            format!("Archived projects ({count})")
+        };
+        scroller = scroller.child(
+            row()
+                .id("sidebar-archived-projects-link")
+                .role(Role::Button)
+                .w_full()
+                .h(m.snap(26.0))
+                .mt(m.snap(8.0))
+                .px(m.row_pad)
+                .gap(px(6.))
+                .rounded(px(6.))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                .text_size(px(11.5))
+                .text_color(t.c("shell-faint"))
+                .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar.close_popups();
+                    this.load_archives(0, cx);
+                    this.load_live_projects_meta(cx);
+                }))
+                .child(icon("Archive01Icon", 13., t.c("shell-faint")))
+                .child(div().min_w_0().truncate().child(label)),
+        );
+        *child_ix += 1;
         scroller
     }
 
@@ -1409,6 +1660,89 @@ impl Workbench {
                     }
                 }
             }
+
+            // Reorder pinned projects when pinned_projects has >= 2 entries.
+            if ready
+                && live
+                    .project(project_key)
+                    .is_some_and(|p| p.pinned_at().is_some())
+            {
+                let mut pinned_pairs: Vec<(u64, &str)> = live
+                    .projects
+                    .iter()
+                    .filter_map(|p| p.pinned_at().map(|at| (at, p.path.as_str())))
+                    .collect();
+                pinned_pairs.sort_unstable();
+                let mut pinned: Vec<&str> = pinned_pairs.into_iter().map(|(_, p)| p).collect();
+                rows::order_pinned_projects(&mut pinned, &meta.no_project.pinned_project_order);
+                if let Some(pos) = pinned.iter().position(|&p| p == project_key) {
+                    if pos > 0 {
+                        let mut up: Vec<String> = pinned.iter().map(|&p| p.to_owned()).collect();
+                        up.swap(pos - 1, pos);
+                        items.push(
+                            self.render_popup_item(
+                                "proj-pin-move-up",
+                                "ArrowUp01Icon",
+                                t.tr("Move pinned up", "置顶上移"),
+                                None,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.sidebar.close_popups();
+                                    this.set_live_pinned_project_order(&up, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    if pos + 1 < pinned.len() {
+                        let mut down: Vec<String> = pinned.iter().map(|&p| p.to_owned()).collect();
+                        down.swap(pos, pos + 1);
+                        items.push(
+                            self.render_popup_item(
+                                "proj-pin-move-down",
+                                "ArrowDown01Icon",
+                                t.tr("Move pinned down", "置顶下移"),
+                                None,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.sidebar.close_popups();
+                                    this.set_live_pinned_project_order(&down, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+            }
+
+            if ready {
+                items.push(menu_divider(t).into_any_element());
+                let path_rescan = project_key.to_owned();
+                items.push(
+                    self.render_popup_item(
+                        "proj-menu-rescan",
+                        "RefreshIcon",
+                        t.tr("Rescan repositories", "重新扫描仓库"),
+                        None,
+                        cx.listener(move |this, _, _, cx| {
+                            this.sidebar.close_popups();
+                            this.rescan_live_project(&path_rescan, cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
+                let path_archive = project_key.to_owned();
+                items.push(
+                    self.render_popup_item(
+                        "proj-menu-archive",
+                        "Archive01Icon",
+                        t.tr("Archive project…", "归档项目…"),
+                        None,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_archive_project_confirm(path_archive.clone(), cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
         }
 
         items
@@ -1453,13 +1787,23 @@ mod tests {
         });
         state.collapsed_groups.insert("g1".into());
         state.collapsed_groups.insert("gone".into());
+        state.confirm_archive = Some("/gone".into());
+        state.meta.archived_projects.push(ArchivedProject {
+            path: "/old".into(),
+            name: "Old".into(),
+            missing: false,
+            archived_at: 100,
+            handle: "arch-1".into(),
+        });
         state.prune_stale_ui();
         assert!(state.collapsed_groups.contains("g1"));
         assert!(!state.collapsed_groups.contains("gone"));
+        assert!(state.confirm_archive.is_none());
 
         state.disconnect();
         assert!(!state.meta.loaded);
         assert!(state.meta.groups.is_empty());
+        assert!(state.meta.archived_projects.is_empty());
         assert!(state.editor.is_none());
     }
 }

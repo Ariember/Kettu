@@ -47,6 +47,8 @@ export interface DesktopRuntime {
 interface Bindings {
   port: HostRequester
   sessionDirectory: import('./live-sessions').SessionDirectory
+  projectDirectory?: ProjectDirectory
+  projectBusy?: (path: string) => boolean
   projectForPin: ProjectDirectory['forPin']
   restoredProject(session: string): Promise<import('@shared/agent-host').Project | undefined>
   listed(session: string): boolean

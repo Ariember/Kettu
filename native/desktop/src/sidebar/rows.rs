@@ -46,6 +46,19 @@ pub(super) fn order_manual_projects(
     });
 }
 
+/// Apply persisted host pinned-project order while keeping unlisted entries in pin-time order.
+pub(super) fn order_pinned_projects(projects: &mut [&str], pinned_order: &[String]) {
+    if pinned_order.is_empty() {
+        return;
+    }
+    projects.sort_by_key(|&path| {
+        pinned_order
+            .iter()
+            .position(|entry| entry == path)
+            .map_or((1u8, usize::MAX), |pos| (0u8, pos))
+    });
+}
+
 /// Match `src/shared/project-groups.ts::partitionProjectsByGroup`: named groups first
 /// in display order, followed by ungrouped projects (including No project and orphan IDs).
 pub(super) fn partition_projects_by_group<'a>(
@@ -484,5 +497,12 @@ mod tests {
         assert_eq!(pinned, [0, 1, 2]);
         sort_pinned_rows(&mut pinned, &sessions, LivePinnedSort::Created, false);
         assert_eq!(pinned, [2, 1, 0]);
+    }
+
+    #[test]
+    fn pinned_project_order_overrides_pin_time_and_keeps_unlisted_last() {
+        let mut pinned = vec!["/a", "/b", "/c"];
+        order_pinned_projects(&mut pinned, &["/c".into(), "/a".into()]);
+        assert_eq!(pinned, ["/c", "/a", "/b"]);
     }
 }

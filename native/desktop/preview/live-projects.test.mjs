@@ -549,6 +549,266 @@ async function verifyProjectManagement(LiveClient, realDir) {
   assert.equal(stale.error, 'project_unavailable')
   assert.equal(calls.length, callsBeforeStale)
   await client.close()
+
+  await verifyArchiveRescanAndPinnedOrder(LiveClient, realDir)
+}
+
+async function verifyArchiveRescanAndPinnedOrder(LiveClient, realDir) {
+  const secret = 'archive-secret-canary-4021'
+  const secondPath = path.resolve('second', 'beta')
+  const preArchivedPath = path.resolve('archived', 'omega')
+  const roguePath = path.resolve('rogue', 'unknown')
+  const projects = [
+    {
+      path: realDir,
+      name: 'Alpha',
+      missing: false,
+      archivedAt: null,
+      pinnedAt: 10,
+      repositories: [{ path: realDir, name: 'Alpha', source: 'primary', git: false }],
+      scripts: [secret],
+      folders: [realDir],
+    },
+    {
+      path: secondPath,
+      name: 'Beta',
+      missing: false,
+      archivedAt: null,
+      pinnedAt: 20,
+      repositories: [{ path: secondPath, name: 'Beta', source: 'primary', git: true }],
+      scripts: [secret],
+    },
+    {
+      path: preArchivedPath,
+      name: 'Omega',
+      missing: false,
+      archivedAt: 500,
+      pinnedAt: null,
+      scripts: [secret],
+    },
+  ]
+  let sessions = []
+  let runningWorkIds = []
+  const noProject = { pinnedAt: null, pinnedProjectOrder: null }
+  const frames = []
+  let token = 0
+  let client
+
+  const port = {
+    async request(method, params) {
+      switch (method) {
+        case 'projects.list':
+          return projects.map((p) => ({ ...p }))
+        case 'projects.groups':
+          return []
+        case 'projects.noProject':
+          return { ...noProject }
+        case 'sessions.list':
+          return sessions.map((s) => ({ ...s }))
+        case 'sessions.runningWork':
+          return {
+            sessions: params.sessionIds
+              .filter((id) => runningWorkIds.includes(id))
+              .map((sessionId) => ({ sessionId })),
+          }
+        case 'agents.list':
+          return []
+        case 'projects.setPinnedOrder':
+          noProject.pinnedProjectOrder = [...params.order]
+          return
+        case 'projects.rescan': {
+          const row = projects.find((p) => p.path === params.path)
+          assert.ok(row)
+          row.repositories = [{ path: row.path, name: row.name, source: 'primary', git: true }]
+          return { ...row, secret }
+        }
+        case 'projects.archive': {
+          const row = projects.find((p) => p.path === params.path)
+          assert.ok(row)
+          row.archivedAt = 900
+          row.pinnedAt = null
+          return { ...row, secret }
+        }
+        case 'projects.unarchive': {
+          const row = projects.find((p) => p.path === params.path)
+          assert.ok(row)
+          row.archivedAt = null
+          return { ...row, secret }
+        }
+        default:
+          assert.fail(`Unexpected host request: ${method}`)
+      }
+    },
+  }
+
+  async function invoke(data) {
+    client.processLine(
+      JSON.stringify({ v: 1, op: 'service', service: 'projects', id: 0, token: ++token, data }),
+    )
+    await client.drain()
+    assert.equal(frames.length, 1)
+    const frame = frames.shift()
+    assert.equal(frame.op, 'service')
+    assert.equal(frame.service, 'projects')
+    assert.equal(frame.token, token)
+    assert(!JSON.stringify(frame).includes(secret), 'Secret leaked in archive/rescan reply')
+    return frame
+  }
+
+  client = new LiveClient(port, (frame) => frames.push(frame))
+  await client.start()
+  const catalog = frames.shift()
+  assert.equal(catalog.op, 'catalog')
+  const [alpha, beta] = catalog.projects
+
+  // List exposes allowlisted archived projects with opaque handles, never registering active roots.
+  const listed = await invoke({ action: 'list' })
+  assert.equal(listed.data.archivedProjects.length, 1)
+  const omegaArchived = listed.data.archivedProjects[0]
+  assert.equal(omegaArchived.path, preArchivedPath)
+  assert.equal(omegaArchived.archivedAt, 500)
+  assert.equal(typeof omegaArchived.handle, 'string')
+  assert.equal('scripts' in omegaArchived, false)
+
+  // Archived handle cannot be used as active handle; raw paths are rejected for archive/unarchive/rescan/setPinnedOrder.
+  for (const bad of [
+    { action: 'archive', handle: realDir },
+    { action: 'archive', handle: omegaArchived.handle },
+    { action: 'unarchive', handle: preArchivedPath },
+    { action: 'unarchive', handle: alpha.handle },
+    { action: 'rescan', handle: realDir },
+    { action: 'rescan', handle: omegaArchived.handle },
+    { action: 'setPinnedOrder', handles: [] },
+    { action: 'setPinnedOrder', handles: [realDir] },
+    { action: 'setPinnedOrder', handles: [alpha.handle, alpha.handle] },
+  ]) {
+    assert.ok((await invoke(bad)).error, `Expected rejection for ${JSON.stringify(bad)}`)
+  }
+
+  // setPinnedOrder persists pinned project order via active handles.
+  const reorderedPins = await invoke({
+    action: 'setPinnedOrder',
+    handles: [beta.handle, alpha.handle],
+  })
+  assert.deepEqual(reorderedPins.data.noProject.pinnedProjectOrder, [secondPath, realDir])
+
+  // rescan refreshes git/missing metadata via active handle.
+  const rescanned = await invoke({ action: 'rescan', handle: alpha.handle })
+  assert.equal(rescanned.data.project.path, realDir)
+  assert.equal(rescanned.data.project.git, true)
+
+  // Archive is blocked when host reports a running or background session in the project.
+  sessions = [
+    {
+      id: 'sess-running',
+      projectPath: realDir,
+      agentId: 'codex',
+      origin: 'user',
+      status: 'running',
+      parentId: null,
+      archivedAt: null,
+      pinnedAt: null,
+      createdAt: 1,
+      updatedAt: 2,
+      permissionCount: 0,
+      title: 'Busy',
+    },
+  ]
+  assert.equal((await invoke({ action: 'archive', handle: alpha.handle })).error, 'session_busy')
+  sessions[0].status = 'closed'
+  runningWorkIds = ['sess-running']
+  assert.equal((await invoke({ action: 'archive', handle: alpha.handle })).error, 'session_busy')
+  runningWorkIds = []
+
+  // Archive succeeds when idle, clears pin, revokes active handle and blocks file/project ops.
+  const archived = await invoke({ action: 'archive', handle: alpha.handle })
+  assert.equal(archived.data.archivedPath, realDir)
+  assert.equal(
+    archived.data.projects.some((p) => p.path === realDir),
+    false,
+  )
+  const alphaArchived = archived.data.archivedProjects.find((p) => p.path === realDir)
+  assert.ok(alphaArchived && alphaArchived.archivedAt === 900)
+  assert.equal(
+    (await invoke({ action: 'rescan', handle: alpha.handle })).error,
+    'project_unavailable',
+  )
+
+  // Archived project cannot be used by files service after revocation.
+  client.processLine(
+    JSON.stringify({
+      v: 1,
+      op: 'service',
+      service: 'files',
+      id: 0,
+      token: ++token,
+      data: { action: 'list', project: realDir },
+    }),
+  )
+  await client.drain()
+  const filesErr = frames.shift()
+  assert.equal(filesErr.error, 'project_unavailable')
+
+  // Unarchive restores project via opaque archive handle and mints a fresh active handle.
+  const restored = await invoke({ action: 'unarchive', handle: alphaArchived.handle })
+  assert.equal(restored.data.project.path, realDir)
+  assert.equal(typeof restored.data.project.handle, 'string')
+  assert.notEqual(restored.data.project.handle, alpha.handle)
+  assert.equal(
+    restored.data.projects.some((p) => p.path === realDir),
+    true,
+  )
+  // Fresh handle works for active operations; old archiveHandle is rejected.
+  assert.equal(
+    (await invoke({ action: 'unarchive', handle: alphaArchived.handle })).error,
+    'project_unavailable',
+  )
+  assert.equal(
+    (await invoke({ action: 'rescan', handle: restored.data.project.handle })).data.project.git,
+    true,
+  )
+
+  // External projects.changed revokes archived beta without registering unknown roguePath.
+  projects[1].archivedAt = 999
+  client.receive({
+    type: 'projects.changed',
+    projects: [
+      ...projects,
+      { path: roguePath, name: 'Rogue', missing: false, archivedAt: null, pinnedAt: null },
+    ],
+  })
+  assert.equal(frames.shift().data.event, 'changed')
+  assert.equal(
+    (await invoke({ action: 'rescan', handle: beta.handle })).error,
+    'project_unavailable',
+  )
+
+  await client.close()
+
+  // Missing projectDirectory/projectBusy context disables high-risk archive/unarchive.
+  const { runnerImport } = await import('vite')
+  const { module: projMod } = await runnerImport(
+    path.join(import.meta.dirname, 'live-projects.ts'),
+    {
+      configFile: false,
+      envDir: false,
+      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+      logLevel: 'silent',
+    },
+  )
+  const restricted = new projMod.ProjectsService({
+    port,
+    projectForPin: () => undefined,
+    emit: () => {},
+  })
+  await assert.rejects(
+    () => restricted.handle(0, 1, { action: 'archive', handle: 'h1' }),
+    (err) => err?.code === 'operation_restricted',
+  )
+  await assert.rejects(
+    () => restricted.handle(0, 2, { action: 'unarchive', handle: 'h1' }),
+    (err) => err?.code === 'operation_restricted',
+  )
 }
 
 if (import.meta.main) {

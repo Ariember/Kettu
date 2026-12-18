@@ -41,6 +41,7 @@ impl Workbench {
                     cx.notify();
                 } else {
                     this.load_archives(0, cx);
+                    this.load_live_projects_meta(cx);
                 }
             }),
         )
@@ -72,6 +73,157 @@ impl Workbench {
                 t,
             )
         };
+
+        let meta = &self.sidebar.projects.meta;
+        let proj_loading = !meta.loaded && (meta.is_loading() || connecting);
+        let proj_failed = !proj_loading && (meta.load_error.is_some() || live.error.is_some());
+        scroller = scroller.child(
+            row()
+                .h(m.sec_h)
+                .px(m.row_pad)
+                .gap(px(3.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("shell-faint"))
+                        .child(t.tr("Archived projects", "已归档项目")),
+                )
+                .when(
+                    !proj_loading && !proj_failed && self.services_ready(),
+                    |head| {
+                        head.child(
+                            button(
+                                "archived-projects-refresh",
+                                "RefreshIcon",
+                                t.tr("Refresh", "刷新"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_live_projects_meta(cx);
+                            })),
+                        )
+                    },
+                ),
+        );
+        if proj_loading || proj_failed || meta.archived_projects.is_empty() {
+            let message = if proj_loading {
+                t.tr("Loading archived projects…", "正在载入已归档项目…")
+            } else if proj_failed {
+                t.tr("Could not load archived projects.", "未能载入已归档项目。")
+            } else {
+                t.tr("No archived projects.", "暂无已归档项目。")
+            };
+            scroller = scroller.child(
+                div()
+                    .flex_shrink_0()
+                    .px(m.row_pad)
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .text_color(t.c(if proj_failed { "danger" } else { "shell-muted" }))
+                    .child(message),
+            );
+            if proj_failed {
+                scroller = scroller.child(self.render_top_nav_item(
+                    ("archived-projects-retry", 0),
+                    "RefreshIcon",
+                    t.tr("Retry", "重试"),
+                    false,
+                    false,
+                    m,
+                    None,
+                    cx.listener(|this, _, window, cx| {
+                        if this.services_ready() {
+                            this.load_live_projects_meta(cx);
+                        } else if this.live.as_ref().is_some_and(|live| live.error.is_some()) {
+                            this.retry_live(this.active, window, cx);
+                        }
+                    }),
+                ));
+            }
+        } else {
+            let busy = meta.has_pending_write() || !self.services_ready();
+            for (idx, project) in meta.archived_projects.iter().enumerate() {
+                let restoring = meta.unarchiving_handle(&project.handle);
+                let action = if restoring {
+                    t.tr("Restoring…", "正在恢复…")
+                } else {
+                    t.tr("Restore", "恢复")
+                };
+                let subtitle = if project.missing {
+                    if t.zh {
+                        format!("未找到 · {}", project.path)
+                    } else {
+                        format!("Missing · {}", project.path)
+                    }
+                } else {
+                    project.path.clone()
+                };
+                let tooltip = format!("{action} · {}\n{}", project.name, project.path);
+                let handle = project.handle.clone();
+                scroller = scroller.child(
+                    row()
+                        .id(("archived-project-restore", idx))
+                        .role(Role::Button)
+                        .aria_label(format!("{action} · {}", project.name))
+                        .mt(m.nav_gap)
+                        .h(m.snap(44.))
+                        .gap(m.snap(8.))
+                        .px(m.row_pad)
+                        .rounded(px(ROW_RADIUS))
+                        .flex_shrink_0()
+                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                        .when(!busy, |item| {
+                            item.cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                .hover(|s| s.bg(t.c("shell-hover")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.unarchive_live_project(&handle, cx);
+                                }))
+                        })
+                        .child(icon("Folder01Icon", 14., t.c("shell-muted")))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(project.name.clone()))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .text_color(t.c(if project.missing {
+                                            "danger"
+                                        } else {
+                                            "shell-faint"
+                                        }))
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .text_color(t.c("shell-accent"))
+                                .child(action),
+                        ),
+                );
+            }
+        }
+
+        scroller = scroller.child(
+            div()
+                .w_full()
+                .h(px(1.0 / m.scale))
+                .my(m.snap(8.0))
+                .bg(t.c("border-subtle"))
+                .flex_shrink_0(),
+        );
+
         scroller = scroller.child(
             row()
                 .h(m.sec_h)

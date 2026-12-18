@@ -85,7 +85,7 @@ impl Metrics {
     }
 }
 
-fn session_is_running(s: &Session) -> bool {
+pub(crate) fn session_is_running(s: &Session) -> bool {
     s.running
         || s.progress
             .is_some_and(|(done, total)| total > 0 && done < total)
@@ -1292,7 +1292,7 @@ impl Workbench {
         }
 
         let rows::ProjectRows {
-            pinned_projects,
+            mut pinned_projects,
             mut unpinned_projects,
             mut pinned_sessions,
         } = rows::project_rows(
@@ -1301,6 +1301,12 @@ impl Workbench {
             &self.sessions,
             real_indices,
         );
+        if self.live.is_some() {
+            rows::order_pinned_projects(
+                &mut pinned_projects,
+                &self.sidebar.projects.meta.no_project.pinned_project_order,
+            );
+        }
         if self.live.is_some() {
             rows::sort_pinned_rows(
                 &mut pinned_sessions,
@@ -1700,6 +1706,7 @@ impl Workbench {
                 );
             }
         }
+        scroller = self.append_archived_projects_link(scroller, m, child_ix, cx);
         scroller
     }
 
@@ -1895,6 +1902,8 @@ impl Workbench {
         *child_ix += 1;
 
         scroller = self.append_project_rename_editor_if_active(scroller, project_key, child_ix, cx);
+        scroller =
+            self.append_project_archive_confirm_if_active(scroller, project_key, child_ix, cx);
 
         if open && !folder_sessions.is_empty() {
             let all_shown = self.sidebar.expanded_all_rows.contains(project_key);
