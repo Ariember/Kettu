@@ -6,6 +6,7 @@ import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import {
   BOT_AVATAR_PALETTES,
   BOT_AVATAR_PRESETS,
+  BOT_CHAT_TITLE_CHARS,
   BOT_DESCRIPTION_CHARS,
   BOT_HANDLE_RE,
   BOT_NAME_CHARS,
@@ -17,6 +18,8 @@ import {
   type BotAvatarPalette,
   type BotAvatarPreset,
   type BotChanges,
+  type BotChannelConnectionState,
+  type BotChannelView,
   type BotChat,
   type BotDraft,
   type BotGrant,
@@ -68,6 +71,13 @@ const SOURCE_KINDS = new Set<BotRequestSourceKind>([
 ])
 
 const BOT_STATUSES = new Set<BotStatus>(['needs_you', 'running', 'paused', 'idle'])
+const CHANNEL_STATES = new Set<BotChannelConnectionState>([
+  'off',
+  'connecting',
+  'connected',
+  'reconnecting',
+  'error',
+])
 
 const LIST_KEYS = new Set(['action'])
 const GET_KEYS = new Set(['action', 'botId'])
@@ -100,6 +110,8 @@ const UPDATE_KEYS = new Set([
 const GRANT_CHANGES_KEYS = new Set(['set', 'remove'])
 const PAUSE_KEYS = new Set(['action', 'botId', 'paused'])
 const NEW_CHAT_KEYS = new Set(['action', 'botId'])
+const CHAT_ID_KEYS = new Set(['action', 'botId', 'chatId'])
+const RENAME_CHAT_KEYS = new Set(['action', 'botId', 'chatId', 'title'])
 const SEND_CHAT_KEYS = new Set(['action', 'botId', 'chatId', 'text'])
 const HISTORY_KEYS = new Set(['action', 'botId', 'sessionId'])
 const CANCEL_REQ_KEYS = new Set(['action', 'botId', 'requestId'])
@@ -137,9 +149,18 @@ export interface WireBotChat {
   sessionId: string | null
   title: string
   isDefault: boolean
+  archived: boolean
   level: BotGrantLevel | null
   createdAt: number
   updatedAt: number
+}
+
+export interface WireBotChannelStatus {
+  shortLabel: string
+  title: string
+  state: BotChannelConnectionState
+  enabled: boolean
+  conflict: boolean
 }
 
 export interface WireBot {
@@ -163,6 +184,7 @@ export interface WireBot {
   defaultChatId: string | null
   chats: WireBotChat[]
   channelChatCount: number
+  channels: WireBotChannelStatus[]
   activeCount: number
   needsYouCount: number
   pendingHostCount: number
@@ -247,6 +269,10 @@ type ParsedRequest =
     }
   | { action: 'setPaused'; botId: string; paused: boolean }
   | { action: 'newChat'; botId: string }
+  | { action: 'renameChat'; botId: string; chatId: string; title: string }
+  | { action: 'archiveChat'; botId: string; chatId: string }
+  | { action: 'restoreChat'; botId: string; chatId: string }
+  | { action: 'setDefaultChat'; botId: string; chatId: string }
   | { action: 'sendChat'; botId: string; chatId?: string; text: string }
   | { action: 'chatHistory'; botId: string; sessionId: string }
   | { action: 'cancelRequest'; botId: string; requestId: string }
@@ -505,7 +531,105 @@ function projectAvatar(avatar: BotAvatar | undefined, fallbackName: string): Wir
   }
 }
 
-function projectBot(bot: BotView): WireBot | null {
+interface SanitizedChannelMeta {
+  shortLabel: string
+  title: string
+  mode: 'shared' | 'connections'
+  sharedState: BotChannelConnectionState
+  sharedEnabled: boolean
+  perBot: Map<string, { state: BotChannelConnectionState; active: boolean; conflict: boolean }>
+}
+
+function safeChannelState(value: unknown): BotChannelConnectionState {
+  return typeof value === 'string' && CHANNEL_STATES.has(value as BotChannelConnectionState)
+    ? (value as BotChannelConnectionState)
+    : 'off'
+}
+
+function sanitizeChannelViews(
+  channels: readonly BotChannelView[] | undefined,
+  locale: string,
+): Map<string, SanitizedChannelMeta> {
+  const out = new Map<string, SanitizedChannelMeta>()
+  if (!Array.isArray(channels)) return out
+  for (const ch of channels.slice(0, 32)) {
+    if (!ch || typeof ch.channelKey !== 'string' || !ch.channelKey) continue
+    const rawTitle =
+      (isRecord(ch.title) && typeof ch.title[locale] === 'string' ? ch.title[locale] : null) ??
+      (isRecord(ch.title) && typeof ch.title.en === 'string' ? ch.title.en : null) ??
+      ch.pluginTitle
+    const title = cleanSingleLine(rawTitle, 40) || 'Channel'
+    const shortLabel = cleanSingleLine(ch.shortLabel, 12) || title.slice(0, 4).toUpperCase()
+    const mode = ch.mode === 'connections' ? 'connections' : 'shared'
+    const perBot = new Map<
+      string,
+      { state: BotChannelConnectionState; active: boolean; conflict: boolean }
+    >()
+    if (Array.isArray(ch.connections)) {
+      for (const conn of ch.connections.slice(0, MAX_LIST_BOTS)) {
+        if (!conn || typeof conn.botId !== 'string' || !conn.botId) continue
+        perBot.set(conn.botId, {
+          state: safeChannelState(conn.state),
+          active: conn.active === true,
+          conflict: conn.conflict === true,
+        })
+      }
+    }
+    out.set(ch.channelKey, {
+      shortLabel,
+      title,
+      mode,
+      sharedState: safeChannelState(ch.state),
+      sharedEnabled: ch.config?.enabled === true,
+      perBot,
+    })
+  }
+  return out
+}
+
+function projectBotChannels(
+  bot: BotView,
+  channelMeta: ReadonlyMap<string, SanitizedChannelMeta>,
+): WireBotChannelStatus[] {
+  const bindings = isRecord(bot.channels) ? bot.channels : {}
+  const keys = new Set<string>(Object.keys(bindings))
+  for (const [key, meta] of channelMeta) {
+    if (meta.perBot.has(bot.id)) keys.add(key)
+  }
+  const out: WireBotChannelStatus[] = []
+  for (const key of keys) {
+    const meta = channelMeta.get(key)
+    if (!meta) continue
+    const rawBinding = bindings[key]
+    const boundEnabled = isRecord(rawBinding) && rawBinding.enabled === true
+    if (meta.mode === 'connections') {
+      const conn = meta.perBot.get(bot.id)
+      if (!conn && !boundEnabled) continue
+      out.push({
+        shortLabel: meta.shortLabel,
+        title: meta.title,
+        state: conn ? conn.state : 'off',
+        enabled: conn ? conn.active : false,
+        conflict: conn ? conn.conflict : false,
+      })
+    } else if (boundEnabled) {
+      out.push({
+        shortLabel: meta.shortLabel,
+        title: meta.title,
+        state: meta.sharedEnabled ? meta.sharedState : 'off',
+        enabled: meta.sharedEnabled,
+        conflict: false,
+      })
+    }
+    if (out.length >= 16) break
+  }
+  return out
+}
+
+function projectBot(
+  bot: BotView,
+  channelMeta: ReadonlyMap<string, SanitizedChannelMeta> = new Map(),
+): WireBot | null {
   if (typeof bot.id !== 'string' || !bot.id || hasControlOrSurrogate(bot.id)) return null
   if (!isRealAgent(bot.agentId)) return null
   const name = cleanSingleLine(bot.name, BOT_NAME_CHARS) || 'Bot'
@@ -540,12 +664,12 @@ function projectBot(bot: BotView): WireBot | null {
 
   const allChats = botChats(bot)
   const defaultChat = botDefaultChat(bot)
-  const chats: WireBotChat[] = []
+  const activeChats: WireBotChat[] = []
+  const archivedChats: WireBotChat[] = []
   let channelChatCount = 0
   for (const chat of allChats) {
-    if (chat.archived) continue
     if (chat.kind === 'channel') {
-      channelChatCount++
+      if (!chat.archived) channelChatCount++
       continue
     }
     if (typeof chat.id !== 'string' || !chat.id || hasControlOrSurrogate(chat.id)) continue
@@ -553,17 +677,24 @@ function projectBot(bot: BotView): WireBot | null {
       typeof chat.sessionId === 'string' && chat.sessionId && !hasControlOrSurrogate(chat.sessionId)
         ? chat.sessionId
         : null
-    chats.push({
+    const archived = chat.archived === true
+    const wireChat: WireBotChat = {
       id: chat.id,
       kind: chat.kind === 'main' ? 'main' : 'user',
       sessionId,
-      title: cleanSingleLine(chat.title, 120),
-      isDefault: defaultChat?.id === chat.id,
+      title: cleanSingleLine(chat.title, BOT_CHAT_TITLE_CHARS),
+      isDefault: !archived && defaultChat?.id === chat.id,
+      archived,
       level: isBotGrantLevel(chat.level) ? chat.level : null,
       createdAt: nonNegInt(chat.createdAt),
       updatedAt: nonNegInt(chat.updatedAt),
-    })
+    }
+    if (archived) archivedChats.push(wireChat)
+    else activeChats.push(wireChat)
   }
+  activeChats.sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || b.updatedAt - a.updatedAt)
+  archivedChats.sort((a, b) => b.updatedAt - a.updatedAt)
+  const chats = [...activeChats.slice(0, 50), ...archivedChats.slice(0, 30)]
 
   const mainSessionId =
     typeof bot.mainSessionId === 'string' &&
@@ -593,8 +724,9 @@ function projectBot(bot: BotView): WireBot | null {
     otherGrantCount,
     mainSessionId,
     defaultChatId: defaultChat?.id ?? null,
-    chats: chats.slice(0, 50),
+    chats,
     channelChatCount,
+    channels: projectBotChannels(bot, channelMeta),
     activeCount: nonNegInt(bot.activeCount),
     needsYouCount: nonNegInt(bot.needsYouCount),
     pendingHostCount: nonNegInt(bot.pendingHostCount),
@@ -775,16 +907,29 @@ function safeSessionStatus(status: unknown): SessionStatus {
 
 export class BotsService {
   private readonly bots = new Map<string, WireBot>()
+  private readonly botChannelKeys = new Map<string, Set<string>>()
+  private channelMeta = new Map<string, SanitizedChannelMeta>()
   private readonly requests = new Map<string, WireBotRequest>()
   private readonly sessionToBot = new Map<string, string>()
   private closing = false
 
   constructor(private readonly ctx: ServiceContext) {}
 
+  private locale(): string {
+    return typeof this.ctx.locale === 'function' ? this.ctx.locale() : 'en'
+  }
+
   private trackBot(bot: BotView): WireBot | null {
-    const projected = projectBot(bot)
+    const projected = projectBot(bot, this.channelMeta)
     if (!projected) return null
     this.bots.set(projected.id, projected)
+    const keys = new Set<string>()
+    if (isRecord(bot.channels)) {
+      for (const [key, binding] of Object.entries(bot.channels)) {
+        if (isRecord(binding) && binding.enabled === true) keys.add(key)
+      }
+    }
+    this.botChannelKeys.set(projected.id, keys)
     if (projected.mainSessionId) {
       this.sessionToBot.set(projected.mainSessionId, projected.id)
     }
@@ -806,6 +951,7 @@ export class BotsService {
 
   private removeBot(botId: string): void {
     this.bots.delete(botId)
+    this.botChannelKeys.delete(botId)
     for (const [reqId, req] of this.requests) {
       if (req.botId === botId) this.requests.delete(reqId)
     }
@@ -919,6 +1065,29 @@ export class BotsService {
       case 'newChat':
         assertAllowedKeys(data, NEW_CHAT_KEYS)
         return { action: 'newChat', botId: safeId(data.botId) }
+      case 'renameChat': {
+        assertAllowedKeys(data, RENAME_CHAT_KEYS)
+        if (typeof data.title !== 'string' || hasControlOrSurrogate(data.title)) {
+          throw new PreviewError('invalid_request')
+        }
+        const title = data.title.trim().replace(/\s+/g, ' ')
+        if (!title || title.length > BOT_CHAT_TITLE_CHARS) throw new PreviewError('invalid_request')
+        return {
+          action: 'renameChat',
+          botId: safeId(data.botId),
+          chatId: safeId(data.chatId),
+          title,
+        }
+      }
+      case 'archiveChat':
+        assertAllowedKeys(data, CHAT_ID_KEYS)
+        return { action: 'archiveChat', botId: safeId(data.botId), chatId: safeId(data.chatId) }
+      case 'restoreChat':
+        assertAllowedKeys(data, CHAT_ID_KEYS)
+        return { action: 'restoreChat', botId: safeId(data.botId), chatId: safeId(data.chatId) }
+      case 'setDefaultChat':
+        assertAllowedKeys(data, CHAT_ID_KEYS)
+        return { action: 'setDefaultChat', botId: safeId(data.botId), chatId: safeId(data.chatId) }
       case 'sendChat': {
         assertAllowedKeys(data, SEND_CHAT_KEYS)
         const botId = safeId(data.botId)
@@ -972,8 +1141,10 @@ export class BotsService {
       throw new PreviewError(classifyBotError(error, 'request_failed'))
     }
     this.bots.clear()
+    this.botChannelKeys.clear()
     this.requests.clear()
     this.sessionToBot.clear()
+    this.channelMeta = sanitizeChannelViews(result.channels, this.locale())
 
     const bots: WireBot[] = []
     for (const rawBot of (Array.isArray(result.bots) ? result.bots : []).slice(0, MAX_LIST_BOTS)) {
@@ -1144,6 +1315,82 @@ export class BotsService {
     return { action: 'newChat', chatId: res.chatId, bot }
   }
 
+  private async ensurePersonalChat(botId: string, chatId: string): Promise<BotChat> {
+    const current = await this.ensureBot(botId)
+    const chat = botChats(current).find((c) => c.id === chatId)
+    if (!chat) throw new PreviewError('not_found')
+    if (chat.kind === 'channel') throw new PreviewError('operation_restricted')
+    return chat
+  }
+
+  private async handleRenameChat(
+    botId: string,
+    chatId: string,
+    title: string,
+  ): Promise<{ action: 'renameChat'; botId: string; chatId: string; bot: WireBot }> {
+    await this.ensurePersonalChat(botId, chatId)
+    let updated: BotView
+    try {
+      updated = await this.ctx.port.request('bots.renameChat', { botId, chatId, title })
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const bot = this.trackBot(updated)
+    if (!bot) throw new PreviewError('request_failed')
+    return { action: 'renameChat', botId: bot.id, chatId, bot }
+  }
+
+  private async handleArchiveChat(
+    botId: string,
+    chatId: string,
+  ): Promise<{ action: 'archiveChat'; botId: string; chatId: string; bot: WireBot }> {
+    const chat = await this.ensurePersonalChat(botId, chatId)
+    if (chat.archived) throw new PreviewError('conflict')
+    let updated: BotView
+    try {
+      updated = await this.ctx.port.request('bots.archiveChat', { botId, chatId })
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const bot = this.trackBot(updated)
+    if (!bot) throw new PreviewError('request_failed')
+    return { action: 'archiveChat', botId: bot.id, chatId, bot }
+  }
+
+  private async handleRestoreChat(
+    botId: string,
+    chatId: string,
+  ): Promise<{ action: 'restoreChat'; botId: string; chatId: string; bot: WireBot }> {
+    const chat = await this.ensurePersonalChat(botId, chatId)
+    if (!chat.archived) throw new PreviewError('conflict')
+    let updated: BotView
+    try {
+      updated = await this.ctx.port.request('bots.restoreChat', { botId, chatId })
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const bot = this.trackBot(updated)
+    if (!bot) throw new PreviewError('request_failed')
+    return { action: 'restoreChat', botId: bot.id, chatId, bot }
+  }
+
+  private async handleSetDefaultChat(
+    botId: string,
+    chatId: string,
+  ): Promise<{ action: 'setDefaultChat'; botId: string; chatId: string; bot: WireBot }> {
+    const chat = await this.ensurePersonalChat(botId, chatId)
+    if (chat.archived) throw new PreviewError('conflict')
+    let updated: BotView
+    try {
+      updated = await this.ctx.port.request('bots.setDefaultChat', { botId, chatId })
+    } catch (error) {
+      throw new PreviewError(classifyBotError(error, 'request_failed'))
+    }
+    const bot = this.trackBot(updated)
+    if (!bot) throw new PreviewError('request_failed')
+    return { action: 'setDefaultChat', botId: bot.id, chatId, bot }
+  }
+
   private async handleSendChat(req: Extract<ParsedRequest, { action: 'sendChat' }>): Promise<{
     action: 'sendChat'
     botId: string
@@ -1205,11 +1452,11 @@ export class BotsService {
     entries: WireTranscriptEntry[]
   }> {
     const current = await this.ensureBot(botId)
-    const ownsChat =
-      current.mainSessionId === sessionId ||
-      botChats(current).some(
-        (c) => !c.archived && c.kind !== 'channel' && c.sessionId === sessionId,
-      )
+    const matchedChat = botChats(current).find(
+      (c) => c.kind !== 'channel' && c.sessionId === sessionId,
+    )
+    const ownsChat = current.mainSessionId === sessionId || matchedChat !== undefined
+    const isArchivedChat = matchedChat?.archived === true
     let ownsWork = false
     if (!ownsChat) {
       const knownReq = [...this.requests.values()].find(
@@ -1247,7 +1494,7 @@ export class BotsService {
       action: 'chatHistory',
       botId,
       sessionId,
-      readOnly: session.origin === 'bot_work',
+      readOnly: session.origin === 'bot_work' || isArchivedChat,
       status: safeSessionStatus(session.status),
       entries: projectTranscriptEntries(Array.isArray(snap.entries) ? snap.entries : []),
     }
@@ -1292,6 +1539,14 @@ export class BotsService {
         return this.handleSetPaused(req.botId, req.paused)
       case 'newChat':
         return this.handleNewChat(req.botId)
+      case 'renameChat':
+        return this.handleRenameChat(req.botId, req.chatId, req.title)
+      case 'archiveChat':
+        return this.handleArchiveChat(req.botId, req.chatId)
+      case 'restoreChat':
+        return this.handleRestoreChat(req.botId, req.chatId)
+      case 'setDefaultChat':
+        return this.handleSetDefaultChat(req.botId, req.chatId)
       case 'sendChat':
         return this.handleSendChat(req)
       case 'chatHistory':
@@ -1352,7 +1607,51 @@ export class BotsService {
         }
         break
       }
-      // Explicitly never forward bot.channelsChanged (may carry channel configs/identities/pairing).
+      case 'bot.channelsChanged': {
+        // Project only safe read-only connection states; strip all credentials, pairing codes,
+        // owner IDs, allowed chat IDs, and raw error details before caching or emitting.
+        this.channelMeta = sanitizeChannelViews(event.channels, this.locale())
+        const byBot: Record<string, WireBotChannelStatus[]> = {}
+        for (const [botId, bot] of this.bots) {
+          const boundKeys = this.botChannelKeys.get(botId) ?? new Set<string>()
+          const keys = new Set<string>(boundKeys)
+          for (const [key, meta] of this.channelMeta) {
+            if (meta.perBot.has(botId)) keys.add(key)
+          }
+          const statuses: WireBotChannelStatus[] = []
+          for (const key of keys) {
+            const meta = this.channelMeta.get(key)
+            if (!meta) continue
+            const bound = boundKeys.has(key)
+            if (meta.mode === 'connections') {
+              const conn = meta.perBot.get(botId)
+              if (!conn && !bound) continue
+              statuses.push({
+                shortLabel: meta.shortLabel,
+                title: meta.title,
+                state: conn ? conn.state : 'off',
+                enabled: conn ? conn.active : false,
+                conflict: conn ? conn.conflict : false,
+              })
+            } else if (bound) {
+              statuses.push({
+                shortLabel: meta.shortLabel,
+                title: meta.title,
+                state: meta.sharedEnabled ? meta.sharedState : 'off',
+                enabled: meta.sharedEnabled,
+                conflict: false,
+              })
+            }
+            if (statuses.length >= 16) break
+          }
+          bot.channels = statuses
+          byBot[botId] = statuses
+        }
+        if (Object.keys(byBot).length > 0) {
+          this.ctx.emit(0, { event: 'channelStates', byBot })
+        }
+        break
+      }
       default:
         break
     }
@@ -1361,6 +1660,8 @@ export class BotsService {
   async close(): Promise<void> {
     this.closing = true
     this.bots.clear()
+    this.botChannelKeys.clear()
+    this.channelMeta.clear()
     this.requests.clear()
     this.sessionToBot.clear()
   }

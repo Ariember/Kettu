@@ -331,6 +331,61 @@ export async function verifyLiveBots(BotsService) {
             botStore.set(updated.id, updated)
             return { chatId: newChat.id, bot: updated }
           }
+          case 'bots.renameChat': {
+            const current = botStore.get(params.botId)
+            const updated = {
+              ...current,
+              chats: current.chats.map((c) =>
+                c.id === params.chatId ? { ...c, title: params.title } : c,
+              ),
+            }
+            botStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.archiveChat': {
+            const current = botStore.get(params.botId)
+            const wasDefault = current.defaultChatId === params.chatId
+            const chats = current.chats.map((c) =>
+              c.id === params.chatId ? { ...c, archived: true } : c,
+            )
+            const nextDefault = wasDefault
+              ? chats.find((c) => !c.archived && c.kind !== 'channel')
+              : null
+            const updated = {
+              ...current,
+              chats,
+              ...(wasDefault
+                ? {
+                    defaultChatId: nextDefault?.id ?? null,
+                    mainSessionId: nextDefault?.sessionId ?? null,
+                  }
+                : {}),
+            }
+            botStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.restoreChat': {
+            const current = botStore.get(params.botId)
+            const updated = {
+              ...current,
+              chats: current.chats.map((c) =>
+                c.id === params.chatId ? { ...c, archived: false } : c,
+              ),
+            }
+            botStore.set(updated.id, updated)
+            return updated
+          }
+          case 'bots.setDefaultChat': {
+            const current = botStore.get(params.botId)
+            const target = current.chats.find((c) => c.id === params.chatId)
+            const updated = {
+              ...current,
+              defaultChatId: params.chatId,
+              mainSessionId: target?.sessionId ?? null,
+            }
+            botStore.set(updated.id, updated)
+            return updated
+          }
           case 'bots.sendMain': {
             const current = botStore.get(params.botId)
             const updated = {
@@ -461,8 +516,13 @@ export async function verifyLiveBots(BotsService) {
     [[], 'invalid_request'],
     [{}, 'invalid_request'],
     [{ action: 'delete', botId: 'bot_alpha' }, 'unsupported_op'],
+    [{ action: 'deleteChat', botId: 'bot_alpha', chatId: 'chat_main_1' }, 'unsupported_op'],
     [{ action: 'dispatch', botId: 'bot_alpha' }, 'unsupported_op'],
     [{ action: 'channelsList' }, 'unsupported_op'],
+    [
+      { action: 'renameChat', botId: 'bot_alpha', chatId: 'chat_main_1', title: '   ' },
+      'invalid_request',
+    ],
     [{ action: 'list', extra: true }, 'unexpected_field'],
     [{ action: 'get', botId: 'bad\u0000id' }, 'invalid_request'],
     [
@@ -545,6 +605,9 @@ export async function verifyLiveBots(BotsService) {
   assert.equal(listRes.bots[0].otherGrantCount, 2)
   assert.equal(listRes.bots[0].chats.length, 2, 'External channel chat must not appear in chats')
   assert.equal(listRes.bots[0].channelChatCount, 1)
+  assert.deepEqual(listRes.bots[0].channels, [
+    { shortLabel: 'TG', title: 'Telegram', state: 'connected', enabled: true, conflict: false },
+  ])
   assert.equal(listRes.requests.length, 1)
   assert.equal(listRes.requests[0].sourceKind, 'channel')
   assert.equal(listRes.requests[0].errorKind, 'auth')
@@ -724,6 +787,97 @@ export async function verifyLiveBots(BotsService) {
     { name: 'PreviewError', code: 'operation_restricted' },
   )
 
+  // 6b. Multi-chat management: rename, setDefault, archive, read-only archived history, restore.
+  const renamedChat = await service.handle(0, 110, {
+    action: 'renameChat',
+    botId: 'bot_alpha',
+    chatId: 'chat_user_2',
+    title: 'Branch diff review',
+  })
+  assert.equal(
+    renamedChat.bot.chats.find((c) => c.id === 'chat_user_2')?.title,
+    'Branch diff review',
+  )
+
+  const setDefRes = await service.handle(0, 111, {
+    action: 'setDefaultChat',
+    botId: 'bot_alpha',
+    chatId: 'chat_user_2',
+  })
+  assert.equal(setDefRes.bot.defaultChatId, 'chat_user_2')
+  assert.equal(setDefRes.bot.chats.find((c) => c.id === 'chat_user_2')?.isDefault, true)
+
+  // External channel chat management is forbidden.
+  await assert.rejects(
+    () =>
+      service.handle(0, 112, {
+        action: 'renameChat',
+        botId: 'bot_alpha',
+        chatId: 'chat_chan_1',
+        title: 'Nope',
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 113, {
+        action: 'setDefaultChat',
+        botId: 'bot_alpha',
+        chatId: 'chat_chan_1',
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  const archRes = await service.handle(0, 114, {
+    action: 'archiveChat',
+    botId: 'bot_alpha',
+    chatId: 'chat_user_2',
+  })
+  assert.equal(archRes.bot.chats.find((c) => c.id === 'chat_user_2')?.archived, true)
+
+  // Archived chat cannot be sent to, set as default, or archived twice, but its history is readable (readOnly).
+  await assert.rejects(
+    () =>
+      service.handle(0, 115, {
+        action: 'sendChat',
+        botId: 'bot_alpha',
+        chatId: 'chat_user_2',
+        text: 'Blocked while archived',
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 116, {
+        action: 'setDefaultChat',
+        botId: 'bot_alpha',
+        chatId: 'chat_user_2',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const archHist = await service.handle(0, 117, {
+    action: 'chatHistory',
+    botId: 'bot_alpha',
+    sessionId: 'sess_bot_user_2',
+  })
+  assert.equal(archHist.readOnly, true)
+
+  const restoreRes = await service.handle(0, 118, {
+    action: 'restoreChat',
+    botId: 'bot_alpha',
+    chatId: 'chat_user_2',
+  })
+  assert.equal(restoreRes.bot.chats.find((c) => c.id === 'chat_user_2')?.archived, false)
+  await assert.rejects(
+    () =>
+      service.handle(0, 119, {
+        action: 'restoreChat',
+        botId: 'bot_alpha',
+        chatId: 'chat_user_2',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
   // 7. Transcript inspection enforces ownership and strips secrets/raw tool inputs/errors.
   const mainHist = await service.handle(0, 12, {
     action: 'chatHistory',
@@ -820,10 +974,55 @@ export async function verifyLiveBots(BotsService) {
   )
   roleConflictError = false
 
-  // 10. Push events emit sanitized updates, ignore channelsChanged, and stop after close().
+  // 10. Push events emit sanitized updates, project channelStates safely, and stop after close().
   emitted.length = 0
   service.receive({ type: 'bot.changed', bot: makeBotView({ name: 'Pushed Name' }) })
-  service.receive({ type: 'bot.channelsChanged', channels: [{ detail: SECRET_TOKEN }] })
+  service.receive({
+    type: 'bot.channelsChanged',
+    channels: [
+      {
+        channelKey: CHANNEL_KEY,
+        pluginId: 'telegram',
+        pluginName: 'telegram',
+        pluginTitle: 'Telegram',
+        pluginIcon: null,
+        channelId: 'tg-main',
+        title: { en: 'Telegram' },
+        shortLabel: 'TG',
+        mode: 'connections',
+        capabilities: {},
+        howToAsk: '@bot',
+        missingRequiredSettings: [],
+        config: {
+          enabled: true,
+          defaultBotId: 'bot_alpha',
+          ownerIds: ['owner-secret-123'],
+          allowGroupMention: false,
+          allowedChatIds: ['-100999999'],
+        },
+        state: 'reconnecting',
+        detail: SECRET_TOKEN,
+        connectedAt: 100,
+        pairingCode: { code: '123456', expiresAt: 999999 },
+        connections: [
+          {
+            id: 'conn_1',
+            botId: 'bot_alpha',
+            identity: { id: '999', label: '@secret_bot' },
+            fields: { appId: SECRET_TOKEN },
+            set: ['token'],
+            active: true,
+            state: 'reconnecting',
+            detail: SECRET_TOKEN,
+            conflict: true,
+            connectedAt: 100,
+            owners: [],
+            pairingCode: { code: '654321', expiresAt: 999999 },
+          },
+        ],
+      },
+    ],
+  })
   service.receive({ type: 'bot.request', request: makeRequest({ status: 'running' }) })
   service.receive({
     type: 'session.summary',
@@ -837,8 +1036,24 @@ export async function verifyLiveBots(BotsService) {
   service.receive({ type: 'bot.removed', botId: 'bot_created' })
   assert.deepEqual(
     emitted.map((e) => e.data.event),
-    ['botChanged', 'requestChanged', 'chatUpdated', 'requestsRemoved', 'botRemoved'],
+    [
+      'botChanged',
+      'channelStates',
+      'requestChanged',
+      'chatUpdated',
+      'requestsRemoved',
+      'botRemoved',
+    ],
   )
+  assert.deepEqual(emitted[1].data.byBot.bot_alpha, [
+    {
+      shortLabel: 'TG',
+      title: 'Telegram',
+      state: 'reconnecting',
+      enabled: true,
+      conflict: true,
+    },
+  ])
 
   await service.close()
   emitted.length = 0

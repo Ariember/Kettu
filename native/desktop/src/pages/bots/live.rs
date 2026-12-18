@@ -10,9 +10,9 @@ use crate::{
     Workbench,
     bots_live::{
         FormGrantLevel, LiveBot, LiveBotMode, LiveBotRequest, LiveDetailTab, MutationKind,
-        SafeLevel, WorkFilter, bot_status_label, bots_error_label, grant_level_label,
-        is_valid_bot_handle, request_error_kind_label, request_source_label, request_status_label,
-        slugify_bot_handle,
+        SafeLevel, WorkFilter, WorkGroup, bot_status_label, bots_error_label, channel_state_label,
+        grant_level_label, is_valid_bot_handle, request_error_kind_label, request_source_label,
+        request_status_label, slugify_bot_handle, work_group_of,
     },
     host::live::{self as host_live, Availability},
     pages::kit::{
@@ -99,16 +99,44 @@ impl Workbench {
             let sub = cx.subscribe_in(
                 &chat_ent,
                 window,
-                |this, state, event: &InputEvent, _window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. })
-                        && !state.read(cx).is_composing()
-                    {
+                |this, state, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => {
+                        if !this.live_bots.syncing_chat_input
+                            && let Some(key) = this.live_bots.current_chat_draft_key()
+                        {
+                            this.live_bots
+                                .save_chat_draft(key, state.read(cx).value().to_string());
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
                         this.send_live_bot_chat(cx);
                     }
+                    _ => {}
                 },
             );
             self.live_bots.subscriptions.push(sub);
             self.live_bots.chat_input = Some(chat_ent);
+        }
+
+        if self.live_bots.rename_chat_input.is_none() {
+            let rename_ent = cx
+                .new(|cx| InputState::new(window, cx).placeholder(t.tr("Chat title", "对话标题")));
+            let sub = cx.subscribe_in(
+                &rename_ent,
+                window,
+                |this, state, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => {
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.submit_rename_live_bot_chat(cx);
+                    }
+                    _ => {}
+                },
+            );
+            self.live_bots.subscriptions.push(sub);
+            self.live_bots.rename_chat_input = Some(rename_ent);
         }
     }
 
@@ -121,6 +149,7 @@ impl Workbench {
     ) -> AnyElement {
         self.ensure_live_bots_inputs(window, cx);
         self.ensure_live_bots_loaded(cx);
+        self.sync_live_bot_chat_input(window, cx);
 
         let t = self.theme;
         let container_w = (width - SCROLLBAR_WIDTH).max(0.0);
@@ -548,8 +577,8 @@ impl Workbench {
                         t.c("bg-surface")
                     })
                     .hover(|s| s.bg(t.c("bg-hover")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_live_bot(bot_id.clone(), cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_live_bot(bot_id.clone(), window, cx);
                     }))
                     .child(
                         row()
@@ -840,6 +869,7 @@ impl Workbench {
                                     |this, _, _, cx| {
                                         this.live_bots.detail_tab = LiveDetailTab::Chat;
                                         this.live_bots.inspect_work_session_id = None;
+                                        this.live_bots.confirm_cancel_request = None;
                                         this.live_bots.clear_history_view();
                                         cx.notify();
                                     },
@@ -856,6 +886,7 @@ impl Workbench {
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.live_bots.detail_tab = LiveDetailTab::Work;
+                                        this.live_bots.renaming_chat = None;
                                         this.live_bots.clear_history_view();
                                         cx.notify();
                                     },
@@ -872,6 +903,8 @@ impl Workbench {
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.live_bots.detail_tab = LiveDetailTab::Overview;
+                                        this.live_bots.renaming_chat = None;
+                                        this.live_bots.confirm_cancel_request = None;
                                         cx.notify();
                                     },
                                 )),
@@ -964,13 +997,16 @@ impl Workbench {
 
     fn render_live_bot_chat_tab(&self, bot: &LiveBot, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
+        let active_chats: Vec<_> = bot.active_chats().collect();
+        let archived_chats: Vec<_> = bot.archived_chats().collect();
         let active_chat = bot.active_chat(self.live_bots.selected_chat_id.as_deref());
         let active_chat_id = active_chat.map(|c| c.id.as_str());
+        let active_is_archived = active_chat.is_some_and(|c| c.archived);
         let active_session_id =
             bot.active_chat_session_id(self.live_bots.selected_chat_id.as_deref());
         let sending = matches!(
             self.live_bots.mutation_kind(),
-            Some(MutationKind::SendChat(id)) if id == &bot.id
+            Some(MutationKind::SendChat { bot_id: id, .. }) if id == &bot.id
         );
         let creating_chat = matches!(
             self.live_bots.mutation_kind(),
@@ -979,7 +1015,7 @@ impl Workbench {
         let bot_id_new = bot.id.clone();
 
         let mut chat_strip = row().flex_wrap().gap(px(6.0));
-        for (ci, chat) in bot.chats.iter().enumerate() {
+        for (ci, chat) in active_chats.iter().enumerate() {
             let cid = chat.id.clone();
             let is_active = active_chat_id == Some(chat.id.as_str());
             let mut label = if !chat.title.is_empty() {
@@ -991,15 +1027,16 @@ impl Workbench {
             } else {
                 format!("Chat {}", ci + 1)
             };
+            if chat.is_default {
+                label = format!("★ {label}");
+            }
             if let Some(level) = chat.level.as_deref() {
                 label = format!("{label} · {}", grant_level_label(level, t));
             }
             chat_strip = chat_strip.child(
                 chip_btn(("live-bot-chat-chip", ci), label, is_active, t).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.live_bots.selected_chat_id = Some(cid.clone());
-                        this.live_bots.clear_history_view();
-                        cx.notify();
+                    move |this, _, window, cx| {
+                        this.select_live_bot_chat(cid.clone(), window, cx);
                     },
                 )),
             );
@@ -1021,6 +1058,22 @@ impl Workbench {
                 this.start_live_bot_new_chat(bot_id_new.clone(), cx);
             })),
         );
+        if !archived_chats.is_empty() {
+            let show_archived = self.live_bots.show_archived_chats || active_is_archived;
+            let arch_label: SharedString = if t.zh {
+                format!("已归档 ({})", archived_chats.len()).into()
+            } else {
+                format!("Archived ({})", archived_chats.len()).into()
+            };
+            chat_strip = chat_strip.child(
+                chip_btn("live-bot-archived-toggle", arch_label, show_archived, t).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.live_bots.show_archived_chats = !this.live_bots.show_archived_chats;
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
         if bot.channel_chat_count > 0 {
             chat_strip = chat_strip.child(pill_badge(
                 if t.zh {
@@ -1033,71 +1086,383 @@ impl Workbench {
             ));
         }
 
-        let transcript_card =
-            self.render_live_transcript_card(&bot.id, active_session_id, false, cx);
+        let archived_strip = ((self.live_bots.show_archived_chats || active_is_archived)
+            && !archived_chats.is_empty())
+        .then(|| {
+            let mut chips = row().flex_wrap().gap(px(6.0));
+            for (ai, chat) in archived_chats.iter().enumerate() {
+                let cid = chat.id.clone();
+                let is_active = active_chat_id == Some(chat.id.as_str());
+                let label = if !chat.title.is_empty() {
+                    chat.title.clone()
+                } else if t.zh {
+                    format!("已归档对话 {}", ai + 1)
+                } else {
+                    format!("Archived chat {}", ai + 1)
+                };
+                chips = chips.child(
+                    chip_btn(("live-bot-archived-chip", ai), label, is_active, t).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.select_live_bot_chat(cid.clone(), window, cx);
+                        }),
+                    ),
+                );
+            }
+            col()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .gap(px(6.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-subtle"))
+                .child(
+                    row()
+                        .gap(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(t.c("text-tertiary"))
+                        .child(icon("Archive01Icon", 12.5, t.c("text-tertiary")))
+                        .child(t.tr(
+                            "Archived chats (read-only until restored)",
+                            "已归档对话（只读，恢复后可继续发送）",
+                        )),
+                )
+                .child(chips)
+        });
 
-        let chat_text_empty = self
-            .live_bots
-            .chat_input
-            .as_ref()
-            .is_none_or(|e| e.read(cx).value().trim().is_empty());
-        let can_send = !bot.paused && !sending && !self.live_bots.is_mutating() && !chat_text_empty;
+        let chat_controls = active_chat.map(|chat| {
+            let cid = chat.id.clone();
+            let bid = bot.id.clone();
+            let renaming_this = self
+                .live_bots
+                .renaming_chat
+                .as_ref()
+                .is_some_and(|(b, c)| b == &bot.id && c == &chat.id);
+            let saving_rename = matches!(
+                self.live_bots.mutation_kind(),
+                Some(MutationKind::RenameChat { bot_id, chat_id })
+                    if bot_id == &bot.id && chat_id == &chat.id
+            );
+            let setting_default = matches!(
+                self.live_bots.mutation_kind(),
+                Some(MutationKind::SetDefaultChat { bot_id, chat_id })
+                    if bot_id == &bot.id && chat_id == &chat.id
+            );
+            let archiving = matches!(
+                self.live_bots.mutation_kind(),
+                Some(MutationKind::ArchiveChat { bot_id, chat_id })
+                    if bot_id == &bot.id && chat_id == &chat.id
+            );
+            let restoring = matches!(
+                self.live_bots.mutation_kind(),
+                Some(MutationKind::RestoreChat { bot_id, chat_id })
+                    if bot_id == &bot.id && chat_id == &chat.id
+            );
+            let can_archive =
+                !chat.archived && (chat.session_id.is_some() || active_chats.len() > 1);
+            let current_title = if !chat.title.is_empty() {
+                chat.title.clone()
+            } else if chat.is_default || chat.kind == "main" {
+                t.tr("Main chat", "主对话").to_string()
+            } else {
+                String::new()
+            };
 
-        let mut composer = surface_card(t).p(px(12.0)).gap(px(8.0));
-        if let Some(chat_ent) = &self.live_bots.chat_input {
-            composer = composer.child(
-                row()
-                    .gap(px(10.0))
-                    .child(
-                        Input::new(chat_ent)
+            let mut bar = row().flex_wrap().justify_between().gap(px(8.0)).child(
+                row().flex_wrap().gap(px(6.0)).child(if chat.archived {
+                    pill_badge(
+                        t.tr("Archived · Read-only", "已归档 · 只读"),
+                        t.c("bg-subtle"),
+                        t.c("text-secondary"),
+                    )
+                } else if chat.is_default {
+                    pill_badge(
+                        t.tr("Default chat", "默认对话"),
+                        t.c("info-tint"),
+                        t.c("info"),
+                    )
+                } else {
+                    pill_badge(
+                        t.tr("Active chat", "当前对话"),
+                        t.c("bg-subtle"),
+                        t.c("text-secondary"),
+                    )
+                }),
+            );
+
+            let mut actions = row().flex_wrap().gap(px(6.0));
+            if chat.archived {
+                let bid_restore = bid.clone();
+                let cid_restore = cid.clone();
+                actions = actions.child(
+                    action_btn(
+                        "live-bot-chat-restore",
+                        Some("ArrowReloadHorizontalIcon"),
+                        if restoring {
+                            t.tr("Restoring…", "恢复中…")
+                        } else {
+                            t.tr("Restore", "恢复对话")
+                        },
+                        true,
+                        t,
+                    )
+                    .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.restore_live_bot_chat(bid_restore.clone(), cid_restore.clone(), cx);
+                    })),
+                );
+            } else {
+                if !renaming_this {
+                    let bid_ren = bid.clone();
+                    let cid_ren = cid.clone();
+                    let cur_title = current_title.clone();
+                    actions = actions.child(
+                        action_btn(
+                            "live-bot-chat-rename",
+                            Some("PencilEdit02Icon"),
+                            t.tr("Rename", "改名"),
+                            false,
+                            t,
+                        )
+                        .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.begin_rename_live_bot_chat(
+                                    bid_ren.clone(),
+                                    cid_ren.clone(),
+                                    cur_title.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                }
+                if !chat.is_default {
+                    let bid_def = bid.clone();
+                    let cid_def = cid.clone();
+                    actions = actions.child(
+                        action_btn(
+                            "live-bot-chat-set-default",
+                            Some("StarIcon"),
+                            if setting_default {
+                                t.tr("Updating…", "设置中…")
+                            } else {
+                                t.tr("Set default", "设为默认")
+                            },
+                            false,
+                            t,
+                        )
+                        .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_default_live_bot_chat(bid_def.clone(), cid_def.clone(), cx);
+                        })),
+                    );
+                }
+                if can_archive {
+                    let bid_arch = bid.clone();
+                    let cid_arch = cid.clone();
+                    actions = actions.child(
+                        action_btn(
+                            "live-bot-chat-archive",
+                            Some("Archive01Icon"),
+                            if archiving {
+                                t.tr("Archiving…", "归档中…")
+                            } else {
+                                t.tr("Archive", "归档")
+                            },
+                            false,
+                            t,
+                        )
+                        .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.archive_live_bot_chat(bid_arch.clone(), cid_arch.clone(), cx);
+                        })),
+                    );
+                }
+            }
+            bar = bar.child(actions);
+
+            let rename_row = (renaming_this && !chat.archived).then(|| {
+                let mut edit_row = row()
+                    .w_full()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .bg(t.c("bg-surface"));
+                if let Some(rename_ent) = &self.live_bots.rename_chat_input {
+                    edit_row = edit_row.child(
+                        Input::new(rename_ent)
                             .appearance(false)
                             .bordered(false)
                             .focus_bordered(false)
                             .w_full()
-                            .text_size(px(13.0))
+                            .text_size(px(12.5))
                             .text_color(t.c("text-primary"))
                             .px_0()
                             .py_0(),
+                    );
+                }
+                edit_row
+                    .child(
+                        action_btn(
+                            "live-bot-chat-rename-save",
+                            Some("Tick02Icon"),
+                            if saving_rename {
+                                t.tr("Saving…", "保存中…")
+                            } else {
+                                t.tr("Save", "保存")
+                            },
+                            true,
+                            t,
+                        )
+                        .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_rename_live_bot_chat(cx);
+                        })),
                     )
                     .child(
                         action_btn(
-                            "live-bot-send-chat",
-                            Some("ArrowUp01Icon"),
-                            if sending {
-                                t.tr("Sending…", "发送中…")
-                            } else {
-                                t.tr("Send", "发送")
-                            },
-                            can_send,
+                            "live-bot-chat-rename-cancel",
+                            Some("Cancel01Icon"),
+                            t.tr("Cancel", "取消"),
+                            false,
                             t,
                         )
-                        .role(gpui::Role::Button)
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
-                        .when(!can_send, |el| el.opacity(0.5))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.send_live_bot_chat(cx);
+                            this.live_bots.renaming_chat = None;
+                            cx.notify();
+                        })),
+                    )
+            });
+
+            col()
+                .w_full()
+                .gap(px(8.0))
+                .child(bar)
+                .when_some(rename_row, |el, r| el.child(r))
+        });
+
+        let transcript_card = self.render_live_transcript_card(
+            &bot.id,
+            active_session_id,
+            false,
+            active_is_archived,
+            cx,
+        );
+
+        let bottom_area = if let Some(chat) = active_chat.filter(|c| c.archived) {
+            let bid_restore = bot.id.clone();
+            let cid_restore = chat.id.clone();
+            surface_card(t).p(px(12.0)).child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.0))
+                            .child(icon("Archive01Icon", 14.0, t.c("text-secondary")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(px(12.0))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(t.tr(
+                                        "This chat is archived. Restore it before sending new messages.",
+                                        "此对话已归档，恢复后才能继续发送新消息。",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        action_btn(
+                            "live-bot-composer-restore",
+                            Some("ArrowReloadHorizontalIcon"),
+                            t.tr("Restore", "恢复对话"),
+                            true,
+                            t,
+                        )
+                        .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.restore_live_bot_chat(bid_restore.clone(), cid_restore.clone(), cx);
                         })),
                     ),
-            );
-        }
-        composer = composer.child(
-            div()
-                .text_size(px(11.0))
-                .text_color(t.c("text-tertiary"))
-                .child(t.tr(
-                    "Messages are sent only when you press Enter or click Send.",
-                    "仅在你主动按回车或点击发送时才会向主机发起对话回合。",
-                )),
-        );
+            )
+        } else {
+            let chat_text_empty = self
+                .live_bots
+                .chat_input
+                .as_ref()
+                .is_none_or(|e| e.read(cx).value().trim().is_empty());
+            let can_send =
+                !bot.paused && !sending && !self.live_bots.is_mutating() && !chat_text_empty;
+
+            let mut composer = surface_card(t).p(px(12.0)).gap(px(8.0));
+            if let Some(chat_ent) = &self.live_bots.chat_input {
+                composer = composer.child(
+                    row()
+                        .gap(px(10.0))
+                        .child(
+                            Input::new(chat_ent)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .w_full()
+                                .text_size(px(13.0))
+                                .text_color(t.c("text-primary"))
+                                .px_0()
+                                .py_0(),
+                        )
+                        .child(
+                            action_btn(
+                                "live-bot-send-chat",
+                                Some("ArrowUp01Icon"),
+                                if sending {
+                                    t.tr("Sending…", "发送中…")
+                                } else {
+                                    t.tr("Send", "发送")
+                                },
+                                can_send,
+                                t,
+                            )
+                            .role(gpui::Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+                            .when(!can_send, |el| el.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send_live_bot_chat(cx);
+                            })),
+                        ),
+                );
+            }
+            composer.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr(
+                        "Unsent drafts are preserved per chat. Messages are sent only when you press Enter or click Send.",
+                        "未发送内容会按对话独立保留，仅在你主动按回车或点击发送时发起回合。",
+                    )),
+            )
+        };
 
         col()
             .w_full()
             .gap(px(10.0))
             .child(chat_strip)
+            .when_some(archived_strip, |el, strip| el.child(strip))
+            .when_some(chat_controls, |el, ctrl| el.child(ctrl))
             .child(transcript_card)
-            .child(composer)
+            .child(bottom_area)
     }
 
     fn render_live_transcript_card(
@@ -1105,6 +1470,7 @@ impl Workbench {
         bot_id: &str,
         session_id: Option<&str>,
         work_view: bool,
+        archived_chat: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -1113,10 +1479,17 @@ impl Workbench {
                 div()
                     .text_size(px(12.5))
                     .text_color(t.c("text-secondary"))
-                    .child(t.tr(
-                        "No messages yet. Type below and send to start a real conversation with this Bot.",
-                        "还没有对话记录。在下方输入内容并主动发送，即可发起真实会话。",
-                    )),
+                    .child(if archived_chat {
+                        t.tr(
+                            "This archived chat has no recorded transcript.",
+                            "此已归档对话暂无会话记录。",
+                        )
+                    } else {
+                        t.tr(
+                            "No messages yet. Type below and send to start a real conversation with this Bot.",
+                            "还没有对话记录。在下方输入内容并主动发送，即可发起真实会话。",
+                        )
+                    }),
             );
         };
 
@@ -1137,8 +1510,10 @@ impl Workbench {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.c("text-primary"))
-                            .child(if work_view || self.live_bots.history_read_only {
+                            .child(if work_view {
                                 t.tr("Work transcript (watch-only)", "工作会话记录（只读查看）")
+                            } else if archived_chat || self.live_bots.history_read_only {
+                                t.tr("Archived conversation (read-only)", "已归档对话（只读）")
                             } else {
                                 t.tr("Conversation", "对话记录")
                             }),
@@ -1348,17 +1723,35 @@ impl Workbench {
     fn render_live_bot_work_tab(&self, bot: &LiveBot, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
         let filter = self.live_bots.work_filter;
-        let items: Vec<&LiveBotRequest> = self
+        let bot_requests: Vec<&LiveBotRequest> = self
             .live_bots
             .requests
             .iter()
             .filter(|r| r.bot_id == bot.id && !r.archived)
+            .collect();
+        let needs_you_count = bot_requests
+            .iter()
+            .filter(|r| work_group_of(&r.status) == WorkGroup::NeedsYou)
+            .count();
+        let items: Vec<&LiveBotRequest> = bot_requests
+            .into_iter()
             .filter(|r| match filter {
                 WorkFilter::All => true,
+                WorkFilter::NeedsYou => work_group_of(&r.status) == WorkGroup::NeedsYou,
                 WorkFilter::Active => r.is_active(),
                 WorkFilter::Ended => !r.is_active(),
             })
             .collect();
+
+        let needs_label: SharedString = if needs_you_count > 0 {
+            if t.zh {
+                format!("待你处理 ({needs_you_count})").into()
+            } else {
+                format!("Needs you ({needs_you_count})").into()
+            }
+        } else {
+            t.tr("Needs you", "待你处理").into()
+        };
 
         let filter_row = row()
             .flex_wrap()
@@ -1366,6 +1759,7 @@ impl Workbench {
             .gap(px(8.0))
             .child(
                 row()
+                    .flex_wrap()
                     .gap(px(6.0))
                     .child(
                         chip_btn(
@@ -1376,6 +1770,20 @@ impl Workbench {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.live_bots.work_filter = WorkFilter::All;
+                            this.live_bots.confirm_cancel_request = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip_btn(
+                            "live-bot-work-needs-you",
+                            needs_label,
+                            filter == WorkFilter::NeedsYou,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_bots.work_filter = WorkFilter::NeedsYou;
+                            this.live_bots.confirm_cancel_request = None;
                             cx.notify();
                         })),
                     )
@@ -1388,6 +1796,7 @@ impl Workbench {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.live_bots.work_filter = WorkFilter::Active;
+                            this.live_bots.confirm_cancel_request = None;
                             cx.notify();
                         })),
                     )
@@ -1400,6 +1809,7 @@ impl Workbench {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.live_bots.work_filter = WorkFilter::Ended;
+                            this.live_bots.confirm_cancel_request = None;
                             cx.notify();
                         })),
                     ),
@@ -1418,7 +1828,13 @@ impl Workbench {
         let mut wrap = col().w_full().gap(px(10.0)).child(filter_row);
 
         if let Some(inspected) = self.live_bots.inspect_work_session_id.as_deref() {
-            wrap = wrap.child(self.render_live_transcript_card(&bot.id, Some(inspected), true, cx));
+            wrap = wrap.child(self.render_live_transcript_card(
+                &bot.id,
+                Some(inspected),
+                true,
+                false,
+                cx,
+            ));
         }
 
         if items.is_empty() {
@@ -1433,38 +1849,154 @@ impl Workbench {
             ));
         }
 
-        for (ri, req) in items.into_iter().enumerate() {
-            let (st_bg, st_fg) = request_status_colors(&req.status, t);
-            let mark = host_live::mark(&req.agent_id);
-            let agent_name = self.live_bot_agent_label(&req.agent_id);
-            let target_label: SharedString = if req.workspace {
-                t.tr("Bot workspace", "Bot 工作区").into()
-            } else if req.remote_host {
-                if req.project_name.is_empty() {
-                    t.tr("Remote computer", "远程电脑").into()
-                } else {
-                    format!("{} · {}", req.project_name, t.tr("Remote", "远程")).into()
-                }
-            } else if req.extra_folder {
-                format!("{} · {}", req.project_name, t.tr("Folder", "文件夹")).into()
-            } else if !req.project_name.is_empty() {
-                req.project_name.clone().into()
-            } else {
-                t.tr("This computer", "本机").into()
+        let mut ri = 0usize;
+        for group in WorkGroup::ALL {
+            let group_items: Vec<&LiveBotRequest> = items
+                .iter()
+                .copied()
+                .filter(|r| work_group_of(&r.status) == group)
+                .collect();
+            if group_items.is_empty() {
+                continue;
+            }
+            let (grp_bg, grp_fg) = match group {
+                WorkGroup::NeedsYou => (t.c("warning-tint"), t.c("warning")),
+                WorkGroup::WorkingQueued => (t.c("info-tint"), t.c("info")),
+                WorkGroup::Completed => (t.c("success-tint"), t.c("success")),
+                WorkGroup::NotDone => (t.c("bg-subtle"), t.c("text-secondary")),
             };
-
-            let cancelling = matches!(
-                self.live_bots.mutation_kind(),
-                Some(MutationKind::CancelRequest(id)) if id == &req.id
+            wrap = wrap.child(
+                row()
+                    .gap(px(8.0))
+                    .pt(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text-secondary"))
+                            .child(group.label(t)),
+                    )
+                    .child(pill_badge(group_items.len().to_string(), grp_bg, grp_fg)),
             );
-            let bid_cancel = req.bot_id.clone();
-            let rid_cancel = req.id.clone();
-            let sid_opt = req.session_id.clone();
-            let is_inspected =
-                sid_opt.is_some() && self.live_bots.inspect_work_session_id == sid_opt;
 
-            wrap =
-                wrap.child(
+            for req in group_items {
+                let idx = ri;
+                ri += 1;
+                let (st_bg, st_fg) = request_status_colors(&req.status, t);
+                let mark = host_live::mark(&req.agent_id);
+                let agent_name = self.live_bot_agent_label(&req.agent_id);
+                let target_label: SharedString = if req.workspace {
+                    t.tr("Bot workspace", "Bot 工作区").into()
+                } else if req.remote_host {
+                    if req.project_name.is_empty() {
+                        t.tr("Remote computer", "远程电脑").into()
+                    } else {
+                        format!("{} · {}", req.project_name, t.tr("Remote", "远程")).into()
+                    }
+                } else if req.extra_folder {
+                    format!("{} · {}", req.project_name, t.tr("Folder", "文件夹")).into()
+                } else if !req.project_name.is_empty() {
+                    req.project_name.clone().into()
+                } else {
+                    t.tr("This computer", "本机").into()
+                };
+
+                let cancelling = matches!(
+                    self.live_bots.mutation_kind(),
+                    Some(MutationKind::CancelRequest(id)) if id == &req.id
+                );
+                let confirming_this = self
+                    .live_bots
+                    .confirm_cancel_request
+                    .as_ref()
+                    .is_some_and(|(b, r)| b == &req.bot_id && r == &req.id);
+                let bid_arm = req.bot_id.clone();
+                let rid_arm = req.id.clone();
+                let bid_confirm = req.bot_id.clone();
+                let rid_confirm = req.id.clone();
+                let sid_opt = req.session_id.clone();
+                let is_inspected =
+                    sid_opt.is_some() && self.live_bots.inspect_work_session_id == sid_opt;
+
+                let confirm_banner = (confirming_this && req.can_cancel()).then(|| {
+                    let prompt: SharedString = if t.zh {
+                        format!(
+                            "确认取消「{}」？此操作会中止该排队或执行中的任务。",
+                            req.title
+                        )
+                        .into()
+                    } else {
+                        format!(
+                            "Cancel \"{}\"? This stops the queued or running work item.",
+                            req.title
+                        )
+                        .into()
+                    };
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(t.c("danger-border"))
+                        .bg(t.c("danger-tint"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(11.5))
+                                .text_color(t.c("danger"))
+                                .child(prompt),
+                        )
+                        .child(
+                            row()
+                                .gap(px(6.0))
+                                .child(
+                                    action_btn(
+                                        ("live-bot-work-cancel-keep", idx),
+                                        None,
+                                        t.tr("Keep", "保留"),
+                                        false,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.live_bots.confirm_cancel_request = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    action_btn(
+                                        ("live-bot-work-cancel-confirm", idx),
+                                        Some("Cancel01Icon"),
+                                        if cancelling {
+                                            t.tr("Cancelling…", "取消中…")
+                                        } else {
+                                            t.tr("Confirm cancel", "确认取消")
+                                        },
+                                        true,
+                                        t,
+                                    )
+                                    .when(self.live_bots.is_mutating(), |b| b.opacity(0.55))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.cancel_live_bot_request(
+                                                bid_confirm.clone(),
+                                                rid_confirm.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
+                });
+
+                wrap = wrap.child(
                     surface_card(t)
                         .p(px(14.0))
                         .gap(px(8.0))
@@ -1498,7 +2030,7 @@ impl Workbench {
                                         .when_some(sid_opt, |el, sid| {
                                             el.child(
                                                 action_btn(
-                                                    ("live-bot-work-view", ri),
+                                                    ("live-bot-work-view", idx),
                                                     Some("Message01Icon"),
                                                     if is_inspected {
                                                         t.tr("Viewing", "查看中")
@@ -1516,10 +2048,10 @@ impl Workbench {
                                                 })),
                                             )
                                         })
-                                        .when(req.can_cancel(), |el| {
+                                        .when(req.can_cancel() && !confirming_this, |el| {
                                             el.child(
                                                 action_btn(
-                                                    ("live-bot-work-cancel", ri),
+                                                    ("live-bot-work-cancel", idx),
                                                     Some("Cancel01Icon"),
                                                     if cancelling {
                                                         t.tr("Cancelling…", "取消中…")
@@ -1533,16 +2065,15 @@ impl Workbench {
                                                     b.opacity(0.55)
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.cancel_live_bot_request(
-                                                        bid_cancel.clone(),
-                                                        rid_cancel.clone(),
-                                                        cx,
-                                                    );
+                                                    this.live_bots.confirm_cancel_request =
+                                                        Some((bid_arm.clone(), rid_arm.clone()));
+                                                    cx.notify();
                                                 })),
                                             )
                                         }),
                                 ),
                         )
+                        .when_some(confirm_banner, |el, banner| el.child(banner))
                         .child(
                             row()
                                 .flex_wrap()
@@ -1598,6 +2129,7 @@ impl Workbench {
                             )
                         }),
                 );
+            }
         }
 
         wrap
@@ -1685,6 +2217,86 @@ impl Workbench {
             );
         }
 
+        let mut channels_list = col().gap(px(6.0));
+        if bot.channels.is_empty() {
+            channels_list = channels_list.child(
+                div()
+                    .whitespace_normal()
+                    .text_size(px(12.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr(
+                        "No channels configured. Channel credentials, tokens, and pairing codes stay hidden on the host.",
+                        "暂无已配置渠道。渠道凭据、令牌和配对码均由主机保管，不会进入桌面界面。",
+                    )),
+            );
+        } else {
+            for ch in &bot.channels {
+                let (dot_color, badge_bg, badge_fg) = match ch.state.as_str() {
+                    "connected" => (t.c("success"), t.c("success-tint"), t.c("success")),
+                    "connecting" | "reconnecting" => (t.c("info"), t.c("info-tint"), t.c("info")),
+                    "error" => (t.c("danger"), t.c("danger-tint"), t.c("danger")),
+                    _ => (
+                        t.c("text-tertiary"),
+                        t.c("bg-subtle"),
+                        t.c("text-secondary"),
+                    ),
+                };
+                channels_list = channels_list.child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(t.c("bg-app"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .child(
+                            row()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .child(status_dot(dot_color, 7.0))
+                                .child(pill_badge(
+                                    ch.short_label.clone(),
+                                    t.c("bg-subtle"),
+                                    t.c("text-secondary"),
+                                ))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .text_color(t.c("text-primary"))
+                                        .child(ch.title.clone()),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(px(6.0))
+                                .when(!ch.enabled, |el| {
+                                    el.child(pill_badge(
+                                        t.tr("Disabled", "已停用"),
+                                        t.c("bg-subtle"),
+                                        t.c("text-tertiary"),
+                                    ))
+                                })
+                                .when(ch.conflict, |el| {
+                                    el.child(pill_badge(
+                                        t.tr("Conflict", "配置冲突"),
+                                        t.c("warning-tint"),
+                                        t.c("warning"),
+                                    ))
+                                })
+                                .child(pill_badge(
+                                    channel_state_label(&ch.state, t),
+                                    badge_bg,
+                                    badge_fg,
+                                )),
+                        ),
+                );
+            }
+        }
+
         col()
             .w_full()
             .gap(px(12.0))
@@ -1706,6 +2318,19 @@ impl Workbench {
                         t,
                     ))
                     .child(overview_kv_row(t.tr("Limits", "运行限额"), limits_text, t)),
+            )
+            .child(
+                surface_card(t)
+                    .p(px(16.0))
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text-primary"))
+                            .child(t.tr("Channels (read-only)", "渠道状态（只读）")),
+                    )
+                    .child(channels_list),
             )
             .child(
                 surface_card(t)
