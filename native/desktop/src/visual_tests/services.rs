@@ -143,6 +143,44 @@ pub(super) async fn exercise(
                            {"path":"README.md","status":"untracked","insertions":11,"deletions":0}
                         ],"omitted":0,"commits":[{"subject":"Add project shell","oid":"a".repeat(40),"pushed":false}]
                     })),window,cx),
+                    // Fixed single-repository Orbit response for `git/repositories` triggered by `ensure_git_pane`.
+                    ("git","repositories") => {
+                        let obj = data.as_object().expect("git/repositories payload object");
+                        assert_eq!(obj.len(), 3, "unexpected git/repositories fields: {data}");
+                        assert_eq!(obj.get("action").and_then(Value::as_str), Some("repositories"));
+                        assert_eq!(obj.get("project").and_then(Value::as_str), Some(PROJECT));
+                        assert_eq!(app.live_git.project_path(), PROJECT);
+                        assert_ne!(app.live_git.version, 0);
+                        assert_eq!(
+                            obj.get("version").and_then(Value::as_u64),
+                            Some(u64::from(app.live_git.version)),
+                        );
+                        app.receive_git(
+                            id,
+                            token,
+                            Ok(json!({
+                                "rootIsRepo": true,
+                                "showSwitcher": false,
+                                "repositories": [{
+                                    "handle": null,
+                                    "name": "Orbit",
+                                    "location": null,
+                                    "source": "root",
+                                    "isRoot": true,
+                                    "branch": "main",
+                                    "upstream": "origin/main",
+                                    "ahead": 1,
+                                    "behind": 0,
+                                    "changed": 2,
+                                    "unborn": false,
+                                    "failed": false
+                                }],
+                                "omitted": 0
+                            })),
+                            window,
+                            cx,
+                        );
+                    }
                     // Fixed minimal response for composer `git/workspace` on the synthetic Orbit repo.
                     ("git","workspace") => {
                         app.receive_git(id,token,Ok(pages::git_workspace(&data)),window,cx)
