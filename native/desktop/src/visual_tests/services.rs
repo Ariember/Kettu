@@ -181,6 +181,16 @@ pub(super) async fn exercise(
                     ("rewind","status") => {
                         app.receive_rewind(id,token,Ok(pages::rewind_status()),window,cx)
                     }
+                    // Fixed preview/discard mocks for single-turn file undo reachability check.
+                    // `apply` is intentionally omitted so the test can never write or apply edits.
+                    ("turnundo","preview") => {
+                        app.receive_turnundo(id,token,Ok(pages::turnundo_preview(&data)),window,cx);
+                        response_tracker.mark_turnundo_preview();
+                    }
+                    ("turnundo","discard") => {
+                        app.receive_turnundo(id,token,Ok(pages::turnundo_discard(&data)),window,cx);
+                        response_tracker.mark_turnundo_discard();
+                    }
                     ("routines","list") => app.receive_routines(id,token,Ok(json!({
                         "routines":[],
                         "problem":null,
@@ -352,7 +362,7 @@ pub(super) async fn exercise(
     })
     .await?;
     frame(path, "shell", cx).await?;
-    session::exercise(path, view, cx).await
+    session::exercise(path, view, cx, &tracker).await
 }
 
 fn terminal(data: &Value) -> Value {

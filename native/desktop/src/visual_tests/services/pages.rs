@@ -18,6 +18,9 @@ const PROJECT_GROUP_ID: &str = "grp-core";
 const ARTIFACT_DOC_ID: &str = "art_orbit_release_notes";
 const ARTIFACT_DECK_ID: &str = "art_orbit_launch_deck";
 const WORKFLOW_ID: &str = "wf-release-delivery";
+pub(super) const TURN_UNDO_ANCHOR: &str =
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const TURN_UNDO_HANDLE: &str = "111111111111111111111111111111111111111111111111";
 const WORKFLOW_YAML: &str = "\
 format: 2
 name: Release Delivery
@@ -41,6 +44,8 @@ steps:
 pub(super) struct Tracker {
     tasks_list_replies: Arc<AtomicUsize>,
     workflows_read_replies: Arc<AtomicUsize>,
+    turnundo_preview_replies: Arc<AtomicUsize>,
+    turnundo_discard_replies: Arc<AtomicUsize>,
 }
 
 impl Tracker {
@@ -58,6 +63,22 @@ impl Tracker {
 
     pub(super) fn workflows_read_replied(&self) -> usize {
         self.workflows_read_replies.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn mark_turnundo_preview(&self) {
+        self.turnundo_preview_replies.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn turnundo_preview_replied(&self) -> usize {
+        self.turnundo_preview_replies.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn mark_turnundo_discard(&self) {
+        self.turnundo_discard_replies.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn turnundo_discarded(&self) -> usize {
+        self.turnundo_discard_replies.load(Ordering::SeqCst)
     }
 }
 
@@ -446,6 +467,46 @@ pub(super) fn git_workspace(data: &Value) -> Value {
     })
 }
 
+// Fixed preview-only response for `turnundo/preview` on the synthetic reachability turn.
+pub(super) fn turnundo_preview(data: &Value) -> Value {
+    assert_eq!(data["anchor"], TURN_UNDO_ANCHOR);
+    json!({
+        "kind": "preview",
+        "anchor": TURN_UNDO_ANCHOR,
+        "handle": TURN_UNDO_HANDLE,
+        "canApply": true,
+        "alreadyUndone": false,
+        "incomplete": false,
+        "counts": {
+            "total": 1,
+            "revert": 1,
+            "delete": 0,
+            "restore": 0,
+            "conflict": 0,
+            "unsupported": 0
+        },
+        "files": [
+            {
+                "path": "src/main.rs",
+                "action": "revert",
+                "status": "ready",
+                "editCount": 1,
+                "additions": 1,
+                "deletions": 1,
+                "preview": "@@ -1,1 +1,1 @@\n- println!(\"Hello, Orbit!\");\n+ println!(\"Hello\");"
+            }
+        ],
+        "conflicts": [],
+        "roots": []
+    })
+}
+
+// Fixed acknowledgement for `turnundo/discard` when closing the preview without applying.
+pub(super) fn turnundo_discard(data: &Value) -> Value {
+    assert_eq!(data["handle"], TURN_UNDO_HANDLE);
+    json!({ "kind": "discarded" })
+}
+
 pub(super) async fn exercise(
     path: &Path,
     view: &Entity<Workbench>,
@@ -603,6 +664,7 @@ mod tests {
     use crate::{
         artifacts_live::ArtifactSummary, inbox_live::InboxItem, settings_live::LiveAgentsOverview,
         sideagents_live::SideAgentOption, sidebar::projects::ProjectGroup,
+        turnundo_live::UndoPreview,
     };
 
     #[test]
@@ -675,5 +737,16 @@ mod tests {
         assert_eq!(ws["kind"], "repo");
         assert_eq!(ws["branch"], "main");
         assert_eq!(ws["defaultWorkspace"], "local");
+
+        let undo_raw = turnundo_preview(&json!({ "anchor": TURN_UNDO_ANCHOR }));
+        assert_eq!(undo_raw["kind"], "preview");
+        let undo_preview: UndoPreview =
+            serde_json::from_value(undo_raw).expect("valid turnundo preview mock");
+        assert!(undo_preview.can_confirm());
+        assert_eq!(undo_preview.files.len(), 1);
+        assert_eq!(undo_preview.files[0].path, "src/main.rs");
+
+        let discard = turnundo_discard(&json!({ "handle": TURN_UNDO_HANDLE }));
+        assert_eq!(discard["kind"], "discarded");
     }
 }

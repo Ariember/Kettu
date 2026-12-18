@@ -1,18 +1,25 @@
 //! A saved session outside the active replica, plus a pending form. All
 //! responses go through the desktop's normal deserializer and subscriptions.
-use super::{PROJECT, frame, wait_for};
+use super::{PROJECT, frame, pages, wait_for};
 use crate::{
     Pane, Workbench,
     composer::ComposerMenu,
     host::{Request, live::options::Phase},
+    review_live::{ReviewDecision, ReviewKind, ReviewStatus},
+    turnundo_live::TurnUndoDialogState,
     visual_tests::{
-        FORM_CONTROLS,
+        FORM_CONTROLS, clear_targets,
+        controls::{bounds, hit},
         input::{click, key},
     },
 };
-use gpui::{AsyncWindowContext, Context, Entity, Result, Window};
+use gpui::{AsyncWindowContext, Bounds, Context, Entity, Pixels, Result, Window};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 pub(super) fn catalog() -> Value {
     let row = |id: &str, title: &str, pending: bool| {
@@ -25,7 +32,11 @@ pub(super) fn catalog() -> Value {
     };
     json!({
         "op": "catalog", "projects": [{"path":PROJECT,"name":"Orbit","missing":false,"git":true}],
-        "sessions":[row("release","Prepare the release",false),row("build","Build settings",true)]
+        "sessions":[
+            row("release","Prepare the release",false),
+            row("build","Build settings",true),
+            row("reachability","Rollout review",false)
+        ]
     })
 }
 
@@ -80,6 +91,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
+        let zh = app.theme.zh;
         let mut send = |data: Value| app.fixture_update(data, window, cx);
         match request {
             Request::CheckAgent {
@@ -134,6 +146,10 @@ impl Chat {
                      }],"options":[{"kind":"allow_once","id":"submit","name":"Submit"},
                          {"kind":"reject_once","id":"skip","name":"Skip"}]}
                 ]}));
+            }
+            Request::Open { session, epoch } if session == "reachability" => {
+                self.epoch = epoch;
+                send(reachability_thread(id, epoch, zh));
             }
             Request::Open { session, epoch } => {
                 assert_eq!(session, "release");
@@ -196,10 +212,147 @@ fn thread(id: usize, epoch: u32, page: bool) -> Value {
         "running":false,"more":!page,"queue":[],"paused":false})
 }
 
+fn reachability_edit_tool() -> Value {
+    let edit_anchor = "c".repeat(64);
+    let change = json!({
+        "path": "src/main.rs",
+        "created": false,
+        "additions": 1,
+        "deletions": 1,
+        "preview": "@@ -1,1 +1,1 @@\n- println!(\"Hello\");\n+ println!(\"Hello, Orbit!\");"
+    });
+    let info = json!({
+        "kind": "edit",
+        "status": "completed",
+        "path": "src/main.rs",
+        "changes": [change]
+    });
+    json!({
+        "kind": "tool",
+        "title": "Edited src/main.rs",
+        "body": "",
+        "anchor": edit_anchor,
+        "info": info
+    })
+}
+
+fn reachability_genui_card(zh: bool) -> Value {
+    let (channel_label, canary_label, stable_label, verify_label, submit_label) = if zh {
+        (
+            "发布通道",
+            "灰度通道",
+            "稳定通道",
+            "发布前运行冒烟检查",
+            "确认提交",
+        )
+    } else {
+        ("Channel", "Canary", "Stable", "Run smoke checks", "Confirm")
+    };
+    let channel_options = json!([
+        { "value": "canary", "label": canary_label },
+        { "value": "stable", "label": stable_label }
+    ]);
+    let channel_field = json!({
+        "key": "channel",
+        "kind": "segmented",
+        "label": channel_label,
+        "options": channel_options,
+        "value": "canary"
+    });
+    let verify_field = json!({
+        "key": "verify",
+        "kind": "switch",
+        "label": verify_label,
+        "value": true
+    });
+    let submit_action = json!({
+        "actionId": "apply",
+        "label": submit_label,
+        "variant": "primary"
+    });
+    json!({
+        "mode": "spec",
+        "interaction": "blocking",
+        "canSave": false,
+        "fields": [channel_field, verify_field],
+        "submitActions": [submit_action]
+    })
+}
+
+fn reachability_genui_tool(zh: bool) -> Value {
+    let genui_anchor = "e".repeat(64);
+    let genui_digest = "f".repeat(64);
+    let (card_title, summary) = if zh {
+        ("发布选项", "确认发布通道与冒烟检查")
+    } else {
+        (
+            "Rollout options",
+            "Confirm rollout channel and smoke checks",
+        )
+    };
+    let actions = json!([
+        { "id": "submit", "style": "primary", "confirm": true },
+        { "id": "dismiss", "style": "secondary" }
+    ]);
+    let review = json!({
+        "kind": "genui",
+        "status": "pending",
+        "digest": genui_digest,
+        "risk": "info",
+        "op": "spec",
+        "summary": summary,
+        "actions": actions,
+        "genui": reachability_genui_card(zh)
+    });
+    let info = json!({
+        "kind": "genui",
+        "status": "pending",
+        "path": null,
+        "changes": [],
+        "review": review
+    });
+    json!({
+        "kind": "tool",
+        "title": card_title,
+        "body": "",
+        "anchor": genui_anchor,
+        "info": info
+    })
+}
+
+// Synthetic two-turn thread for verifying GenUI declarative card rendering and
+// root-mounted single-turn file undo preview without executing any real mutation.
+fn reachability_thread(id: usize, epoch: u32, zh: bool) -> Value {
+    let messages = vec![
+        json!({ "kind": "user", "text": "Update the greeting in src/main.rs." }),
+        reachability_edit_tool(),
+        json!({
+            "kind": "assistant",
+            "text": "Updated src/main.rs.",
+            "anchor": pages::TURN_UNDO_ANCHOR
+        }),
+        json!({ "kind": "user", "text": "Prepare the release rollout options." }),
+        reachability_genui_tool(zh),
+    ];
+    json!({
+        "op": "thread",
+        "id": id,
+        "epoch": epoch,
+        "from": 0,
+        "info": { "status": "ready", "model": "Codex" },
+        "running": false,
+        "more": false,
+        "queue": [],
+        "paused": false,
+        "messages": messages
+    })
+}
+
 pub(super) async fn exercise(
     path: &Path,
     view: &Entity<Workbench>,
     cx: &mut AsyncWindowContext,
+    tracker: &pages::Tracker,
 ) -> Result<()> {
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
@@ -355,7 +508,252 @@ pub(super) async fn exercise(
                 })
             )
     })
+    .await?;
+
+    // Open the synthetic reachability session via the normal session-switch entrypoint.
+    let reachability_id = cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            let id = app
+                .sessions
+                .iter()
+                .position(|s| s.live.session_key() == Some("reachability"))
+                .unwrap();
+            app.open_session(id, window, cx);
+            id
+        })
+    })?;
+    wait_for("genui declarative card rendered", view, cx, |app| {
+        let row = &app.sessions[app.active];
+        row.live.session_key() == Some("reachability")
+            && row.live.current()
+            && !row.running
+            && row.messages.len() == 5
+            && matches!(
+                row.messages.get(4),
+                Some(crate::Message::Tool {
+                    info: Some(info),
+                    ..
+                }) if info.review.as_ref().is_some_and(|review| {
+                    review.kind == ReviewKind::Genui
+                        && review.status == ReviewStatus::Pending
+                        && review.actions.iter().any(|a| a.id == ReviewDecision::Submit)
+                        && review.actions.iter().any(|a| a.id == ReviewDecision::Dismiss)
+                        && review.genui.as_ref().is_some_and(|card| {
+                            card.fields.len() == 2
+                                && card.submit_actions.len() == 1
+                                && card.blocked_reasons.is_empty()
+                        })
+                })
+            )
+    })
+    .await?;
+    // Frame 1: GenUI declarative card with visible fields and submit/dismiss entries (no submit).
+    frame(path, "genui-card", cx).await?;
+
+    // Reveal the completed edit turn and clear stale overdraw bounds so the next
+    // frame repaints "changes-undo" strictly inside the thread viewport before clicking.
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            clear_targets();
+            app.sessions[reachability_id]
+                .list
+                .scroll_to(gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: gpui::px(0.),
+                });
+            cx.notify();
+        })
+    })?;
+    wait_stage(
+        "turn undo trigger visible in viewport",
+        view,
+        cx,
+        |app| {
+            let list = &app.sessions[reachability_id].list;
+            let vp = list.viewport_bounds();
+            list.logical_scroll_top().item_ix <= 2
+                && bounds("changes-undo").is_ok_and(|rect| rect_in_viewport(rect, vp))
+        },
+        |app| {
+            let list = &app.sessions[reachability_id].list;
+            let top = list.logical_scroll_top();
+            format!(
+                "scroll_top=({}, {:.1}) vp={} btn={}",
+                top.item_ix,
+                top.offset_in_item.as_f32(),
+                format_bounds(Some(list.viewport_bounds())),
+                format_bounds(bounds("changes-undo").ok()),
+            )
+        },
+    )
+    .await?;
+    hit("changes-undo", cx).await?;
+    wait_stage(
+        "turn undo preview requested via changes-undo",
+        view,
+        cx,
+        |app| {
+            tracker.turnundo_preview_replied() >= 1
+                || app
+                    .live_turnundo
+                    .active_dialog_for(app.active, "reachability")
+                    .is_some()
+        },
+        |app| {
+            format!(
+                "preview_replies={} active_dialog={} toast={:?} page={:?} active={} running={} btn={} vp={}",
+                tracker.turnundo_preview_replied(),
+                app.live_turnundo
+                    .active_dialog_for(app.active, "reachability")
+                    .is_some(),
+                app.toast.as_deref(),
+                app.page,
+                app.active,
+                app.sessions[app.active].running,
+                format_bounds(bounds("changes-undo").ok()),
+                format_bounds(Some(app.sessions[reachability_id].list.viewport_bounds())),
+            )
+        },
+    )
+    .await?;
+    wait_stage(
+        "turn undo preview response ready (can_confirm)",
+        view,
+        cx,
+        |app| {
+            tracker.turnundo_preview_replied() >= 1
+                && app
+                    .live_turnundo
+                    .active_dialog_for(app.active, "reachability")
+                    .is_some_and(TurnUndoDialogState::can_confirm)
+        },
+        |app| {
+            let dialog = app
+                .live_turnundo
+                .active_dialog_for(app.active, "reachability");
+            format!(
+                "preview_replies={} blocking={} active_dialog={} can_confirm={} toast={:?}",
+                tracker.turnundo_preview_replied(),
+                app.turn_undo_blocking_chat(),
+                dialog.is_some(),
+                dialog.is_some_and(TurnUndoDialogState::can_confirm),
+                app.toast.as_deref(),
+            )
+        },
+    )
+    .await?;
+    wait_stage(
+        "turn undo preview mounted on root",
+        view,
+        cx,
+        |app| {
+            app.turn_undo_blocking_chat()
+                && app
+                    .live_turnundo
+                    .active_dialog_for(app.active, "reachability")
+                    .is_some_and(TurnUndoDialogState::can_confirm)
+                && bounds("turn-undo-dialog").is_ok()
+                && bounds("turn-undo-backdrop").is_ok()
+                && bounds("turn-undo-cancel").is_ok()
+                && bounds("turn-undo-confirm").is_ok()
+        },
+        |app| {
+            format!(
+                "blocking={} dialog={} backdrop={} cancel={} confirm={}",
+                app.turn_undo_blocking_chat(),
+                format_bounds(bounds("turn-undo-dialog").ok()),
+                format_bounds(bounds("turn-undo-backdrop").ok()),
+                format_bounds(bounds("turn-undo-cancel").ok()),
+                format_bounds(bounds("turn-undo-confirm").ok()),
+            )
+        },
+    )
+    .await?;
+    // Frame 2: Root-mounted single-turn file undo preview dialog (never triggers apply).
+    frame(path, "turn-undo-preview", cx).await?;
+    hit("turn-undo-cancel", cx).await?;
+    wait_stage(
+        "turn undo preview closed and discarded",
+        view,
+        cx,
+        |app| {
+            !app.turn_undo_blocking_chat()
+                && app
+                    .live_turnundo
+                    .active_dialog_for(app.active, "reachability")
+                    .is_none()
+                && tracker.turnundo_discarded() >= 1
+        },
+        |app| {
+            format!(
+                "blocking={} active_dialog={} discarded={} cancel={}",
+                app.turn_undo_blocking_chat(),
+                app.live_turnundo
+                    .active_dialog_for(app.active, "reachability")
+                    .is_some(),
+                tracker.turnundo_discarded(),
+                format_bounds(bounds("turn-undo-cancel").ok()),
+            )
+        },
+    )
     .await
+}
+
+fn rect_in_viewport(rect: Bounds<Pixels>, vp: Bounds<Pixels>) -> bool {
+    vp.size.width > gpui::px(0.)
+        && vp.size.height > gpui::px(0.)
+        && rect.top() >= vp.top() + gpui::px(2.)
+        && rect.bottom() <= vp.bottom() - gpui::px(2.)
+        && rect.left() >= vp.left()
+        && rect.right() <= vp.right()
+        && vp.contains(&rect.center())
+}
+
+fn format_bounds(rect: Option<Bounds<Pixels>>) -> String {
+    match rect {
+        Some(rect) => format!(
+            "({:.1},{:.1}..{:.1},{:.1})",
+            rect.left().as_f32(),
+            rect.top().as_f32(),
+            rect.right().as_f32(),
+            rect.bottom().as_f32()
+        ),
+        None => "none".to_owned(),
+    }
+}
+
+async fn wait_stage(
+    stage: &str,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+    done: impl Fn(&Workbench) -> bool,
+    diagnose: impl Fn(&Workbench) -> String,
+) -> Result<()> {
+    const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+    let executor = cx.update(|_, cx| cx.background_executor().clone())?;
+    let start = Instant::now();
+    loop {
+        if cx.update(|_, cx| done(view.read(cx)))? {
+            return Ok(());
+        }
+        if cx.update(|_, cx| {
+            view.read(cx)
+                .host
+                .as_ref()
+                .is_some_and(|h| h.disconnected())
+        })? {
+            return Err(io::Error::other(format!("Test host disconnected during {stage}")).into());
+        }
+        if start.elapsed() > STAGE_TIMEOUT {
+            let detail = cx.update(|_, cx| diagnose(view.read(cx)))?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Waiting for {stage} ({detail})"),
+            )
+            .into());
+        }
+        executor.timer(Duration::from_millis(20)).await;
+    }
 }
 
 async fn click_form(name: &'static str, index: usize, cx: &mut AsyncWindowContext) -> Result<()> {
