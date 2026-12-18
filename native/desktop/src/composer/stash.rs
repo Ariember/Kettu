@@ -630,6 +630,7 @@ mod tests {
             name: "example".into(),
             detail: String::new(),
             kind: AttachmentKind::File,
+            preview: None,
         });
         s.remember("wire".into(), payload);
         assert_eq!(s.snapshot("wire", false).text, "draft");
@@ -668,6 +669,7 @@ mod tests {
             name: "spec.md".into(),
             detail: "1 KB".into(),
             kind: AttachmentKind::File,
+            preview: None,
         });
         s.interrupted = Some(attachment_only);
         assert!(s.has_unsent_draft());

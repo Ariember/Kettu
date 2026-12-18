@@ -1,6 +1,7 @@
 mod attachments;
 pub(crate) use attachments::Submission;
 mod completions;
+mod lightbox;
 mod live;
 mod models;
 mod panes;
@@ -14,9 +15,9 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     Anchor, App, BoxShadow, ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Entity,
-    EntityInputHandler, ExternalPaths, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    PathPromptOptions, Pixels, Point, SharedString, Stateful, Subscription, Window, anchored,
-    deferred, div, point, prelude::*, px,
+    EntityInputHandler, ExternalPaths, FontWeight, Hsla, MouseButton, MouseDownEvent, ObjectFit,
+    PathPromptOptions, Pixels, Point, Role, SharedString, Stateful, Subscription, Window, anchored,
+    deferred, div, point, prelude::*, px, rgba,
 };
 use gpui_component::{
     Sizable as _,
@@ -29,7 +30,7 @@ use gpui_component::{
 
 use crate::{
     Message, Page, Pane, Workbench,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, row, test_target},
 };
 
 const ATTACHMENT_LIMIT: usize = 20;
@@ -311,6 +312,7 @@ struct Attachment {
     name: String,
     detail: String,
     kind: AttachmentKind,
+    preview: Option<attachments::ImagePreview>,
 }
 
 #[derive(Default)]
@@ -743,6 +745,7 @@ pub(crate) struct Composer {
     wf_pref_parallel: bool,
     next_attachment_id: u64,
     attachment_copies: Vec<std::sync::Weak<[u8]>>,
+    pub(crate) lightbox: Option<lightbox::ImageLightbox>,
     pub(crate) open_menu: Option<ComposerMenu>,
     pub(crate) worktree: worktree::State,
     usage: usage::State,
@@ -837,6 +840,7 @@ impl Composer {
             wf_pref_parallel: true,
             next_attachment_id: 1,
             attachment_copies: Vec::new(),
+            lightbox: None,
             open_menu: None,
             worktree,
             usage: usage::State::default(),
@@ -1329,7 +1333,18 @@ impl Workbench {
                         .into_iter()
                         .filter_map(|path| {
                             let meta = std::fs::metadata(&path).ok()?;
-                            Some((path, meta.is_dir(), meta.len()))
+                            let is_dir = meta.is_dir();
+                            let preview = if !is_dir
+                                && path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(is_image_extension)
+                            {
+                                attachments::ImagePreview::from_path(&path, attachments::COPY_BYTES)
+                            } else {
+                                None
+                            };
+                            Some((path, is_dir, meta.len(), preview))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1537,7 +1552,7 @@ impl Workbench {
     fn add_resolved_paths(
         &mut self,
         index: usize,
-        entries: Vec<(PathBuf, bool, u64)>,
+        entries: Vec<(PathBuf, bool, u64, Option<attachments::ImagePreview>)>,
         unreadable: usize,
         cx: &mut Context<Self>,
     ) {
@@ -1550,7 +1565,7 @@ impl Workbench {
                 .len(),
         );
         let over_limit = entries.len() > slots;
-        for (path, is_dir, size) in entries.into_iter().take(slots) {
+        for (path, is_dir, size, preview) in entries.into_iter().take(slots) {
             let name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -1573,6 +1588,7 @@ impl Workbench {
                     name,
                     detail,
                     kind,
+                    preview,
                 });
         }
         if unreadable > 0 || over_limit {
@@ -1592,6 +1608,39 @@ impl Workbench {
             };
             self.notice(reason, cx);
         }
+        cx.notify();
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn paste_test_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let item = ClipboardItem {
+            entries: vec![ClipboardEntry::Image(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                bytes,
+            ))],
+        };
+        self.handle_clipboard_paste(&item, cx);
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn latest_image_attachment_id(&self) -> Option<u64> {
+        self.composer
+            .drafts
+            .current
+            .attachments
+            .iter()
+            .rev()
+            .find(|att| att.preview.is_some())
+            .map(|att| att.id)
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn remove_attachment_by_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.composer
+            .drafts
+            .current
+            .attachments
+            .retain(|att| att.id != id);
         cx.notify();
     }
 
@@ -1622,41 +1671,78 @@ impl Workbench {
                 self.paste_images(&images, cx);
                 return true;
             }
-            for image in images {
-                let len = image.bytes.len() as u64;
-                if self.composer.drafts.current.attachments.len() >= ATTACHMENT_LIMIT {
-                    self.notice(
-                        t.tr(
-                            "Only 20 attachments fit in one message",
-                            "一条消息最多带 20 个附件",
-                        ),
-                        cx,
-                    );
-                    break;
-                }
-                let id = self.composer.alloc_attachment_id();
-                let count = self
-                    .composer
-                    .drafts
-                    .current
-                    .attachments
-                    .iter()
-                    .filter(|a| matches!(a.kind, AttachmentKind::Image))
-                    .count()
-                    + 1;
-                let name = if t.zh {
-                    format!("图片 {count}.png")
-                } else {
-                    format!("Image {count}.png")
-                };
-                self.composer.drafts.current.attachments.push(Attachment {
-                    id,
-                    name,
-                    detail: format_bytes(len),
-                    kind: AttachmentKind::Image,
+            let target = self.active;
+            let owned: Vec<_> = images.into_iter().cloned().collect();
+            let background = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let prepared = background
+                    .spawn(async move {
+                        owned
+                            .into_iter()
+                            .map(|image| {
+                                let fallback_len = image.bytes.len() as u64;
+                                if let Some((bytes, ext)) =
+                                    attachments::decode_clipboard_image(image)
+                                {
+                                    let len = bytes.len() as u64;
+                                    let preview =
+                                        attachments::ImagePreview::from_bytes(bytes.into());
+                                    (len, ext, preview)
+                                } else {
+                                    (fallback_len, "png", None)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                _ = this.update(cx, |this, cx| {
+                    let t = this.theme;
+                    if this.sessions.get(target).is_none_or(|s| s.archived) {
+                        return;
+                    }
+                    for (len, ext, preview) in prepared {
+                        let current = &this
+                            .composer
+                            .drafts
+                            .get_mut(this.active, target)
+                            .attachments;
+                        if current.len() >= ATTACHMENT_LIMIT {
+                            this.notice(
+                                t.tr(
+                                    "Only 20 attachments fit in one message",
+                                    "一条消息最多带 20 个附件",
+                                ),
+                                cx,
+                            );
+                            break;
+                        }
+                        let count = current
+                            .iter()
+                            .filter(|a| matches!(a.kind, AttachmentKind::Image))
+                            .count()
+                            + 1;
+                        let name = if t.zh {
+                            format!("图片 {count}.{ext}")
+                        } else {
+                            format!("Image {count}.{ext}")
+                        };
+                        let id = this.composer.alloc_attachment_id();
+                        this.composer
+                            .drafts
+                            .get_mut(this.active, target)
+                            .attachments
+                            .push(Attachment {
+                                id,
+                                name,
+                                detail: format_bytes(len),
+                                kind: AttachmentKind::Image,
+                                preview,
+                            });
+                    }
+                    cx.notify();
                 });
-            }
-            cx.notify();
+            })
+            .detach();
             return true;
         }
 
@@ -1690,6 +1776,7 @@ impl Workbench {
                     name,
                     detail,
                     kind: AttachmentKind::Text { content: text },
+                    preview: None,
                 });
                 cx.notify();
                 return true;
@@ -1739,6 +1826,7 @@ impl Workbench {
                 .to_owned(),
             detail: t.tr("Slides · v1", "幻灯片 · v1").to_owned(),
             kind: AttachmentKind::Artifact,
+            preview: None,
         });
         cx.notify();
     }
@@ -2727,6 +2815,95 @@ impl Workbench {
                 .flex_wrap()
                 .children(items.iter().map(|att| {
                     let id = att.id;
+                    if let Some(preview) = att.preview.as_ref() {
+                        let preview_open = preview.clone();
+                        let name_open = att.name.clone();
+                        let tip = format!(
+                            "{} · {}",
+                            attachments::display_image_title(&att.name),
+                            preview.meta_label()
+                        );
+                        let aria = if t.zh {
+                            format!("预览图片 {}", att.name)
+                        } else {
+                            format!("Preview image {}", att.name)
+                        };
+                        let rm_label = t.tr("Remove attachment", "移除附件");
+                        return test_target(div(), &format!("composer-att-thumb-{id}"))
+                            .id(("composer-att-tile", id))
+                            .relative()
+                            .size(px(64.))
+                            .flex_shrink_0()
+                            .rounded(px(10.))
+                            .overflow_hidden()
+                            .bg(t.c("bg-subtle"))
+                            .role(Role::Button)
+                            .aria_label(aria)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .when(focused, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_image_lightbox(
+                                            name_open.clone(),
+                                            preview_open.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            })
+                            .child(
+                                gpui::img(preview.image())
+                                    .size_full()
+                                    .rounded(px(10.))
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(t.c("border-default")),
+                            )
+                            .child(
+                                row()
+                                    .id(("composer-att-rm", id))
+                                    .absolute()
+                                    .top(px(4.))
+                                    .right(px(4.))
+                                    .size(px(18.))
+                                    .justify_center()
+                                    .rounded_full()
+                                    .role(Role::Button)
+                                    .aria_label(rm_label)
+                                    .bg(t.c("media-badge"))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff26))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.c("media-overlay")))
+                                    .when(focused, |d| {
+                                        d.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.composer
+                                                    .drafts
+                                                    .current
+                                                    .attachments
+                                                    .retain(|a| a.id != id);
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })
+                                    .child(icon("Cancel01Icon", 10., t.c("media-foreground"))),
+                            )
+                            .into_any_element();
+                    }
+
                     let tile_icon = match &att.kind {
                         AttachmentKind::Selected(item) if item.folder() => {
                             icon("FolderMark", 16., t.c("project-folder-body"))
@@ -2843,6 +3020,7 @@ impl Workbench {
                                 })
                                 .child(icon("Cancel01Icon", 12., t.c("text-tertiary"))),
                         )
+                        .into_any_element()
                 })),
         )
     }
@@ -4229,6 +4407,7 @@ mod tests {
             name: "file".into(),
             detail: String::new(),
             kind: AttachmentKind::File,
+            preview: None,
         });
         assert!(!visible(&session, &state));
         state.attachments.clear();
@@ -4337,6 +4516,7 @@ mod tests {
             name: "draft".into(),
             detail: String::new(),
             kind,
+            preview: None,
         };
         let pasted = item(AttachmentKind::Text {
             content: "actual text".into(),

@@ -77,6 +77,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.link_key(event, window, cx)
+            || self.lightbox_key(event, window, cx)
             || self.onboarding.is_some()
             || matches!(
                 self.overlay,

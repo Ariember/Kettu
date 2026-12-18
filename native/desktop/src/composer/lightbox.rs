@@ -1,0 +1,711 @@
+//! Fullscreen image preview lightbox for composer image attachments.
+use super::attachments::{ImagePreview, display_image_title};
+use crate::{
+    Workbench,
+    actions::Overlay,
+    keys::matches_binding,
+    layout::BAND,
+    ui::{col, icon, row, test_target},
+};
+use gpui::{
+    AnyElement, ClipboardEntry, ClipboardItem, Context, CursorStyle, FontWeight, KeyDownEvent,
+    MouseButton, ObjectFit, Pixels, Point, Role, ScrollDelta, ScrollEvent, Task, Window,
+    WindowControlArea, div, point, prelude::*, px, rgba,
+};
+use gpui_component::{Icon, IconName, Sizable as _, tooltip::Tooltip};
+use std::{fs, io, path::PathBuf, time::Duration};
+
+const ZOOM_STEPS: &[u16] = &[25, 50, 75, 100, 125, 150, 200, 300, 400];
+const MIN_ZOOM: u16 = 25;
+const MAX_ZOOM: u16 = 400;
+
+pub(crate) struct ImageLightbox {
+    pub(crate) name: String,
+    pub(crate) preview: ImagePreview,
+    pub(crate) zoom_pct: u16,
+    pan: Point<Pixels>,
+    dragging: Option<Point<Pixels>>,
+    copied: bool,
+    copied_timer: Option<Task<()>>,
+}
+
+impl ImageLightbox {
+    pub(crate) fn new(name: String, preview: ImagePreview) -> Self {
+        Self {
+            name,
+            preview,
+            zoom_pct: 100,
+            pan: point(px(0.), px(0.)),
+            dragging: None,
+            copied: false,
+            copied_timer: None,
+        }
+    }
+
+    pub(crate) fn step_zoom(&mut self, zoom_in: bool) -> bool {
+        let next = step_zoom_pct(self.zoom_pct, zoom_in);
+        if next == self.zoom_pct {
+            return false;
+        }
+        self.zoom_pct = next;
+        if self.zoom_pct <= 100 {
+            self.pan = point(px(0.), px(0.));
+            self.dragging = None;
+        }
+        true
+    }
+
+    pub(crate) fn reset_zoom(&mut self) {
+        self.zoom_pct = 100;
+        self.pan = point(px(0.), px(0.));
+        self.dragging = None;
+    }
+
+    pub(crate) fn toggle_zoom(&mut self) {
+        if self.zoom_pct == 100 {
+            self.zoom_pct = 200;
+        } else {
+            self.reset_zoom();
+        }
+    }
+}
+
+pub(crate) fn step_zoom_pct(current: u16, zoom_in: bool) -> u16 {
+    if zoom_in {
+        ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&step| step > current)
+            .unwrap_or(MAX_ZOOM)
+    } else {
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&step| step < current)
+            .unwrap_or(MIN_ZOOM)
+    }
+}
+
+pub(crate) fn fitted_image_size(
+    dimensions: Option<(u32, u32)>,
+    avail_w: f32,
+    avail_h: f32,
+    zoom_pct: u16,
+) -> (f32, f32) {
+    let zoom = f32::from(zoom_pct) / 100.0;
+    if let Some((iw, ih)) = dimensions
+        && iw > 0
+        && ih > 0
+    {
+        let (iw, ih) = (iw as f32, ih as f32);
+        let fit = (avail_w / iw).min(avail_h / ih).min(1.0);
+        let scale = fit * zoom;
+        ((iw * scale).round().max(16.), (ih * scale).round().max(16.))
+    } else {
+        (
+            (avail_w * 0.72 * zoom).round().max(64.),
+            (avail_h * 0.72 * zoom).round().max(64.),
+        )
+    }
+}
+
+fn suggested_image_filename(name: &str, ext: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = clean.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return format!("image.{ext}");
+    }
+    let has_ext = trimmed
+        .rsplit_once('.')
+        .is_some_and(|(stem, tail)| !stem.is_empty() && !tail.is_empty() && tail.len() <= 5);
+    if has_ext {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.{ext}")
+    }
+}
+
+fn clamp_pan(
+    pan: Point<Pixels>,
+    disp_w: f32,
+    disp_h: f32,
+    avail_w: f32,
+    avail_h: f32,
+) -> Point<Pixels> {
+    let max_x = ((disp_w - avail_w) * 0.5).max(0.);
+    let max_y = ((disp_h - avail_h) * 0.5).max(0.);
+    point(
+        px(pan.x.as_f32().clamp(-max_x, max_x)),
+        px(pan.y.as_f32().clamp(-max_y, max_y)),
+    )
+}
+
+impl Workbench {
+    pub(crate) fn open_image_lightbox(
+        &mut self,
+        name: String,
+        preview: ImagePreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.open_menu = None;
+        self.sidebar.close_popups();
+        self.sidebar.peek.clear();
+        self.layout.drawer = false;
+        self.layout.tabs_menu = false;
+        self.composer.lightbox = Some(ImageLightbox::new(name, preview));
+        self.overlay = Some(Overlay::ImagePreview);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_image_lightbox(&mut self) {
+        self.composer.lightbox = None;
+    }
+
+    pub(crate) fn lightbox_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.overlay != Some(Overlay::ImagePreview) || self.composer.lightbox.is_none() {
+            return false;
+        }
+        let stroke = &event.keystroke;
+        let matches = |key| matches_binding(stroke, key);
+        if matches("Esc") || matches("Mod+W") {
+            self.dismiss(window, cx);
+        } else if matches("+")
+            || matches("=")
+            || matches("Shift+=")
+            || matches("Mod+=")
+            || matches("Mod+Shift+=")
+        {
+            if let Some(lb) = self.composer.lightbox.as_mut()
+                && lb.step_zoom(true)
+            {
+                cx.notify();
+            }
+        } else if matches("-") || matches("Mod+-") || matches("Mod+Shift+-") {
+            if let Some(lb) = self.composer.lightbox.as_mut()
+                && lb.step_zoom(false)
+            {
+                cx.notify();
+            }
+        } else if matches("0") || matches("Mod+0") {
+            if let Some(lb) = self.composer.lightbox.as_mut() {
+                lb.reset_zoom();
+                cx.notify();
+            }
+        } else if matches("Mod+C") {
+            self.copy_lightbox_image(cx);
+        } else if matches("Mod+S") {
+            self.save_lightbox_image(cx);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        true
+    }
+
+    fn copy_lightbox_image(&mut self, cx: &mut Context<Self>) {
+        let t = self.theme;
+        let Some(lb) = self.composer.lightbox.as_mut() else {
+            return;
+        };
+        let item = ClipboardItem {
+            entries: vec![ClipboardEntry::Image(lb.preview.gpui_image())],
+        };
+        cx.write_to_clipboard(item);
+        lb.copied = true;
+        lb.copied_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(lb) = app.composer.lightbox.as_mut() {
+                    lb.copied = false;
+                    lb.copied_timer = None;
+                    cx.notify();
+                }
+            });
+        }));
+        self.notice(t.tr("Image copied", "已复制图片"), cx);
+        cx.notify();
+    }
+
+    fn save_lightbox_image(&mut self, cx: &mut Context<Self>) {
+        let t = self.theme;
+        let Some(lb) = self.composer.lightbox.as_ref() else {
+            return;
+        };
+        let bytes = lb.preview.bytes().clone();
+        let suggested = suggested_image_filename(&lb.name, lb.preview.extension());
+        let dir = std::env::home_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dialog = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let result = match dialog.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_executor()
+                        .spawn(async move { fs::write(&path, bytes.as_ref()) })
+                        .await
+                }
+                Ok(Ok(None)) => return,
+                _ => Err(io::Error::other("File dialog unavailable")),
+            };
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(()) => app.notice(t.tr("Image saved", "已保存图片"), cx),
+                Err(_) => app.notice(t.tr("Could not save the image.", "保存图片失败。"), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_image_lightbox(
+        &mut self,
+        w: f32,
+        h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let Some(lb) = self.composer.lightbox.as_ref() else {
+            return gpui::Empty.into_any_element();
+        };
+
+        let top_h = BAND.max(40.);
+        let avail_w = (w - 64.).max(120.);
+        let avail_h = (h - top_h - 92.).max(120.);
+        let (disp_w, disp_h) =
+            fitted_image_size(lb.preview.dimensions(), avail_w, avail_h, lb.zoom_pct);
+        let can_pan = disp_w > avail_w + 1. || disp_h > avail_h + 1.;
+        let pan = if can_pan {
+            clamp_pan(lb.pan, disp_w, disp_h, avail_w, avail_h)
+        } else {
+            point(px(0.), px(0.))
+        };
+        let is_dragging = lb.dragging.is_some();
+
+        let title = display_image_title(&lb.name).to_owned();
+        let meta = lb.preview.meta_label();
+        let image = lb.preview.image();
+        let zoom_pct = lb.zoom_pct;
+        let copied = lb.copied;
+        let at_min = zoom_pct <= MIN_ZOOM;
+        let at_max = zoom_pct >= MAX_ZOOM;
+
+        let fg = t.c("media-foreground");
+        let fg_muted = rgba(0xffffff8c);
+        let fg_btn = rgba(0xffffffcc);
+        let hover_bg = rgba(0xffffff1a);
+        let scrim = if t.reduce_transparency {
+            rgba(0x14161aff).into()
+        } else {
+            t.c("viewer-scrim")
+        };
+
+        let copy_label = if copied {
+            t.tr("Copied", "已复制")
+        } else {
+            t.tr("Copy image", "复制图片")
+        };
+        let save_label = t.tr("Save image", "保存图片");
+        let close_label = t.tr("Close (Esc)", "关闭 (Esc)");
+        let zoom_out_label = t.tr("Zoom out", "缩小");
+        let zoom_in_label = t.tr("Zoom in", "放大");
+        let zoom_reset_label = t.tr("Reset zoom (100%)", "重置缩放 (100%)");
+
+        let top_btn = |id: &'static str, glyph: &'static str, label: &'static str| {
+            test_target(row(), id)
+                .id(id)
+                .size(px(30.))
+                .justify_center()
+                .rounded(px(7.))
+                .role(Role::Button)
+                .aria_label(label)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(icon(glyph, 15., fg_btn.into()))
+        };
+
+        let mut top_bar = row()
+            .id("lightbox-topbar")
+            .h(px(top_h))
+            .w_full()
+            .flex_shrink_0()
+            .pl(px(if cfg!(target_os = "macos") { 84. } else { 16. }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                row()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px((w * 0.42).clamp(100., 360.)))
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(title),
+                    )
+                    .when(w >= 380., |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .text_color(fg_muted)
+                                .child(meta),
+                        )
+                    }),
+            )
+            .child(div().flex_1().h_full().when(BAND > 0., |d| {
+                d.window_control_area(WindowControlArea::Drag)
+            }))
+            .child(
+                row()
+                    .gap(px(4.))
+                    .mr(px(if BAND > 0. { 6. } else { 12. }))
+                    .child(
+                        top_btn(
+                            "lightbox-copy",
+                            if copied { "Tick02Icon" } else { "Copy01Icon" },
+                            copy_label,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.copy_lightbox_image(cx);
+                        })),
+                    )
+                    .child(
+                        top_btn("lightbox-save", "Download04Icon", save_label).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.save_lightbox_image(cx);
+                            }),
+                        ),
+                    )
+                    .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgba(0xffffff26)))
+                    .child(
+                        top_btn("lightbox-close", "Cancel01Icon", close_label).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.dismiss(window, cx);
+                            }),
+                        ),
+                    ),
+            );
+
+        if BAND > 0. {
+            for (id, area, mark, label) in [
+                (
+                    "lightbox-win-min",
+                    WindowControlArea::Min,
+                    IconName::WindowMinimize,
+                    t.tr("Minimize", "最小化"),
+                ),
+                (
+                    "lightbox-win-max",
+                    WindowControlArea::Max,
+                    if window.is_maximized() {
+                        IconName::WindowRestore
+                    } else {
+                        IconName::WindowMaximize
+                    },
+                    t.tr("Maximize or restore", "最大化或还原"),
+                ),
+                (
+                    "lightbox-win-close",
+                    WindowControlArea::Close,
+                    IconName::WindowClose,
+                    t.tr("Close", "关闭"),
+                ),
+            ] {
+                top_bar = top_bar.child(
+                    row()
+                        .id(id)
+                        .h_full()
+                        .w(px(46.))
+                        .justify_center()
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .text_color(fg_btn)
+                        .hover(move |s| {
+                            if area == WindowControlArea::Close {
+                                s.bg(t.c("shell-danger")).text_color(fg)
+                            } else {
+                                s.bg(hover_bg)
+                            }
+                        })
+                        .when(cfg!(target_os = "windows"), |s| s.window_control_area(area))
+                        .when(!cfg!(target_os = "windows"), |s| {
+                            s.on_click(cx.listener(move |this, _, window, cx| match area {
+                                WindowControlArea::Min => window.minimize_window(),
+                                WindowControlArea::Max => window.zoom_window(),
+                                WindowControlArea::Close => {
+                                    if this.can_close_window(window, cx) {
+                                        window.remove_window();
+                                    }
+                                }
+                                WindowControlArea::Drag => unreachable!(),
+                            }))
+                        })
+                        .child(Icon::new(mark).with_size(px(12.))),
+                );
+            }
+        }
+
+        let zoom_bar = test_target(row(), "lightbox-zoom-bar")
+            .id("lightbox-zoom-bar")
+            .h(px(34.))
+            .px(px(6.))
+            .gap(px(2.))
+            .rounded_full()
+            .bg(rgba(0x1c1e22e8))
+            .border_1()
+            .border_color(rgba(0xffffff1f))
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                test_target(row(), "lightbox-zoom-out")
+                    .id("lightbox-zoom-out")
+                    .size(px(26.))
+                    .justify_center()
+                    .rounded_full()
+                    .role(Role::Button)
+                    .aria_label(zoom_out_label)
+                    .when(!at_min, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(lb) = this.composer.lightbox.as_mut()
+                                    && lb.step_zoom(false)
+                                {
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .when(at_min, |d| d.opacity(0.35))
+                    .tooltip(move |window, cx| Tooltip::new(zoom_out_label).build(window, cx))
+                    .child(icon("MinusSignIcon", 12., fg)),
+            )
+            .child(
+                test_target(row(), "lightbox-zoom-reset")
+                    .id("lightbox-zoom-reset")
+                    .h(px(26.))
+                    .min_w(px(50.))
+                    .px(px(8.))
+                    .justify_center()
+                    .rounded_full()
+                    .role(Role::Button)
+                    .aria_label(zoom_reset_label)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(move |window, cx| Tooltip::new(zoom_reset_label).build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(lb) = this.composer.lightbox.as_mut() {
+                            lb.reset_zoom();
+                            cx.notify();
+                        }
+                    }))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .child(format!("{zoom_pct}%")),
+            )
+            .child(
+                test_target(row(), "lightbox-zoom-in")
+                    .id("lightbox-zoom-in")
+                    .size(px(26.))
+                    .justify_center()
+                    .rounded_full()
+                    .role(Role::Button)
+                    .aria_label(zoom_in_label)
+                    .when(!at_max, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(lb) = this.composer.lightbox.as_mut()
+                                    && lb.step_zoom(true)
+                                {
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .when(at_max, |d| d.opacity(0.35))
+                    .tooltip(move |window, cx| Tooltip::new(zoom_in_label).build(window, cx))
+                    .child(icon("PlusSignIcon", 12., fg)),
+            );
+
+        let image_card = test_target(div(), "lightbox-image")
+            .id("lightbox-image")
+            .relative()
+            .left(pan.x)
+            .top(pan.y)
+            .flex_shrink_0()
+            .rounded(px(2.))
+            .shadow_lg()
+            .cursor(if is_dragging {
+                CursorStyle::ClosedHand
+            } else if can_pan {
+                CursorStyle::OpenHand
+            } else {
+                CursorStyle::PointingHand
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 2 {
+                        if let Some(lb) = this.composer.lightbox.as_mut() {
+                            lb.toggle_zoom();
+                            cx.notify();
+                        }
+                    } else if can_pan && let Some(lb) = this.composer.lightbox.as_mut() {
+                        lb.dragging = Some(event.position);
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                gpui::img(image)
+                    .w(px(disp_w))
+                    .h(px(disp_h))
+                    .object_fit(ObjectFit::Contain),
+            );
+
+        let stage = row()
+            .id("lightbox-stage")
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .justify_center()
+            .pb(px(52.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.dismiss(window, cx);
+                }),
+            )
+            .child(image_card)
+            .child(
+                row()
+                    .absolute()
+                    .bottom(px(20.))
+                    .left_0()
+                    .right_0()
+                    .justify_center()
+                    .child(zoom_bar),
+            );
+
+        col()
+            .id("image-lightbox")
+            .role(Role::Dialog)
+            .aria_label(t.tr("Image preview", "图片预览"))
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(scrim)
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    let Some(lb) = this.composer.lightbox.as_mut() else {
+                        return;
+                    };
+                    if let Some(last) = lb.dragging {
+                        if !event.dragging() {
+                            lb.dragging = None;
+                            cx.notify();
+                            return;
+                        }
+                        let delta = event.position - last;
+                        lb.dragging = Some(event.position);
+                        lb.pan = clamp_pan(lb.pan + delta, disp_w, disp_h, avail_w, avail_h);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(lb) = this.composer.lightbox.as_mut()
+                        && lb.dragging.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                let dy = match event.delta {
+                    ScrollDelta::Lines(delta) => delta.y,
+                    ScrollDelta::Pixels(delta) => delta.y.as_f32(),
+                };
+                if dy.abs() > 0.01
+                    && let Some(lb) = this.composer.lightbox.as_mut()
+                    && lb.step_zoom(dy > 0.)
+                {
+                    cx.notify();
+                }
+            }))
+            .child(top_bar)
+            .child(stage)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_steps_clamp_at_bounds() {
+        assert_eq!(step_zoom_pct(100, true), 125);
+        assert_eq!(step_zoom_pct(100, false), 75);
+        assert_eq!(step_zoom_pct(MIN_ZOOM, false), MIN_ZOOM);
+        assert_eq!(step_zoom_pct(MAX_ZOOM, true), MAX_ZOOM);
+    }
+
+    #[test]
+    fn fitted_size_keeps_small_images_native_and_scales_large_ones() {
+        assert_eq!(
+            fitted_image_size(Some((639, 214)), 1400., 800., 100),
+            (639., 214.)
+        );
+        assert_eq!(
+            fitted_image_size(Some((639, 214)), 1400., 800., 200),
+            (1278., 428.)
+        );
+        assert_eq!(
+            fitted_image_size(Some((2000, 1000)), 1000., 800., 100),
+            (1000., 500.)
+        );
+    }
+
+    #[test]
+    fn suggested_filename_sanitizes_and_adds_extension() {
+        assert_eq!(suggested_image_filename("图片 1.png", "png"), "图片 1.png");
+        assert_eq!(suggested_image_filename("shot", "png"), "shot.png");
+        assert_eq!(suggested_image_filename("a/b:c.jpg", "jpg"), "a_b_c.jpg");
+        assert_eq!(suggested_image_filename("...", "webp"), "image.webp");
+    }
+}
