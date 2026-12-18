@@ -7,9 +7,29 @@ use std::time::{Duration, Instant};
 const LIMIT: usize = 50;
 const MENU_LIMIT: usize = 12;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SubPage {
+    #[default]
+    Root,
+    Tasks,
+    Workflows,
+}
+
+pub(super) fn normalize_subpage(page: Page, subpage: SubPage, live: bool) -> SubPage {
+    if !live {
+        return SubPage::Root;
+    }
+    match (page, subpage) {
+        (Page::Overview, SubPage::Tasks) => SubPage::Tasks,
+        (Page::Marketplace, SubPage::Workflows) => SubPage::Workflows,
+        _ => SubPage::Root,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Place {
     pub page: Page,
+    pub subpage: SubPage,
     pub session: usize,
     pub settings: Option<SectionId>,
 }
@@ -92,6 +112,37 @@ fn ago(elapsed: Duration, t: Theme) -> String {
     }
 }
 
+fn place_presentation(
+    place: Place,
+    session_title: Option<&str>,
+    session_agent: &'static str,
+    t: Theme,
+) -> (String, &'static str) {
+    if let Some(section) = place.settings {
+        (
+            format!(
+                "{} › {}",
+                sidebar::page_label(Page::Settings, t),
+                section.title(t)
+            ),
+            sidebar::page_icon(Page::Settings),
+        )
+    } else if place.page == Page::Overview && place.subpage == SubPage::Tasks {
+        (t.tr("Tasks", "任务").to_owned(), "Layers01Icon")
+    } else if place.page == Page::Marketplace && place.subpage == SubPage::Workflows {
+        (t.tr("Workflows", "工作流").to_owned(), "FlowIcon")
+    } else if place.page == Page::Chat
+        && let Some(title) = session_title
+    {
+        (title.to_owned(), session_agent)
+    } else {
+        (
+            sidebar::page_label(place.page, t).to_owned(),
+            sidebar::page_icon(place.page),
+        )
+    }
+}
+
 impl Workbench {
     pub(crate) fn can_back(&self) -> bool {
         !self.history.back.is_empty()
@@ -150,23 +201,8 @@ impl Workbench {
         let filter = query.trim().to_lowercase();
         let row = |place: Place, offset, visited: Option<Instant>| {
             let session = self.sessions.get(place.session)?;
-            let (title, icon) = if let Some(section) = place.settings {
-                (
-                    format!(
-                        "{} › {}",
-                        sidebar::page_label(Page::Settings, t),
-                        section.title(t)
-                    ),
-                    sidebar::page_icon(Page::Settings),
-                )
-            } else if place.page == Page::Chat && !session.messages.is_empty() {
-                (session.title.clone(), session.agent)
-            } else {
-                (
-                    sidebar::page_label(place.page, t).to_owned(),
-                    sidebar::page_icon(place.page),
-                )
-            };
+            let session_title = (!session.messages.is_empty()).then_some(session.title.as_str());
+            let (title, icon) = place_presentation(place, session_title, session.agent, t);
             if !filter.is_empty() && !title.to_lowercase().contains(&filter) {
                 return None;
             }
@@ -212,7 +248,17 @@ mod tests {
     fn place(id: usize) -> Place {
         Place {
             page: Page::Chat,
+            subpage: SubPage::Root,
             session: id,
+            settings: None,
+        }
+    }
+
+    fn surface(page: Page, subpage: SubPage) -> Place {
+        Place {
+            page,
+            subpage,
+            session: 0,
             settings: None,
         }
     }
@@ -245,5 +291,99 @@ mod tests {
         assert_eq!(h.jump(place(LIMIT + 1), -1), Some(place(LIMIT - 1)));
         h.push(place(0));
         assert!(h.forward.is_empty());
+    }
+
+    #[test]
+    fn subpage_history_preserves_tasks_and_workflows_across_back_and_forward() {
+        let overview = surface(Page::Overview, SubPage::Root);
+        let tasks = surface(Page::Overview, SubPage::Tasks);
+        let artifacts = surface(Page::Artifacts, SubPage::Root);
+        let marketplace = surface(Page::Marketplace, SubPage::Root);
+        let workflows = surface(Page::Marketplace, SubPage::Workflows);
+
+        // Overview -> Tasks -> Artifacts -> Back -> Back -> Forward
+        let mut h = History::default();
+        h.push(overview);
+        h.push(tasks);
+        assert_eq!(h.jump(artifacts, -1), Some(tasks));
+        assert_eq!(h.jump(tasks, -1), Some(overview));
+        assert_eq!(h.jump(overview, 1), Some(tasks));
+        assert_eq!(h.jump(tasks, 1), Some(artifacts));
+
+        // Marketplace -> Workflows -> Tasks -> Back -> Forward -> Back -> Back
+        let mut h = History::default();
+        h.push(marketplace);
+        h.push(workflows);
+        assert_eq!(h.jump(tasks, -1), Some(workflows));
+        assert_eq!(h.jump(workflows, 1), Some(tasks));
+        assert_eq!(h.jump(tasks, -2), Some(marketplace));
+        assert_eq!(h.jump(marketplace, 1), Some(workflows));
+        assert_eq!(h.jump(workflows, 1), Some(tasks));
+    }
+
+    #[test]
+    fn subpage_normalization_blocks_demo_and_mismatched_parents() {
+        assert_eq!(
+            normalize_subpage(Page::Overview, SubPage::Tasks, true),
+            SubPage::Tasks
+        );
+        assert_eq!(
+            normalize_subpage(Page::Marketplace, SubPage::Workflows, true),
+            SubPage::Workflows
+        );
+        assert_eq!(
+            normalize_subpage(Page::Overview, SubPage::Tasks, false),
+            SubPage::Root
+        );
+        assert_eq!(
+            normalize_subpage(Page::Marketplace, SubPage::Workflows, false),
+            SubPage::Root
+        );
+        assert_eq!(
+            normalize_subpage(Page::Overview, SubPage::Workflows, true),
+            SubPage::Root
+        );
+        assert_eq!(
+            normalize_subpage(Page::Marketplace, SubPage::Tasks, true),
+            SubPage::Root
+        );
+    }
+
+    #[test]
+    fn history_titles_distinguish_tasks_and_workflows_from_parent_pages() {
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+
+        assert_eq!(
+            place_presentation(surface(Page::Overview, SubPage::Tasks), None, "", en),
+            ("Tasks".to_owned(), "Layers01Icon")
+        );
+        assert_eq!(
+            place_presentation(surface(Page::Overview, SubPage::Tasks), None, "", zh),
+            ("任务".to_owned(), "Layers01Icon")
+        );
+        assert_eq!(
+            place_presentation(surface(Page::Overview, SubPage::Root), None, "", en),
+            ("Overview".to_owned(), "KanbanIcon")
+        );
+        assert_eq!(
+            place_presentation(surface(Page::Marketplace, SubPage::Workflows), None, "", en),
+            ("Workflows".to_owned(), "FlowIcon")
+        );
+        assert_eq!(
+            place_presentation(surface(Page::Marketplace, SubPage::Workflows), None, "", zh),
+            ("工作流".to_owned(), "FlowIcon")
+        );
+        assert_eq!(
+            place_presentation(surface(Page::Marketplace, SubPage::Root), None, "", en),
+            ("Marketplace".to_owned(), "Store01Icon")
+        );
     }
 }

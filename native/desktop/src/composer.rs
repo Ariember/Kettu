@@ -1836,7 +1836,9 @@ impl Workbench {
         if self.composer.is_composing(cx) || self.flush_returned_draft(self.active, window, cx) {
             return;
         }
-        if self.is_new_session() && self.composer.drafts.current.launch_mode == LaunchMode::Workflow
+        if self.live.is_none()
+            && self.is_new_session()
+            && self.composer.drafts.current.launch_mode == LaunchMode::Workflow
         {
             self.submit_workflow(window, cx);
             return;
@@ -3132,8 +3134,8 @@ impl Workbench {
                     .border_color(thumb_border)
             })
             .when(focused, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| match mode {
-                    LaunchMode::Workflow => this.select_workflow_mode(cx),
+                d.on_click(cx.listener(move |this, _, window, cx| match mode {
+                    LaunchMode::Workflow => this.activate_workflow_mode(window, cx),
                     LaunchMode::Chat => {
                         this.composer.open_menu = None;
                         this.composer.drafts.current.launch_mode = LaunchMode::Chat;
@@ -3284,7 +3286,10 @@ impl Workbench {
         let waiting = session.waiting;
         let project = session.project.as_str();
         let has_project = !project.is_empty();
-        let in_workflow = is_new && has_project && state.launch_mode == LaunchMode::Workflow;
+        let in_workflow = self.live.is_none()
+            && is_new
+            && has_project
+            && state.launch_mode == LaunchMode::Workflow;
         let composing = focused && self.composer.is_composing(cx);
         let (input_empty, has_text) = if focused {
             let input = self.composer.input.read(cx);

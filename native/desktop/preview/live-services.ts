@@ -9,15 +9,20 @@ import { FilesService } from './live-files'
 import { GitService } from './live-git'
 import { InboxService } from './live-inbox'
 import { MarketService } from './live-market'
+import { MemoryService } from './live-memory'
 import { OptionsService } from './live-options'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
+import { ProvidersService } from './live-providers'
+import { RolesService } from './live-roles'
 import { RoutinesService } from './live-routines'
 import { SearchService } from './live-search'
 import { SessionsService } from './live-sessions'
 import { SettingsService, type LiveSettings } from './live-settings'
+import { TasksService } from './live-tasks'
 import { TerminalService } from './live-terminal'
 import { UsageService } from './live-usage'
+import { WorkflowsService } from './live-workflows'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
@@ -104,6 +109,16 @@ export class LiveServices {
         return new MarketService(context)
       case 'bots':
         return new BotsService(context)
+      case 'workflows':
+        return new WorkflowsService(context)
+      case 'tasks':
+        return new TasksService(context)
+      case 'roles':
+        return new RolesService(context)
+      case 'memory':
+        return new MemoryService(context)
+      case 'providers':
+        return new ProvidersService(context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings, runtime.agentsReady)

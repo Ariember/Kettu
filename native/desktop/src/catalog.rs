@@ -3,7 +3,7 @@ mod draft;
 mod market;
 mod market_detail;
 mod routines;
-mod widgets;
+pub(crate) mod widgets;
 mod workflows;
 
 use gpui::prelude::*;
@@ -312,6 +312,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if page == Page::Marketplace && self.live.is_some() && self.live_workflows.visible {
+            return self.render_live_workflows(width, height, window, cx);
+        }
         self.ensure_inputs(window, cx);
         match page {
             Page::Marketplace => self.render_marketplace_root(width, height, window, cx),

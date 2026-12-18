@@ -502,6 +502,20 @@ impl Workbench {
             );
 
         let mut right = row().flex_1().min_w_0().justify_end().gap(px(6.0));
+        right = right.child(
+            action_btn(
+                "ov-live-open-tasks",
+                Some("Layers01Icon"),
+                t.tr("Tasks", "任务"),
+                false,
+                t,
+            )
+            .h(px(26.0))
+            .text_size(px(11.5))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_live_tasks(None, window, cx);
+            })),
+        );
         if active_tab == OverviewTab::Review && !tight && ready && !busy {
             if unread_count > 0 {
                 right = right.child(

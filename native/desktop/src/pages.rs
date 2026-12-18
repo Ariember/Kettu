@@ -37,6 +37,9 @@ impl Workbench {
         }
 
         match page {
+            Page::Overview if self.live.is_some() && self.live_tasks.visible => {
+                self.render_live_tasks(width, height, window, cx)
+            }
             Page::Overview => self.render_overview_page(width, height, window, cx),
             Page::Artifacts => self.render_artifacts_page(width, height, window, cx),
             Page::Usage => self.render_usage_page(width, height, window, cx),

@@ -1,0 +1,807 @@
+// Run alone with `node native/desktop/preview/live-tasks.test.mjs` or pass the bundled class.
+import assert from 'node:assert/strict'
+import console from 'node:console'
+import path from 'node:path'
+
+const SECRET = 'secret-tasks-canary-9412'
+
+function makeWorkflow() {
+  return {
+    format: 2,
+    name: 'Feature Delivery',
+    shortName: 'Delivery',
+    description: 'Plan, build, and review a feature.',
+    locales: {
+      'zh-CN': {
+        name: '功能交付',
+        shortName: '交付',
+        steps: {
+          plan: '方案设计',
+          confirm: '人工确认',
+          build: '实现代码',
+        },
+        outcomes: {
+          confirm: { proceed: '继续执行', revise: '重新调整' },
+        },
+      },
+    },
+    sendBackLimit: 3,
+    steps: [
+      {
+        id: 'plan',
+        name: 'Plan',
+        mode: 'review',
+        by: 'agent',
+        handIn: 'document',
+        youReview: true,
+        prompt: 'Write the implementation plan.',
+        outcomes: [{ name: 'done', to: ['confirm'], end: null, limit: null }],
+        hint: null,
+        reviewOf: [],
+        tools: { mcp: [], skills: [] },
+      },
+      {
+        id: 'confirm',
+        name: 'Confirm',
+        mode: 'input',
+        by: 'you',
+        handIn: 'outcome',
+        youReview: false,
+        prompt: 'Review the direction and choose next action.',
+        input: {
+          placeholder: 'Add guidance…',
+          required: true,
+          choices: ['Ship fast', 'Add tests first'],
+        },
+        outcomes: [
+          { name: 'proceed', to: ['build'], end: null, limit: null },
+          { name: 'revise', to: ['plan'], end: null, limit: 3 },
+        ],
+        hint: null,
+        reviewOf: [],
+        tools: { mcp: [], skills: [] },
+      },
+      {
+        id: 'build',
+        name: 'Build',
+        mode: 'auto',
+        by: 'agent',
+        handIn: 'note',
+        youReview: false,
+        prompt: 'Implement the approved plan.',
+        outcomes: [{ name: 'done', to: [], end: 'done', limit: null }],
+        hint: null,
+        reviewOf: [],
+        tools: { mcp: [], skills: [] },
+      },
+    ],
+  }
+}
+
+function makeTaskView(overrides = {}) {
+  return {
+    id: 'task-101',
+    projectPath: path.resolve('demo-repo'),
+    title: 'Ship live tasks view',
+    workflowId: 'wf-delivery',
+    workflowName: 'Feature Delivery',
+    workflowShortName: 'Delivery',
+    status: 'running',
+    end: null,
+    steps: [
+      {
+        id: 'plan',
+        name: 'Plan',
+        mode: 'review',
+        state: 'needs_you',
+        rounds: 1,
+        agentId: 'codex',
+        sessionId: 'sess-plan-1',
+        startedAt: 1_700_000_010_000,
+        endedAt: null,
+      },
+      {
+        id: 'confirm',
+        name: 'Confirm',
+        mode: 'input',
+        state: 'not_reached',
+        rounds: 0,
+        agentId: null,
+        sessionId: null,
+        startedAt: null,
+        endedAt: null,
+      },
+      {
+        id: 'build',
+        name: 'Build',
+        mode: 'auto',
+        state: 'not_reached',
+        rounds: 0,
+        agentId: null,
+        sessionId: null,
+        startedAt: null,
+        endedAt: null,
+      },
+    ],
+    at: 1,
+    needsYou: true,
+    needKinds: ['review'],
+    error: false,
+    running: true,
+    branch: 'task/live-tasks',
+    worktreePath: `/private/worktrees/${SECRET}/task-101`,
+    agents: ['codex'],
+    pinnedAt: null,
+    archivedAt: null,
+    unread: true,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_020_000,
+    endedAt: null,
+    text: 'Implement GPUI live tasks workbench with safe host actions.',
+    workflow: makeWorkflow(),
+    workflowHash: `hash-${SECRET}`,
+    pins: {
+      build: {
+        agentId: 'claude-code',
+        model: 'claude-sonnet-4-6',
+        effort: 'medium',
+        permissionMode: 'full_access',
+      },
+    },
+    notes: [{ at: 1_700_000_015_000, text: 'Keep scope focused.' }],
+    rounds: [
+      {
+        id: 'round-plan-1',
+        stepId: 'plan',
+        n: 1,
+        state: 'reviewing',
+        by: { agentId: 'codex', model: 'gpt-5.4', effort: 'high' },
+        pickedBy: { kind: 'first' },
+        reason: null,
+        sessionId: 'sess-plan-1',
+        branch: 'task/live-tasks',
+        queuedAt: 1_700_000_005_000,
+        startedAt: 1_700_000_010_000,
+        endedAt: null,
+        outcome: 'done',
+        note: 'Plan is ready for review.',
+        document: { artifactId: 'art-plan-1', version: 2, title: 'Implementation Plan' },
+        sentBack: null,
+        stuck: null,
+        asking: false,
+        merge: null,
+      },
+    ],
+    waiting: [],
+    arrows: [],
+    needs: [{ kind: 'review', stepId: 'plan', roundId: 'round-plan-1' }],
+    from: null,
+    deliverables: [
+      { kind: 'document', artifactId: 'art-plan-1', version: 2, title: 'Implementation Plan' },
+      { kind: 'file', title: 'tasks.rs', detail: 'Draft', path: `/secret/${SECRET}/tasks.rs` },
+      { kind: 'link', title: 'Safe docs', detail: 'Spec', url: 'https://example.com/spec' },
+      {
+        kind: 'link',
+        title: 'Credentialed link',
+        detail: 'Must drop',
+        url: `https://user:${SECRET}@example.com/private`,
+      },
+      { kind: 'pull_request', url: 'https://github.com/org/repo/pull/42' },
+    ],
+    secretLeak: SECRET,
+    token: SECRET,
+    ...overrides,
+  }
+}
+
+function makePortError(PortRequestError, error) {
+  if (PortRequestError) return new PortRequestError(error)
+  const err = new Error(error.message)
+  err.name = 'PortRequestError'
+  err.code = error.code
+  err.data = error.data
+  return err
+}
+
+export async function verifyLiveTasks(TasksService, PortRequestError) {
+  const calls = []
+  const emitted = []
+  let failList = false
+  let locale = 'en'
+  const store = new Map()
+
+  const seed = () => {
+    store.clear()
+    store.set('task-101', makeTaskView())
+    store.set(
+      'task-fake',
+      makeTaskView({
+        id: 'task-fake',
+        title: 'Fake agent task must be filtered',
+        agents: ['fake-agent'],
+      }),
+    )
+  }
+  seed()
+
+  const ctx = {
+    locale: () => locale,
+    emit(id, data) {
+      emitted.push({ id, data })
+    },
+    port: {
+      async request(method, params) {
+        calls.push([method, params])
+        switch (method) {
+          case 'tasks.list': {
+            if (failList) throw new Error(`db failure: ${SECRET}`)
+            return [...store.values()]
+          }
+          case 'tasks.get': {
+            const task = store.get(params.taskId)
+            if (!task) {
+              throw makePortError(PortRequestError, {
+                code: 'not_found',
+                message: `Missing task ${SECRET}`,
+              })
+            }
+            return task
+          }
+          case 'tasks.review': {
+            const task = store.get(params.taskId)
+            assert.ok(task)
+            if (params.approve) {
+              task.rounds[0].state = 'done'
+              task.rounds.push({
+                id: 'round-confirm-1',
+                stepId: 'confirm',
+                n: 1,
+                state: 'person',
+                by: null,
+                pickedBy: { kind: 'person' },
+                reason: null,
+                sessionId: null,
+                branch: null,
+                queuedAt: 1_700_000_030_000,
+                startedAt: null,
+                endedAt: null,
+                outcome: null,
+                note: null,
+                document: null,
+                sentBack: null,
+                stuck: null,
+                asking: false,
+                merge: null,
+              })
+              task.steps[0].state = 'done'
+              task.steps[1].state = 'needs_you'
+              task.needs = [{ kind: 'person', stepId: 'confirm', roundId: 'round-confirm-1' }]
+              task.needKinds = ['person']
+            } else {
+              task.rounds[0].state = 'done'
+              task.rounds.push({
+                ...task.rounds[0],
+                id: 'round-plan-2',
+                n: 2,
+                state: 'working',
+                sentBack: {
+                  stepId: 'plan',
+                  roundId: 'round-plan-1',
+                  outcome: null,
+                  note: params.note ?? null,
+                  comments: [],
+                  by: 'person',
+                  count: 1,
+                  limit: 3,
+                },
+              })
+              task.steps[0].state = 'running'
+              task.steps[0].rounds = 2
+              task.needs = []
+              task.needKinds = []
+              task.needsYou = false
+            }
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.triggerInput': {
+            const task = store.get(params.taskId)
+            const r = task.rounds.find((x) => x.id === params.roundId)
+            r.state = 'done'
+            r.outcome = params.outcome
+            r.userInput = {
+              text: params.text ?? null,
+              choice: params.choice ?? null,
+              at: 1_700_000_040_000,
+            }
+            task.steps[1].state = 'done'
+            task.steps[2].state = 'error'
+            task.rounds.push({
+              id: 'round-build-1',
+              stepId: 'build',
+              n: 1,
+              state: 'stuck',
+              by: { agentId: 'claude-code', model: 'claude-sonnet-4-6', effort: 'medium' },
+              pickedBy: { kind: 'task_pin' },
+              reason: null,
+              sessionId: 'sess-build-1',
+              branch: 'task/live-tasks',
+              queuedAt: 1_700_000_041_000,
+              startedAt: 1_700_000_042_000,
+              endedAt: null,
+              outcome: null,
+              note: null,
+              document: null,
+              sentBack: null,
+              stuck: { reason: 'no_report', detail: 'Agent stopped without reporting' },
+              asking: false,
+              merge: null,
+            })
+            task.needs = [
+              {
+                kind: 'stuck',
+                stepId: 'build',
+                roundId: 'round-build-1',
+                reason: 'no_report',
+                detail: 'Agent stopped without reporting',
+              },
+            ]
+            task.needKinds = ['stuck']
+            task.error = true
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.answer': {
+            const task = store.get(params.taskId)
+            const r = task.rounds.find((x) => x.id === params.roundId)
+            r.state = 'done'
+            r.outcome = params.outcome
+            r.note = params.note ?? null
+            task.needs = []
+            task.needKinds = []
+            task.needsYou = false
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.retry': {
+            const task = store.get(params.taskId)
+            const r = task.rounds.findLast((x) => x.stepId === params.stepId)
+            r.state = 'working'
+            r.stuck = null
+            task.steps[2].state = 'running'
+            task.needs = []
+            task.needKinds = []
+            task.error = false
+            task.needsYou = false
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.pin': {
+            const task = store.get(params.taskId)
+            if (params.pick) task.pins[params.stepId] = params.pick
+            else delete task.pins[params.stepId]
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.note': {
+            const task = store.get(params.taskId)
+            task.notes.push({ at: 1_700_000_050_000, text: params.text })
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.update': {
+            const task = store.get(params.taskId)
+            if (params.pinned !== undefined)
+              task.pinnedAt = params.pinned ? 1_700_000_055_000 : null
+            if (params.unread !== undefined) task.unread = params.unread
+            task.updatedAt += 1000
+            return task
+          }
+          case 'tasks.cancel': {
+            const task = store.get(params.taskId)
+            task.status = 'cancelled'
+            task.running = false
+            task.needsYou = false
+            task.needs = []
+            task.needKinds = []
+            task.endedAt = 1_700_000_060_000
+            task.updatedAt += 1000
+            return task
+          }
+          default:
+            throw new Error(`Unexpected host call: ${method}`)
+        }
+      },
+    },
+  }
+
+  const service = new TasksService(ctx)
+
+  // 1. List projects summaries safely, filters fake-agent, strips secrets & worktreePath.
+  const listed = await service.handle(0, 1, { action: 'list' })
+  assert.equal(listed.action, 'list')
+  assert.equal(listed.tasks.length, 1)
+  assert.equal(listed.tasks[0].id, 'task-101')
+  assert.equal(listed.tasks[0].projectName, 'demo-repo')
+  assert.equal(listed.tasks[0].stepTotal, 3)
+  assert.ok(!JSON.stringify(listed).includes(SECRET))
+
+  // 2. Get projects TaskView with localized labels, strips credentialed URLs & raw paths.
+  locale = 'zh-CN'
+  const detail = await service.handle(0, 2, { action: 'get', taskId: 'task-101' })
+  assert.equal(detail.action, 'get')
+  assert.equal(detail.task.workflowName, '功能交付')
+  assert.equal(detail.task.workflowSteps[0].name, '方案设计')
+  assert.equal(detail.task.workflowSteps[1].outcomes[0].label, '继续执行')
+  assert.equal(detail.task.deliverables.length, 4) // credentialed URL dropped
+  assert.equal(detail.task.pins.build.agentId, 'claude-code')
+  assert.equal('permissionMode' in detail.task.pins.build, false)
+  assert.ok(!JSON.stringify(detail).includes(SECRET))
+
+  // 3. Review validation: send-back requires non-empty note; stale roundId or wrong stepId rejected.
+  await assert.rejects(
+    () =>
+      service.handle(0, 3, {
+        action: 'review',
+        taskId: 'task-101',
+        stepId: 'plan',
+        roundId: 'round-plan-1',
+        approve: false,
+        note: '   ',
+      }),
+    { name: 'PreviewError', code: 'empty_text' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 4, {
+        action: 'review',
+        taskId: 'task-101',
+        stepId: 'plan',
+        roundId: 'round-stale',
+        approve: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 5, {
+        action: 'review',
+        taskId: 'task-101',
+        stepId: 'build',
+        roundId: 'round-plan-1',
+        approve: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Approve advances to human `confirm` step.
+  const reviewed = await service.handle(0, 6, {
+    action: 'review',
+    taskId: 'task-101',
+    stepId: 'plan',
+    roundId: 'round-plan-1',
+    approve: true,
+  })
+  assert.equal(reviewed.task.needs[0].kind, 'person')
+  assert.equal(reviewed.task.needs[0].roundId, 'round-confirm-1')
+
+  // 4. triggerInput validation: rejects empty required input, invalid choice, invalid outcome, stale round.
+  await assert.rejects(
+    () =>
+      service.handle(0, 7, {
+        action: 'triggerInput',
+        taskId: 'task-101',
+        stepId: 'confirm',
+        roundId: 'round-confirm-1',
+        outcome: 'proceed',
+      }),
+    { name: 'PreviewError', code: 'empty_text' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 8, {
+        action: 'triggerInput',
+        taskId: 'task-101',
+        stepId: 'confirm',
+        roundId: 'round-confirm-1',
+        choice: 'Not in choices',
+        outcome: 'proceed',
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 9, {
+        action: 'triggerInput',
+        taskId: 'task-101',
+        stepId: 'confirm',
+        roundId: 'round-plan-1',
+        text: 'Go ahead',
+        outcome: 'proceed',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  const triggered = await service.handle(0, 10, {
+    action: 'triggerInput',
+    taskId: 'task-101',
+    stepId: 'confirm',
+    roundId: 'round-confirm-1',
+    choice: 'Add tests first',
+    text: 'Cover stale round guards.',
+    outcome: 'proceed',
+  })
+  assert.equal(triggered.task.needs[0].kind, 'stuck')
+  assert.equal(triggered.task.needs[0].roundId, 'round-build-1')
+
+  // 4b. Direct `answer` action and circuit breaker guard.
+  const answerTask = makeTaskView({
+    id: 'task-answer',
+    rounds: [
+      {
+        id: 'round-ans-1',
+        stepId: 'confirm',
+        n: 1,
+        state: 'person',
+        by: null,
+        pickedBy: { kind: 'person' },
+        reason: null,
+        sessionId: null,
+        branch: null,
+        queuedAt: 1_700_000_030_000,
+        startedAt: null,
+        endedAt: null,
+        outcome: null,
+        note: null,
+        document: null,
+        sentBack: null,
+        stuck: null,
+        asking: false,
+        merge: null,
+      },
+    ],
+    needs: [{ kind: 'person', stepId: 'confirm', roundId: 'round-ans-1' }],
+  })
+  store.set('task-answer', answerTask)
+  await service.handle(0, 101, { action: 'get', taskId: 'task-answer' })
+  const answered = await service.handle(0, 102, {
+    action: 'answer',
+    taskId: 'task-answer',
+    stepId: 'confirm',
+    roundId: 'round-ans-1',
+    outcome: 'revise',
+    note: 'Tighten error copy.',
+  })
+  assert.equal(answered.action, 'answer')
+  assert.equal(answered.task.needs.length, 0)
+
+  const breakerTask = makeTaskView({
+    id: 'task-breaker',
+    circuitBreaker: {
+      maxRounds: 5,
+      maxDurationMinutes: null,
+      tripped: {
+        kind: 'max_rounds',
+        at: 1_700_000_040_000,
+        rounds: 5,
+        elapsedMs: 60_000,
+        limit: 5,
+      },
+      pausedMs: 0,
+    },
+  })
+  store.set('task-breaker', breakerTask)
+  await service.handle(0, 103, { action: 'get', taskId: 'task-breaker' })
+  await assert.rejects(
+    () =>
+      service.handle(0, 104, {
+        action: 'review',
+        taskId: 'task-breaker',
+        stepId: 'plan',
+        roundId: 'round-plan-1',
+        approve: true,
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // 5. Retry requires bound roundId on stuck step and blocks send_back_limit bypass.
+  await assert.rejects(
+    () =>
+      service.handle(0, 11, {
+        action: 'retry',
+        taskId: 'task-101',
+        stepId: 'build',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 12, {
+        action: 'retry',
+        taskId: 'task-101',
+        stepId: 'build',
+        roundId: 'round-wrong',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  const retried = await service.handle(0, 13, {
+    action: 'retry',
+    taskId: 'task-101',
+    stepId: 'build',
+    roundId: 'round-build-1',
+    note: 'Please submit report when done.',
+  })
+  assert.equal(retried.task.error, false)
+  assert.equal(retried.task.needs.length, 0)
+
+  // Send-back limit stuck cannot be bypassed by retry.
+  const limitTask = makeTaskView({
+    id: 'task-limit',
+    rounds: [
+      {
+        ...makeTaskView().rounds[0],
+        id: 'round-lim-1',
+        state: 'stuck',
+        stuck: { reason: 'send_back_limit', detail: 'Limit reached' },
+      },
+    ],
+    needs: [
+      {
+        kind: 'stuck',
+        stepId: 'plan',
+        roundId: 'round-lim-1',
+        reason: 'send_back_limit',
+        detail: 'Limit reached',
+      },
+    ],
+  })
+  store.set('task-limit', limitTask)
+  await service.handle(0, 14, { action: 'get', taskId: 'task-limit' })
+  await assert.rejects(
+    () =>
+      service.handle(0, 15, {
+        action: 'retry',
+        taskId: 'task-limit',
+        stepId: 'plan',
+        roundId: 'round-lim-1',
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // 6. Pin enforces agent step only, blocks permissionMode escalation, allows pin & clear.
+  await assert.rejects(
+    () =>
+      service.handle(0, 16, {
+        action: 'pin',
+        taskId: 'task-101',
+        stepId: 'confirm',
+        pick: { agentId: 'codex' },
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 17, {
+        action: 'pin',
+        taskId: 'task-101',
+        stepId: 'build',
+        pick: { agentId: 'codex', permissionMode: 'full_access' },
+      }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 18, {
+        action: 'pin',
+        taskId: 'task-101',
+        stepId: 'build',
+        pick: { agentId: 'fake-agent' },
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  const pinned = await service.handle(0, 19, {
+    action: 'pin',
+    taskId: 'task-101',
+    stepId: 'build',
+    pick: { agentId: 'codex', model: 'gpt-5.4', effort: 'high' },
+  })
+  assert.equal(pinned.task.pins.build.agentId, 'codex')
+  assert.equal(pinned.task.pins.build.model, 'gpt-5.4')
+  const unpinned = await service.handle(0, 20, {
+    action: 'pin',
+    taskId: 'task-101',
+    stepId: 'build',
+    pick: null,
+  })
+  assert.equal(unpinned.task.pins.build, undefined)
+
+  // 7. Update & note enforce field allowlists (no permissionMode escalation).
+  await assert.rejects(
+    () =>
+      service.handle(0, 21, {
+        action: 'update',
+        taskId: 'task-101',
+        permissionMode: 'full_access',
+      }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
+  const updated = await service.handle(0, 22, {
+    action: 'update',
+    taskId: 'task-101',
+    pinned: true,
+    unread: false,
+  })
+  assert.equal(updated.task.pinned, true)
+  assert.equal(updated.task.unread, false)
+
+  const noted = await service.handle(0, 23, {
+    action: 'note',
+    taskId: 'task-101',
+    text: 'Keep API surface small.',
+  })
+  assert.equal(noted.task.notes.length, 2)
+
+  // 8. Cancel requires explicit confirmation and cannot cancel an ended task.
+  await assert.rejects(
+    () => service.handle(0, 24, { action: 'cancel', taskId: 'task-101', confirmed: false }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  const cancelled = await service.handle(0, 25, {
+    action: 'cancel',
+    taskId: 'task-101',
+    confirmed: true,
+  })
+  assert.equal(cancelled.task.status, 'cancelled')
+  await assert.rejects(
+    () => service.handle(0, 26, { action: 'cancel', taskId: 'task-101', confirmed: true }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // 9. Host failures never return empty list and never leak secrets.
+  failList = true
+  await assert.rejects(
+    () => service.handle(0, 27, { action: 'list' }),
+    (err) => {
+      assert.equal(err.name, 'PreviewError')
+      assert.equal(err.code, 'request_failed')
+      assert.ok(!err.message.includes(SECRET))
+      return true
+    },
+  )
+  failList = false
+
+  // 10. Push events project cleanly, strip secrets, evict on removal, stop after close.
+  emitted.length = 0
+  service.receive({ type: 'task.changed', task: makeTaskView({ id: 'task-push-1' }) })
+  service.receive({ type: 'task.removed', taskId: 'task-push-1' })
+  assert.equal(emitted.length, 2)
+  assert.equal(emitted[0].id, 0)
+  assert.equal(emitted[0].data.event, 'changed')
+  assert.equal(emitted[0].data.task.id, 'task-push-1')
+  assert.ok(!JSON.stringify(emitted[0]).includes(SECRET))
+  assert.equal(emitted[1].data.event, 'removed')
+  assert.equal(emitted[1].data.taskId, 'task-push-1')
+
+  await service.close()
+  emitted.length = 0
+  service.receive({ type: 'task.changed', task: makeTaskView({ id: 'task-after-close' }) })
+  assert.equal(emitted.length, 0)
+  await assert.rejects(() => service.handle(0, 28, { action: 'list' }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+}
+
+if (import.meta.main) {
+  const { runnerImport } = await import('vite')
+  const opts = {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  }
+  const [{ module: tasksMod }, { module: rpcMod }] = await Promise.all([
+    runnerImport(path.join(import.meta.dirname, 'live-tasks.ts'), opts),
+    runnerImport(path.resolve(import.meta.dirname, '../../../src/shared/port-rpc.ts'), opts),
+  ])
+  await verifyLiveTasks(tasksMod.TasksService, rpcMod.PortRequestError)
+  console.log('Live tasks checks passed.')
+}

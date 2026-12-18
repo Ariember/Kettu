@@ -37,6 +37,11 @@ const services = [
   'routines',
   'market',
   'bots',
+  'workflows',
+  'tasks',
+  'roles',
+  'memory',
+  'providers',
 ] as const
 export type ServiceName = (typeof services)[number]
 

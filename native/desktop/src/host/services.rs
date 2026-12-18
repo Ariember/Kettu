@@ -16,14 +16,19 @@ enum Service {
     Git,
     Inbox,
     Market,
+    Memory,
     Options,
     Projects,
+    Providers,
+    Roles,
     Routines,
     Search,
     Sessions,
     Settings,
+    Tasks,
     Terminal,
     Usage,
+    Workflows,
 }
 
 #[derive(Deserialize)]
@@ -92,14 +97,19 @@ impl Workbench {
             Service::Git => self.receive_git(id, token, result, window, cx),
             Service::Inbox => self.receive_inbox(id, token, result, window, cx),
             Service::Market => self.receive_market(id, token, result, window, cx),
+            Service::Memory => self.receive_memory(id, token, result, window, cx),
             Service::Options => self.receive_options(id, token, result, window, cx),
             Service::Projects => self.receive_projects(id, token, result, cx),
+            Service::Providers => self.receive_providers(id, token, result, window, cx),
+            Service::Roles => self.receive_roles(id, token, result, window, cx),
             Service::Routines => self.receive_routines(id, token, result, window, cx),
             Service::Search => self.receive_search(id, token, result, window, cx),
             Service::Sessions => self.receive_sessions(id, token, result, window, cx),
             Service::Settings => self.receive_settings(id, token, result, window, cx),
+            Service::Tasks => self.receive_tasks(id, token, result, window, cx),
             Service::Terminal => self.receive_terminal(id, token, result, window, cx),
             Service::Usage => self.receive_usage(id, token, result, window, cx),
+            Service::Workflows => self.receive_workflows(id, token, result, window, cx),
         }
         Ok(())
     }
@@ -121,6 +131,11 @@ impl Workbench {
         self.live_routines = Default::default();
         self.live_market = Default::default();
         self.live_bots = Default::default();
+        self.live_workflows = Default::default();
+        self.live_tasks = Default::default();
+        self.live_roles = Default::default();
+        self.live_memory = Default::default();
+        self.live_providers = Default::default();
     }
 }
 
@@ -174,6 +189,11 @@ mod tests {
             ("routines", Service::Routines),
             ("market", Service::Market),
             ("bots", Service::Bots),
+            ("workflows", Service::Workflows),
+            ("tasks", Service::Tasks),
+            ("roles", Service::Roles),
+            ("memory", Service::Memory),
+            ("providers", Service::Providers),
         ] {
             let frame: Response = serde_json::from_value(json!({
                 "v": 1,
@@ -189,7 +209,14 @@ mod tests {
                 Update::Service(Frame { service, token: 9, id: 0, error: None, .. }) if service == expected
             ));
         }
-        for bad in ["inbox.list", "bots.create", "marketplace", "remote_desktop"] {
+        for bad in [
+            "inbox.list",
+            "bots.create",
+            "workflows.list",
+            "tasks.start",
+            "marketplace",
+            "remote_desktop",
+        ] {
             assert!(
                 serde_json::from_value::<Response>(json!({
                     "v": 1,

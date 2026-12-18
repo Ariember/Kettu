@@ -891,10 +891,10 @@ impl Workbench {
             container = container.child(banner);
         }
 
-        // Reserved entry slot for the next batch's standalone Workflow management module.
-        // Never invokes demo workflows or demo workflow editor.
+        // Dedicated live Workflows library entry (never falls back to demo workflows).
         if kind_filter == MarketKindFilter::Workflows && !is_searching {
             container = container.child(render_workflows_entry_slot(
+                "live-mkt-open-workflows-discover",
                 overview
                     .plugins
                     .installed
@@ -902,6 +902,7 @@ impl Workbench {
                     .map(|p| p.workflows_count)
                     .sum(),
                 t,
+                cx,
             ));
         }
 
@@ -1909,12 +1910,17 @@ impl Workbench {
             }
         }
 
-        // 4. Workflows reserved entry slot (never loads demo workflows)
+        // 4. Dedicated live Workflows library entry (never loads demo workflows)
         if filter == InstalledFilter::Workflows
             || (filter == InstalledFilter::All && workflows_count > 0)
         {
             rendered_any = true;
-            body = body.child(render_workflows_entry_slot(workflows_count, t));
+            body = body.child(render_workflows_entry_slot(
+                "live-mkt-open-workflows-installed",
+                workflows_count,
+                t,
+                cx,
+            ));
         }
 
         // 5. Built into Kettu MCP server (upstream places Built into Kettu at the bottom of Installed)
@@ -2728,59 +2734,77 @@ fn render_live_loading_cards(cols: usize, t: Theme) -> Div {
     grid
 }
 
-fn render_workflows_entry_slot(plugin_workflows: usize, t: Theme) -> Div {
-    let title = t.tr("Workflows management", "工作流管理入口");
+fn render_workflows_entry_slot(
+    button_id: &'static str,
+    plugin_workflows: usize,
+    t: Theme,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
+    let title = t.tr("Workflow library", "工作流库");
     let desc = if plugin_workflows > 0 {
         if t.zh {
             format!(
-                "当前已安装插件包含 {plugin_workflows} 个工作流声明。独立工作流管理与编排模块将在下一批接入，此处暂不打开演示工作流。"
+                "已安装插件提供 {plugin_workflows} 个工作流，打开工作流库查看本机与插件工作流、编辑 YAML 或启动多步骤任务。"
             )
         } else {
             format!(
-                "Installed plugins declare {plugin_workflows} workflow(s). The dedicated Workflows management module connects in the next batch; demo workflows stay disabled here."
+                "Installed plugins provide {plugin_workflows} workflow(s). Open the workflow library to inspect workflows, edit YAML, or start tasks."
             )
         }
     } else {
         t.tr(
-            "The dedicated Workflows library and orchestration module connects in the next batch. Demo workflows are never loaded in live mode.",
-            "独立工作流库与编排管理模块将在下一批接入，真实模式下不加载演示工作流。",
+            "Browse and edit workflows from your host library, validate YAML, or start a multi-step task.",
+            "浏览并编辑本机工作流库中的定义、校验 YAML，或直接发起多步骤任务。",
         )
         .to_owned()
     };
 
     card_surface(t).mt(px(10.)).p(px(14.)).gap(px(8.)).child(
-        row().justify_between().flex_wrap().gap(px(8.)).child(
-            row()
-                .gap(px(10.))
-                .child(item_tile(TileBrand::WorkflowTeal, false, t))
-                .child(
-                    col()
-                        .gap(px(2.))
-                        .child(
-                            row()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(text_medium(title))
-                                        .text_color(t.c("shell-ink"))
-                                        .child(title),
-                                )
-                                .child(status_pill(
-                                    t,
-                                    t.tr("Next batch", "下一批接入"),
-                                    PillTone::Info,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .line_height(px(18.5))
-                                .text_color(t.c("shell-muted"))
-                                .child(desc),
-                        ),
-                ),
-        ),
+        row()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(px(10.))
+            .child(
+                row()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .gap(px(10.))
+                    .child(item_tile(TileBrand::WorkflowTeal, false, t))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(text_medium(title))
+                                    .text_color(t.c("shell-ink"))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(18.5))
+                                    .text_color(t.c("shell-muted"))
+                                    .child(desc),
+                            ),
+                    ),
+            )
+            .child(
+                button_base(
+                    button_id,
+                    t.tr("Open workflows", "打开工作流库"),
+                    Some("FlowIcon"),
+                    BtnVariant::Primary,
+                    BtnSize::Sm,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_live_workflows(window, cx);
+                })),
+            ),
     )
 }
 

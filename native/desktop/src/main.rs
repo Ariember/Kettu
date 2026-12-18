@@ -21,11 +21,14 @@ mod keys;
 mod layout;
 mod links;
 mod market_live;
+mod memory_live;
 mod onboarding;
 mod pages;
 mod panes;
+mod providers_live;
 mod queue;
 mod requests;
+mod roles_live;
 mod routines_live;
 mod search;
 mod session;
@@ -36,12 +39,14 @@ mod sidebar;
 mod sidechat;
 mod split;
 mod surfaces;
+mod tasks_live;
 mod terminal_live;
 mod thread;
 mod ui;
 mod usage_live;
 #[cfg(feature = "visual-tests")]
 mod visual_tests;
+mod workflows_live;
 
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Task, TitlebarOptions, Window, WindowBounds,
@@ -252,10 +257,15 @@ struct Workbench {
     live_git: git_live::State,
     live_inbox: inbox_live::State,
     live_market: market_live::State,
+    live_memory: memory_live::State,
+    live_providers: providers_live::State,
+    live_roles: roles_live::State,
     live_routines: routines_live::State,
     live_settings: settings_live::State,
+    live_tasks: tasks_live::State,
     live_terminal: terminal_live::State,
     live_usage: usage_live::State,
+    live_workflows: workflows_live::State,
     next_queue_token: u32,
 }
 
@@ -380,10 +390,15 @@ impl Workbench {
             live_git: Default::default(),
             live_inbox: Default::default(),
             live_market: Default::default(),
+            live_memory: Default::default(),
+            live_providers: Default::default(),
+            live_roles: Default::default(),
             live_routines: Default::default(),
             live_settings: settings_live::State::new(options),
+            live_tasks: Default::default(),
             live_terminal: Default::default(),
             live_usage: Default::default(),
+            live_workflows: Default::default(),
             next_queue_token: 0,
         };
         if options.scene == Scene::Welcome {

@@ -1,0 +1,1285 @@
+use std::collections::BTreeMap;
+
+use gpui::{Entity, Subscription};
+use gpui_component::input::InputState;
+use serde::Deserialize;
+use serde_json::Value;
+use time::{OffsetDateTime, UtcOffset};
+
+use crate::ui::Theme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TaskStatus {
+    Running,
+    Done,
+    Dropped,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StepState {
+    NotReached,
+    Waiting,
+    Running,
+    NeedsYou,
+    Error,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RoundState {
+    Queued,
+    Starting,
+    Working,
+    Picking,
+    Reviewing,
+    Person,
+    Stuck,
+    Done,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StuckReason {
+    SendBackLimit,
+    NoReport,
+    NoPick,
+    PicksRefused,
+    SessionGone,
+    StartFailed,
+    MergeFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StepMode {
+    Auto,
+    Input,
+    Collab,
+    Review,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StepBy {
+    Agent,
+    You,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CircuitBreakerKind {
+    MaxRounds,
+    MaxDuration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StepPick {
+    pub(super) agent_id: String,
+    #[serde(default)]
+    pub(super) model: Option<String>,
+    #[serde(default)]
+    pub(super) effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TaskStepSummary {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) state: StepState,
+    pub(super) rounds: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TaskSummary {
+    pub(super) id: String,
+    #[serde(default)]
+    pub(super) project_name: String,
+    pub(super) title: String,
+    pub(super) workflow_name: String,
+    #[serde(default)]
+    pub(super) workflow_short_name: Option<String>,
+    pub(super) status: TaskStatus,
+    pub(super) step_total: usize,
+    pub(super) step_done: usize,
+    pub(super) needs_you: bool,
+    pub(super) error: bool,
+    #[serde(default)]
+    pub(super) branch: Option<String>,
+    pub(super) pinned: bool,
+    pub(super) archived: bool,
+    pub(super) unread: bool,
+    pub(super) updated_at: i64,
+    #[serde(default)]
+    pub(super) steps: Vec<TaskStepSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WorkflowOutcome {
+    pub(super) name: String,
+    pub(super) label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StepInputConfig {
+    #[serde(default)]
+    pub(super) required: bool,
+    #[serde(default)]
+    pub(super) choices: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WorkflowStep {
+    pub(super) id: String,
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) prefix: Option<String>,
+    pub(super) mode: StepMode,
+    pub(super) by: StepBy,
+    #[serde(default)]
+    pub(super) prompt: String,
+    #[serde(default)]
+    pub(super) outcomes: Vec<WorkflowOutcome>,
+    #[serde(default)]
+    pub(super) input: Option<StepInputConfig>,
+    #[serde(default)]
+    pub(super) host: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoundDocument {
+    pub(super) artifact_id: String,
+    pub(super) version: u64,
+    pub(super) title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoundSentBack {
+    #[serde(default)]
+    pub(super) note: Option<String>,
+    #[serde(default)]
+    pub(super) comment_count: usize,
+    pub(super) count: usize,
+    pub(super) limit: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoundStuck {
+    pub(super) reason: StuckReason,
+    #[serde(default)]
+    pub(super) detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoundUserInput {
+    #[serde(default)]
+    pub(super) text: Option<String>,
+    #[serde(default)]
+    pub(super) choice: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoundView {
+    pub(super) id: String,
+    pub(super) step_id: String,
+    pub(super) n: usize,
+    pub(super) state: RoundState,
+    #[serde(default)]
+    pub(super) agent_id: Option<String>,
+    #[serde(default)]
+    pub(super) model: Option<String>,
+    #[serde(default)]
+    pub(super) effort: Option<String>,
+    #[serde(default)]
+    pub(super) session_id: Option<String>,
+    #[serde(default)]
+    pub(super) host_name: Option<String>,
+    #[serde(default)]
+    pub(super) outcome: Option<String>,
+    #[serde(default)]
+    pub(super) note: Option<String>,
+    #[serde(default)]
+    pub(super) document: Option<RoundDocument>,
+    #[serde(default)]
+    pub(super) sent_back: Option<RoundSentBack>,
+    #[serde(default)]
+    pub(super) stuck: Option<RoundStuck>,
+    #[serde(default)]
+    pub(super) paused_by_circuit_breaker: bool,
+    #[serde(default)]
+    pub(super) user_input: Option<RoundUserInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TaskNote {
+    pub(super) at: i64,
+    pub(super) text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum TaskNeed {
+    Review {
+        #[serde(rename = "stepId")]
+        step_id: String,
+        #[serde(rename = "roundId")]
+        round_id: String,
+    },
+    Person {
+        #[serde(rename = "stepId")]
+        step_id: String,
+        #[serde(rename = "roundId")]
+        round_id: String,
+    },
+    Asking {
+        #[serde(rename = "stepId")]
+        step_id: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(default, rename = "hostName")]
+        host_name: Option<String>,
+    },
+    Blocked {
+        #[serde(rename = "stepId")]
+        step_id: String,
+        #[serde(rename = "reasonKind")]
+        reason_kind: String,
+        #[serde(default, rename = "agentId")]
+        agent_id: Option<String>,
+        #[serde(default, rename = "resetsAt")]
+        resets_at: Option<i64>,
+        #[serde(default)]
+        why: Option<String>,
+        #[serde(default)]
+        missing: Vec<String>,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        conflict: Option<String>,
+    },
+    Stuck {
+        #[serde(rename = "stepId")]
+        step_id: String,
+        #[serde(rename = "roundId")]
+        round_id: String,
+        reason: StuckReason,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    EndMerge {
+        #[serde(rename = "stepId")]
+        step_id: String,
+        #[serde(default)]
+        conflicts: Vec<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    CircuitBreaker {
+        #[serde(rename = "stepId")]
+        step_id: String,
+        reason: CircuitBreakerKind,
+        rounds: usize,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: i64,
+        limit: usize,
+    },
+}
+
+impl TaskNeed {
+    pub(super) fn step_id(&self) -> &str {
+        match self {
+            Self::Review { step_id, .. }
+            | Self::Person { step_id, .. }
+            | Self::Asking { step_id, .. }
+            | Self::Blocked { step_id, .. }
+            | Self::Stuck { step_id, .. }
+            | Self::EndMerge { step_id, .. }
+            | Self::CircuitBreaker { step_id, .. } => step_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum TaskDeliverable {
+    PullRequest {
+        url: String,
+    },
+    Document {
+        #[serde(rename = "artifactId")]
+        artifact_id: String,
+        version: u64,
+        title: String,
+    },
+    File {
+        title: String,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    Link {
+        title: String,
+        #[serde(default)]
+        detail: Option<String>,
+        url: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TaskView {
+    #[serde(flatten)]
+    pub(super) summary: TaskSummary,
+    #[serde(default)]
+    pub(super) text: String,
+    #[serde(default)]
+    pub(super) workflow_steps: Vec<WorkflowStep>,
+    #[serde(default)]
+    pub(super) pins: BTreeMap<String, StepPick>,
+    #[serde(default)]
+    pub(super) notes: Vec<TaskNote>,
+    #[serde(default)]
+    pub(super) rounds: Vec<RoundView>,
+    #[serde(default)]
+    pub(super) needs: Vec<TaskNeed>,
+    #[serde(default)]
+    pub(super) deliverables: Vec<TaskDeliverable>,
+    #[serde(default)]
+    pub(super) circuit_breaker_tripped: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ListFilter {
+    #[default]
+    All,
+    Running,
+    NeedsYou,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DetailTab {
+    #[default]
+    Steps,
+    Needs,
+    Deliverables,
+    Pin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActionKind {
+    ReviewApprove,
+    ReviewSendBack,
+    Answer,
+    TriggerInput,
+    Retry,
+    Cancel,
+    Pin,
+    Note,
+    Update,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingList {
+    pub(super) id: usize,
+    pub(super) token: u32,
+    pub(super) manual: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingDetail {
+    pub(super) id: usize,
+    pub(super) token: u32,
+    pub(super) task_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingAction {
+    pub(super) id: usize,
+    pub(super) token: u32,
+    pub(super) task_id: String,
+    pub(super) kind: ActionKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoticeKind {
+    Refreshed,
+    ReviewApproved,
+    ReviewSentBack,
+    Answered,
+    Retried,
+    Cancelled,
+    PinSaved,
+    NoteAdded,
+    Updated,
+    Conflict,
+    ActionFailed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReceiveOutcome {
+    Ignored,
+    Updated {
+        reload_detail: Option<String>,
+        clear_inputs: bool,
+        notice: Option<NoticeKind>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListResponse {
+    revision: u64,
+    tasks: Vec<TaskSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskResponse {
+    revision: u64,
+    task: TaskView,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+enum PushEvent {
+    Changed {
+        revision: u64,
+        task: TaskView,
+    },
+    Removed {
+        revision: u64,
+        #[serde(rename = "taskId")]
+        task_id: String,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub(crate) visible: bool,
+    pub(super) loaded: bool,
+    pub(super) last_revision: u64,
+    pub(super) list_error: Option<String>,
+    pub(super) detail_error: Option<String>,
+    pub(super) action_error: Option<String>,
+    pub(super) tasks: Vec<TaskSummary>,
+    pub(super) selected_task_id: Option<String>,
+    pub(super) detail: Option<TaskView>,
+    pub(super) selected_step_id: Option<String>,
+    pub(super) filter: ListFilter,
+    pub(super) detail_tab: DetailTab,
+    pub(super) confirm_cancel_task_id: Option<String>,
+    pub(super) input_choice: Option<String>,
+    pub(super) pin_step_id: Option<String>,
+    pub(super) pin_agent_id: Option<String>,
+    pub(super) review_note_input: Option<Entity<InputState>>,
+    pub(super) person_input: Option<Entity<InputState>>,
+    pub(super) retry_note_input: Option<Entity<InputState>>,
+    pub(super) task_note_input: Option<Entity<InputState>>,
+    pub(super) pin_model_input: Option<Entity<InputState>>,
+    pub(super) pin_effort_input: Option<Entity<InputState>>,
+    pub(super) pending_list: Option<PendingList>,
+    pub(super) pending_detail: Option<PendingDetail>,
+    pub(super) pending_action: Option<PendingAction>,
+    pub(super) subscriptions: Vec<Subscription>,
+}
+
+impl State {
+    pub(super) fn needs_initial_load(&self) -> bool {
+        !self.loaded && self.pending_list.is_none()
+    }
+
+    pub(super) fn list_loading(&self) -> bool {
+        self.pending_list.is_some()
+    }
+
+    pub(super) fn detail_loading(&self) -> bool {
+        self.pending_detail.is_some()
+    }
+
+    pub(super) fn action_busy(&self) -> bool {
+        self.pending_action.is_some()
+    }
+
+    pub(super) fn needs_you_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| !t.archived && t.status == TaskStatus::Running && t.needs_you)
+            .count()
+    }
+
+    pub(super) fn running_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| !t.archived && t.status == TaskStatus::Running)
+            .count()
+    }
+
+    pub(super) fn ended_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| !t.archived && t.status != TaskStatus::Running)
+            .count()
+    }
+
+    pub(super) fn filtered_tasks(&self) -> Vec<&TaskSummary> {
+        let mut out: Vec<&TaskSummary> = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                if task.archived {
+                    return false;
+                }
+                match self.filter {
+                    ListFilter::All => true,
+                    ListFilter::Running => task.status == TaskStatus::Running,
+                    ListFilter::NeedsYou => task.status == TaskStatus::Running && task.needs_you,
+                    ListFilter::Ended => task.status != TaskStatus::Running,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.needs_you.cmp(&a.needs_you))
+                .then_with(|| {
+                    (b.status == TaskStatus::Running).cmp(&(a.status == TaskStatus::Running))
+                })
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    pub(super) fn effective_step_id<'a>(&'a self, view: &'a TaskView) -> Option<&'a str> {
+        if let Some(selected) = self.selected_step_id.as_deref()
+            && view.workflow_steps.iter().any(|s| s.id == selected)
+        {
+            return Some(selected);
+        }
+        default_step_id(view)
+    }
+
+    pub(super) fn reset_step_drafts(&mut self) {
+        self.input_choice = None;
+        self.confirm_cancel_task_id = None;
+        self.action_error = None;
+    }
+
+    pub(super) fn upsert_summary(&mut self, summary: TaskSummary) {
+        if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == summary.id) {
+            *existing = summary;
+        } else {
+            self.tasks.push(summary);
+        }
+    }
+
+    pub(super) fn apply_view(&mut self, view: TaskView) {
+        let id = view.summary.id.clone();
+        self.upsert_summary(view.summary.clone());
+        if self.selected_task_id.as_deref() == Some(id.as_str()) {
+            let keep_step = self
+                .selected_step_id
+                .as_deref()
+                .is_some_and(|sid| view.workflow_steps.iter().any(|s| s.id == sid));
+            if !keep_step {
+                self.selected_step_id = default_step_id(&view).map(str::to_owned);
+            }
+            if view.summary.status != TaskStatus::Running
+                && self.confirm_cancel_task_id.as_deref() == Some(id.as_str())
+            {
+                self.confirm_cancel_task_id = None;
+            }
+            self.detail = Some(view);
+            self.detail_error = None;
+        }
+    }
+
+    pub(super) fn apply_response(
+        &mut self,
+        id: usize,
+        token: u32,
+        active_row: usize,
+        result: Result<Value, String>,
+    ) -> ReceiveOutcome {
+        if token == 0 {
+            let Ok(value) = result else {
+                return ReceiveOutcome::Ignored;
+            };
+            let Ok(event) = serde_json::from_value::<PushEvent>(value) else {
+                return ReceiveOutcome::Ignored;
+            };
+            match event {
+                PushEvent::Changed { revision, task } => {
+                    if revision < self.last_revision {
+                        return ReceiveOutcome::Ignored;
+                    }
+                    self.last_revision = revision;
+                    self.loaded = true;
+                    self.apply_view(task);
+                    return ReceiveOutcome::Updated {
+                        reload_detail: None,
+                        clear_inputs: false,
+                        notice: None,
+                    };
+                }
+                PushEvent::Removed { revision, task_id } => {
+                    if revision < self.last_revision {
+                        return ReceiveOutcome::Ignored;
+                    }
+                    self.last_revision = revision;
+                    self.tasks.retain(|t| t.id != task_id);
+                    if self.selected_task_id.as_deref() == Some(task_id.as_str()) {
+                        self.selected_task_id = None;
+                        self.detail = None;
+                        self.selected_step_id = None;
+                        self.detail_error = None;
+                        self.reset_step_drafts();
+                    }
+                    return ReceiveOutcome::Updated {
+                        reload_detail: None,
+                        clear_inputs: true,
+                        notice: None,
+                    };
+                }
+            }
+        }
+
+        // Strict row + token match: ignore stale responses after row switch or supersede.
+        if self
+            .pending_list
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.token == token)
+        {
+            let pending = self.pending_list.take().unwrap();
+            if id != active_row {
+                return ReceiveOutcome::Ignored;
+            }
+            match result {
+                Ok(value) => {
+                    let Ok(resp) = serde_json::from_value::<ListResponse>(value) else {
+                        self.list_error = Some("request_failed".into());
+                        return ReceiveOutcome::Updated {
+                            reload_detail: None,
+                            clear_inputs: false,
+                            notice: None,
+                        };
+                    };
+                    if resp.revision < self.last_revision {
+                        return ReceiveOutcome::Ignored;
+                    }
+                    self.last_revision = resp.revision;
+                    self.loaded = true;
+                    self.list_error = None;
+                    self.tasks = resp.tasks;
+                    if let Some(sel) = self.selected_task_id.as_deref()
+                        && !self.tasks.iter().any(|t| t.id == sel)
+                    {
+                        self.detail = None;
+                        self.detail_error = Some("not_found".into());
+                    }
+                    return ReceiveOutcome::Updated {
+                        reload_detail: None,
+                        clear_inputs: false,
+                        notice: pending.manual.then_some(NoticeKind::Refreshed),
+                    };
+                }
+                Err(code) => {
+                    self.list_error = Some(code);
+                    return ReceiveOutcome::Updated {
+                        reload_detail: None,
+                        clear_inputs: false,
+                        notice: None,
+                    };
+                }
+            }
+        }
+
+        if self
+            .pending_detail
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.token == token)
+        {
+            let pending = self.pending_detail.take().unwrap();
+            if id != active_row
+                || self.selected_task_id.as_deref() != Some(pending.task_id.as_str())
+            {
+                return ReceiveOutcome::Ignored;
+            }
+            match result {
+                Ok(value) => {
+                    let Ok(resp) = serde_json::from_value::<TaskResponse>(value) else {
+                        self.detail_error = Some("request_failed".into());
+                        return ReceiveOutcome::Updated {
+                            reload_detail: None,
+                            clear_inputs: false,
+                            notice: None,
+                        };
+                    };
+                    if resp.revision < self.last_revision {
+                        return ReceiveOutcome::Ignored;
+                    }
+                    self.last_revision = resp.revision;
+                    self.loaded = true;
+                    self.apply_view(resp.task);
+                    return ReceiveOutcome::Updated {
+                        reload_detail: None,
+                        clear_inputs: false,
+                        notice: None,
+                    };
+                }
+                Err(code) => {
+                    self.detail_error = Some(code);
+                    return ReceiveOutcome::Updated {
+                        reload_detail: None,
+                        clear_inputs: false,
+                        notice: None,
+                    };
+                }
+            }
+        }
+
+        if self
+            .pending_action
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.token == token)
+        {
+            let pending = self.pending_action.take().unwrap();
+            if id != active_row {
+                return ReceiveOutcome::Ignored;
+            }
+            match result {
+                Ok(value) => {
+                    let Ok(resp) = serde_json::from_value::<TaskResponse>(value) else {
+                        self.action_error = Some("request_failed".into());
+                        return ReceiveOutcome::Updated {
+                            reload_detail: None,
+                            clear_inputs: false,
+                            notice: Some(NoticeKind::ActionFailed),
+                        };
+                    };
+                    if resp.revision >= self.last_revision {
+                        self.last_revision = resp.revision;
+                        self.apply_view(resp.task);
+                    }
+                    self.action_error = None;
+                    self.confirm_cancel_task_id = None;
+                    self.input_choice = None;
+                    let notice = match pending.kind {
+                        ActionKind::ReviewApprove => NoticeKind::ReviewApproved,
+                        ActionKind::ReviewSendBack => NoticeKind::ReviewSentBack,
+                        ActionKind::Answer | ActionKind::TriggerInput => NoticeKind::Answered,
+                        ActionKind::Retry => NoticeKind::Retried,
+                        ActionKind::Cancel => NoticeKind::Cancelled,
+                        ActionKind::Pin => NoticeKind::PinSaved,
+                        ActionKind::Note => NoticeKind::NoteAdded,
+                        ActionKind::Update => NoticeKind::Updated,
+                    };
+                    return ReceiveOutcome::Updated {
+                        reload_detail: None,
+                        clear_inputs: !matches!(pending.kind, ActionKind::Update),
+                        notice: Some(notice),
+                    };
+                }
+                Err(code) => {
+                    let is_conflict = code == "conflict";
+                    self.action_error = Some(code);
+                    let reload_detail = if is_conflict
+                        && self.selected_task_id.as_deref() == Some(pending.task_id.as_str())
+                    {
+                        Some(pending.task_id)
+                    } else {
+                        None
+                    };
+                    return ReceiveOutcome::Updated {
+                        reload_detail,
+                        clear_inputs: false,
+                        notice: Some(if is_conflict {
+                            NoticeKind::Conflict
+                        } else {
+                            NoticeKind::ActionFailed
+                        }),
+                    };
+                }
+            }
+        }
+
+        ReceiveOutcome::Ignored
+    }
+}
+
+pub(super) fn default_step_id(view: &TaskView) -> Option<&str> {
+    if let Some(need) = view.needs.first() {
+        return Some(need.step_id());
+    }
+    if let Some(step) = view.summary.steps.iter().find(|s| {
+        matches!(
+            s.state,
+            StepState::NeedsYou | StepState::Error | StepState::Running
+        )
+    }) {
+        return Some(step.id.as_str());
+    }
+    if let Some(step) = view
+        .summary
+        .steps
+        .iter()
+        .rev()
+        .find(|s| s.state == StepState::Done)
+    {
+        return Some(step.id.as_str());
+    }
+    view.workflow_steps.first().map(|s| s.id.as_str())
+}
+
+pub(super) fn latest_round_for_step<'a>(
+    view: &'a TaskView,
+    step_id: &str,
+) -> Option<&'a RoundView> {
+    view.rounds.iter().rev().find(|r| r.step_id == step_id)
+}
+
+pub(super) fn step_title<'a>(view: &'a TaskView, step_id: &'a str) -> &'a str {
+    view.workflow_steps
+        .iter()
+        .find(|s| s.id == step_id)
+        .map(|s| s.name.as_str())
+        .or_else(|| {
+            view.summary
+                .steps
+                .iter()
+                .find(|s| s.id == step_id)
+                .map(|s| s.name.as_str())
+        })
+        .unwrap_or(step_id)
+}
+
+pub(super) fn status_label(status: TaskStatus, t: Theme) -> &'static str {
+    match status {
+        TaskStatus::Running => t.tr("Running", "运行中"),
+        TaskStatus::Done => t.tr("Done", "已完成"),
+        TaskStatus::Dropped => t.tr("Stopped", "已中止"),
+        TaskStatus::Cancelled => t.tr("Cancelled", "已取消"),
+    }
+}
+
+pub(super) fn step_state_label(state: StepState, t: Theme) -> &'static str {
+    match state {
+        StepState::NotReached => t.tr("Not started", "未开始"),
+        StepState::Waiting => t.tr("Waiting", "等待中"),
+        StepState::Running => t.tr("Running", "执行中"),
+        StepState::NeedsYou => t.tr("Needs you", "待处理"),
+        StepState::Error => t.tr("Needs retry", "异常"),
+        StepState::Done => t.tr("Done", "已完成"),
+    }
+}
+
+pub(super) fn round_state_label(state: RoundState, t: Theme) -> &'static str {
+    match state {
+        RoundState::Queued => t.tr("Queued", "排队中"),
+        RoundState::Starting => t.tr("Starting", "启动中"),
+        RoundState::Working => t.tr("Working", "执行中"),
+        RoundState::Picking => t.tr("Picking next", "选择下一步"),
+        RoundState::Reviewing => t.tr("Awaiting review", "待评审"),
+        RoundState::Person => t.tr("Awaiting your input", "等待输入"),
+        RoundState::Stuck => t.tr("Stuck", "已阻塞"),
+        RoundState::Done => t.tr("Done", "已完成"),
+        RoundState::Stopped => t.tr("Stopped", "已停止"),
+    }
+}
+
+pub(super) fn step_mode_label(mode: StepMode, t: Theme) -> &'static str {
+    match mode {
+        StepMode::Auto => t.tr("Auto", "自动"),
+        StepMode::Input => t.tr("Input", "人工输入"),
+        StepMode::Collab => t.tr("Collab", "协作"),
+        StepMode::Review => t.tr("Review", "评审"),
+    }
+}
+
+pub(super) fn stuck_reason_text(reason: StuckReason, t: Theme) -> &'static str {
+    match reason {
+        StuckReason::SendBackLimit => t.tr(
+            "Send-back limit reached. Adjust the workflow or cancel the task; limits are not bypassed here.",
+            "已达到打回次数上限。请在工作流中调整或取消任务，此处不会绕过限额。",
+        ),
+        StuckReason::NoReport => t.tr(
+            "The step session ended without submitting a report.",
+            "该步骤会话未提交结果即已结束。",
+        ),
+        StuckReason::NoPick => t.tr(
+            "The step finished without choosing the next agent.",
+            "该步骤完成后未选定下一步执行智能体。",
+        ),
+        StuckReason::PicksRefused => t.tr(
+            "Three consecutive agent picks could not start.",
+            "连续三次智能体选择均无法启动。",
+        ),
+        StuckReason::SessionGone => t.tr(
+            "The step’s backing session was removed.",
+            "该步骤关联的会话已不存在。",
+        ),
+        StuckReason::StartFailed => t.tr(
+            "Failed to start the step’s agent session.",
+            "启动步骤智能体会话失败。",
+        ),
+        StuckReason::MergeFailed => t.tr(
+            "Merging parallel step branches failed.",
+            "合并并行步骤分支失败。",
+        ),
+    }
+}
+
+pub(super) fn blocked_reason_text(need: &TaskNeed, t: Theme) -> String {
+    let TaskNeed::Blocked {
+        reason_kind,
+        agent_id,
+        resets_at,
+        why,
+        missing,
+        host,
+        conflict,
+        ..
+    } = need
+    else {
+        return String::new();
+    };
+    match reason_kind.as_str() {
+        "limit" => {
+            let who = agent_id.as_deref().unwrap_or(t.tr("Agent", "智能体"));
+            if let Some(ts) = resets_at {
+                let at = format_timestamp(*ts, t.zh);
+                if t.zh {
+                    format!("{who} 达到套餐限额，预计 {at} 恢复（不绕过限额）。")
+                } else {
+                    format!("{who} reached its plan limit; resets around {at} (limits respected).")
+                }
+            } else if t.zh {
+                format!("{who} 达到套餐限额，等待恢复或切换其他步骤 Pin。")
+            } else {
+                format!("{who} reached its plan limit; wait for reset or pin another agent.")
+            }
+        }
+        "unusable" => {
+            let who = agent_id.as_deref().unwrap_or(t.tr("Agent", "智能体"));
+            let reason = why.as_deref().unwrap_or("unavailable");
+            if t.zh {
+                format!("{who} 当前不可用（{reason}）。")
+            } else {
+                format!("{who} is currently unusable ({reason}).")
+            }
+        }
+        "tools" => {
+            let list = missing.join(", ");
+            if t.zh {
+                format!("缺少必需工具或技能：{list}")
+            } else {
+                format!("Missing required tools or skills: {list}")
+            }
+        }
+        "host_offline" | "host_unknown" => {
+            let h = host.as_deref().unwrap_or(t.tr("remote host", "远端主机"));
+            if t.zh {
+                format!("目标主机不可达：{h}")
+            } else {
+                format!("Target host is unavailable: {h}")
+            }
+        }
+        "pool_conflict" => {
+            let kind = conflict.as_deref().unwrap_or("conflict");
+            if t.zh {
+                format!("模型候选池规则冲突（{kind}），请在 Pin 中调整步骤智能体。")
+            } else {
+                format!("Model pool conflict ({kind}); adjust the step pin to proceed.")
+            }
+        }
+        "pool_unavailable" => t
+            .tr(
+                "No candidate in the Auto model pool can run this step right now.",
+                "当前自动模型候选池中没有可执行该步骤的候选。",
+            )
+            .to_owned(),
+        "no_agent" | "no_picker" => t
+            .tr(
+                "No agent is selected for this step yet. Pin an agent to continue.",
+                "尚未为该步骤选定智能体，请先在 Pin 中指定执行智能体。",
+            )
+            .to_owned(),
+        _ => t
+            .tr(
+                "This step is currently blocked and waiting to start.",
+                "该步骤当前受阻，正在等待满足启动条件。",
+            )
+            .to_owned(),
+    }
+}
+
+pub(super) fn error_label(code: &str, t: Theme) -> &'static str {
+    match code {
+        "empty_text" => t.tr(
+            "Please enter the required note or input before submitting.",
+            "提交前请先填写必填说明或输入内容。",
+        ),
+        "text_too_long" => t.tr(
+            "The text exceeds the maximum allowed length.",
+            "输入内容超出了允许的最大长度。",
+        ),
+        "conflict" => t.tr(
+            "The task round or step state changed on the host. Synced latest state.",
+            "任务轮次或步骤状态已在主机端变化，已同步最新状态。",
+        ),
+        "not_found" => t.tr(
+            "This task or step no longer exists on the host.",
+            "该任务或步骤在主机端已不存在。",
+        ),
+        "operation_restricted" => t.tr(
+            "This operation is restricted and cannot bypass limits or permissions.",
+            "该操作受限，不允许绕过限额或权限策略。",
+        ),
+        "auth_required" => t.tr(
+            "Agent sign-in is required before continuing this step.",
+            "请先完成智能体登录再继续该步骤。",
+        ),
+        "agent_unavailable" => t.tr(
+            "The selected agent is unavailable on this computer.",
+            "所选智能体在当前电脑上不可用。",
+        ),
+        "session_busy" => t.tr(
+            "The step session is currently busy. Try again shortly.",
+            "该步骤会话当前正忙，请稍后重试。",
+        ),
+        "invalid_request" | "unexpected_field" => t.tr(
+            "The task request was rejected as invalid.",
+            "任务请求参数无效，已被拒绝。",
+        ),
+        _ => t.tr(
+            "Couldn’t sync tasks with the local host. Try again.",
+            "未能与本机主机同步任务，请重试。",
+        ),
+    }
+}
+
+pub(super) fn format_timestamp(ms: i64, zh: bool) -> String {
+    let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000) else {
+        return String::new();
+    };
+    let local = UtcOffset::current_local_offset()
+        .map(|offset| utc.to_offset(offset))
+        .unwrap_or(utc);
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    if local.date() == now.date() {
+        format!("{:02}:{:02}", local.hour(), local.minute())
+    } else if zh {
+        format!(
+            "{}月{}日 {:02}:{:02}",
+            local.month() as u8,
+            local.day(),
+            local.hour(),
+            local.minute()
+        )
+    } else {
+        format!(
+            "{:02}-{:02} {:02}:{:02}",
+            local.month() as u8,
+            local.day(),
+            local.hour(),
+            local.minute()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_summary(id: &str, status: &str, needs_you: bool, updated_at: i64) -> Value {
+        json!({
+            "id": id,
+            "projectName": "demo-repo",
+            "title": format!("Task {id}"),
+            "workflowId": "wf-1",
+            "workflowName": "Delivery",
+            "status": status,
+            "stepTotal": 2,
+            "stepDone": if status == "done" { 2 } else { 0 },
+            "needsYou": needs_you,
+            "needKinds": if needs_you { json!(["review"]) } else { json!([]) },
+            "error": false,
+            "running": status == "running",
+            "agents": ["codex"],
+            "pinned": false,
+            "archived": false,
+            "unread": needs_you,
+            "createdAt": 1000,
+            "updatedAt": updated_at,
+            "steps": [
+                { "id": "plan", "name": "Plan", "state": if needs_you { "needs_you" } else { "done" }, "rounds": 1 }
+            ]
+        })
+    }
+
+    fn sample_view(id: &str, status: &str) -> Value {
+        let mut obj = sample_summary(id, status, status == "running", 2000);
+        obj["text"] = json!("Ship task workbench");
+        obj["workflowSteps"] = json!([
+            {
+                "id": "plan",
+                "name": "Plan",
+                "mode": "review",
+                "by": "agent",
+                "handIn": "document",
+                "youReview": true,
+                "prompt": "Draft plan",
+                "outcomes": [{ "name": "done", "label": "Done", "to": [] }]
+            }
+        ]);
+        obj["pins"] = json!({});
+        obj["notes"] = json!([]);
+        obj["rounds"] = json!([
+            {
+                "id": "r-1",
+                "stepId": "plan",
+                "n": 1,
+                "state": if status == "running" { "reviewing" } else { "done" },
+                "queuedAt": 1000,
+                "asking": false,
+                "awaitingUser": false,
+                "pausedByCircuitBreaker": false
+            }
+        ]);
+        obj["needs"] = if status == "running" {
+            json!([{ "kind": "review", "stepId": "plan", "roundId": "r-1" }])
+        } else {
+            json!([])
+        };
+        obj["deliverables"] = json!([]);
+        obj["circuitBreakerTripped"] = json!(false);
+        obj
+    }
+
+    #[test]
+    fn default_state_is_hidden_and_needs_initial_load() {
+        let state = State::default();
+        assert!(!state.visible);
+        assert!(!state.loaded);
+        assert!(state.needs_initial_load());
+        assert!(state.tasks.is_empty());
+    }
+
+    #[test]
+    fn stale_row_or_token_responses_are_ignored() {
+        let mut state = State::default();
+        state.pending_list = Some(PendingList {
+            id: 0,
+            token: 10,
+            manual: false,
+        });
+        // Wrong token ignored.
+        let ignored = state.apply_response(
+            0,
+            99,
+            0,
+            Ok(json!({ "action": "list", "revision": 1, "tasks": [] })),
+        );
+        assert_eq!(ignored, ReceiveOutcome::Ignored);
+        assert!(state.pending_list.is_some());
+
+        // Switched active row drops stale response.
+        let switched = state.apply_response(
+            0,
+            10,
+            1,
+            Ok(json!({ "action": "list", "revision": 2, "tasks": [sample_summary("t1", "running", true, 100)] })),
+        );
+        assert_eq!(switched, ReceiveOutcome::Ignored);
+        assert!(!state.loaded);
+        assert!(state.tasks.is_empty());
+    }
+
+    #[test]
+    fn detail_switch_drops_previous_task_response_and_push_removal_clears_selection() {
+        let mut state = State::default();
+        state.selected_task_id = Some("t2".into());
+        state.pending_detail = Some(PendingDetail {
+            id: 0,
+            token: 5,
+            task_id: "t1".into(),
+        });
+        let dropped = state.apply_response(
+            0,
+            5,
+            0,
+            Ok(json!({ "action": "get", "revision": 1, "task": sample_view("t1", "running") })),
+        );
+        assert_eq!(dropped, ReceiveOutcome::Ignored);
+        assert!(state.detail.is_none());
+
+        // Matching push event populates detail for selected task.
+        let updated = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({ "event": "changed", "revision": 2, "task": sample_view("t2", "running") })),
+        );
+        assert!(matches!(updated, ReceiveOutcome::Updated { .. }));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.summary.id.as_str()),
+            Some("t2")
+        );
+
+        // Push removal clears selection and detail.
+        let removed = state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({ "event": "removed", "revision": 3, "taskId": "t2" })),
+        );
+        assert!(matches!(
+            removed,
+            ReceiveOutcome::Updated {
+                clear_inputs: true,
+                ..
+            }
+        ));
+        assert!(state.selected_task_id.is_none());
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn action_conflict_triggers_detail_reload() {
+        let mut state = State::default();
+        state.selected_task_id = Some("t1".into());
+        state.pending_action = Some(PendingAction {
+            id: 0,
+            token: 7,
+            task_id: "t1".into(),
+            kind: ActionKind::ReviewApprove,
+        });
+        let outcome = state.apply_response(0, 7, 0, Err("conflict".into()));
+        assert_eq!(
+            outcome,
+            ReceiveOutcome::Updated {
+                reload_detail: Some("t1".into()),
+                clear_inputs: false,
+                notice: Some(NoticeKind::Conflict),
+            }
+        );
+        assert_eq!(state.action_error.as_deref(), Some("conflict"));
+    }
+}

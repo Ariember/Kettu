@@ -11,7 +11,7 @@ use gpui_component::{
 
 use crate::{
     Page, Pane, Workbench,
-    catalog::{MarketSubView, WorkflowEntryOrigin},
+    catalog::{MarketKindFilter, MarketSpace, MarketSubView, WorkflowEntryOrigin},
     session::{ExampleArtifact, Session},
     settings::SectionId,
     sidebar::agent_mark_color,
@@ -243,10 +243,12 @@ pub(super) enum GlobalAction {
     NewRole,
     OpenProject,
     OpenOverview,
+    OpenTasks,
     OpenUsage,
     OpenArtifacts,
     OpenRoutines,
     OpenMarketplace,
+    OpenWorkflows,
     OpenBots,
     OpenRemoteDesktop,
     OpenSettings,
@@ -256,7 +258,7 @@ pub(super) enum GlobalAction {
 }
 
 impl GlobalAction {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 19] = [
         Self::NewSession,
         Self::NewBot,
         Self::NewWorkflow,
@@ -264,9 +266,11 @@ impl GlobalAction {
         Self::NewRole,
         Self::OpenProject,
         Self::OpenOverview,
+        Self::OpenTasks,
         Self::OpenArtifacts,
         Self::OpenRoutines,
         Self::OpenMarketplace,
+        Self::OpenWorkflows,
         Self::OpenUsage,
         Self::OpenBots,
         Self::OpenRemoteDesktop,
@@ -280,11 +284,16 @@ impl GlobalAction {
         matches!(
             self,
             Self::NewSession
+                | Self::NewBot
+                | Self::ManageRoles
+                | Self::NewRole
                 | Self::OpenProject
                 | Self::OpenOverview
+                | Self::OpenTasks
                 | Self::OpenArtifacts
                 | Self::OpenRoutines
                 | Self::OpenMarketplace
+                | Self::OpenWorkflows
                 | Self::OpenUsage
                 | Self::OpenBots
                 | Self::OpenSettings
@@ -302,10 +311,12 @@ impl GlobalAction {
             Self::NewRole => t.tr("New role", "新建角色"),
             Self::OpenProject => t.tr("Open project…", "打开项目…"),
             Self::OpenOverview => t.tr("Open Overview", "打开总览"),
+            Self::OpenTasks => t.tr("Open Tasks", "打开任务"),
             Self::OpenUsage => t.tr("Open Usage", "打开用量"),
             Self::OpenArtifacts => t.tr("Open Artifacts", "打开产物"),
             Self::OpenRoutines => t.tr("Open Routines", "打开定时任务"),
             Self::OpenMarketplace => t.tr("Open Marketplace", "打开市场"),
+            Self::OpenWorkflows => t.tr("Open Workflows", "打开工作流"),
             Self::OpenBots => t.tr("Open Bots", "打开 Bots"),
             Self::OpenRemoteDesktop => t.tr("Open Remote Desktop", "打开远程桌面"),
             Self::OpenSettings => t.tr("Open Settings", "打开设置"),
@@ -319,10 +330,11 @@ impl GlobalAction {
         match self {
             Self::NewSession => "PencilEdit02Icon",
             Self::NewBot | Self::NewRole => "Add01Icon",
-            Self::NewWorkflow => "FlowIcon",
+            Self::NewWorkflow | Self::OpenWorkflows => "FlowIcon",
             Self::ManageRoles => "UserStar01Icon",
             Self::OpenProject => "FolderOpenIcon",
             Self::OpenOverview => "KanbanIcon",
+            Self::OpenTasks => "Layers01Icon",
             Self::OpenUsage => "PieChartIcon",
             Self::OpenArtifacts => "StackStarIcon",
             Self::OpenRoutines => "TimeScheduleIcon",
@@ -338,22 +350,38 @@ impl GlobalAction {
 
     fn keywords(self) -> &'static str {
         match self {
-            Self::NewSession => "chat thread start create 新建对话",
-            Self::NewBot => "agent assistant automation 创建机器人",
-            Self::NewWorkflow => "pipeline flow yaml 创建流程",
-            Self::ManageRoles => "persona prompt system 角色管理",
-            Self::NewRole => "persona prompt create 创建角色",
-            Self::OpenProject => "folder directory repo workspace 打开文件夹 仓库",
-            Self::OpenOverview => "overview kanban review inbox board 总览 看板 审批 收件箱",
-            Self::OpenUsage => "usage tokens cost quota chart 用量 额度 统计",
-            Self::OpenArtifacts => "artifacts slides deck doc canvas sheet 产物 幻灯片 文档 画布",
-            Self::OpenRoutines => "routines schedule cron timer 定时任务 计划 定时",
-            Self::OpenMarketplace => {
-                "marketplace market plugins skills mcp themes 市场 插件 技能 主题"
+            Self::NewSession => "new session chat thread start create 新建会话 新建对话",
+            Self::NewBot => "new bot bots agent assistant automation 新建机器人 创建机器人",
+            Self::NewWorkflow => {
+                "new workflow workflows pipeline flow yaml 新建工作流 创建工作流 创建流程"
             }
-            Self::OpenBots => "bots bot agent assistant automation 机器人 助手",
+            Self::ManageRoles => "manage roles role persona prompt system 管理角色 角色管理",
+            Self::NewRole => "new role roles persona prompt create 新建角色 创建角色",
+            Self::OpenProject => {
+                "open project folder directory repo workspace 打开项目 打开文件夹 仓库"
+            }
+            Self::OpenOverview => {
+                "open overview kanban review inbox board 打开总览 总览 看板 审批 收件箱"
+            }
+            Self::OpenTasks => "open tasks task workflow run review 打开任务 任务 多步骤 编排",
+            Self::OpenUsage => "open usage tokens cost quota chart 打开用量 用量 额度 统计",
+            Self::OpenArtifacts => {
+                "open artifacts slides deck doc canvas sheet 打开产物 产物 幻灯片 文档 画布"
+            }
+            Self::OpenRoutines => {
+                "open routines schedule cron timer 打开定时任务 定时任务 计划 定时"
+            }
+            Self::OpenMarketplace => {
+                "open marketplace market plugins skills mcp themes 打开市场 市场 插件 技能 主题"
+            }
+            Self::OpenWorkflows => {
+                "open workflows workflow library pipeline flow yaml 打开工作流 工作流 工作流库 编排"
+            }
+            Self::OpenBots => "open bots bot agent assistant automation 打开机器人 机器人 助手",
             Self::OpenRemoteDesktop => "computer ssh screen 远程控制",
-            Self::OpenSettings => "preferences config options 偏好 配置",
+            Self::OpenSettings => {
+                "open settings preferences config options 打开设置 设置 偏好 配置"
+            }
             Self::ShowShortcuts => "hotkeys keybindings 热键 按键",
             Self::ToggleSidebar => "collapse panel 折叠 侧栏",
             Self::StarKettu => "github open source repository 点赞",
@@ -1300,19 +1328,42 @@ impl Workbench {
             }
             GlobalAction::NewBot => {
                 self.navigate(Page::Bots, window, cx);
+                if self.live.is_some() && self.services_ready() {
+                    self.ensure_live_bots_loaded(cx);
+                    if self.live_bots.mode == crate::bots_live::LiveBotMode::Browse {
+                        self.open_live_bot_create(window, cx);
+                    }
+                }
             }
             GlobalAction::NewWorkflow => {
                 self.new_workflow_draft("", window, cx);
             }
-            GlobalAction::ManageRoles | GlobalAction::NewRole => {
+            GlobalAction::ManageRoles => {
                 self.settings.open_section(SectionId::Roles);
                 self.navigate(Page::Settings, window, cx);
+            }
+            GlobalAction::NewRole => {
+                self.settings.open_section(SectionId::Roles);
+                self.navigate(Page::Settings, window, cx);
+                if self.live.is_some() && self.services_ready() {
+                    self.ensure_live_roles_loaded(cx);
+                    if matches!(self.live_roles.mode, crate::roles_live::RolesViewMode::List) {
+                        self.open_live_role_create(window, cx);
+                    }
+                }
             }
             GlobalAction::OpenProject => {
                 self.dismiss(window, cx);
                 self.prompt_open_project(window, cx);
             }
             GlobalAction::OpenOverview => self.navigate(Page::Overview, window, cx),
+            GlobalAction::OpenTasks => {
+                if self.live.is_some() {
+                    self.open_live_tasks(None, window, cx);
+                } else {
+                    self.navigate(Page::Overview, window, cx);
+                }
+            }
             GlobalAction::OpenUsage => self.navigate(Page::Usage, window, cx),
             GlobalAction::OpenArtifacts => self.navigate(Page::Artifacts, window, cx),
             GlobalAction::OpenRoutines => self.navigate(Page::Routines, window, cx),
@@ -1321,6 +1372,16 @@ impl Workbench {
                     self.catalog.market_view = MarketSubView::Directory;
                 }
                 self.navigate(Page::Marketplace, window, cx);
+            }
+            GlobalAction::OpenWorkflows => {
+                if self.live.is_some() {
+                    self.open_live_workflows(window, cx);
+                } else {
+                    self.catalog.market_space = MarketSpace::Discover;
+                    self.catalog.discover_kind = MarketKindFilter::Workflows;
+                    self.catalog.market_view = MarketSubView::Directory;
+                    self.navigate(Page::Marketplace, window, cx);
+                }
             }
             GlobalAction::OpenBots => self.navigate(Page::Bots, window, cx),
             GlobalAction::OpenRemoteDesktop => self.navigate(Page::RemoteDesktop, window, cx),
@@ -2108,10 +2169,15 @@ mod tests {
     #[test]
     fn live_actions_open_enabled_pages_and_distinguish_open_bots_from_new_bot() {
         for act in [
+            GlobalAction::NewBot,
+            GlobalAction::ManageRoles,
+            GlobalAction::NewRole,
             GlobalAction::OpenOverview,
+            GlobalAction::OpenTasks,
             GlobalAction::OpenArtifacts,
             GlobalAction::OpenRoutines,
             GlobalAction::OpenMarketplace,
+            GlobalAction::OpenWorkflows,
             GlobalAction::OpenUsage,
             GlobalAction::OpenBots,
             GlobalAction::OpenSettings,
@@ -2119,7 +2185,6 @@ mod tests {
             assert!(act.available_live(), "{act:?} should be available in live");
         }
         for act in [
-            GlobalAction::NewBot,
             GlobalAction::NewWorkflow,
             GlobalAction::OpenRemoteDesktop,
             GlobalAction::StarKettu,
@@ -2141,17 +2206,32 @@ mod tests {
                 reduce_motion: false,
                 reduce_transparency: false,
             };
+            assert_ne!(
+                GlobalAction::OpenBots.label(t),
+                GlobalAction::NewBot.label(t)
+            );
             for (act, query) in [
                 (GlobalAction::OpenOverview, "overview"),
                 (GlobalAction::OpenOverview, "总览"),
+                (GlobalAction::OpenTasks, "tasks"),
+                (GlobalAction::OpenTasks, "任务"),
                 (GlobalAction::OpenArtifacts, "artifacts"),
                 (GlobalAction::OpenArtifacts, "产物"),
                 (GlobalAction::OpenRoutines, "routines"),
                 (GlobalAction::OpenRoutines, "定时任务"),
                 (GlobalAction::OpenMarketplace, "marketplace"),
                 (GlobalAction::OpenMarketplace, "市场"),
-                (GlobalAction::OpenBots, "bots"),
+                (GlobalAction::OpenWorkflows, "workflows"),
+                (GlobalAction::OpenWorkflows, "工作流"),
+                (GlobalAction::ManageRoles, "roles"),
+                (GlobalAction::ManageRoles, "角色"),
+                (GlobalAction::NewRole, "new role"),
+                (GlobalAction::NewRole, "新建角色"),
+                (GlobalAction::OpenBots, "open bots"),
                 (GlobalAction::OpenBots, "机器人"),
+                (GlobalAction::NewBot, "new bot"),
+                (GlobalAction::NewBot, "新建 bot"),
+                (GlobalAction::NewBot, "创建机器人"),
             ] {
                 let hay = fold_str(&format!("{} {}", act.label(t), act.keywords()));
                 let words = query_words(query);

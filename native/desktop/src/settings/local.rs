@@ -63,7 +63,17 @@ pub(super) fn section(
             Some(this.render_live_account(cx))
         }
         Usage => Some(usage(this, cx)),
-        Agents => Some(super::agents_page::render_live_agents_page(this, title_input, window, cx)),
+        Agents => Some(super::agents_page::render_live_agents_page(
+            this,
+            title_input,
+            window,
+            cx,
+        )),
+        Roles => Some(this.render_live_roles_settings(window, cx)),
+        Memory => Some(this.render_live_memory_settings(window, cx)),
+        Providers => Some(this.render_live_providers_settings(window, cx)),
+        Workflows => Some(workflows(this, cx)),
+        Bots => Some(bots(this, cx)),
         _ => None,
     }
 }
@@ -354,4 +364,115 @@ fn usage(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .child(group_head(t, t.tr("Display", "显示"), None, None, None))
         .child(meters)
         .when_some(danger_section, |el, danger| el.child(danger))
+}
+
+fn workflows(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let s = &this.settings;
+    col()
+        .child(page_header(
+            t,
+            s.section.title(t),
+            t.tr(
+                "Multi-step workflow definitions and active tasks on this computer.",
+                "本机上的多步骤工作流定义与正在进行的任务。",
+            ),
+        ))
+        .child(first_group_head(
+            t,
+            t.tr("Workflows and tasks", "工作流与任务"),
+            None,
+            None,
+            None,
+        ))
+        .child(
+            card(t, false)
+                .child(setting_row(
+                    t,
+                    "workflows-open-library",
+                    s.row_state(),
+                    true,
+                    t.tr("Workflow library", "工作流库"),
+                    Some(t.tr(
+                        "Browse, edit YAML, validate, and start workflows from your host library.",
+                        "浏览、编辑 YAML、校验并从本机工作流库启动工作流。",
+                    )),
+                    secondary_btn(
+                        t,
+                        "live-settings-open-workflows",
+                        t.tr("Open workflows", "打开工作流库"),
+                        Some("FlowIcon"),
+                        cx,
+                        |this, window, cx| {
+                            this.close_settings(window, cx);
+                            this.open_live_workflows(window, cx);
+                        },
+                    ),
+                ))
+                .child(setting_row(
+                    t,
+                    "workflows-open-tasks",
+                    s.row_state(),
+                    false,
+                    t.tr("Tasks", "任务"),
+                    Some(t.tr(
+                        "Review running, waiting, and completed multi-step workflow tasks.",
+                        "查看并处理运行中、待处理或已完成的编排任务。",
+                    )),
+                    secondary_btn(
+                        t,
+                        "live-settings-open-tasks",
+                        t.tr("Open tasks", "打开任务"),
+                        Some("Layers01Icon"),
+                        cx,
+                        |this, window, cx| {
+                            this.close_settings(window, cx);
+                            this.open_live_tasks(None, window, cx);
+                        },
+                    ),
+                )),
+        )
+}
+
+fn bots(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let s = &this.settings;
+    col()
+        .child(page_header(
+            t,
+            s.section.title(t),
+            t.tr(
+                "Bots on this computer and the work sessions they run.",
+                "这台电脑上的 Bot，以及它们开的工作会话。",
+            ),
+        ))
+        .child(first_group_head(
+            t,
+            t.tr("Bots on this computer", "这台电脑上的 Bot"),
+            None,
+            None,
+            None,
+        ))
+        .child(card(t, false).child(setting_row(
+            t,
+            "bots-open-board",
+            s.row_state(),
+            true,
+            t.tr("Manage Bots", "管理 Bots"),
+            Some(t.tr(
+                "Open the Bots page to inspect live Bots, chats, requests, and status.",
+                "打开 Bots 页面查看并管理本机 Bot、对话、请求与运行状态。",
+            )),
+            secondary_btn(
+                t,
+                "live-settings-open-bots",
+                t.tr("Open Bots", "打开 Bots"),
+                Some("BotIcon"),
+                cx,
+                |this, window, cx| {
+                    this.close_settings(window, cx);
+                    this.navigate(Page::Bots, window, cx);
+                },
+            ),
+        )))
 }

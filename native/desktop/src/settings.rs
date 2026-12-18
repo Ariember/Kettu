@@ -4,6 +4,9 @@ mod client_pages;
 mod controls;
 mod host_pages;
 mod local;
+mod memory;
+mod providers;
+mod roles;
 mod shortcuts_page;
 
 use gpui::{

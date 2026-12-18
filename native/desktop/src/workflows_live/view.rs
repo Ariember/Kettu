@@ -1,0 +1,2039 @@
+//! GPUI rendering for live workflows library, detail inspection, YAML editor, and task launch.
+use gpui::prelude::*;
+use gpui::{AnyElement, Div, SharedString, div, px};
+use gpui_component::scroll::ScrollableElement as _;
+
+use super::{
+    WireWorkflowItem, WireWorkflowStep, WorkflowFilter, WorkflowMode, approval_label,
+    availability_label, source_label, step_mode_label, workflows_error_label,
+};
+use crate::Workbench;
+use crate::catalog::widgets::{
+    BtnSize, BtnVariant, PillTone, button_base, card_surface, kettu_input, kettu_textarea,
+    status_pill, text_medium, toggle_switch, ui_medium,
+};
+use crate::ui::{Theme, col, icon, row};
+
+impl Workbench {
+    pub(crate) fn render_live_workflows(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let narrow = width < 820.0;
+        let pad_x = if width < 640.0 { 16.0 } else { 24.0 };
+
+        if self.live.is_none() {
+            return self.render_workflows_gate(
+                width,
+                height,
+                pad_x,
+                "Shield01Icon",
+                t.tr(
+                    "Connect to the local host to manage workflows",
+                    "连接本机服务后即可查看和管理工作流",
+                ),
+                t.tr(
+                    "Live workflows never fall back to demo items. Start Kettu in live mode to read your workflow library.",
+                    "真实工作流页面不会回退为演示数据。请在实时服务模式下连接本机主机后查看工作流库。",
+                ),
+                cx,
+            );
+        }
+
+        if !self.services_ready() {
+            return self.render_workflows_gate(
+                width,
+                height,
+                pad_x,
+                "Clock01Icon",
+                t.tr("Connecting to local services…", "正在连接本机服务…"),
+                t.tr(
+                    "Waiting for the agent host to finish connecting before loading your workflows.",
+                    "正在等待本机智能体主机就绪，连接完成后将自动加载工作流库。",
+                ),
+                cx,
+            );
+        }
+
+        self.ensure_live_workflows_inputs(window, cx);
+        self.ensure_live_workflows_loaded(cx);
+
+        let header = self.render_workflows_header(pad_x, cx);
+        let banners = self.render_workflows_banners(cx);
+
+        let body: Div = if !self.live_workflows.loaded && self.live_workflows.is_list_loading() {
+            render_loading_skeleton(narrow, t)
+        } else if !self.live_workflows.loaded
+            && let Some(err) = self.live_workflows.load_error.clone()
+        {
+            self.render_load_error_card(&err, cx)
+        } else {
+            match self.live_workflows.mode.clone() {
+                WorkflowMode::Create => self.render_yaml_editor(None, narrow, cx),
+                WorkflowMode::Edit(wf_id) => self.render_yaml_editor(Some(wf_id), narrow, cx),
+                WorkflowMode::Start(wf_id) => self.render_start_task_panel(&wf_id, narrow, cx),
+                WorkflowMode::Browse => self.render_library_workspace(narrow, cx),
+            }
+        };
+
+        let mut content = col()
+            .w_full()
+            .max_w(px(1160.0))
+            .mx_auto()
+            .px(px(pad_x))
+            .py(px(18.0))
+            .gap(px(14.0));
+        if let Some(banner_col) = banners {
+            content = content.child(banner_col);
+        }
+        content = content.child(body);
+
+        col()
+            .w(px(width.max(0.0)))
+            .h(px(height.max(0.0)))
+            .bg(t.c("bg-app"))
+            .child(header)
+            .child(
+                div()
+                    .id("live-workflows-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn render_workflows_gate(
+        &self,
+        width: f32,
+        height: f32,
+        pad_x: f32,
+        icon_name: &'static str,
+        title: &'static str,
+        body: &'static str,
+        cx: &mut gpui::Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let card = card_surface(t)
+            .w_full()
+            .max_w(px(560.0))
+            .mx_auto()
+            .p(px(22.0))
+            .gap(px(10.0))
+            .child(
+                row()
+                    .gap(px(10.0))
+                    .child(icon(icon_name, 18.0, t.c("shell-muted")))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(ui_medium(t))
+                            .text_color(t.c("shell-strong"))
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(body),
+            )
+            .child(
+                row().pt(px(6.0)).gap(px(8.0)).child(
+                    button_base(
+                        "wf-gate-back",
+                        t.tr("Back to Marketplace", "返回市场"),
+                        Some("ArrowLeft01Icon"),
+                        BtnVariant::Secondary,
+                        BtnSize::Sm,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.navigate(crate::Page::Marketplace, window, cx);
+                    })),
+                ),
+            );
+
+        col()
+            .w(px(width.max(0.0)))
+            .h(px(height.max(0.0)))
+            .bg(t.c("bg-app"))
+            .px(px(pad_x))
+            .pt(px(44.0))
+            .child(card)
+            .into_any_element()
+    }
+
+    fn render_workflows_header(&self, pad_x: f32, cx: &mut gpui::Context<Self>) -> Div {
+        let t = self.theme;
+        let total = self.live_workflows.workflows.len();
+        let loading = self.live_workflows.is_list_loading();
+        let in_browse = self.live_workflows.mode == WorkflowMode::Browse;
+
+        row()
+            .w_full()
+            .min_h(px(54.0))
+            .px(px(pad_x))
+            .py(px(8.0))
+            .flex_wrap()
+            .gap(px(10.0))
+            .justify_between()
+            .border_b_1()
+            .border_color(t.c("border-subtle"))
+            .child(
+                row()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(
+                        button_base(
+                            "wf-back-market",
+                            t.tr("Marketplace", "返回市场"),
+                            Some("ArrowLeft01Icon"),
+                            BtnVariant::Ghost,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.navigate(crate::Page::Marketplace, window, cx);
+                        })),
+                    )
+                    .child(
+                        row()
+                            .gap(px(7.0))
+                            .child(icon("FlowIcon", 16.0, t.c("shell-strong")))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(ui_medium(t))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(t.tr("Workflows", "工作流库")),
+                            ),
+                    )
+                    .when(self.live_workflows.loaded, |el| {
+                        el.child(status_pill(
+                            t,
+                            if t.zh {
+                                format!("{total} 个")
+                            } else {
+                                format!("{total}")
+                            },
+                            PillTone::Neutral,
+                        ))
+                    }),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .when(!in_browse, |el| {
+                        el.child(
+                            button_base(
+                                "wf-back-library",
+                                t.tr("Back to library", "返回工作流列表"),
+                                Some("ArrowLeft02Icon"),
+                                BtnVariant::Secondary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.live_workflows.mode = WorkflowMode::Browse;
+                                this.live_workflows.action_error = None;
+                                this.live_workflows.start_draft.confirm_open = false;
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .when(in_browse, |el| {
+                        el.child(
+                            button_base(
+                                "wf-new-btn",
+                                t.tr("New YAML", "新建工作流"),
+                                Some("Add01Icon"),
+                                BtnVariant::Primary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_live_workflow_create(window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        button_base(
+                            "wf-refresh-btn",
+                            if loading {
+                                t.tr("Refreshing…", "刷新中…")
+                            } else {
+                                t.tr("Refresh", "刷新")
+                            },
+                            Some("RefreshIcon"),
+                            BtnVariant::Secondary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_live_workflows_list(cx);
+                        })),
+                    ),
+            )
+    }
+
+    fn render_workflows_banners(&self, cx: &mut gpui::Context<Self>) -> Option<Div> {
+        let t = self.theme;
+        let refresh_err = if self.live_workflows.loaded {
+            self.live_workflows.load_error.clone()
+        } else {
+            None
+        };
+        let action_err = self.live_workflows.action_error.clone();
+        let notice = self.live_workflows.action_notice.clone();
+
+        if refresh_err.is_none() && action_err.is_none() && notice.is_none() {
+            return None;
+        }
+
+        let mut stack = col().w_full().gap(px(8.0));
+        if let Some(code) = refresh_err {
+            stack = stack.child(
+                row()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .gap(px(10.0))
+                    .justify_between()
+                    .rounded(px(10.0))
+                    .bg(t.c("tone-amber-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-amber-edge"))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .child(icon("Alert02Icon", 15.0, t.c("tone-amber")))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(workflows_error_label(&code, t)),
+                            ),
+                    )
+                    .child(
+                        button_base(
+                            "wf-refresh-retry",
+                            t.tr("Retry", "重试"),
+                            Some("RefreshIcon"),
+                            BtnVariant::Secondary,
+                            BtnSize::Xs,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_live_workflows_list(cx);
+                        })),
+                    ),
+            );
+        }
+
+        if let Some(code) = action_err {
+            stack = stack.child(
+                row()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .gap(px(10.0))
+                    .justify_between()
+                    .rounded(px(10.0))
+                    .bg(t.c("tone-red-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-red-edge"))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .child(icon("AlertCircleIcon", 15.0, t.c("tone-red")))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(workflows_error_label(&code, t)),
+                            ),
+                    )
+                    .child(
+                        button_base(
+                            "wf-dismiss-err",
+                            "",
+                            Some("Cancel01Icon"),
+                            BtnVariant::Ghost,
+                            BtnSize::Xs,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_workflows.action_error = None;
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
+        if let Some(msg) = notice {
+            stack = stack.child(
+                row()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .gap(px(10.0))
+                    .justify_between()
+                    .rounded(px(10.0))
+                    .bg(t.c("success-tint"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .child(icon("CheckmarkCircle02Icon", 15.0, t.c("success")))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(msg),
+                            ),
+                    )
+                    .child(
+                        button_base(
+                            "wf-dismiss-notice",
+                            "",
+                            Some("Cancel01Icon"),
+                            BtnVariant::Ghost,
+                            BtnSize::Xs,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_workflows.action_notice = None;
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
+        Some(stack)
+    }
+
+    fn render_load_error_card(&self, code: &str, cx: &mut gpui::Context<Self>) -> Div {
+        let t = self.theme;
+        card_surface(t)
+            .w_full()
+            .max_w(px(560.0))
+            .mx_auto()
+            .p(px(22.0))
+            .gap(px(10.0))
+            .child(
+                row()
+                    .gap(px(8.0))
+                    .child(icon("AlertCircleIcon", 17.0, t.c("tone-red")))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(ui_medium(t))
+                            .text_color(t.c("shell-strong"))
+                            .child(t.tr("Could not load workflows", "无法加载工作流库")),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(19.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(workflows_error_label(code, t)),
+            )
+            .child(
+                row().pt(px(4.0)).child(
+                    button_base(
+                        "wf-err-retry",
+                        t.tr("Retry", "重试"),
+                        Some("RefreshIcon"),
+                        BtnVariant::Primary,
+                        BtnSize::Sm,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.request_live_workflows_list(cx);
+                    })),
+                ),
+            )
+    }
+
+    fn render_library_workspace(&self, narrow: bool, cx: &mut gpui::Context<Self>) -> Div {
+        let t = self.theme;
+        if self.live_workflows.workflows.is_empty() {
+            return card_surface(t)
+                .w_full()
+                .max_w(px(560.0))
+                .mx_auto()
+                .p(px(24.0))
+                .gap(px(10.0))
+                .child(
+                    row()
+                        .gap(px(9.0))
+                        .child(icon("WorkflowSquare03Icon", 18.0, t.c("shell-muted")))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(ui_medium(t))
+                                .text_color(t.c("shell-strong"))
+                                .child(t.tr("No workflows yet", "工作流库为空")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(20.0))
+                        .text_color(t.c("text-secondary"))
+                        .child(t.tr(
+                            "Create a format: 2 YAML workflow or install one from Marketplace. Workflows must be approved on the host before starting tasks.",
+                            "可以新建一份 format: 2 YAML 工作流，或从市场安装。所有工作流需先在主机侧审批后才能启动任务。",
+                        )),
+                )
+                .child(
+                    row().pt(px(6.0)).child(
+                        button_base(
+                            "wf-empty-create",
+                            t.tr("Create workflow", "创建工作流"),
+                            Some("Add01Icon"),
+                            BtnVariant::Primary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_live_workflow_create(window, cx);
+                        })),
+                    ),
+                );
+        }
+
+        let list_pane = self.render_workflow_list_pane(narrow, cx);
+        let detail_pane = self.render_workflow_detail_pane(narrow, cx);
+
+        if narrow {
+            if self.live_workflows.narrow_detail_open
+                && self.live_workflows.selected_workflow().is_some()
+            {
+                return detail_pane;
+            }
+            return list_pane;
+        }
+
+        row()
+            .w_full()
+            .items_start()
+            .gap(px(16.0))
+            .child(list_pane.w(px(330.0)).flex_none())
+            .child(detail_pane.flex_1().min_w_0())
+    }
+
+    fn render_workflow_list_pane(&self, narrow: bool, cx: &mut gpui::Context<Self>) -> Div {
+        let t = self.theme;
+        let query = self
+            .live_workflows
+            .inputs
+            .as_ref()
+            .map(|i| i.search.read(cx).value().trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let active_filter = self.live_workflows.filter;
+        let selected_id = self.live_workflows.selected_id.as_deref();
+
+        let filtered: Vec<&WireWorkflowItem> = self
+            .live_workflows
+            .workflows
+            .iter()
+            .filter(|wf| active_filter.matches(wf))
+            .filter(|wf| {
+                if query.is_empty() {
+                    return true;
+                }
+                wf.name.to_ascii_lowercase().contains(&query)
+                    || wf.id.to_ascii_lowercase().contains(&query)
+                    || wf.description.to_ascii_lowercase().contains(&query)
+                    || wf
+                        .short_name
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&query))
+            })
+            .collect();
+
+        let mut panel = col().w_full().gap(px(10.0));
+        if let Some(inputs) = &self.live_workflows.inputs {
+            panel = panel.child(kettu_input(
+                &inputs.search,
+                Some("Search01Icon"),
+                true,
+                34.0,
+                t,
+            ));
+        }
+
+        let filter_row =
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(WorkflowFilter::ALL.into_iter().map(|f| {
+                    let active = f == active_filter;
+                    row()
+                        .id(("wf-filter", f as usize))
+                        .h(px(25.0))
+                        .px(px(9.0))
+                        .rounded(px(999.0))
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+                        .border_1()
+                        .border_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("border-subtle")
+                        })
+                        .bg(if active {
+                            t.c("control-on-tint")
+                        } else {
+                            t.c("shell-card")
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(ui_medium(t))
+                        .text_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("shell-muted")
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_workflows.filter = f;
+                            cx.notify();
+                        }))
+                        .child(f.label(t))
+                }));
+        panel = panel.child(filter_row);
+
+        if filtered.is_empty() {
+            panel = panel.child(
+                card_surface(t).w_full().p(px(16.0)).gap(px(6.0)).child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(t.c("text-secondary"))
+                        .child(t.tr(
+                            "No workflows match the current filter.",
+                            "没有匹配当前筛选条件的工作流。",
+                        )),
+                ),
+            );
+            return panel;
+        }
+
+        let mut list = col().w_full().gap(px(8.0));
+        for (idx, wf) in filtered.into_iter().enumerate() {
+            let is_selected = !narrow && selected_id == Some(wf.id.as_str());
+            let wf_id = wf.id.clone();
+            let (tone, badge_text) = workflow_status_badge(wf, t);
+            let step_caption = if t.zh {
+                format!("{} 步", wf.step_count)
+            } else if wf.step_count == 1 {
+                "1 step".to_string()
+            } else {
+                format!("{} steps", wf.step_count)
+            };
+
+            let card = col()
+                .id(("wf-list-item", idx))
+                .w_full()
+                .p(px(12.0))
+                .gap(px(6.0))
+                .rounded(px(11.0))
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+                .bg(if is_selected {
+                    t.c("bg-selected")
+                } else {
+                    t.c("shell-card")
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    t.c("border-default")
+                } else {
+                    t.c("border-subtle")
+                })
+                .hover(move |s| s.bg(t.c("bg-hover")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_live_workflow(wf_id.clone(), cx);
+                }))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(13.5))
+                                .font_weight(text_medium(&wf.name))
+                                .text_color(t.c("shell-strong"))
+                                .child(wf.name.clone()),
+                        )
+                        .child(status_pill(t, badge_text, tone)),
+                )
+                .when(!wf.description.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(truncate_chars(&wf.description, 110)),
+                    )
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-tertiary"))
+                        .child(source_label(&wf.source, t))
+                        .child("·")
+                        .child(step_caption)
+                        .when(!wf.problems.is_empty(), |el| {
+                            el.child("·")
+                                .child(div().text_color(t.c("tone-red")).child(if t.zh {
+                                    format!("{} 项问题", wf.problems.len())
+                                } else {
+                                    format!("{} issues", wf.problems.len())
+                                }))
+                        }),
+                );
+            list = list.child(card);
+        }
+
+        panel.child(list)
+    }
+
+    fn render_workflow_detail_pane(&self, narrow: bool, cx: &mut gpui::Context<Self>) -> Div {
+        let t = self.theme;
+        let Some(wf) = self.live_workflows.selected_workflow().cloned() else {
+            return card_surface(t).w_full().p(px(22.0)).child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(t.tr(
+                        "Select a workflow from the list to inspect its steps, pins, and launch options.",
+                        "在左侧选择一个工作流以查看步骤、指定智能体或启动任务。",
+                    )),
+            );
+        };
+
+        let busy = self.live_workflows.is_mutating();
+        let (badge_tone, badge_label) = workflow_status_badge(&wf, t);
+        let wf_id_toggle = wf.id.clone();
+        let wf_id_edit = wf.id.clone();
+        let wf_id_start = wf.id.clone();
+        let next_enabled = !wf.enabled;
+
+        let mut detail = col().w_full().gap(px(12.0));
+
+        if narrow {
+            detail = detail.child(
+                row().child(
+                    button_base(
+                        "wf-narrow-back",
+                        t.tr("All workflows", "返回工作流列表"),
+                        Some("ArrowLeft01Icon"),
+                        BtnVariant::Ghost,
+                        BtnSize::Sm,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.live_workflows.narrow_detail_open = false;
+                        cx.notify();
+                    })),
+                ),
+            );
+        }
+
+        // Top summary card.
+        let mut summary = card_surface(t).w_full().p(px(18.0)).gap(px(12.0));
+        summary = summary.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    col()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(px(4.0))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(text_medium(&wf.name))
+                                        .text_color(t.c("shell-strong"))
+                                        .child(wf.name.clone()),
+                                )
+                                .child(status_pill(t, badge_label, badge_tone))
+                                .when(wf.read_only, |el| {
+                                    el.child(status_pill(
+                                        t,
+                                        wf.plugin_name.clone().unwrap_or_else(|| {
+                                            t.tr("Read-only", "只读").to_string()
+                                        }),
+                                        PillTone::Neutral,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .text_size(px(12.0))
+                                .text_color(t.c("text-tertiary"))
+                                .child(format!("ID: {}", wf.id))
+                                .child("·")
+                                .child(source_label(&wf.source, t))
+                                .when_some(wf.format, |el, fmt| {
+                                    el.child("·").child(format!("format: {fmt}"))
+                                }),
+                        ),
+                )
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            row()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(t.c("text-secondary"))
+                                        .child(if wf.enabled {
+                                            t.tr("Enabled", "已启用")
+                                        } else {
+                                            t.tr("Disabled", "已停用")
+                                        }),
+                                )
+                                .child(toggle_switch("wf-enable-toggle", wf.enabled, t).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.live_workflows.is_mutating() {
+                                            this.toggle_live_workflow_enabled(
+                                                wf_id_toggle.clone(),
+                                                next_enabled,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )),
+                        )
+                        .when(!wf.read_only, |el| {
+                            el.child(
+                                button_base(
+                                    "wf-edit-yaml",
+                                    t.tr("Edit YAML", "编辑 YAML"),
+                                    Some("Edit02Icon"),
+                                    BtnVariant::Secondary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_live_workflow_edit(
+                                            wf_id_edit.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        })
+                        .child(if wf.usable && !busy {
+                            button_base(
+                                "wf-start-btn",
+                                t.tr("Start task", "启动任务"),
+                                Some("PlayIcon"),
+                                BtnVariant::Primary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_live_workflow_start(wf_id_start.clone(), window, cx);
+                                },
+                            ))
+                        } else {
+                            button_base(
+                                "wf-start-btn-disabled",
+                                t.tr("Start task", "启动任务"),
+                                Some("SquareLock02Icon"),
+                                BtnVariant::Secondary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .opacity(0.55)
+                            .cursor_default()
+                        }),
+                ),
+        );
+
+        if !wf.description.is_empty() {
+            summary = summary.child(
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(wf.description.clone()),
+            );
+        }
+
+        if let Some(when_text) = &wf.when {
+            summary = summary.child(
+                row()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("When to use:", "适用场景："))
+                    .child(when_text.clone()),
+            );
+        }
+
+        let limits = format_limits_summary(&wf, t);
+        if !limits.is_empty() {
+            summary = summary.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(icon("Shield01Icon", 13.0, t.c("text-tertiary")))
+                    .child(limits),
+            );
+        }
+
+        // Approval / usability guardrail card.
+        if !wf.usable {
+            let reason = if !wf.enabled {
+                t.tr(
+                    "This workflow is disabled. Enable it before starting a task.",
+                    "此工作流已停用，重新启用后才可启动任务。",
+                )
+            } else if !wf.problems.is_empty() {
+                t.tr(
+                    "This workflow has validation problems and cannot start until they are fixed.",
+                    "此工作流存在校验错误，修复前无法启动。",
+                )
+            } else {
+                t.tr(
+                    "Host approval is required before running this workflow. Kettu never self-approves or runs unapproved workflows.",
+                    "此工作流尚未获得主机审批，不能执行。Kettu 不会擅自授权或运行未获批准的工作流。",
+                )
+            };
+            let mut notice_box = col()
+                .w_full()
+                .p(px(12.0))
+                .gap(px(6.0))
+                .rounded(px(9.0))
+                .bg(t.c("tone-amber-fill"))
+                .border_1()
+                .border_color(t.c("tone-amber-edge"))
+                .child(
+                    row()
+                        .gap(px(7.0))
+                        .child(icon("Alert02Icon", 14.0, t.c("tone-amber")))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(ui_medium(t))
+                                .text_color(t.c("shell-strong"))
+                                .child(approval_label(&wf.approval, t)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(t.c("text-secondary"))
+                        .child(reason),
+                );
+            for prob in wf.problems.iter().take(6) {
+                notice_box = notice_box.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("tone-red"))
+                        .child(format!("• [{}] {}", prob.at, prob.message)),
+                );
+            }
+            summary = summary.child(notice_box);
+        }
+
+        detail = detail.child(summary);
+
+        // Steps & step agent pinning card.
+        let mut steps_card = card_surface(t).w_full().p(px(16.0)).gap(px(10.0)).child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(ui_medium(t))
+                        .text_color(t.c("shell-strong"))
+                        .child(if t.zh {
+                            format!("步骤与智能体指派（{}）", wf.steps.len())
+                        } else {
+                            format!("Steps & agent pins ({})", wf.steps.len())
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr(
+                            "Unpinned agent steps use Auto",
+                            "未固定的智能体步骤将由自动策略分配",
+                        )),
+                ),
+        );
+
+        if wf.steps.is_empty() {
+            steps_card = steps_card.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.c("text-secondary"))
+                    .child(t.tr("No parsed steps available.", "暂无可解析的步骤。")),
+            );
+        } else {
+            for (idx, step) in wf.steps.iter().enumerate() {
+                steps_card = steps_card.child(self.render_step_row(&wf.id, idx, step, cx));
+            }
+        }
+        detail = detail.child(steps_card);
+
+        // YAML source preview card.
+        let yaml_open = self.live_workflows.yaml_preview_open;
+        let read_loading = self.live_workflows.is_read_loading();
+        let read_err = self.live_workflows.read_error.clone();
+        let wf_id_reload = wf.id.clone();
+        let loaded_here = self.live_workflows.loaded_yaml_for.as_deref() == Some(wf.id.as_str());
+        let yaml_text = if loaded_here {
+            self.live_workflows.loaded_yaml.clone()
+        } else {
+            None
+        };
+
+        let mut yaml_card = card_surface(t).w_full().p(px(16.0)).gap(px(10.0)).child(
+            row()
+                .w_full()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    row()
+                        .gap(px(7.0))
+                        .child(icon("CodeIcon", 15.0, t.c("shell-muted")))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(ui_medium(t))
+                                .text_color(t.c("shell-strong"))
+                                .child(t.tr("Workflow YAML", "工作流 YAML")),
+                        ),
+                )
+                .child(
+                    row().gap(px(6.0)).child(
+                        button_base(
+                            "wf-toggle-yaml-preview",
+                            if yaml_open {
+                                t.tr("Hide YAML", "收起 YAML")
+                            } else {
+                                t.tr("Show YAML", "查看 YAML")
+                            },
+                            Some("ViewIcon"),
+                            BtnVariant::Secondary,
+                            BtnSize::Xs,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_workflows.yaml_preview_open =
+                                !this.live_workflows.yaml_preview_open;
+                            if this.live_workflows.yaml_preview_open
+                                && this.live_workflows.loaded_yaml_for.as_deref()
+                                    != Some(wf_id_reload.as_str())
+                            {
+                                this.request_live_workflow_read(wf_id_reload.clone(), cx);
+                            }
+                            cx.notify();
+                        })),
+                    ),
+                ),
+        );
+
+        if yaml_open {
+            if read_loading {
+                yaml_card = yaml_card.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr("Loading YAML…", "正在读取 YAML…")),
+                );
+            } else if let Some(err) = read_err {
+                let wf_retry = wf.id.clone();
+                yaml_card = yaml_card.child(
+                    row()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(t.c("tone-red"))
+                                .child(workflows_error_label(&err, t)),
+                        )
+                        .child(
+                            button_base(
+                                "wf-read-retry",
+                                t.tr("Retry", "重试"),
+                                Some("RefreshIcon"),
+                                BtnVariant::Secondary,
+                                BtnSize::Xs,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.request_live_workflow_read(wf_retry.clone(), cx);
+                                },
+                            )),
+                        ),
+                );
+            } else if let Some(text) = yaml_text {
+                yaml_card = yaml_card.child(
+                    div()
+                        .w_full()
+                        .p(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(t.c("bg-code-block"))
+                        .border_1()
+                        .border_color(t.c("border-subtle"))
+                        .font_family("JetBrains Mono")
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(t.c("shell-ink"))
+                        .child(text),
+                );
+            } else {
+                yaml_card = yaml_card.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(t.c("text-tertiary"))
+                        .child(t.tr("YAML source is unavailable.", "无法获取 YAML 源码。")),
+                );
+            }
+        }
+
+        detail.child(yaml_card)
+    }
+
+    fn render_step_row(
+        &self,
+        workflow_id: &str,
+        idx: usize,
+        step: &WireWorkflowStep,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let is_agent = step.by == "agent";
+        let outcomes_text = format_outcomes(step, t);
+
+        let current_pin_agent = step.pin.as_ref().map(|p| p.agent_id.as_str());
+        let next_agent = self
+            .live_workflows
+            .next_selectable_agent_after(current_pin_agent);
+        let pin_label = match &step.pin {
+            Some(pin) => {
+                let mut label = self.live_workflows.agent_name(&pin.agent_id).to_string();
+                if let Some(model) = &pin.model {
+                    label.push_str(" · ");
+                    label.push_str(model);
+                }
+                if let Some(effort) = &pin.effort {
+                    label.push_str(" · ");
+                    label.push_str(effort);
+                }
+                label
+            }
+            None => t.tr("Auto", "自动").to_string(),
+        };
+
+        let wf_id_cycle = workflow_id.to_string();
+        let step_id_cycle = step.id.clone();
+        let wf_id_clear = workflow_id.to_string();
+        let step_id_clear = step.id.clone();
+
+        col()
+            .w_full()
+            .p(px(11.0))
+            .gap(px(6.0))
+            .rounded(px(9.0))
+            .bg(t.c("bg-subtle"))
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap(px(7.0))
+                            .child(icon(
+                                if is_agent { "BotIcon" } else { "UserIcon" },
+                                14.0,
+                                t.c("shell-muted"),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(text_medium(&step.name))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(format!("{}. {}", idx + 1, step.name)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(format!("({})", step.id)),
+                            )
+                            .child(status_pill(
+                                t,
+                                step_mode_label(&step.mode, &step.by, t),
+                                if step.you_review || !is_agent {
+                                    PillTone::Warn
+                                } else {
+                                    PillTone::Info
+                                },
+                            )),
+                    )
+                    .when(is_agent, |el| {
+                        el.child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    button_base(
+                                        ("wf-pin-cycle", idx),
+                                        pin_label,
+                                        Some("PinIcon"),
+                                        if step.pin.is_some() {
+                                            BtnVariant::Secondary
+                                        } else {
+                                            BtnVariant::Ghost
+                                        },
+                                        BtnSize::Xs,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if !this.live_workflows.is_mutating() {
+                                                this.pin_live_workflow_step(
+                                                    wf_id_cycle.clone(),
+                                                    step_id_cycle.clone(),
+                                                    next_agent.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )),
+                                )
+                                .when(step.pin.is_some(), |row_el| {
+                                    row_el.child(
+                                        button_base(
+                                            ("wf-pin-clear", idx),
+                                            t.tr("Auto", "恢复自动"),
+                                            None,
+                                            BtnVariant::Ghost,
+                                            BtnSize::Xs,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !this.live_workflows.is_mutating() {
+                                                    this.pin_live_workflow_step(
+                                                        wf_id_clear.clone(),
+                                                        step_id_clear.clone(),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(format!("{}: {}", t.tr("Output", "交付"), step.hand_in))
+                    .when(!outcomes_text.is_empty(), |el| {
+                        el.child("·").child(outcomes_text)
+                    })
+                    .when_some(step.role.clone(), |el, role| {
+                        el.child("·")
+                            .child(format!("{}: {role}", t.tr("Role", "角色")))
+                    }),
+            )
+            .when_some(step.hint.clone(), |el, hint| {
+                el.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-secondary"))
+                        .child(hint),
+                )
+            })
+    }
+
+    fn render_yaml_editor(
+        &self,
+        editing_id: Option<String>,
+        narrow: bool,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let is_create = editing_id.is_none();
+        let validating = self.live_workflows.is_validating();
+        let saving = self.live_workflows.is_mutating();
+        let reading = editing_id.is_some() && self.live_workflows.is_read_loading();
+        let title_str = match &editing_id {
+            None => t
+                .tr("Create workflow (YAML)", "新建工作流（YAML）")
+                .to_string(),
+            Some(id) => {
+                let name = self
+                    .live_workflows
+                    .workflow_by_id(id)
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(id.as_str());
+                if t.zh {
+                    format!("编辑工作流：{name}")
+                } else {
+                    format!("Edit workflow: {name}")
+                }
+            }
+        };
+
+        let mut card = card_surface(t).w_full().p(px(18.0)).gap(px(12.0));
+        card = card.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    row()
+                        .gap(px(8.0))
+                        .child(icon("CodeIcon", 16.0, t.c("shell-strong")))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(text_medium(&title_str))
+                                .text_color(t.c("shell-strong"))
+                                .child(title_str),
+                        )
+                        .when(self.live_workflows.editor_dirty, |el| {
+                            el.child(status_pill(
+                                t,
+                                t.tr("Unsaved draft", "草稿未保存"),
+                                PillTone::Warn,
+                            ))
+                        }),
+                )
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            button_base(
+                                "wf-editor-validate",
+                                if validating {
+                                    t.tr("Checking…", "校验中…")
+                                } else {
+                                    t.tr("Validate YAML", "校验 YAML")
+                                },
+                                Some("Tick02Icon"),
+                                BtnVariant::Secondary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.validate_live_workflow_draft(cx);
+                            })),
+                        )
+                        .child(
+                            button_base(
+                                "wf-editor-save",
+                                if saving {
+                                    t.tr("Saving…", "保存中…")
+                                } else if is_create {
+                                    t.tr("Create workflow", "保存新建")
+                                } else {
+                                    t.tr("Save changes", "保存修改")
+                                },
+                                Some("CheckmarkCircle02Icon"),
+                                BtnVariant::Primary,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_live_workflow_draft(cx);
+                            })),
+                        ),
+                ),
+        );
+
+        card = card.child(
+            row()
+                .w_full()
+                .px(px(11.0))
+                .py(px(8.0))
+                .gap(px(7.0))
+                .rounded(px(8.0))
+                .bg(t.c("bg-subtle"))
+                .text_size(px(12.0))
+                .text_color(t.c("text-secondary"))
+                .child(icon("Shield01Icon", 14.0, t.c("shell-muted")))
+                .child(t.tr(
+                    "Saving validates YAML first and never auto-approves. If validation fails, your draft stays intact.",
+                    "保存前会先校验 YAML 且绝不自动审批；若存在校验错误，编辑草稿将完整保留。",
+                )),
+        );
+
+        let val = &self.live_workflows.validation;
+        if val.checked {
+            if val.valid {
+                card = card.child(
+                    row()
+                        .w_full()
+                        .px(px(11.0))
+                        .py(px(8.0))
+                        .gap(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(t.c("success-tint"))
+                        .text_size(px(12.0))
+                        .text_color(t.c("success"))
+                        .child(icon("CheckmarkCircle02Icon", 14.0, t.c("success")))
+                        .child(if t.zh {
+                            format!("YAML 校验通过 · 共 {} 个步骤", val.step_count)
+                        } else {
+                            format!("YAML valid · {} steps", val.step_count)
+                        }),
+                );
+            } else {
+                let mut err_box = col()
+                    .w_full()
+                    .p(px(12.0))
+                    .gap(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(t.c("tone-red-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-red-edge"))
+                    .child(
+                        row()
+                            .gap(px(7.0))
+                            .child(icon("AlertCircleIcon", 14.0, t.c("tone-red")))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(ui_medium(t))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(t.tr("Validation issues", "校验问题")),
+                            ),
+                    );
+                if let Some(syn) = &val.syntax_error {
+                    err_box = err_box.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("tone-red"))
+                            .child(format!("• [yaml] {syn}")),
+                    );
+                }
+                for prob in val.problems.iter().take(10) {
+                    err_box = err_box.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.c("tone-red"))
+                            .child(format!("• [{}] {}", prob.at, prob.message)),
+                    );
+                }
+                card = card.child(err_box);
+            }
+        }
+
+        if reading {
+            card = card.child(
+                div()
+                    .py(px(18.0))
+                    .text_size(px(13.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("Loading workflow YAML…", "正在加载工作流 YAML…")),
+            );
+        } else if let Some(inputs) = &self.live_workflows.inputs {
+            let editor_h = if narrow { 300.0 } else { 420.0 };
+            card = card.child(kettu_textarea(&inputs.yaml, editor_h, true, t));
+        }
+
+        card
+    }
+
+    fn render_start_task_panel(
+        &self,
+        workflow_id: &str,
+        narrow: bool,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let Some(wf) = self.live_workflows.workflow_by_id(workflow_id).cloned() else {
+            return card_surface(t).w_full().p(px(20.0)).child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(t.c("tone-red"))
+                    .child(workflows_error_label("not_found", t)),
+            );
+        };
+
+        let busy = self.live_workflows.is_mutating();
+        let draft = &self.live_workflows.start_draft;
+        let selected_project_name = self
+            .live_workflows
+            .projects
+            .iter()
+            .find(|p| p.path == draft.project_path)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| t.tr("None selected", "未选择").to_string());
+        let selected_agent_name = if draft.agent_id.is_empty() {
+            t.tr("None selected", "未选择").to_string()
+        } else {
+            self.live_workflows.agent_name(&draft.agent_id).to_string()
+        };
+
+        let mut card = card_surface(t)
+            .w_full()
+            .max_w(px(780.0))
+            .mx_auto()
+            .p(px(20.0))
+            .gap(px(14.0));
+
+        card = card.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    row()
+                        .gap(px(8.0))
+                        .child(icon("PlayIcon", 16.0, t.c("shell-strong")))
+                        .child(
+                            div()
+                                .text_size(px(15.5))
+                                .font_weight(ui_medium(t))
+                                .text_color(t.c("shell-strong"))
+                                .child(if t.zh {
+                                    format!("启动工作流：{}", wf.name)
+                                } else {
+                                    format!("Start workflow: {}", wf.name)
+                                }),
+                        ),
+                )
+                .child(status_pill(
+                    t,
+                    approval_label(&wf.approval, t),
+                    PillTone::Ok,
+                )),
+        );
+
+        // Project selection.
+        let active_projects: Vec<_> = self
+            .live_workflows
+            .projects
+            .iter()
+            .filter(|p| !p.missing)
+            .cloned()
+            .collect();
+        let mut proj_section = col().w_full().gap(px(6.0)).child(
+            row()
+                .gap(px(6.0))
+                .child(icon("Folder01Icon", 14.0, t.c("shell-muted")))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(ui_medium(t))
+                        .text_color(t.c("shell-strong"))
+                        .child(t.tr("Project", "目标项目")),
+                ),
+        );
+        if active_projects.is_empty() {
+            proj_section = proj_section.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.c("tone-amber"))
+                    .child(t.tr(
+                        "No active local projects available. Add a project first.",
+                        "暂无可用的本地项目，请先添加项目文件夹。",
+                    )),
+            );
+        } else {
+            proj_section = proj_section.child(row().w_full().flex_wrap().gap(px(6.0)).children(
+                active_projects.into_iter().enumerate().map(|(idx, proj)| {
+                    let active = draft.project_path == proj.path;
+                    let path_val = proj.path.clone();
+                    row()
+                        .id(("wf-start-proj", idx))
+                        .h(px(30.0))
+                        .px(px(10.0))
+                        .gap(px(6.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+                        .border_1()
+                        .border_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("border-default")
+                        })
+                        .bg(if active {
+                            t.c("control-on-tint")
+                        } else {
+                            t.c("shell-card")
+                        })
+                        .text_size(px(12.5))
+                        .text_color(if active {
+                            t.c("control-on")
+                        } else {
+                            t.c("shell-ink")
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_workflows.start_draft.project_path = path_val.clone();
+                            this.live_workflows.start_draft.confirm_open = false;
+                            this.live_workflows.action_error = None;
+                            cx.notify();
+                        }))
+                        .child(proj.name)
+                }),
+            ));
+        }
+        card = card.child(proj_section);
+
+        // Agent selection.
+        let mut agent_section = col().w_full().gap(px(6.0)).child(
+            row()
+                .gap(px(6.0))
+                .child(icon("BotIcon", 14.0, t.c("shell-muted")))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(ui_medium(t))
+                        .text_color(t.c("shell-strong"))
+                        .child(t.tr("First-step agent", "首个步骤智能体")),
+                ),
+        );
+        if self.live_workflows.agents.is_empty() {
+            agent_section = agent_section.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.c("tone-amber"))
+                    .child(t.tr(
+                        "No workflow-capable agents found on this host.",
+                        "本机未发现可用于工作流的智能体。",
+                    )),
+            );
+        } else {
+            agent_section = agent_section.child(
+                row().w_full().flex_wrap().gap(px(6.0)).children(
+                    self.live_workflows
+                        .agents
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, agent)| {
+                            let selectable = agent.selectable();
+                            let active = selectable && draft.agent_id == agent.id;
+                            let agent_id = agent.id.clone();
+                            let avail = availability_label(agent.state, t);
+                            let mut chip = row()
+                                .id(("wf-start-agent", idx))
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .gap(px(6.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(if active {
+                                    t.c("control-on")
+                                } else {
+                                    t.c("border-default")
+                                })
+                                .bg(if active {
+                                    t.c("control-on-tint")
+                                } else {
+                                    t.c("shell-card")
+                                })
+                                .text_size(px(12.5))
+                                .text_color(if active {
+                                    t.c("control-on")
+                                } else if selectable {
+                                    t.c("shell-ink")
+                                } else {
+                                    t.c("text-tertiary")
+                                })
+                                .child(agent.name.clone())
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(format!("· {avail}")),
+                                );
+                            if selectable {
+                                chip = chip
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .focus_visible(move |s| s.border_1().border_color(t.c("focus")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.live_workflows.start_draft.agent_id = agent_id.clone();
+                                        this.live_workflows.start_draft.confirm_open = false;
+                                        this.live_workflows.action_error = None;
+                                        cx.notify();
+                                    }));
+                            } else {
+                                chip = chip.opacity(0.55);
+                            }
+                            chip
+                        }),
+                ),
+            );
+        }
+        card = card.child(agent_section);
+
+        // Title & Requirement inputs.
+        if let Some(inputs) = &self.live_workflows.inputs {
+            card = card
+                .child(
+                    col()
+                        .w_full()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(ui_medium(t))
+                                .text_color(t.c("shell-strong"))
+                                .child(t.tr("Task title (optional)", "任务标题（可选）")),
+                        )
+                        .child(kettu_input(&inputs.start_title, None, true, 34.0, t)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(ui_medium(t))
+                                .text_color(t.c("shell-strong"))
+                                .child(t.tr("Requirement / Goal", "任务需求说明")),
+                        )
+                        .child(kettu_textarea(
+                            &inputs.start_text,
+                            if narrow { 130.0 } else { 160.0 },
+                            false,
+                            t,
+                        )),
+                );
+        }
+
+        // Host policy & limits guardrail notice.
+        card = card.child(
+            row()
+                .w_full()
+                .px(px(11.0))
+                .py(px(8.0))
+                .gap(px(7.0))
+                .rounded(px(8.0))
+                .bg(t.c("bg-subtle"))
+                .text_size(px(12.0))
+                .text_color(t.c("text-secondary"))
+                .child(icon("Shield01Icon", 14.0, t.c("shell-muted")))
+                .child(t.tr(
+                    "Runs under host default permissions and plan limits. Explicit confirmation is required before starting.",
+                    "任务将严格遵守主机默认权限策略与套餐限额预检，不会自动提权或跳过限额。",
+                )),
+        );
+
+        // Explicit 2-step confirmation box.
+        if draft.confirm_open {
+            let preview_req = truncate_chars(draft.text.trim(), 160);
+            card = card.child(
+                col()
+                    .w_full()
+                    .p(px(14.0))
+                    .gap(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(t.c("tone-amber-fill"))
+                    .border_1()
+                    .border_color(t.c("tone-amber-edge"))
+                    .child(
+                        row()
+                            .gap(px(7.0))
+                            .child(icon("Alert02Icon", 15.0, t.c("tone-amber")))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(ui_medium(t))
+                                    .text_color(t.c("shell-strong"))
+                                    .child(t.tr(
+                                        "Confirm starting this workflow task",
+                                        "请确认启动以下工作流任务",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .gap(px(3.0))
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(format!("{}: {}", t.tr("Workflow", "工作流"), wf.name))
+                            .child(format!(
+                                "{}: {}",
+                                t.tr("Project", "项目"),
+                                selected_project_name
+                            ))
+                            .child(format!(
+                                "{}: {}",
+                                t.tr("Agent", "智能体"),
+                                selected_agent_name
+                            ))
+                            .child(format!("{}: {}", t.tr("Requirement", "需求"), preview_req)),
+                    )
+                    .child(
+                        row()
+                            .pt(px(4.0))
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                button_base(
+                                    "wf-start-confirm-cancel",
+                                    t.tr("Cancel", "取消"),
+                                    None,
+                                    BtnVariant::Secondary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.live_workflows.start_draft.confirm_open = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                button_base(
+                                    "wf-start-confirm-submit",
+                                    if busy {
+                                        t.tr("Starting…", "启动中…")
+                                    } else {
+                                        t.tr("Confirm & start task", "确认并启动任务")
+                                    },
+                                    Some("PlayIcon"),
+                                    BtnVariant::Primary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.confirm_live_workflow_start(cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        } else {
+            card = card.child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        button_base(
+                            "wf-start-cancel",
+                            t.tr("Cancel", "取消"),
+                            None,
+                            BtnVariant::Secondary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_workflows.mode = WorkflowMode::Browse;
+                            this.live_workflows.action_error = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button_base(
+                            "wf-start-review",
+                            t.tr("Review & confirm start", "核对并确认启动"),
+                            Some("PlayIcon"),
+                            BtnVariant::Primary,
+                            BtnSize::Sm,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_live_workflow_start_confirm(cx);
+                        })),
+                    ),
+            );
+        }
+
+        card
+    }
+}
+
+fn render_loading_skeleton(narrow: bool, t: Theme) -> Div {
+    let skeleton_bar = |w: f32, h: f32| {
+        div()
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(6.0))
+            .bg(t.c("bg-subtle"))
+    };
+    let list_col = col().w_full().gap(px(10.0)).children((0..3).map(|_| {
+        card_surface(t)
+            .w_full()
+            .p(px(14.0))
+            .gap(px(8.0))
+            .child(skeleton_bar(160.0, 14.0))
+            .child(skeleton_bar(240.0, 11.0))
+    }));
+    if narrow {
+        return list_col;
+    }
+    row()
+        .w_full()
+        .items_start()
+        .gap(px(16.0))
+        .child(list_col.w(px(330.0)).flex_none())
+        .child(
+            card_surface(t)
+                .flex_1()
+                .min_w_0()
+                .p(px(18.0))
+                .gap(px(12.0))
+                .child(skeleton_bar(220.0, 18.0))
+                .child(skeleton_bar(360.0, 12.0))
+                .child(skeleton_bar(300.0, 12.0))
+                .child(skeleton_bar(420.0, 64.0)),
+        )
+}
+
+fn workflow_status_badge(wf: &WireWorkflowItem, t: Theme) -> (PillTone, SharedString) {
+    if !wf.enabled {
+        return (PillTone::Neutral, t.tr("Disabled", "已停用").into());
+    }
+    if !wf.problems.is_empty() {
+        return (PillTone::Bad, t.tr("Invalid", "有错误").into());
+    }
+    match wf.approval.as_str() {
+        "approved" | "official" => (PillTone::Ok, approval_label(&wf.approval, t).into()),
+        _ => (PillTone::Warn, approval_label(&wf.approval, t).into()),
+    }
+}
+
+fn format_limits_summary(wf: &WireWorkflowItem, t: Theme) -> String {
+    let mut parts = Vec::new();
+    if let Some(limit) = wf.send_back_limit {
+        parts.push(if t.zh {
+            format!("退回上限 {limit} 次")
+        } else {
+            format!("Send-back limit {limit}")
+        });
+    }
+    if let Some(rounds) = wf.max_rounds {
+        parts.push(if t.zh {
+            format!("最多 {rounds} 轮")
+        } else {
+            format!("Max {rounds} rounds")
+        });
+    }
+    if let Some(mins) = wf.max_duration_minutes {
+        parts.push(if t.zh {
+            format!("时长上限 {mins} 分钟")
+        } else {
+            format!("Max {mins} min")
+        });
+    }
+    parts.join(" · ")
+}
+
+fn format_outcomes(step: &WireWorkflowStep, t: Theme) -> String {
+    let parts: Vec<String> = step
+        .outcomes
+        .iter()
+        .map(|o| {
+            if let Some(end) = &o.end {
+                format!("{} → {end}", o.name)
+            } else if !o.to.is_empty() {
+                format!("{} → {}", o.name, o.to.join(", "))
+            } else {
+                o.name.clone()
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}: {}", t.tr("Next", "流转"), parts.join(" | "))
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}

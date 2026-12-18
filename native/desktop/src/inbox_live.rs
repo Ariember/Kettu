@@ -487,6 +487,13 @@ enum NoticeKind {
     ActionFailed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TaskNavigation {
+    Task(String),
+    FallbackSession(String),
+    Stale,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     items: BTreeMap<String, InboxItem>,
@@ -608,20 +615,25 @@ impl State {
             .count()
     }
 
-    /// Seam for future Tasks page to query live inbox items tied to a workflow task.
-    #[allow(dead_code)]
-    pub(crate) fn items_for_task(&self, task_id: &str) -> Vec<&InboxItem> {
-        let mut out: Vec<&InboxItem> = self
-            .items
-            .values()
-            .filter(|item| item.task_id.as_deref() == Some(task_id))
-            .collect();
-        out.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.id.cmp(&b.id))
+    fn resolve_task_navigation(&self, task_id: &str, session_id: &str) -> TaskNavigation {
+        let trimmed_task = task_id.trim();
+        let trimmed_session = session_id.trim();
+        if trimmed_task.is_empty() {
+            return if trimmed_session.is_empty() {
+                TaskNavigation::Stale
+            } else {
+                TaskNavigation::FallbackSession(trimmed_session.to_owned())
+            };
+        }
+        let matches_current = self.items.values().any(|item| {
+            item.task_id.as_deref().map(str::trim) == Some(trimmed_task)
+                && (trimmed_session.is_empty() || item.session_id == trimmed_session)
         });
-        out
+        if matches_current {
+            TaskNavigation::Task(trimmed_task.to_owned())
+        } else {
+            TaskNavigation::Stale
+        }
     }
 
     fn needs_initial_load(&self) -> bool {
@@ -1234,15 +1246,33 @@ impl Workbench {
         );
     }
 
-    /// Seam for future Tasks page navigation; opens the backing session until Tasks lands.
     pub(crate) fn open_inbox_task(
         &mut self,
-        _task_id: &str,
+        task_id: &str,
         session_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_inbox_session(session_id, window, cx);
+        if self.live.is_none() {
+            return;
+        }
+        match self.live_inbox.resolve_task_navigation(task_id, session_id) {
+            TaskNavigation::Task(task_id) => {
+                self.open_live_tasks(Some(task_id), window, cx);
+            }
+            TaskNavigation::FallbackSession(session_id) => {
+                self.open_inbox_session(&session_id, window, cx);
+            }
+            TaskNavigation::Stale => {
+                self.notice(
+                    self.theme.tr(
+                        "This inbox task is no longer available.",
+                        "该收件条目关联的任务已失效。",
+                    ),
+                    cx,
+                );
+            }
+        }
     }
 
     pub(crate) fn receive_inbox(
@@ -1484,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn open_items_order_deferred_last_and_task_seam_filters_by_task_id() {
+    fn open_items_order_deferred_last_and_resolve_task_navigation_guards_stale_targets() {
         let mut state = State::default();
         state.list_in_flight = Some(PendingList {
             id: 0,
@@ -1496,6 +1526,7 @@ mod tests {
         deferred["laterAt"] = json!(50_000);
         let mut fresh = sample_item("ibx-fresh", "open", 4000);
         fresh["createdAt"] = json!(4000);
+        fresh["sessionId"] = json!("sess-2");
         fresh["taskId"] = json!("task-other");
 
         state.apply_response(
@@ -1510,7 +1541,51 @@ mod tests {
             .map(|i| i.id.as_str())
             .collect();
         assert_eq!(ordered, vec!["ibx-fresh", "ibx-later"]);
-        assert_eq!(state.items_for_task("task-7").len(), 1);
-        assert_eq!(state.items_for_task("task-other").len(), 1);
+
+        // Current non-empty task_id matching its session navigates to Tasks.
+        assert_eq!(
+            state.resolve_task_navigation("task-7", "sess-1"),
+            TaskNavigation::Task("task-7".into())
+        );
+        assert_eq!(
+            state.resolve_task_navigation(" task-other ", "sess-2"),
+            TaskNavigation::Task("task-other".into())
+        );
+
+        // Wrong session or unknown task_id must not open Tasks or fall back to session.
+        assert_eq!(
+            state.resolve_task_navigation("task-7", "sess-2"),
+            TaskNavigation::Stale
+        );
+        assert_eq!(
+            state.resolve_task_navigation("task-missing", "sess-1"),
+            TaskNavigation::Stale
+        );
+
+        // Only empty/missing task_id falls back to the backing session.
+        assert_eq!(
+            state.resolve_task_navigation("", "sess-1"),
+            TaskNavigation::FallbackSession("sess-1".into())
+        );
+        assert_eq!(
+            state.resolve_task_navigation("   ", "sess-2"),
+            TaskNavigation::FallbackSession("sess-2".into())
+        );
+        assert_eq!(
+            state.resolve_task_navigation("", "   "),
+            TaskNavigation::Stale
+        );
+
+        // Once the item is removed from the inbox, its task_id becomes stale.
+        state.apply_response(
+            0,
+            0,
+            0,
+            Ok(json!({"event": "changed", "revision": 2, "removedId": "ibx-later"})),
+        );
+        assert_eq!(
+            state.resolve_task_navigation("task-7", "sess-1"),
+            TaskNavigation::Stale
+        );
     }
 }

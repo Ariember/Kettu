@@ -1,0 +1,1593 @@
+//! Live Settings > Model providers page backed by `providers_live::State`.
+//! Displays only credential-free metadata from the local host and gates every
+//! agent routing or binding mutation behind an explicit destination confirmation.
+use gpui::{BoxShadow, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
+
+use super::controls::{
+    PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn, group_head,
+    page_header, primary_btn, secondary_btn, segmented, status_pill,
+};
+use crate::{
+    Workbench,
+    host::live::mark,
+    providers_live::{
+        AgentBinding, AuthKind, ConnectionState, DefaultSelection, ErrorKind, ModelFilter,
+        ModelSource, Mutation, ProbeStatus, Protocol, ProviderBalance, ProviderItem, ProviderKind,
+        ProviderModel, ProviderRoute, RouteUnavailableReason, Snapshot, safe_error_message,
+    },
+    ui::{Theme, col, icon, row},
+};
+
+const MAX_VISIBLE_MODELS: usize = 40;
+
+fn format_context_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
+        format!("{}M", tokens / 1_000_000)
+    } else if tokens >= 1_000 {
+        format!("{}K", (tokens + 500) / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_balance(t: Theme, balance: &ProviderBalance) -> String {
+    let amount = if balance.unlimited {
+        t.tr("Unlimited", "无上限").to_owned()
+    } else if let Some(total) = balance.total {
+        let symbol = match balance.currency.as_str() {
+            "CNY" | "RMB" | "JPY" => Some("¥"),
+            "USD" => Some("$"),
+            "EUR" => Some("€"),
+            "GBP" => Some("£"),
+            _ => None,
+        };
+        match symbol {
+            Some(sym) => format!("{sym}{total:.2}"),
+            None => format!("{total:.2} {}", balance.currency),
+        }
+    } else {
+        "—".to_owned()
+    };
+    if balance.scope.as_deref() == Some("key") {
+        format!("{amount} ({})", t.tr("key quota", "密钥额度"))
+    } else {
+        amount
+    }
+}
+
+fn provider_status_badge(t: Theme, provider: &ProviderItem) -> Div {
+    let (tone, label) = match provider.status {
+        ConnectionState::Connected => (PillTone::Success, t.tr("Connected", "已连接")),
+        ConnectionState::Unreachable if provider.is_local => (
+            PillTone::Warning,
+            t.tr("Local proxy down", "本地反代未启动"),
+        ),
+        ConnectionState::Unreachable => (PillTone::Warning, t.tr("Unreachable", "无法连接")),
+        ConnectionState::AuthError => (PillTone::Warning, t.tr("Auth error", "鉴权失败")),
+        ConnectionState::Error => (PillTone::Warning, t.tr("Error", "异常")),
+        ConnectionState::Unknown => (PillTone::Neutral, t.tr("Untested", "未测试")),
+    };
+    status_pill(t, tone, label)
+}
+
+fn provider_kind_label(t: Theme, kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Preset => t.tr("Preset", "预设"),
+        ProviderKind::Custom => t.tr("Custom", "自定义"),
+        ProviderKind::Local => t.tr("Local", "本机"),
+        ProviderKind::Plugin => t.tr("Plugin", "插件"),
+    }
+}
+
+fn auth_kind_label(t: Theme, auth: AuthKind) -> &'static str {
+    match auth {
+        AuthKind::Bearer => "Bearer",
+        AuthKind::XApiKey => "x-api-key",
+        AuthKind::None => t.tr("No auth", "无鉴权"),
+    }
+}
+
+fn error_kind_hint(t: Theme, kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::AuthInvalid => t.tr(
+            "Authentication was rejected by the upstream endpoint.",
+            "上游接口拒绝了当前认证凭据。",
+        ),
+        ErrorKind::AuthForbidden => t.tr(
+            "This credential does not have permission for the requested endpoint.",
+            "当前凭据没有访问该接口的权限。",
+        ),
+        ErrorKind::InsufficientBalance => t.tr(
+            "The upstream provider reported insufficient balance or quota.",
+            "上游服务商返回余额或额度不足。",
+        ),
+        ErrorKind::RateLimited => t.tr(
+            "The upstream endpoint is currently rate limiting requests.",
+            "上游接口当前触发了速率限制。",
+        ),
+        ErrorKind::InvalidAddress => t.tr(
+            "The configured endpoint address could not be resolved.",
+            "当前配置的接口地址无法解析。",
+        ),
+        ErrorKind::Timeout => t.tr(
+            "The last connection probe timed out.",
+            "上次连通性探测超时。",
+        ),
+        ErrorKind::NotRunning => t.tr(
+            "No service responded on the configured local address.",
+            "配置的本机地址上未检测到正在运行的服务。",
+        ),
+        ErrorKind::Error => t.tr("The last connection check failed.", "上次连通性检查失败。"),
+    }
+}
+
+fn probe_status_badge(t: Theme, status: ProbeStatus) -> Div {
+    let (tone, label) = match status {
+        ProbeStatus::Ok => (PillTone::Success, t.tr("OK", "正常")),
+        ProbeStatus::Error => (PillTone::Warning, t.tr("Error", "失败")),
+        ProbeStatus::Skipped => (PillTone::Neutral, t.tr("Skipped", "已跳过")),
+        ProbeStatus::Unsupported => (PillTone::Neutral, t.tr("Unsupported", "不支持")),
+    };
+    status_pill(t, tone, label)
+}
+
+fn model_source_label(t: Theme, source: ModelSource) -> &'static str {
+    match source {
+        ModelSource::Preset => t.tr("Preset", "预设"),
+        ModelSource::Synced => t.tr("Synced", "同步"),
+        ModelSource::Custom => t.tr("Custom", "自定义"),
+    }
+}
+
+fn route_summary(t: Theme, route: &ProviderRoute) -> (PillTone, String) {
+    match route {
+        ProviderRoute::Direct { protocol } => (
+            PillTone::Success,
+            if t.zh {
+                format!("直连 · {}", protocol.short_label())
+            } else {
+                format!("Direct · {}", protocol.short_label())
+            },
+        ),
+        ProviderRoute::Convert {
+            agent_protocol,
+            upstream_protocol,
+        } => (
+            PillTone::Accent,
+            if t.zh {
+                format!(
+                    "协议转换 · {} → {}",
+                    agent_protocol.short_label(),
+                    upstream_protocol.short_label()
+                )
+            } else {
+                format!(
+                    "Convert · {} → {}",
+                    agent_protocol.short_label(),
+                    upstream_protocol.short_label()
+                )
+            },
+        ),
+        ProviderRoute::Unavailable {
+            reason,
+            agent_protocol,
+            upstream_protocol,
+        } => {
+            let label = match reason {
+                RouteUnavailableReason::ConversionDisabled => {
+                    match (agent_protocol, upstream_protocol) {
+                        (Some(a), Some(u)) => {
+                            if t.zh {
+                                format!("已关闭转换 ({} → {})", a.short_label(), u.short_label())
+                            } else {
+                                format!(
+                                    "Conversion off ({} → {})",
+                                    a.short_label(),
+                                    u.short_label()
+                                )
+                            }
+                        }
+                        _ => t.tr("Conversion disabled", "已关闭协议转换").to_owned(),
+                    }
+                }
+                RouteUnavailableReason::NoEndpoints => {
+                    t.tr("No endpoints configured", "未配置接口端点").to_owned()
+                }
+                RouteUnavailableReason::UnsupportedAgent => {
+                    t.tr("Agent unsupported", "智能体不支持").to_owned()
+                }
+                RouteUnavailableReason::NoCompatibleProtocol => {
+                    t.tr("No compatible protocol", "无兼容协议").to_owned()
+                }
+            };
+            (PillTone::Warning, label)
+        }
+    }
+}
+
+fn preferred_default_model(
+    provider: &ProviderItem,
+    binding: Option<&AgentBinding>,
+) -> Option<String> {
+    if let Some(model) = binding.and_then(|b| b.main_model.as_deref())
+        && provider
+            .models
+            .iter()
+            .any(|m| m.id == model && !m.missing_upstream)
+    {
+        return Some(model.to_owned());
+    }
+    provider
+        .models
+        .iter()
+        .find(|m| m.enabled && !m.missing_upstream)
+        .or_else(|| provider.models.iter().find(|m| !m.missing_upstream))
+        .map(|m| m.id.clone())
+}
+
+fn format_protocols_line(protocols: &[Protocol]) -> String {
+    protocols
+        .iter()
+        .map(|p| p.label())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn destination_label(t: Theme, provider: &ProviderItem) -> String {
+    match provider.host_label.as_deref() {
+        Some(host) => host.to_owned(),
+        None if provider.is_local => t.tr("local endpoint", "本机地址").to_owned(),
+        None => t.tr("unverified endpoint host", "未解析主机名").to_owned(),
+    }
+}
+
+fn render_error_banner(t: Theme, code: &str, busy: bool, cx: &mut Context<Workbench>) -> Div {
+    let mut actions = row().gap(px(6.)).flex_shrink_0();
+    if !busy {
+        actions = actions
+            .child(ghost_btn(
+                t,
+                "live-providers-dismiss-err",
+                t.tr("Dismiss", "关闭"),
+                cx,
+                |this, _, cx| this.dismiss_providers_error(cx),
+            ))
+            .child(secondary_btn(
+                t,
+                "live-providers-retry-err",
+                t.tr("Refresh", "刷新"),
+                Some("RefreshIcon"),
+                cx,
+                |this, _, cx| this.refresh_live_providers(cx),
+            ));
+    }
+    row()
+        .mt(px(16.))
+        .px(px(14.))
+        .py(px(10.))
+        .gap(px(10.))
+        .justify_between()
+        .rounded(px(10.))
+        .bg(t.c("settings-warn-bg"))
+        .border_1()
+        .border_color(t.c("border-subtle"))
+        .child(
+            row()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .child(icon("AlertCircleIcon", 16., t.c("settings-warn-ink")))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(t.ui - 0.5))
+                        .line_height(px(18.))
+                        .text_color(t.c("settings-warn-ink"))
+                        .child(safe_error_message(t, code)),
+                ),
+        )
+        .child(actions)
+}
+
+fn render_confirmation_card(
+    t: Theme,
+    narrow: bool,
+    snapshot: &Snapshot,
+    mutation: &Mutation,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
+    let agent = snapshot
+        .agents
+        .iter()
+        .find(|a| a.agent_id == mutation.agent_id())?;
+    let provider = mutation
+        .provider_id()
+        .and_then(|pid| snapshot.providers.iter().find(|p| p.id == pid));
+
+    let (heading, summary, warning, destructive) = match mutation {
+        Mutation::Bind { provider_id, .. } => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let route_text = agent
+                .compatible_providers
+                .iter()
+                .find(|opt| opt.provider_id == *provider_id)
+                .map(|opt| route_summary(t, &opt.route).1)
+                .unwrap_or_else(|| t.tr("Configured route", "已配置路由").to_owned());
+            let heading = if t.zh {
+                format!("确认将「{}」绑定到 {}", p.name, agent.name)
+            } else {
+                format!("Confirm binding \"{}\" to {}", p.name, agent.name)
+            };
+            let summary = if t.zh {
+                format!("目标主机：{host} · 路由方式：{route_text}")
+            } else {
+                format!("Destination host: {host} · Route: {route_text}")
+            };
+            let warning = if p.is_local {
+                if t.zh {
+                    format!(
+                        "绑定后，{} 在选用该服务商时会将未来消息发往本机地址 {host}。",
+                        agent.name
+                    )
+                } else {
+                    format!(
+                        "Future messages sent by {} on this provider will route to local host {host}.",
+                        agent.name
+                    )
+                }
+            } else if t.zh {
+                format!(
+                    "绑定后，{} 在选用该服务商时会将未来消息发往外部主机 {host}。",
+                    agent.name
+                )
+            } else {
+                format!(
+                    "Future messages sent by {} on this provider will route to external host {host}.",
+                    agent.name
+                )
+            };
+            (heading, summary, warning, false)
+        }
+        Mutation::Unbind { .. } => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let heading = if t.zh {
+                format!("确认从 {} 解绑「{}」", agent.name, p.name)
+            } else {
+                format!("Confirm unbinding \"{}\" from {}", p.name, agent.name)
+            };
+            let summary = if t.zh {
+                format!(
+                    "将从 {} 的可用服务商中移除「{}」（{host}）。",
+                    agent.name, p.name
+                )
+            } else {
+                format!(
+                    "Removes \"{}\" ({host}) from {}’s bound providers.",
+                    p.name, agent.name
+                )
+            };
+            let warning = if t.zh {
+                "若该服务商当前为默认来源，默认路由也会一并清除；服务商本身仍会保留在库中。"
+                    .to_owned()
+            } else {
+                "If this provider is currently the default source, the default route will be cleared. The provider itself stays in your library."
+                    .to_owned()
+            };
+            (heading, summary, warning, true)
+        }
+        Mutation::SetDefaultOfficial { .. } => {
+            let heading = if t.zh {
+                format!("确认将 {} 的默认来源切回官方账号", agent.name)
+            } else {
+                format!(
+                    "Confirm switching {} default to official account",
+                    agent.name
+                )
+            };
+            let summary = if t.zh {
+                format!("新建 {} 会话将默认路由到其官方账号与官方模型。", agent.name)
+            } else {
+                format!(
+                    "New {} sessions will route to its official account and built-in models by default.",
+                    agent.name
+                )
+            };
+            let warning = if t.zh {
+                "已绑定的第三方模型 API 会保持绑定，可在会话模型菜单中随时切回。".to_owned()
+            } else {
+                "Bound third-party providers remain available in the session model menu.".to_owned()
+            };
+            (heading, summary, warning, false)
+        }
+        Mutation::SetDefaultProvider { model, .. } => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let model_note = match model.as_deref() {
+                Some(m) => {
+                    if t.zh {
+                        format!(" · 默认模型：{m}")
+                    } else {
+                        format!(" · Default model: {m}")
+                    }
+                }
+                None => String::new(),
+            };
+            let heading = if t.zh {
+                format!("确认将 {} 默认路由设为「{}」", agent.name, p.name)
+            } else {
+                format!(
+                    "Confirm setting {} default route to \"{}\"",
+                    agent.name, p.name
+                )
+            };
+            let summary = if t.zh {
+                format!("目标主机：{host}{model_note}")
+            } else {
+                format!("Destination host: {host}{model_note}")
+            };
+            let warning = if p.is_local {
+                if t.zh {
+                    format!(
+                        "确认后，新建 {} 会话将默认把消息发往本机地址 {host}。",
+                        agent.name
+                    )
+                } else {
+                    format!(
+                        "New {} sessions will send future messages to local host {host} by default.",
+                        agent.name
+                    )
+                }
+            } else if t.zh {
+                format!(
+                    "确认后，新建 {} 会话将默认把消息发往外部主机 {host}。",
+                    agent.name
+                )
+            } else {
+                format!(
+                    "New {} sessions will send future messages to external host {host} by default.",
+                    agent.name
+                )
+            };
+            (heading, summary, warning, false)
+        }
+        Mutation::SetConvert { convert, .. } => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let heading = if *convert {
+                if t.zh {
+                    format!("确认开启 {} →「{}」的协议转换", agent.name, p.name)
+                } else {
+                    format!(
+                        "Confirm enabling protocol conversion for {} → \"{}\"",
+                        agent.name, p.name
+                    )
+                }
+            } else if t.zh {
+                format!("确认关闭 {} →「{}」的协议转换", agent.name, p.name)
+            } else {
+                format!(
+                    "Confirm disabling protocol conversion for {} → \"{}\"",
+                    agent.name, p.name
+                )
+            };
+            let summary = if t.zh {
+                format!("目标主机：{host}")
+            } else {
+                format!("Destination host: {host}")
+            };
+            let warning = if *convert {
+                if t.zh {
+                    "开启后，本机协议桥接会把请求转换后发往该服务商。".to_owned()
+                } else {
+                    "When enabled, Kettu’s local protocol bridge translates requests before sending them to this provider."
+                        .to_owned()
+                }
+            } else if t.zh {
+                "关闭后，如果智能体与服务商没有原生共同协议，此绑定将无法用于路由。".to_owned()
+            } else {
+                "When disabled, this binding cannot route messages unless the agent and provider share a native protocol."
+                    .to_owned()
+            };
+            (heading, summary, warning, false)
+        }
+    };
+
+    let confirm_btn = if destructive {
+        danger_btn(
+            t,
+            "live-providers-confirm-mutation",
+            t.tr("Confirm unbind", "确认解绑"),
+            true,
+            cx,
+            |this, _, cx| this.confirm_provider_mutation(cx),
+        )
+    } else {
+        primary_btn(
+            t,
+            "live-providers-confirm-mutation",
+            t.tr("Confirm change", "确认更改"),
+            Some("CheckmarkCircle02Icon"),
+            cx,
+            |this, _, cx| this.confirm_provider_mutation(cx),
+        )
+    };
+
+    let actions = row()
+        .gap(px(8.))
+        .flex_wrap()
+        .child(ghost_btn(
+            t,
+            "live-providers-cancel-mutation",
+            t.tr("Cancel", "取消"),
+            cx,
+            |this, _, cx| this.cancel_provider_mutation(cx),
+        ))
+        .child(confirm_btn);
+
+    let body = col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(4.))
+        .child(
+            row()
+                .gap(px(6.))
+                .child(icon("Shield01Icon", 15., t.c("settings-warn-ink")))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(t.ui))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-strong"))
+                        .child(SharedString::from(heading)),
+                ),
+        )
+        .child(
+            div()
+                .font_family("JetBrains Mono")
+                .text_size(px(t.ui - 1.5))
+                .text_color(t.c("shell-ink"))
+                .child(SharedString::from(summary)),
+        )
+        .child(
+            div()
+                .text_size(px(t.ui - 1.))
+                .line_height(px(17.))
+                .text_color(t.c("settings-warn-ink"))
+                .child(SharedString::from(warning)),
+        );
+
+    let container = if narrow {
+        col().gap(px(10.)).child(body).child(actions)
+    } else {
+        row()
+            .gap(px(16.))
+            .justify_between()
+            .items_start()
+            .child(body)
+            .child(div().flex_shrink_0().child(actions))
+    };
+
+    Some(
+        div()
+            .mt(px(16.))
+            .p(px(14.))
+            .rounded(px(12.))
+            .bg(t.c("settings-warn-bg"))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .child(container),
+    )
+}
+
+fn render_model_row(t: Theme, first: bool, model: &ProviderModel) -> Div {
+    let display_name = model.name.as_deref().unwrap_or(&model.id);
+    let mut tags = row().gap(px(6.)).flex_wrap();
+    if model.missing_upstream {
+        tags = tags.child(status_pill(
+            t,
+            PillTone::Warning,
+            t.tr("Missing upstream", "上游缺失"),
+        ));
+    } else if model.enabled {
+        tags = tags.child(status_pill(t, PillTone::Success, t.tr("Enabled", "已启用")));
+    } else {
+        tags = tags.child(status_pill(
+            t,
+            PillTone::Neutral,
+            t.tr("Disabled", "未启用"),
+        ));
+    }
+    if model.recommended {
+        tags = tags.child(status_pill(
+            t,
+            PillTone::Accent,
+            t.tr("Recommended", "推荐"),
+        ));
+    }
+    if model.reasoning == Some(true) {
+        tags = tags.child(status_pill(t, PillTone::Neutral, t.tr("Reasoning", "推理")));
+    }
+
+    let mut meta_parts = vec![model_source_label(t, model.source).to_owned()];
+    if let Some(ctx) = model.context_window {
+        meta_parts.push(format_context_tokens(ctx));
+    }
+    if !model.protocols.is_empty() {
+        meta_parts.push(
+            model
+                .protocols
+                .iter()
+                .map(|p| p.short_label())
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+    }
+
+    row()
+        .py(px(8.))
+        .px(px(12.))
+        .gap(px(10.))
+        .justify_between()
+        .when(!first, |el| {
+            el.border_t_1().border_color(t.c("border-subtle"))
+        })
+        .child(
+            col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(t.ui - 0.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-ink"))
+                        .truncate()
+                        .child(SharedString::from(display_name.to_owned())),
+                )
+                .child(
+                    div()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(t.ui - 2.))
+                        .text_color(t.c("shell-muted"))
+                        .truncate()
+                        .child(SharedString::from(format!(
+                            "{} · {}",
+                            model.id,
+                            meta_parts.join(" · ")
+                        ))),
+                ),
+        )
+        .child(div().flex_shrink_0().child(tags))
+}
+
+fn render_provider_detail(
+    t: Theme,
+    narrow: bool,
+    provider: &ProviderItem,
+    filter: ModelFilter,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let mut detail = col()
+        .px(px(16.))
+        .py(px(12.))
+        .gap(px(10.))
+        .bg(t.c("bg-subtle"))
+        .border_t_1()
+        .border_color(t.c("border-subtle"));
+
+    let mut meta_pills = row()
+        .gap(px(6.))
+        .flex_wrap()
+        .child(status_pill(
+            t,
+            PillTone::Neutral,
+            provider_kind_label(t, provider.kind),
+        ))
+        .child(status_pill(
+            t,
+            PillTone::Neutral,
+            auth_kind_label(t, provider.auth_kind),
+        ))
+        .child(status_pill(
+            t,
+            if provider.key_configured {
+                PillTone::Success
+            } else {
+                PillTone::Neutral
+            },
+            if provider.key_configured {
+                t.tr("Key configured", "已配置密钥")
+            } else {
+                t.tr("No key stored", "未存储密钥")
+            },
+        ));
+    if let Some(ms) = provider.latency_ms {
+        meta_pills = meta_pills.child(status_pill(t, PillTone::Neutral, &format!("{ms} ms")));
+    }
+    if let Some(balance) = &provider.balance {
+        meta_pills = meta_pills.child(status_pill(
+            t,
+            PillTone::Neutral,
+            &format_balance(t, balance),
+        ));
+    }
+    detail = detail.child(meta_pills);
+
+    if let Some(err_kind) = provider.error_kind {
+        detail = detail.child(
+            row()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(t.c("settings-warn-bg"))
+                .child(icon("Alert02Icon", 14., t.c("settings-warn-ink")))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("settings-warn-ink"))
+                        .child(error_kind_hint(t, err_kind)),
+                ),
+        );
+    }
+
+    if !provider.protocol_statuses.is_empty() {
+        let mut probe_row = row().gap(px(8.)).flex_wrap();
+        for probe in &provider.protocol_statuses {
+            let latency = probe
+                .latency_ms
+                .map(|ms| format!(" · {ms} ms"))
+                .unwrap_or_default();
+            probe_row = probe_row.child(
+                row()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(7.))
+                    .bg(t.c("shell-card"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 1.5))
+                            .text_color(t.c("shell-ink"))
+                            .child(SharedString::from(format!(
+                                "{}{latency}",
+                                probe.protocol.short_label()
+                            ))),
+                    )
+                    .child(probe_status_badge(t, probe.status)),
+            );
+        }
+        detail = detail.child(probe_row);
+    }
+
+    let filter_bar = segmented(
+        t,
+        "live-provider-model-filter",
+        filter,
+        &[
+            (ModelFilter::Enabled, t.tr("Enabled", "已启用")),
+            (ModelFilter::All, t.tr("All", "全部")),
+        ],
+        cx,
+        |this, next, _, cx| this.set_live_provider_model_filter(next, cx),
+    );
+    let models_title = if t.zh {
+        format!(
+            "可用模型（已启用 {} / 共 {}）",
+            provider.enabled_model_count, provider.total_model_count
+        )
+    } else {
+        format!(
+            "Available models ({} enabled / {} total)",
+            provider.enabled_model_count, provider.total_model_count
+        )
+    };
+    let models_head = if narrow {
+        col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(t.ui - 0.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("shell-strong"))
+                    .child(SharedString::from(models_title)),
+            )
+            .child(filter_bar)
+    } else {
+        row()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(t.ui - 0.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("shell-strong"))
+                    .child(SharedString::from(models_title)),
+            )
+            .child(filter_bar)
+    };
+    detail = detail.child(models_head);
+
+    let filtered: Vec<&ProviderModel> = provider
+        .models
+        .iter()
+        .filter(|m| match filter {
+            ModelFilter::Enabled => m.enabled && !m.missing_upstream,
+            ModelFilter::All => true,
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        detail = detail.child(
+            div()
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .bg(t.c("shell-card"))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("shell-muted"))
+                .child(match filter {
+                    ModelFilter::Enabled => t.tr(
+                        "No enabled models for this provider.",
+                        "此服务商暂无已启用的模型。",
+                    ),
+                    ModelFilter::All => t.tr(
+                        "No models reported for this provider yet.",
+                        "此服务商暂未列出可用模型。",
+                    ),
+                }),
+        );
+    } else {
+        let mut list = col()
+            .rounded(px(8.))
+            .bg(t.c("shell-card"))
+            .border_1()
+            .border_color(t.c("border-subtle"))
+            .overflow_hidden();
+        for (idx, model) in filtered.iter().take(MAX_VISIBLE_MODELS).enumerate() {
+            list = list.child(render_model_row(t, idx == 0, model));
+        }
+        if filtered.len() > MAX_VISIBLE_MODELS {
+            let rest = filtered.len() - MAX_VISIBLE_MODELS;
+            let more_text = if t.zh {
+                format!("其余 {rest} 个模型已折叠")
+            } else {
+                format!("{rest} more models omitted")
+            };
+            list = list.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .text_size(px(t.ui - 1.5))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(more_text)),
+            );
+        }
+        detail = detail.child(list);
+    }
+
+    detail
+}
+
+fn render_providers_library(
+    t: Theme,
+    narrow: bool,
+    snapshot: &Snapshot,
+    selected_id: Option<&str>,
+    filter: ModelFilter,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let mut list_card = card(t, false);
+    for (idx, provider) in snapshot.providers.iter().enumerate() {
+        let expanded = selected_id == Some(provider.id.as_str());
+        let provider_id = provider.id.clone();
+        let host = destination_label(t, provider);
+        let protocols = format_protocols_line(&provider.protocols);
+        let subtitle = if protocols.is_empty() {
+            host
+        } else {
+            format!("{host} · {protocols}")
+        };
+        let models_count = if provider.total_model_count > 0 {
+            format!(
+                "{} / {} {}",
+                provider.enabled_model_count,
+                provider.total_model_count,
+                t.tr("models", "模型")
+            )
+        } else {
+            t.tr("0 models", "0 模型").to_owned()
+        };
+
+        let left = row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(10.))
+            .child(
+                row()
+                    .size(px(30.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .bg(t.c("bg-subtle"))
+                    .child(icon(
+                        if provider.is_local {
+                            "ServerStack02Icon"
+                        } else {
+                            "Globe02Icon"
+                        },
+                        15.,
+                        t.c("shell-ink"),
+                    )),
+            )
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(t.ui))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("shell-strong"))
+                                    .truncate()
+                                    .child(SharedString::from(provider.name.clone())),
+                            )
+                            .when(provider.is_local, |el| {
+                                el.child(status_pill(t, PillTone::Neutral, t.tr("Local", "本机")))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(t.ui - 1.5))
+                            .text_color(t.c("shell-muted"))
+                            .truncate()
+                            .child(SharedString::from(subtitle)),
+                    ),
+            );
+
+        let mut right = row()
+            .gap(px(8.))
+            .flex_wrap()
+            .child(provider_status_badge(t, provider))
+            .child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(models_count)),
+            );
+        if let Some(balance) = &provider.balance {
+            right = right.child(
+                div()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-ink"))
+                    .child(SharedString::from(format_balance(t, balance))),
+            );
+        }
+        right = right.child(icon(
+            if expanded {
+                "ArrowUp01Icon"
+            } else {
+                "ArrowDown01Icon"
+            },
+            14.,
+            t.c("shell-faint"),
+        ));
+
+        let row_body = if narrow {
+            col().gap(px(8.)).child(left).child(right)
+        } else {
+            row()
+                .justify_between()
+                .gap(px(12.))
+                .child(left)
+                .child(div().flex_shrink_0().child(right))
+        };
+
+        let trigger = div()
+            .id(("live-provider-row", idx))
+            .role(gpui::Role::Button)
+            .aria_label(SharedString::from(provider.name.clone()))
+            .aria_expanded(expanded)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| {
+                s.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                        .spread_radius(px(1.5))
+                        .inset(),
+                ])
+            })
+            .cursor_pointer()
+            .px(px(16.))
+            .py(px(12.))
+            .when(idx > 0, |el| {
+                el.border_t_1().border_color(t.c("border-subtle"))
+            })
+            .when(expanded, |el| el.bg(t.c("shell-select")))
+            .hover(|s| s.bg(t.c("shell-hover")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_live_provider(provider_id.clone(), cx);
+            }))
+            .child(row_body);
+
+        list_card = list_card.child(trigger);
+        if expanded {
+            list_card = list_card.child(render_provider_detail(t, narrow, provider, filter, cx));
+        }
+    }
+
+    col()
+        .child(first_group_head(
+            t,
+            t.tr("Configured providers", "已配置服务商"),
+            Some(snapshot.providers.len()),
+            None,
+            Some(t.tr(
+                "Click a provider to inspect protocol probe status and available models. Keys and custom headers stay on the host.",
+                "点击服务商可展开协议探测状态与可用模型。密钥与自定义请求头仅保留在宿主侧。",
+            )),
+        ))
+        .child(list_card)
+}
+
+fn render_agent_card(
+    t: Theme,
+    narrow: bool,
+    busy: bool,
+    agent_idx: usize,
+    snapshot: &Snapshot,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let agent = &snapshot.agents[agent_idx];
+    let default_label = match &agent.default_selection {
+        Some(DefaultSelection::Official) => t.tr("Official account", "官方账号").to_owned(),
+        Some(DefaultSelection::Provider { provider_id, model }) => {
+            let provider_name = snapshot
+                .providers
+                .iter()
+                .find(|p| p.id == *provider_id)
+                .map_or(provider_id.as_str(), |p| p.name.as_str());
+            match model.as_deref() {
+                Some(m) => format!("{provider_name} · {m}"),
+                None => provider_name.to_owned(),
+            }
+        }
+        None if agent.official_disabled => t.tr("No active default", "无可用默认来源").to_owned(),
+        None => t
+            .tr("Official account (default)", "官方账号（默认）")
+            .to_owned(),
+    };
+
+    let protocols = format_protocols_line(&agent.supported_protocols);
+    let mut header_right = row().gap(px(8.)).flex_wrap().child(status_pill(
+        t,
+        if matches!(
+            agent.default_selection,
+            Some(DefaultSelection::Provider { .. })
+        ) {
+            PillTone::Accent
+        } else {
+            PillTone::Neutral
+        },
+        &default_label,
+    ));
+    if agent.official_disabled {
+        header_right = header_right.child(status_pill(
+            t,
+            PillTone::Warning,
+            t.tr("Official disabled", "已禁用官方来源"),
+        ));
+    }
+    if !busy
+        && !agent.official_disabled
+        && matches!(
+            agent.default_selection,
+            Some(DefaultSelection::Provider { .. })
+        )
+    {
+        let agent_id = agent.agent_id.clone();
+        header_right = header_right.child(ghost_btn(
+            t,
+            ("live-agent-default-official", agent_idx),
+            t.tr("Use official default", "切回官方默认"),
+            cx,
+            move |this, _, cx| {
+                this.stage_provider_mutation(
+                    Mutation::SetDefaultOfficial {
+                        agent_id: agent_id.clone(),
+                    },
+                    cx,
+                );
+            },
+        ));
+    }
+
+    let agent_lead = row()
+        .flex_1()
+        .min_w_0()
+        .gap(px(10.))
+        .child(icon(mark(&agent.harness_id), 18., t.c("shell-ink")))
+        .child(
+            col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(t.ui))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-strong"))
+                        .truncate()
+                        .child(SharedString::from(agent.name.clone())),
+                )
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.5))
+                        .text_color(t.c("shell-muted"))
+                        .truncate()
+                        .child(SharedString::from(if t.zh {
+                            format!("原生协议：{protocols}")
+                        } else {
+                            format!("Native protocols: {protocols}")
+                        })),
+                ),
+        );
+
+    let head = if narrow {
+        col()
+            .px(px(16.))
+            .py(px(12.))
+            .gap(px(8.))
+            .child(agent_lead)
+            .child(header_right)
+    } else {
+        row()
+            .px(px(16.))
+            .py(px(12.))
+            .gap(px(12.))
+            .justify_between()
+            .child(agent_lead)
+            .child(div().flex_shrink_0().child(header_right))
+    };
+
+    let mut box_card = card(t, false).child(head);
+
+    if agent.compatible_providers.is_empty() {
+        return box_card.child(
+            div()
+                .px(px(16.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(t.c("border-subtle"))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("shell-muted"))
+                .child(t.tr(
+                    "No configured providers are compatible with this agent.",
+                    "当前没有与该智能体兼容的已配置服务商。",
+                )),
+        );
+    }
+
+    for (opt_idx, option) in agent.compatible_providers.iter().enumerate() {
+        let Some(provider) = snapshot
+            .providers
+            .iter()
+            .find(|p| p.id == option.provider_id)
+        else {
+            continue;
+        };
+        let binding = agent
+            .bindings
+            .iter()
+            .find(|b| b.provider_id == option.provider_id);
+        let route = binding.map_or(&option.route, |b| &b.route);
+        let (route_tone, route_text) = route_summary(t, route);
+        let is_default = matches!(
+            &agent.default_selection,
+            Some(DefaultSelection::Provider { provider_id, .. }) if provider_id == &provider.id
+        );
+        let needs_conversion_toggle = matches!(
+            route,
+            ProviderRoute::Convert { .. }
+                | ProviderRoute::Unavailable {
+                    reason: RouteUnavailableReason::ConversionDisabled,
+                    ..
+                }
+        );
+
+        let mut meta_line = destination_label(t, provider);
+        if let Some(model) = binding.and_then(|b| b.main_model.as_deref()) {
+            meta_line.push_str(" · ");
+            meta_line.push_str(model);
+        }
+        if binding.is_some_and(|b| b.terminal_enabled) {
+            meta_line.push_str(" · ");
+            meta_line.push_str(t.tr("Terminal synced", "已同步终端配置"));
+        }
+
+        let mut badges =
+            row()
+                .gap(px(6.))
+                .flex_wrap()
+                .child(status_pill(t, route_tone, &route_text));
+        if binding.is_some() {
+            badges = badges.child(status_pill(
+                t,
+                if is_default {
+                    PillTone::Accent
+                } else {
+                    PillTone::Success
+                },
+                if is_default {
+                    t.tr("Default", "默认")
+                } else {
+                    t.tr("Bound", "已绑定")
+                },
+            ));
+        }
+
+        let action_key = agent_idx * 256 + opt_idx;
+        let mut actions = row().gap(px(6.)).flex_wrap();
+        if !busy {
+            if let Some(bound) = binding {
+                if !is_default && !matches!(bound.route, ProviderRoute::Unavailable { .. }) {
+                    let agent_id = agent.agent_id.clone();
+                    let provider_id = provider.id.clone();
+                    let model = preferred_default_model(provider, Some(bound));
+                    actions = actions.child(secondary_btn(
+                        t,
+                        ("live-agent-set-default", action_key),
+                        t.tr("Set default", "设为默认"),
+                        Some("Tick02Icon"),
+                        cx,
+                        move |this, _, cx| {
+                            this.stage_provider_mutation(
+                                Mutation::SetDefaultProvider {
+                                    agent_id: agent_id.clone(),
+                                    provider_id: provider_id.clone(),
+                                    model: model.clone(),
+                                },
+                                cx,
+                            );
+                        },
+                    ));
+                }
+                if needs_conversion_toggle {
+                    let agent_id = agent.agent_id.clone();
+                    let provider_id = provider.id.clone();
+                    let next_convert = !bound.convert;
+                    actions = actions.child(ghost_btn(
+                        t,
+                        ("live-agent-toggle-convert", action_key),
+                        if next_convert {
+                            t.tr("Enable convert", "开启转换")
+                        } else {
+                            t.tr("Disable convert", "关闭转换")
+                        },
+                        cx,
+                        move |this, _, cx| {
+                            this.stage_provider_mutation(
+                                Mutation::SetConvert {
+                                    agent_id: agent_id.clone(),
+                                    provider_id: provider_id.clone(),
+                                    convert: next_convert,
+                                },
+                                cx,
+                            );
+                        },
+                    ));
+                }
+                let agent_id = agent.agent_id.clone();
+                let provider_id = provider.id.clone();
+                actions = actions.child(danger_btn(
+                    t,
+                    ("live-agent-unbind", action_key),
+                    t.tr("Unbind", "解绑"),
+                    false,
+                    cx,
+                    move |this, _, cx| {
+                        this.stage_provider_mutation(
+                            Mutation::Unbind {
+                                agent_id: agent_id.clone(),
+                                provider_id: provider_id.clone(),
+                            },
+                            cx,
+                        );
+                    },
+                ));
+            } else {
+                let agent_id = agent.agent_id.clone();
+                let provider_id = provider.id.clone();
+                actions = actions.child(secondary_btn(
+                    t,
+                    ("live-agent-bind", action_key),
+                    t.tr("Bind", "绑定"),
+                    Some("Link01Icon"),
+                    cx,
+                    move |this, _, cx| {
+                        this.stage_provider_mutation(
+                            Mutation::Bind {
+                                agent_id: agent_id.clone(),
+                                provider_id: provider_id.clone(),
+                            },
+                            cx,
+                        );
+                    },
+                ));
+            }
+        }
+
+        let info = col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(4.))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 0.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("shell-ink"))
+                            .child(SharedString::from(provider.name.clone())),
+                    )
+                    .child(badges),
+            )
+            .child(
+                div()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(t.ui - 1.5))
+                    .text_color(t.c("shell-muted"))
+                    .truncate()
+                    .child(SharedString::from(meta_line)),
+            );
+
+        let binding_row = if narrow {
+            col()
+                .px(px(16.))
+                .py(px(10.))
+                .gap(px(8.))
+                .border_t_1()
+                .border_color(t.c("border-subtle"))
+                .child(info)
+                .child(actions)
+        } else {
+            row()
+                .px(px(16.))
+                .py(px(10.))
+                .gap(px(12.))
+                .justify_between()
+                .border_t_1()
+                .border_color(t.c("border-subtle"))
+                .child(info)
+                .child(div().flex_shrink_0().child(actions))
+        };
+
+        box_card = box_card.child(binding_row);
+    }
+
+    box_card
+}
+
+impl Workbench {
+    pub(crate) fn render_live_providers_settings(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.load_live_providers(cx);
+        let t = self.theme;
+        let narrow = self.settings.narrow_page;
+        let ready = self.services_ready();
+        let busy = self.live_providers.is_busy();
+        let mutating = self.live_providers.is_mutating();
+
+        let header_right = if !ready {
+            status_pill(t, PillTone::Warning, t.tr("Disconnected", "已断开")).into_any_element()
+        } else if busy {
+            status_pill(
+                t,
+                PillTone::Neutral,
+                if mutating {
+                    t.tr("Saving…", "保存中…")
+                } else {
+                    t.tr("Refreshing…", "刷新中…")
+                },
+            )
+            .into_any_element()
+        } else {
+            secondary_btn(
+                t,
+                "live-providers-refresh",
+                t.tr("Refresh", "刷新"),
+                Some("RefreshIcon"),
+                cx,
+                |this, _, cx| this.refresh_live_providers(cx),
+            )
+            .into_any_element()
+        };
+
+        let header_text = page_header(
+            t,
+            t.tr("Model providers", "模型 API"),
+            t.tr(
+                "Configured third-party APIs and local proxies on this host. Binding or switching routes requires confirmation before future messages are redirected.",
+                "本机宿主已配置的第三方 API 与本地反代。绑定或切换默认路由前需明确确认目标，以免误改后续消息去向。",
+            ),
+        );
+        let header = if narrow {
+            col().gap(px(10.)).child(header_text).child(header_right)
+        } else {
+            row()
+                .justify_between()
+                .items_start()
+                .gap(px(12.))
+                .child(div().flex_1().min_w_0().child(header_text))
+                .child(div().flex_shrink_0().child(header_right))
+        };
+
+        let mut page = col().min_w_0().child(header);
+
+        if !ready {
+            return page.child(empty_state_card(
+                t,
+                "PlugSocketIcon",
+                t.tr("Host disconnected", "主机已断开"),
+                t.tr(
+                    "Reconnect to the local host to read configured model providers and agent bindings.",
+                    "重新连接本机宿主后即可读取已配置的模型 API 与智能体绑定。",
+                ),
+                Some(
+                    secondary_btn(
+                        t,
+                        "live-providers-reconnect",
+                        t.tr("Retry", "重试"),
+                        Some("RefreshIcon"),
+                        cx,
+                        |this, window, cx| this.retry_live(this.active, window, cx),
+                    )
+                    .into_any_element(),
+                ),
+            ));
+        }
+
+        let snapshot = self.live_providers.snapshot.clone();
+        let failed = self.live_providers.failed;
+        let last_error = self.live_providers.last_error.clone();
+        let selected_id = self.live_providers.selected_provider_id.clone();
+        let model_filter = self.live_providers.model_filter;
+        let confirm = self.live_providers.confirm.clone();
+
+        let Some(snapshot) = snapshot else {
+            if failed {
+                let reason = last_error.as_deref().map_or_else(
+                    || {
+                        t.tr(
+                            "Could not load model providers from the local host.",
+                            "无法从本机宿主读取模型 API 配置。",
+                        )
+                    },
+                    |code| safe_error_message(t, code),
+                );
+                return page.child(empty_state_card(
+                    t,
+                    "AlertCircleIcon",
+                    t.tr("Failed to load model providers", "读取模型 API 失败"),
+                    reason,
+                    Some(
+                        secondary_btn(
+                            t,
+                            "live-providers-retry-initial",
+                            t.tr("Retry", "重试"),
+                            Some("RefreshIcon"),
+                            cx,
+                            |this, _, cx| this.refresh_live_providers(cx),
+                        )
+                        .into_any_element(),
+                    ),
+                ));
+            }
+            return page.child(empty_state_card(
+                t,
+                "PlugSocketIcon",
+                t.tr("Loading model providers…", "正在读取模型 API…"),
+                t.tr(
+                    "Reading configured providers and agent bindings from the local host.",
+                    "正在从本机宿主读取已配置服务商与智能体绑定。",
+                ),
+                None,
+            ));
+        };
+
+        if let Some(code) = last_error.as_deref() {
+            page = page.child(render_error_banner(t, code, busy, cx));
+        }
+
+        if let Some(mutation) = confirm.as_ref()
+            && let Some(banner) = render_confirmation_card(t, narrow, &snapshot, mutation, cx)
+        {
+            page = page.child(banner);
+        }
+
+        if snapshot.providers.is_empty() {
+            return page.child(empty_state_card(
+                t,
+                "PlugSocketIcon",
+                t.tr("No model providers configured", "尚未配置模型 API"),
+                t.tr(
+                    "No model providers are configured on this host yet. Only already-configured host providers can be bound here.",
+                    "当前本机宿主中尚未配置模型 API。此处仅管理宿主已存在的服务商配置，不会在此采集或保存密钥。",
+                ),
+                Some(
+                    secondary_btn(
+                        t,
+                        "live-providers-refresh-empty",
+                        t.tr("Refresh", "刷新"),
+                        Some("RefreshIcon"),
+                        cx,
+                        |this, _, cx| this.refresh_live_providers(cx),
+                    )
+                    .into_any_element(),
+                ),
+            ));
+        }
+
+        page = page.child(render_providers_library(
+            t,
+            narrow,
+            &snapshot,
+            selected_id.as_deref(),
+            model_filter,
+            cx,
+        ));
+
+        page = page.child(group_head(
+            t,
+            t.tr("Agent routing bindings", "智能体路由绑定"),
+            Some(snapshot.agents.len()),
+            None,
+            Some(t.tr(
+                "Bind an existing provider to a compatible agent or switch its default route. Every change shows the target host and requires confirmation.",
+                "将已有服务商绑定到兼容智能体或切换其默认路由。每次更改都会提示目标主机并需要你确认。",
+            )),
+        ));
+
+        if snapshot.agents.is_empty() {
+            page = page.child(empty_state_card(
+                t,
+                "ComputerTerminal01Icon",
+                t.tr("No compatible agents found", "未找到支持模型 API 的智能体"),
+                t.tr(
+                    "No enabled local agents on this host support external model providers.",
+                    "当前本机宿主中没有已启用且支持外部模型 API 的智能体。",
+                ),
+                None,
+            ));
+        } else {
+            for agent_idx in 0..snapshot.agents.len() {
+                page = page.child(render_agent_card(t, narrow, busy, agent_idx, &snapshot, cx));
+            }
+        }
+
+        page
+    }
+}

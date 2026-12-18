@@ -3,8 +3,8 @@ use gpui::{Context, Pixels, Point, Window};
 use std::time::Duration;
 
 mod history;
-pub(crate) use history::History;
-use history::Place;
+pub(crate) use history::{History, SubPage};
+use history::{Place, normalize_subpage};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Overlay {
@@ -37,8 +37,18 @@ impl Page {
 
 impl Workbench {
     fn place(&self) -> Place {
+        let subpage = if self.live.is_some() {
+            match self.page {
+                Page::Overview if self.live_tasks.visible => SubPage::Tasks,
+                Page::Marketplace if self.live_workflows.visible => SubPage::Workflows,
+                _ => SubPage::Root,
+            }
+        } else {
+            SubPage::Root
+        };
         Place {
             page: self.page,
+            subpage,
             session: self.active,
             settings: (self.overlay == Some(Overlay::Settings)).then_some(self.settings.section),
         }
@@ -61,11 +71,16 @@ impl Workbench {
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
         self.layout.maximized = false;
-        self.page = if self.live.is_some() && !place.page.available_in_live() {
+        let live = self.live.is_some();
+        let page = if live && !place.page.available_in_live() {
             Page::Chat
         } else {
             place.page
         };
+        let subpage = normalize_subpage(page, place.subpage, live);
+        self.page = page;
+        self.live_workflows.visible = subpage == SubPage::Workflows;
+        self.live_tasks.visible = subpage == SubPage::Tasks;
         self.split.navigate(place.session);
         if place.session != self.active {
             let previous = self.active;
@@ -119,6 +134,7 @@ impl Workbench {
             self.visit(
                 Place {
                     page,
+                    subpage: SubPage::Root,
                     session: self.active,
                     settings: None,
                 },
@@ -126,6 +142,30 @@ impl Workbench {
                 cx,
             );
         }
+    }
+
+    pub(crate) fn navigate_subpage(
+        &mut self,
+        page: Page,
+        subpage: SubPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_some() && !page.available_in_live() {
+            self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
+            return;
+        }
+        let subpage = normalize_subpage(page, subpage, self.live.is_some());
+        self.visit(
+            Place {
+                page,
+                subpage,
+                session: self.active,
+                settings: None,
+            },
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -169,6 +209,7 @@ impl Workbench {
             self.visit(
                 Place {
                     page: Page::Chat,
+                    subpage: SubPage::Root,
                     session: index,
                     settings: None,
                 },
@@ -350,7 +391,10 @@ impl Workbench {
                 self.new_session(None, window, cx);
             }
         }
-        if self.page != place.page || self.place().settings != place.settings {
+        if self.page != place.page
+            || self.place().subpage != place.subpage
+            || self.place().settings != place.settings
+        {
             self.restore(
                 Place {
                     session: self.active,
