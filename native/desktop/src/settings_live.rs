@@ -13,12 +13,14 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
 mod agents;
+mod board_view;
 mod close;
 mod onboarding;
 mod split;
 mod updates;
 
 pub(crate) use agents::*;
+use board_view::LiveBoardViewState;
 pub(crate) use onboarding::LiveOnboardingStep;
 use onboarding::{LiveOnboardingState, WireOnboarding};
 use split::LiveSplitState;
@@ -253,6 +255,8 @@ pub(super) struct Snapshot {
     last_project: Option<String>,
     #[serde(default, rename = "lastSplit")]
     pub(super) last_split: Option<Value>,
+    #[serde(default, rename = "boardView")]
+    pub(super) board_view: Option<Value>,
     pub(super) general: General,
     #[serde(rename = "idleSessions", default)]
     idle_sessions: IdleSessions,
@@ -796,6 +800,7 @@ pub(crate) struct State {
     pub(crate) agents_extra: LiveAgentsExtra,
     pub(crate) onboarding: LiveOnboardingState,
     pub(super) split: LiveSplitState,
+    board_view: LiveBoardViewState,
 }
 
 impl State {
@@ -867,6 +872,7 @@ impl State {
         self.agents_extra.clear();
         self.onboarding.disconnected();
         self.split.disconnected();
+        self.board_view.disconnected();
     }
 
     pub(crate) fn active_agent_action(&self) -> Option<&'static str> {
@@ -1308,6 +1314,10 @@ impl Workbench {
                         self.live_settings.confirmed_revision,
                         &data,
                     );
+                    let ext_board_view = board_view::external_board_view_update(
+                        self.live_settings.confirmed_revision,
+                        &data,
+                    );
                     if updates::apply_external_update(
                         &mut self.live_settings,
                         &mut self.settings,
@@ -1317,6 +1327,9 @@ impl Workbench {
                         if self.page == Page::Usage && self.live_usage.dirty {
                             self.ensure_live_usage_loaded(cx);
                         }
+                    }
+                    if let Some((view, rev)) = ext_board_view {
+                        self.handle_external_board_view_update(view, rev, cx);
                     }
                     if let Some(wire) = ext_onboarding {
                         self.handle_external_onboarding_update(wire, window, cx);
@@ -1370,6 +1383,9 @@ impl Workbench {
             return;
         }
         if self.handle_remember_split_response(token, &result, cx) {
+            return;
+        }
+        if self.handle_remember_board_view_response(token, &result, cx) {
             return;
         }
         if self.live_settings.today_token == Some(token) {
@@ -1542,6 +1558,7 @@ impl Workbench {
                     self.live_settings.confirmed_revision = Some(rev);
                 }
                 self.install_preferences(&saved, window, cx);
+                self.apply_initial_live_board_view(&saved, cx);
                 self.sync_live_settings(cx);
                 let can_open_onboarding = self.restore_live_selection(&saved, window, cx);
                 self.handle_initial_live_onboarding(&saved, can_open_onboarding, cx);

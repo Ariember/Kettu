@@ -7,6 +7,8 @@ use gpui::{
 pub const GAP: f32 = 8.;
 pub const HEADER: f32 = 52.;
 pub const BAND: f32 = if cfg!(target_os = "macos") { 0. } else { 40. };
+pub(crate) const MIN_FLOATING_BOARD_STAGE_PX: f32 = 720.;
+pub(crate) const WIDE_BOARD_WINDOW_PX: f32 = 1100.;
 const SIDEBAR: f32 = 272.;
 const MIN_SHEET: f32 = 360.;
 const NARROW: f32 = 760.;
@@ -53,6 +55,7 @@ pub struct Layout {
     grab: Option<(f32, f32)>,
     pub maximized: bool,
     pub tabs_menu: bool,
+    pub(crate) board_last_open: bool,
 }
 
 impl Default for Layout {
@@ -69,6 +72,7 @@ impl Default for Layout {
             grab: None,
             maximized: false,
             tabs_menu: false,
+            board_last_open: false,
         }
     }
 }
@@ -85,6 +89,11 @@ pub struct Panel {
     pub current: Option<Pane>,
     last: Pane,
     pub tabs: Vec<Pane>,
+    pub(crate) floating_board_open: bool,
+    pub(crate) floating_board_auto_hidden: bool,
+    board_draft_seen: bool,
+    board_default_applied: bool,
+    board_draft_choice: Option<bool>,
 }
 
 impl Default for Panel {
@@ -93,6 +102,11 @@ impl Default for Panel {
             current: None,
             last: Pane::Surfaces,
             tabs: vec![],
+            floating_board_open: false,
+            floating_board_auto_hidden: false,
+            board_draft_seen: false,
+            board_default_applied: false,
+            board_draft_choice: None,
         }
     }
 }
@@ -134,6 +148,118 @@ impl Panel {
             self.tabs.remove(from);
             self.tabs.insert(to, tab);
         }
+    }
+
+    /// Mirrors `reconcileFloatingBoardSidePanelTransition` in `src/shared/floating-board-auto-hide.ts`.
+    pub(crate) fn reconcile_side_panel_transition(
+        &mut self,
+        was_side_open: bool,
+        is_side_open: bool,
+        auto_hide_enabled: bool,
+        floating: bool,
+    ) {
+        if !auto_hide_enabled || !floating {
+            self.floating_board_auto_hidden = false;
+        } else if !was_side_open && is_side_open {
+            if self.floating_board_open {
+                self.floating_board_open = false;
+                self.floating_board_auto_hidden = true;
+            } else {
+                self.floating_board_auto_hidden = false;
+            }
+        } else if was_side_open && !is_side_open {
+            if self.floating_board_auto_hidden {
+                self.floating_board_open = true;
+                self.floating_board_auto_hidden = false;
+            }
+        } else if !is_side_open || (self.floating_board_open && self.floating_board_auto_hidden) {
+            self.floating_board_auto_hidden = false;
+        }
+    }
+
+    /// Mirrors `applyManualFloatingBoardChange` in `src/shared/floating-board-auto-hide.ts`.
+    /// Returns `(next_open, should_collapse_side_panel)`.
+    pub(crate) fn apply_manual_floating_board(
+        &mut self,
+        open: Option<bool>,
+        auto_hide_enabled: bool,
+        side_panel_open: bool,
+    ) -> (bool, bool) {
+        let next_open = open.unwrap_or(!self.floating_board_open);
+        self.floating_board_open = next_open;
+        self.floating_board_auto_hidden = false;
+        let should_collapse_side_panel = next_open && auto_hide_enabled && side_panel_open;
+        (next_open, should_collapse_side_panel)
+    }
+
+    /// Mirrors `applyNewSessionFloatingBoardDefault` in `src/shared/floating-board-auto-hide.ts`.
+    pub(crate) fn apply_new_session_floating_default(
+        &mut self,
+        side_panel_open: bool,
+        auto_hide_enabled: bool,
+    ) {
+        if self.floating_board_open || self.floating_board_auto_hidden {
+            return;
+        }
+        if auto_hide_enabled && side_panel_open {
+            self.floating_board_auto_hidden = true;
+        } else {
+            self.floating_board_open = true;
+        }
+    }
+
+    /// Undocks `Pane::Board` into floating mode, returning whether the side panel became closed.
+    pub(crate) fn migrate_board_to_floating(&mut self) -> bool {
+        self.floating_board_auto_hidden = false;
+        let was_active = self.current == Some(Pane::Board);
+        if let Some(index) = self.tabs.iter().position(|&p| p == Pane::Board) {
+            self.tabs.remove(index);
+            if self.last == Pane::Board {
+                self.last = self
+                    .tabs
+                    .get(index)
+                    .or_else(|| self.tabs.last())
+                    .copied()
+                    .unwrap_or(Pane::Surfaces);
+            }
+        }
+        if was_active {
+            self.current = None;
+            self.floating_board_open = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Docks an open floating board back into the side panel when no other side pane is showing.
+    pub(crate) fn migrate_board_to_side(&mut self) -> bool {
+        let was_floating = self.floating_board_open;
+        self.floating_board_open = false;
+        self.floating_board_auto_hidden = false;
+        if was_floating && self.current.is_none() {
+            self.select(Some(Pane::Board));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Mirrors `shouldAutoOpenNewSessionBoard` in upstream `stores/view.ts:4281`.
+pub(crate) fn should_auto_open_new_session_board(
+    mode: usize,
+    board_last_open: bool,
+    viewport_width: f32,
+    narrow: bool,
+) -> bool {
+    if mode == 0 || narrow || viewport_width < WIDE_BOARD_WINDOW_PX {
+        return false;
+    }
+    match mode {
+        1 => true,
+        2 => board_last_open,
+        _ => false,
     }
 }
 
@@ -298,16 +424,224 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn board_uses_floating(&self, index: usize) -> bool {
+        self.settings.board_placement_floating
+            && self
+                .sessions
+                .get(index)
+                .is_some_and(|s| !s.is_draft() && !s.archived)
+    }
+
+    pub(crate) fn board_is_open(&self, index: usize) -> bool {
+        let Some(session) = self.sessions.get(index) else {
+            return false;
+        };
+        let side_open = if index == self.active {
+            self.pane == Some(Pane::Board)
+        } else {
+            session.panel.current == Some(Pane::Board)
+        };
+        if self.board_uses_floating(index) {
+            session.panel.floating_board_open || side_open
+        } else {
+            side_open
+        }
+    }
+
+    fn collapse_side_pane_for_floating_board(&mut self, cx: &mut Context<Self>) {
+        self.pane = None;
+        self.tab_strip.dismiss();
+        self.tab_strip.used = false;
+        self.sessions[self.active].panel.select(None);
+        self.sync_request_panel(cx);
+        self.sync_working_diff(cx);
+        self.layout.tabs_menu = false;
+        self.layout.maximized = false;
+    }
+
+    pub(crate) fn toggle_board(
+        &mut self,
+        explicit: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != crate::Page::Chat {
+            return;
+        }
+        let id = self.active;
+        if self.board_uses_floating(id) {
+            if self.pane == Some(Pane::Board) {
+                let next_open = explicit.unwrap_or(false);
+                self.collapse_side_pane_for_floating_board(cx);
+                let panel = &mut self.sessions[id].panel;
+                panel.migrate_board_to_floating();
+                panel.floating_board_open = next_open;
+                panel.floating_board_auto_hidden = false;
+                self.layout.board_last_open = next_open;
+                self.remember_live_board_view(cx);
+                cx.notify();
+                return;
+            }
+            let side_panel_open = self.pane.is_some();
+            let auto_hide = self.settings.auto_hide_floating_board;
+            let (next_open, collapse_side) = self.sessions[id].panel.apply_manual_floating_board(
+                explicit,
+                auto_hide,
+                side_panel_open,
+            );
+            if collapse_side {
+                self.collapse_side_pane_for_floating_board(cx);
+            }
+            self.layout.board_last_open = next_open;
+            self.remember_live_board_view(cx);
+            cx.notify();
+            return;
+        }
+        let currently_open = self.pane == Some(Pane::Board);
+        let next_open = explicit.unwrap_or(!currently_open);
+        if self.sessions[id].is_draft() {
+            self.sessions[id].panel.board_draft_choice = Some(next_open);
+        }
+        self.layout.board_last_open = next_open;
+        if next_open {
+            self.activate_tab(Pane::Board, window, cx);
+        } else if currently_open {
+            self.show_pane(None, cx);
+            self.focus_panel(window, cx);
+        }
+        self.remember_live_board_view(cx);
+    }
+
+    pub(crate) fn set_board_placement(&mut self, floating: bool, cx: &mut Context<Self>) {
+        if self.settings.board_placement_floating == floating {
+            return;
+        }
+        self.settings.board_placement_floating = floating;
+        let active = self.active;
+        if floating {
+            for (idx, session) in self.sessions.iter_mut().enumerate() {
+                session.panel.floating_board_auto_hidden = false;
+                if session.is_draft() || session.archived {
+                    continue;
+                }
+                if idx == active && self.pane == Some(Pane::Board) {
+                    session.panel.current = Some(Pane::Board);
+                }
+                if session.panel.migrate_board_to_floating() && idx == active {
+                    self.pane = session.panel.current;
+                    if self.pane.is_none() {
+                        self.layout.maximized = false;
+                    }
+                }
+            }
+        } else {
+            for (idx, session) in self.sessions.iter_mut().enumerate() {
+                if idx == active && self.pane.is_some() {
+                    session.panel.current = self.pane;
+                }
+                if session.panel.migrate_board_to_side() && idx == active {
+                    self.pane = Some(Pane::Board);
+                    self.layout.maximized = false;
+                }
+            }
+        }
+        self.remember_live_board_view(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_new_session_board(&mut self, mode: usize, cx: &mut Context<Self>) {
+        let normalized = if mode <= 2 { mode } else { 0 };
+        if self.settings.new_session_board == normalized {
+            return;
+        }
+        self.settings.new_session_board = normalized;
+        self.remember_live_board_view(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_auto_hide_floating_board(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.auto_hide_floating_board = enabled;
+        if !enabled {
+            for session in &mut self.sessions {
+                session.panel.floating_board_auto_hidden = false;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies the new-session board default exactly once when a draft transitions into
+    /// a newly created formal session on a wide viewport (`>= 1100px`). Never triggers
+    /// when opening an already-existing historical session, and performs zero writes on
+    /// steady-state frames.
+    pub(crate) fn sync_new_session_board_default(&mut self, viewport_width: f32) {
+        let id = self.active;
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let is_draft = session.is_draft();
+        let archived = session.archived;
+        let panel = &mut self.sessions[id].panel;
+        if is_draft {
+            if !panel.board_draft_seen {
+                panel.board_draft_seen = true;
+            }
+            return;
+        }
+        if !panel.board_draft_seen || panel.board_default_applied {
+            return;
+        }
+        panel.board_draft_seen = false;
+        panel.board_default_applied = true;
+        if archived || panel.board_draft_choice.is_some() {
+            return;
+        }
+        let narrow = viewport_width < NARROW;
+        if !should_auto_open_new_session_board(
+            self.settings.new_session_board,
+            self.layout.board_last_open,
+            viewport_width,
+            narrow,
+        ) {
+            return;
+        }
+        if self.settings.board_placement_floating {
+            let side_open = self.pane.is_some();
+            let auto_hide = self.settings.auto_hide_floating_board;
+            self.sessions[id]
+                .panel
+                .apply_new_session_floating_default(side_open, auto_hide);
+        } else if self.pane.is_none() {
+            self.pane = Some(Pane::Board);
+            self.sessions[id].panel.select(Some(Pane::Board));
+            self.layout.maximized = false;
+        }
+    }
+
     pub(crate) fn show_pane(&mut self, pane: Option<Pane>, cx: &mut Context<Self>) {
         if self.live.is_some() && pane.is_some_and(|tab| !tab.available_in_live()) {
             self.layout.tabs_menu = false;
             self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
             return;
         }
+        let was_side_open = self.pane.is_some();
         self.pane = pane;
         self.tab_strip.dismiss();
         self.tab_strip.used = pane.is_some();
         self.sessions[self.active].panel.select(pane);
+        let floating = self.board_uses_floating(self.active);
+        let auto_hide = self.settings.auto_hide_floating_board;
+        let panel = &mut self.sessions[self.active].panel;
+        if pane == Some(Pane::Board) {
+            panel.floating_board_open = false;
+            panel.floating_board_auto_hidden = false;
+        } else {
+            panel.reconcile_side_panel_transition(
+                was_side_open,
+                pane.is_some(),
+                auto_hide,
+                floating,
+            );
+        }
         self.sync_request_panel(cx);
         self.sync_working_diff(cx);
         self.layout.tabs_menu = false;
@@ -379,6 +713,10 @@ impl Workbench {
             self.focus_panel(window, cx);
         } else {
             cx.notify();
+        }
+        if tab == Pane::Board && !self.board_uses_floating(self.active) {
+            self.layout.board_last_open = false;
+            self.remember_live_board_view(cx);
         }
     }
 
@@ -609,5 +947,109 @@ mod tests {
         assert!(!layout.show_expand_pane(640.));
         let wide = layout.frame(1280., 820., Some(Pane::Files));
         assert!(wide.content >= MIN_SHEET && wide.panel >= MIN_SHEET);
+    }
+
+    #[test]
+    fn floating_board_auto_hide_reconciles_open_switch_close_and_manual_override() {
+        let mut panel = Panel::default();
+        assert!(!panel.floating_board_open && !panel.floating_board_auto_hidden);
+
+        // Manual open when no side panel is open.
+        assert_eq!(
+            panel.apply_manual_floating_board(None, true, false),
+            (true, false)
+        );
+        assert!(panel.floating_board_open && !panel.floating_board_auto_hidden);
+
+        // Opening a side panel auto-hides the floating board.
+        panel.reconcile_side_panel_transition(false, true, true, true);
+        assert!(!panel.floating_board_open && panel.floating_board_auto_hidden);
+
+        // Switching tabs while side panel stays open preserves auto-hidden marker.
+        panel.reconcile_side_panel_transition(true, true, true, true);
+        assert!(!panel.floating_board_open && panel.floating_board_auto_hidden);
+
+        // Closing the side panel restores the floating board automatically.
+        panel.reconcile_side_panel_transition(true, false, true, true);
+        assert!(panel.floating_board_open && !panel.floating_board_auto_hidden);
+
+        // Opening side panel again -> explicit manual close clears auto-hidden so later close stays closed.
+        panel.reconcile_side_panel_transition(false, true, true, true);
+        assert!(panel.floating_board_auto_hidden);
+        assert_eq!(
+            panel.apply_manual_floating_board(Some(false), true, true),
+            (false, false)
+        );
+        assert!(!panel.floating_board_open && !panel.floating_board_auto_hidden);
+        panel.reconcile_side_panel_transition(true, false, true, true);
+        assert!(!panel.floating_board_open && !panel.floating_board_auto_hidden);
+
+        // Manual open while a side panel is open signals mutual-exclusion collapse when auto-hide is enabled.
+        assert_eq!(
+            panel.apply_manual_floating_board(Some(true), true, true),
+            (true, true)
+        );
+        assert!(panel.floating_board_open && !panel.floating_board_auto_hidden);
+        assert_eq!(
+            panel.apply_manual_floating_board(Some(true), false, true),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn new_session_board_default_respects_mode_width_and_side_panel() {
+        let default_mode = crate::settings::Settings::default().new_session_board;
+        assert_eq!(default_mode, 0);
+        assert!(!Layout::default().board_last_open);
+        assert!(!should_auto_open_new_session_board(
+            default_mode,
+            true,
+            1400.,
+            false
+        ));
+        assert!(!should_auto_open_new_session_board(99, true, 1400., false));
+        assert!(!should_auto_open_new_session_board(0, true, 1400., false));
+        assert!(!should_auto_open_new_session_board(1, false, 1099., false));
+        assert!(!should_auto_open_new_session_board(1, false, 1200., true));
+        assert!(should_auto_open_new_session_board(1, false, 1100., false));
+        assert!(!should_auto_open_new_session_board(2, false, 1280., false));
+        assert!(should_auto_open_new_session_board(2, true, 1280., false));
+
+        // When a side panel is already open and auto-hide is enabled, new-session default records auto-hidden.
+        let mut with_side = Panel::default();
+        with_side.apply_new_session_floating_default(true, true);
+        assert!(!with_side.floating_board_open && with_side.floating_board_auto_hidden);
+        with_side.reconcile_side_panel_transition(true, false, true, true);
+        assert!(with_side.floating_board_open && !with_side.floating_board_auto_hidden);
+
+        // When no side panel is open, new-session default opens immediately.
+        let mut clean = Panel::default();
+        clean.apply_new_session_floating_default(false, true);
+        assert!(clean.floating_board_open && !clean.floating_board_auto_hidden);
+    }
+
+    #[test]
+    fn board_placement_migration_preserves_other_tabs_and_never_duplicates() {
+        // Active Board tab undocks to floating and keeps other tabs intact.
+        let mut panel = Panel::default();
+        panel.select(Some(Pane::Files));
+        panel.select(Some(Pane::Board));
+        assert!(panel.migrate_board_to_floating());
+        assert_eq!(panel.current, None);
+        assert_eq!(panel.tabs, vec![Pane::Files]);
+        assert!(panel.floating_board_open && !panel.floating_board_auto_hidden);
+
+        // Switching back to Side mode docks Board when no other side pane is showing.
+        assert!(panel.migrate_board_to_side());
+        assert_eq!(panel.current, Some(Pane::Board));
+        assert!(!panel.floating_board_open);
+        assert_eq!(panel.tabs, vec![Pane::Files, Pane::Board]);
+
+        // Background Board tab removed cleanly without disrupting active Files pane or opening floating.
+        panel.select(Some(Pane::Files));
+        assert!(!panel.migrate_board_to_floating());
+        assert_eq!(panel.current, Some(Pane::Files));
+        assert_eq!(panel.tabs, vec![Pane::Files]);
+        assert!(!panel.floating_board_open);
     }
 }

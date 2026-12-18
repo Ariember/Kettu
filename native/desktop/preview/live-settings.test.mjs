@@ -2039,6 +2039,134 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       await splitClient.close()
       await rm(splitProfile, { recursive: true, force: true, maxRetries: 3 })
     }
+
+    // Board view persistence: validates placement/newSession/lastOpen, never writes host settings,
+    // deduplicates, preserves final state under rapid concurrent writes, survives restoreLastSession
+    // toggles, and ignores corrupt/missing on-disk values without migration or blocking startup.
+    const boardProfile = await mkdtemp(join(tmpdir(), 'kettu-live-board-view-'))
+    const boardFrames = []
+    const boardHostApplies = []
+    let boardToken = 0
+    const boardSettings = new LiveSettings(boardProfile, 'en')
+    const boardPort = {
+      request: async (method) => {
+        if (method === 'projects.list') return []
+        if (method === 'agents.list') return []
+        if (method === 'sessions.list') return []
+        return undefined
+      },
+      subscribe: () => () => {},
+    }
+    const boardClient = new LiveClient(boardPort, (frame) => boardFrames.push(frame), {
+      profile: boardProfile,
+      settings: boardSettings,
+      agentsReady: () => Promise.resolve(),
+    })
+    const invokeBoard = async (data) => {
+      const token = (boardToken += 1)
+      boardClient.processLine(
+        JSON.stringify({ v: 1, id: 2, op: 'service', service: 'settings', token, data }),
+      )
+      await boardClient.drain()
+      return boardFrames.find((frame) => frame.token === token)
+    }
+    try {
+      await boardSettings.load()
+      await boardSettings.bind(async (next) => {
+        boardHostApplies.push(next)
+      })
+      await boardClient.start()
+
+      const initialBoard = (await invokeBoard(get)).data
+      assert.equal(initialBoard.boardView, null)
+
+      const firstView = { placement: 'side', newSession: 'last', lastOpen: true }
+      const firstReply = (await invokeBoard({ action: 'rememberBoardView', boardView: firstView }))
+        .data
+      assert.equal(firstReply.remembered, true)
+      assert.deepEqual(firstReply.boardView, firstView)
+      assert.equal(boardHostApplies.length, 0)
+
+      // Deduplicate identical write without bumping revision or touching host settings.
+      const dedupReply = (await invokeBoard({ action: 'rememberBoardView', boardView: firstView }))
+        .data
+      assert.equal(dedupReply.revision, firstReply.revision)
+      assert.equal(boardHostApplies.length, 0)
+
+      // Reject invalid boardView payloads and reject boardView inside ordinary patch.
+      for (const badView of [
+        null,
+        {},
+        { placement: 'side', newSession: 'last' },
+        { placement: 'top', newSession: 'last', lastOpen: true },
+        { placement: 'floating', newSession: 'always', lastOpen: true },
+        { placement: 'floating', newSession: 'off', lastOpen: 'yes' },
+        { placement: 'floating', newSession: 'off', lastOpen: false, extra: 1 },
+      ]) {
+        assert.equal(
+          (await invokeBoard({ action: 'rememberBoardView', boardView: badView })).error,
+          'invalid_request',
+        )
+      }
+      assert.equal(
+        (
+          await invokeBoard({
+            action: 'rememberBoardView',
+            boardView: firstView,
+            extra: true,
+          })
+        ).error,
+        'invalid_request',
+      )
+      assert.equal(
+        (await invokeBoard({ action: 'patch', patch: { boardView: firstView } })).error,
+        'unexpected_field',
+      )
+
+      // Rapid sequential writes + interleaved preference patch preserve final boardView state.
+      const finalView = { placement: 'floating', newSession: 'off', lastOpen: false }
+      const [r1, r2, r3] = await Promise.all([
+        boardSettings.rememberBoardView({ placement: 'side', newSession: 'wide', lastOpen: true }),
+        boardSettings.handle(0, 99, {
+          action: 'patch',
+          patch: { general: { language: 'zh-CN', restoreLastSession: false } },
+        }),
+        boardSettings.rememberBoardView(finalView),
+      ])
+      assert.ok(r3.revision > r1.revision)
+      assert.equal(r2.general.language, 'zh-CN')
+      assert.deepEqual(r3.boardView, finalView)
+
+      // Reload verifies boardView survives restoreLastSession: false and preserves language.
+      const reloadedBoard = new LiveSettings(boardProfile, 'en')
+      await reloadedBoard.load()
+      const reloadedBoardWire = await reloadedBoard.handle(0, 1, get)
+      assert.deepEqual(reloadedBoardWire.boardView, finalView)
+      assert.equal(reloadedBoardWire.general.language, 'zh-CN')
+      assert.equal(reloadedBoardWire.general.restoreLastSession, false)
+
+      // Corrupt on-disk boardView does not block startup or clobber other settings.
+      const boardDisk = JSON.parse(await readFile(join(boardProfile, 'settings.json'), 'utf8'))
+      await writeFile(
+        join(boardProfile, 'settings.json'),
+        JSON.stringify({ ...boardDisk, boardView: { placement: 'broken', lastOpen: 1 } }) + '\n',
+      )
+      const recoveredBoard = new LiveSettings(boardProfile, 'en')
+      await recoveredBoard.load()
+      const recoveredBoardWire = await recoveredBoard.handle(0, 1, get)
+      assert.equal(recoveredBoardWire.boardView, null)
+      assert.equal(recoveredBoardWire.general.language, 'zh-CN')
+
+      // Legacy profile missing boardView loads cleanly without migration.
+      delete boardDisk.boardView
+      await writeFile(join(boardProfile, 'settings.json'), JSON.stringify(boardDisk) + '\n')
+      const legacyNoBoard = new LiveSettings(boardProfile, 'en')
+      await legacyNoBoard.load()
+      assert.equal((await legacyNoBoard.handle(0, 1, get)).boardView, null)
+    } finally {
+      await boardClient.close()
+      await rm(boardProfile, { recursive: true, force: true, maxRetries: 3 })
+    }
   } finally {
     await client.close()
     await rm(profile, { recursive: true, force: true, maxRetries: 3 })

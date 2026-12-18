@@ -595,7 +595,7 @@ impl Default for Settings {
             expand_long_code_blocks: false,
             board_placement_floating: true,
             auto_hide_floating_board: true,
-            new_session_board: 1,
+            new_session_board: 0,
 
             test_notifications_sent: 0,
             notify_turn_done: true,

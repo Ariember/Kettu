@@ -1758,8 +1758,7 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
         ],
         cx,
         |this, val, _, cx| {
-            this.settings.board_placement_floating = val;
-            cx.notify();
+            this.set_board_placement(val, cx);
         },
     );
 
@@ -1774,8 +1773,7 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
         ],
         cx,
         |this, val, _, cx| {
-            this.settings.new_session_board = val;
-            cx.notify();
+            this.set_new_session_board(val, cx);
         },
     );
 
@@ -1988,10 +1986,10 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
                     "conv-web-previews",
                     flashed,
                     false,
-                    t.tr("Automatic web link previews", "自动网页链接预览"),
+                    t.tr("Web link summaries", "网页外链文字摘要"),
                     Some(t.tr(
-                        "Fetch title, summary, and cover image for public web links scrolled into view.",
-                        "当回复中的公开网页链接滚动到视野内时，自动获取页面标题、摘要和封面图。",
+                        "Fetch a text summary on demand in the session link confirmation dialog. Contacts the target website.",
+                        "在会话外链确认框中按需获取页面文字摘要，会联系目标网站。",
                     )),
                     switch_btn(
                         t,
@@ -2067,32 +2065,30 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
         .child(group_head(t, t.tr("Board", "看板"), None, None, None))
         .child(
             card(t, false)
-                .when(!live, |el| {
-                    el.child(setting_row(
-                        t,
-                        "conv-board-placement",
-                        flashed,
-                        true,
-                        t.tr("Board placement", "看板显示位置"),
-                        Some(t.tr(
-                            "Float independent cards on the right or merge into the right Side panel.",
-                            "默认在对话右侧空白区以多张独立卡片悬浮，也可以合并至右侧 Side 标签栏。",
-                        )),
-                        board_place_seg,
-                    ))
-                })
+                .child(setting_row(
+                    t,
+                    "conv-board-placement",
+                    flashed,
+                    true,
+                    t.tr("Board placement", "看板显示位置"),
+                    Some(t.tr(
+                        "Float cards on the right of the conversation or dock in the right Side panel.",
+                        "默认在对话右侧空白区悬浮展示，也可以停靠至右侧 Side 标签栏。",
+                    )),
+                    board_place_seg,
+                ))
                 .child(setting_row(
                     t,
                     "conv-board-autohide",
                     flashed,
-                    live,
+                    false,
                     t.tr(
                         "Auto-hide floating board when opening side panel",
                         "展开右侧边面板时自动隐藏悬浮看板",
                     ),
-                    Some(if live || this.settings.board_placement_floating {
+                    Some(if this.settings.board_placement_floating {
                         t.tr(
-                            "Temporarily hide floating cards when Files, Git, or Terminal opens.",
+                            "Temporarily hide the floating board when Files, Git, or Terminal opens.",
                             "展开文件、Git、终端等右侧边面板时自动临时收起悬浮看板。",
                         )
                     } else {
@@ -2105,29 +2101,28 @@ pub(crate) fn render_conversation_page(this: &mut Workbench, cx: &mut Context<Wo
                         t,
                         "sw-board-autohide",
                         this.settings.auto_hide_floating_board,
-                        !live && !this.settings.board_placement_floating,
+                        !this.settings.board_placement_floating,
                         cx,
                         |this, _, cx| {
-                            this.settings.auto_hide_floating_board =
-                                !this.settings.auto_hide_floating_board;
-                            cx.notify();
+                            this.set_auto_hide_floating_board(
+                                !this.settings.auto_hide_floating_board,
+                                cx,
+                            );
                         },
                     ),
                 ))
-                .when(!live, |el| {
-                    el.child(setting_row(
-                        t,
-                        "conv-board-new-session",
-                        flashed,
-                        false,
-                        t.tr("Open board on new session", "新会话默认打开看板"),
-                        Some(t.tr(
-                            "Whether new sessions open the board automatically.",
-                            "控制新建会话时是否自动展开右侧看板。",
-                        )),
-                        new_board_seg,
-                    ))
-                }),
+                .child(setting_row(
+                    t,
+                    "conv-board-new-session",
+                    flashed,
+                    false,
+                    t.tr("Open board on new session", "新会话默认打开看板"),
+                    Some(t.tr(
+                        "Whether new sessions open the board automatically on wide windows.",
+                        "控制新建会话在宽窗口下是否自动展开右侧看板。",
+                    )),
+                    new_board_seg,
+                )),
         )
         .child(group_head(t, t.tr("Questions", "问答"), None, None, None))
         .child(card(t, false).child(setting_row(

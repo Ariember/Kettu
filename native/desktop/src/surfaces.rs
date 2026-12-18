@@ -238,6 +238,10 @@ impl Workbench {
         }
         self.focus.focus(window, cx);
         match tab {
+            Pane::Board => {
+                self.layout.tabs_menu = false;
+                self.toggle_board(Some(true), window, cx);
+            }
             Pane::Files if self.live.is_some() && self.sessions[self.active].project.is_empty() => {
                 self.layout.tabs_menu = false;
                 self.prompt_open_project(window, cx);

@@ -12,6 +12,7 @@ use gpui_component::{Icon, IconName, Sizable, tooltip::Tooltip};
 use std::time::Duration;
 
 mod dialogs;
+pub(crate) mod floating_board;
 pub(crate) mod glide;
 pub(crate) mod greeting;
 pub(crate) mod narrow;
@@ -103,6 +104,9 @@ impl Render for Workbench {
                 root = root.child(self.title_bar(0., true, window, cx));
             }
         } else {
+            if self.page == Page::Chat {
+                self.sync_new_session_board_default(w);
+            }
             let pane = if self.page == Page::Chat {
                 self.pane
             } else {
@@ -661,16 +665,23 @@ impl Workbench {
                 }),
         );
         if !session.messages.is_empty() || !session.project.is_empty() {
-            for (tab, id) in [(Pane::Board, "session-board"), (Pane::Files, "show-files")] {
-                head = head.child(
-                    button(id, tab.icon(), tab.label(t), t)
-                        .when(pane == Some(tab), |b| b.bg(t.c("shell-select")))
+            head = head
+                .child(
+                    button("session-board", Pane::Board.icon(), Pane::Board.label(t), t)
+                        .when(self.board_is_open(index), |b| b.bg(t.c("shell-select")))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus_split(index, window, cx);
-                            this.toggle_tab(tab, window, cx);
+                            this.toggle_board(None, window, cx);
+                        })),
+                )
+                .child(
+                    button("show-files", Pane::Files.icon(), Pane::Files.label(t), t)
+                        .when(pane == Some(Pane::Files), |b| b.bg(t.c("shell-select")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_split(index, window, cx);
+                            this.toggle_tab(Pane::Files, window, cx);
                         })),
                 );
-            }
         }
         if self.split.is_split() {
             head = head.child(
@@ -725,9 +736,18 @@ impl Workbench {
         let t = self.theme;
         let focused = self.active == index;
         let empty = self.sessions[index].is_draft();
+        let show_floating_board = focused
+            && !empty
+            && self.board_uses_floating(index)
+            && self.sessions[index].panel.floating_board_open
+            && self.pane != Some(Pane::Board);
+        let float_layout = show_floating_board
+            .then(|| floating_board::compute_layout(width))
+            .flatten();
+        let stage_width = float_layout.map_or(width, |fl| fl.thread_width);
         // The start screen has 24px side insets. Active turns reserve 32px for width grips.
         let insets = if empty { 48. } else { 64. };
-        let available = (width - insets - crate::thread::SCROLLBAR_GUTTER).max(1.);
+        let available = (stage_width - insets - crate::thread::SCROLLBAR_GUTTER).max(1.);
         let column = if empty {
             available.min(672.)
         } else {
@@ -869,17 +889,46 @@ impl Workbench {
                     .child(self.column_edge(false, column, available, cx))
                     .child(self.column_edge(true, column, available, cx));
             }
+            if let Some(fl) = float_layout.filter(|fl| fl.overlay) {
+                let card_h = floating_board::overlay_card_height(height);
+                thread = thread.child(div().absolute().top(px(8.)).right(px(12.)).child(
+                    self.render_floating_board_card(fl.rail_width, card_h, true, window, cx),
+                ));
+            }
             stage = stage.child(thread);
         }
-        stage
+        let stage = stage
             .child(col().w(px(column)).flex_shrink_0().child(if focused {
                 self.render_composer(column, available_height.max(1.), window, cx)
                     .into_any_element()
             } else {
                 self.render_secondary_composer(index, column, available_height.max(1.), window, cx)
             }))
-            .when_some(start_list_el, |el, list| el.child(list))
-            .into_any_element()
+            .when_some(start_list_el, |el, list| el.child(list));
+        if let Some(fl) = float_layout.filter(|fl| !fl.overlay) {
+            let card_h = (height - 24.).max(120.);
+            return row()
+                .size_full()
+                .min_h_0()
+                .overflow_hidden()
+                .child(div().flex_1().min_w_0().h_full().min_h_0().child(stage))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .h_full()
+                        .py(px(12.))
+                        .pr(px(12.))
+                        .child(self.render_floating_board_card(
+                            fl.rail_width,
+                            card_h,
+                            false,
+                            window,
+                            cx,
+                        )),
+                )
+                .into_any_element();
+        }
+        stage.into_any_element()
     }
 
     fn side_sheet(

@@ -445,4 +445,40 @@ mod tests {
         assert!(!settings.restore_last_session);
         assert!(state.split.last_split.is_none());
     }
+
+    #[test]
+    fn preference_updates_do_not_clobber_local_board_view_fields() {
+        let mut settings = settings_with(|s| {
+            s.board_placement_floating = false;
+            s.new_session_board = 2;
+        });
+        let mut state = loaded_state(&settings, 1);
+
+        let host_settings = settings_with(|s| {
+            s.color_mode = ColorMode::Dark;
+        });
+        let event = json!({
+            "event": "updated",
+            "revision": 2,
+            "settings": capture(&host_settings),
+        });
+        assert!(apply_external_update(&mut state, &mut settings, &event));
+        assert_eq!(settings.color_mode, ColorMode::Dark);
+        assert!(!settings.board_placement_floating);
+        assert_eq!(settings.new_session_board, 2);
+
+        settings.terminal_font_size = 14;
+        let sent = capture(&settings);
+        let patch = delta(state.baseline.as_ref().unwrap(), &sent).unwrap();
+        let saved = snapshot_from(&settings, Some(3));
+        assert!(!apply_patch_ack(
+            &mut state,
+            &mut settings,
+            &sent,
+            Some(&patch),
+            &saved
+        ));
+        assert!(!settings.board_placement_floating);
+        assert_eq!(settings.new_session_board, 2);
+    }
 }

@@ -472,6 +472,38 @@ export function parseSavedSplit(
   return { root: { ...normalized, share: 1 }, focus: raw.focus }
 }
 
+export type BoardPlacement = 'floating' | 'side'
+export type NewSessionBoardMode = 'off' | 'wide' | 'last'
+
+export interface SavedBoardView {
+  placement: BoardPlacement
+  newSession: NewSessionBoardMode
+  lastOpen: boolean
+}
+
+export function parseSavedBoardView(raw: unknown): SavedBoardView | null {
+  if (!isPlainObject(raw)) return null
+  const keys = Object.keys(raw)
+  if (
+    keys.length !== 3 ||
+    !Object.hasOwn(raw, 'placement') ||
+    !Object.hasOwn(raw, 'newSession') ||
+    !Object.hasOwn(raw, 'lastOpen')
+  ) {
+    return null
+  }
+  if (raw.placement !== 'floating' && raw.placement !== 'side') return null
+  if (raw.newSession !== 'off' && raw.newSession !== 'wide' && raw.newSession !== 'last') {
+    return null
+  }
+  if (typeof raw.lastOpen !== 'boolean') return null
+  return {
+    placement: raw.placement,
+    newSession: raw.newSession,
+    lastOpen: raw.lastOpen,
+  }
+}
+
 export interface ExternalSettingsUpdate {
   revision: number
   settings: Record<string, unknown>
@@ -488,6 +520,7 @@ export class LiveSettings {
   private lastSession: string | null = null
   private lastProject: string | null = null
   private lastSplit: SavedSplitLayout | null = null
+  private boardView: SavedBoardView | null = null
   private apply?: (settings: HostSettings) => Promise<void>
   private unavailable = false
   private detected?: HarnessId[]
@@ -557,6 +590,10 @@ export class LiveSettings {
     delete patch.lastSplit
     // An invalid saved split layout must never block startup or corrupt other settings.
     const parsedLastSplit = rawLastSplit == null ? null : parseSavedSplit(rawLastSplit)
+    const rawBoardView = patch.boardView
+    delete patch.boardView
+    // An invalid saved boardView must never block startup or corrupt other settings.
+    const parsedBoardView = rawBoardView == null ? null : parseSavedBoardView(rawBoardView)
     if (
       lastProject != null &&
       (typeof lastProject !== 'string' ||
@@ -654,6 +691,7 @@ export class LiveSettings {
       this.lastSplit = parsedLastSplit
     }
     this.lastProject = lastProject ?? null
+    this.boardView = parsedBoardView
   }
 
   locale(): Locale {
@@ -697,6 +735,7 @@ export class LiveSettings {
         lastSession: this.lastSession,
         lastProject: this.lastProject,
         lastSplit: this.lastSplit,
+        boardView: this.boardView,
       },
     }
     for (const listener of [...this.externalListeners]) {
@@ -770,6 +809,7 @@ export class LiveSettings {
     lastSession: string | null,
     lastProject = this.lastProject,
     lastSplit = this.lastSplit,
+    boardView = this.boardView,
   ): Promise<void> {
     await checkFile(this.file)
     await checkFile(`${this.file}.tmp`)
@@ -797,6 +837,7 @@ export class LiveSettings {
         lastSession,
         lastProject,
         lastSplit,
+        boardView,
         detected: this.detected,
         ...extra,
         ...project(settings),
@@ -806,6 +847,7 @@ export class LiveSettings {
     this.lastSession = lastSession
     this.lastProject = lastProject
     this.lastSplit = lastSplit
+    this.boardView = boardView
   }
 
   private async mutateLocked(
@@ -914,6 +956,21 @@ export class LiveSettings {
     })
   }
 
+  async rememberBoardView(
+    view: SavedBoardView,
+  ): Promise<{ remembered: true; boardView: SavedBoardView; revision: number }> {
+    return this.serializeWrite(async () => {
+      if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+      const clean = parseSavedBoardView(view)
+      if (!clean) throw new PreviewError('invalid_request')
+      if (JSON.stringify(clean) !== JSON.stringify(this.boardView)) {
+        await this.save(this.current, this.lastSession, this.lastProject, this.lastSplit, clean)
+        this.revision += 1
+      }
+      return { remembered: true, boardView: clean, revision: this.revision }
+    })
+  }
+
   private async patchLocked(
     rawPatch: unknown,
     notifyExternal: boolean,
@@ -957,6 +1014,7 @@ export class LiveSettings {
       lastSession: this.lastSession,
       lastProject: this.lastProject,
       lastSplit: this.lastSplit,
+      boardView: this.boardView,
       revision: this.revision,
     }
   }
@@ -977,6 +1035,7 @@ export class LiveSettings {
         lastSession: this.lastSession,
         lastProject: this.lastProject,
         lastSplit: this.lastSplit,
+        boardView: this.boardView,
         revision: this.revision,
       }
     }
@@ -1591,6 +1650,7 @@ export class SettingsService {
       action === 'patch' ||
       action === 'rememberProject' ||
       action === 'rememberSplit' ||
+      action === 'rememberBoardView' ||
       isAgentAction
     )
       await this.agentsReady()
@@ -1628,6 +1688,13 @@ export class SettingsService {
       }
       await this.settings.rememberSplit(clean)
       return { remembered: true }
+    }
+    if (action === 'rememberBoardView') {
+      if (Object.keys(data).length !== 2 || !Object.hasOwn(data, 'boardView'))
+        throw new PreviewError('invalid_request')
+      const clean = parseSavedBoardView(data.boardView)
+      if (!clean) throw new PreviewError('invalid_request')
+      return this.settings.rememberBoardView(clean)
     }
     if (action !== 'today' && action !== 'sync' && action !== 'clearRecord')
       return this.settings.handle(id, token, data)
