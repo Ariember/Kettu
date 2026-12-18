@@ -504,6 +504,37 @@ export function parseSavedBoardView(raw: unknown): SavedBoardView | null {
   }
 }
 
+export type TerminalDockPlacement = 'side' | 'bottom'
+
+export interface SavedTerminalDock {
+  placement: TerminalDockPlacement
+  height: number
+}
+
+const MIN_TERMINAL_DOCK_HEIGHT = 140
+const MAX_TERMINAL_DOCK_HEIGHT = 2400
+
+export function parseSavedTerminalDock(raw: unknown): SavedTerminalDock | null {
+  if (!isPlainObject(raw)) return null
+  const keys = Object.keys(raw)
+  if (keys.length !== 2 || !Object.hasOwn(raw, 'placement') || !Object.hasOwn(raw, 'height')) {
+    return null
+  }
+  if (raw.placement !== 'side' && raw.placement !== 'bottom') return null
+  if (
+    typeof raw.height !== 'number' ||
+    !Number.isFinite(raw.height) ||
+    raw.height < MIN_TERMINAL_DOCK_HEIGHT ||
+    raw.height > MAX_TERMINAL_DOCK_HEIGHT
+  ) {
+    return null
+  }
+  return {
+    placement: raw.placement,
+    height: Math.round(raw.height),
+  }
+}
+
 export interface ExternalSettingsUpdate {
   revision: number
   settings: Record<string, unknown>
@@ -521,6 +552,7 @@ export class LiveSettings {
   private lastProject: string | null = null
   private lastSplit: SavedSplitLayout | null = null
   private boardView: SavedBoardView | null = null
+  private terminalDock: SavedTerminalDock | null = null
   private apply?: (settings: HostSettings) => Promise<void>
   private unavailable = false
   private detected?: HarnessId[]
@@ -595,6 +627,11 @@ export class LiveSettings {
     delete patch.boardView
     // An invalid saved boardView must never block startup or corrupt other settings.
     const parsedBoardView = rawBoardView == null ? null : parseSavedBoardView(rawBoardView)
+    const rawTerminalDock = patch.terminalDock
+    delete patch.terminalDock
+    // An invalid saved terminalDock must never block startup or corrupt other settings.
+    const parsedTerminalDock =
+      rawTerminalDock == null ? null : parseSavedTerminalDock(rawTerminalDock)
     if (
       lastProject != null &&
       (typeof lastProject !== 'string' ||
@@ -693,6 +730,7 @@ export class LiveSettings {
     }
     this.lastProject = lastProject ?? null
     this.boardView = parsedBoardView
+    this.terminalDock = parsedTerminalDock
   }
 
   locale(): Locale {
@@ -759,6 +797,7 @@ export class LiveSettings {
         lastProject: this.lastProject,
         lastSplit: this.lastSplit,
         boardView: this.boardView,
+        terminalDock: this.terminalDock,
       },
     }
     for (const listener of [...this.externalListeners]) {
@@ -833,6 +872,7 @@ export class LiveSettings {
     lastProject = this.lastProject,
     lastSplit = this.lastSplit,
     boardView = this.boardView,
+    terminalDock = this.terminalDock,
   ): Promise<void> {
     await checkFile(this.file)
     await checkFile(`${this.file}.tmp`)
@@ -861,6 +901,7 @@ export class LiveSettings {
         lastProject,
         lastSplit,
         boardView,
+        terminalDock,
         detected: this.detected,
         ...extra,
         ...project(settings),
@@ -871,6 +912,7 @@ export class LiveSettings {
     this.lastProject = lastProject
     this.lastSplit = lastSplit
     this.boardView = boardView
+    this.terminalDock = terminalDock
   }
 
   private async mutateLocked(
@@ -1003,6 +1045,28 @@ export class LiveSettings {
     })
   }
 
+  async rememberTerminalDock(
+    dock: SavedTerminalDock,
+  ): Promise<{ remembered: true; terminalDock: SavedTerminalDock; revision: number }> {
+    return this.serializeWrite(async () => {
+      if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+      const clean = parseSavedTerminalDock(dock)
+      if (!clean) throw new PreviewError('invalid_request')
+      if (JSON.stringify(clean) !== JSON.stringify(this.terminalDock)) {
+        await this.save(
+          this.current,
+          this.lastSession,
+          this.lastProject,
+          this.lastSplit,
+          this.boardView,
+          clean,
+        )
+        this.revision += 1
+      }
+      return { remembered: true, terminalDock: clean, revision: this.revision }
+    })
+  }
+
   private async patchLocked(
     rawPatch: unknown,
     notifyExternal: boolean,
@@ -1056,6 +1120,7 @@ export class LiveSettings {
       lastProject: this.lastProject,
       lastSplit: this.lastSplit,
       boardView: this.boardView,
+      terminalDock: this.terminalDock,
       revision: this.revision,
     }
   }
@@ -1077,6 +1142,7 @@ export class LiveSettings {
         lastProject: this.lastProject,
         lastSplit: this.lastSplit,
         boardView: this.boardView,
+        terminalDock: this.terminalDock,
         revision: this.revision,
       }
     }
@@ -1692,6 +1758,7 @@ export class SettingsService {
       action === 'rememberProject' ||
       action === 'rememberSplit' ||
       action === 'rememberBoardView' ||
+      action === 'rememberTerminalDock' ||
       isAgentAction
     )
       await this.agentsReady()
@@ -1736,6 +1803,13 @@ export class SettingsService {
       const clean = parseSavedBoardView(data.boardView)
       if (!clean) throw new PreviewError('invalid_request')
       return this.settings.rememberBoardView(clean)
+    }
+    if (action === 'rememberTerminalDock') {
+      if (Object.keys(data).length !== 2 || !Object.hasOwn(data, 'terminalDock'))
+        throw new PreviewError('invalid_request')
+      const clean = parseSavedTerminalDock(data.terminalDock)
+      if (!clean) throw new PreviewError('invalid_request')
+      return this.settings.rememberTerminalDock(clean)
     }
     if (action !== 'today' && action !== 'sync' && action !== 'clearRecord')
       return this.settings.handle(id, token, data)

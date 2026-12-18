@@ -2238,6 +2238,111 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         patch: { general: { restoreLastSession: false } },
       })
       assert.equal(disableCalls, 5)
+
+      // W25-O: terminalDock persistence validates placement/height, rounds finite heights,
+      // deduplicates, never writes host settings, preserves boardView/W24-T/other preferences,
+      // and ignores corrupt or missing on-disk values without blocking startup.
+      assert.equal((await invokeBoard(get)).data.terminalDock, null)
+      const beforeHostApplies = boardHostApplies.length
+      const dockReply = (
+        await invokeBoard({
+          action: 'rememberTerminalDock',
+          terminalDock: { placement: 'bottom', height: 312.6 },
+        })
+      ).data
+      assert.equal(dockReply.remembered, true)
+      assert.deepEqual(dockReply.terminalDock, { placement: 'bottom', height: 313 })
+      assert.equal(boardHostApplies.length, beforeHostApplies)
+
+      // Deduplicate identical normalized write without bumping revision.
+      const dockDedup = (
+        await invokeBoard({
+          action: 'rememberTerminalDock',
+          terminalDock: { placement: 'bottom', height: 313 },
+        })
+      ).data
+      assert.equal(dockDedup.revision, dockReply.revision)
+
+      // Reject invalid terminalDock payloads and reject terminalDock inside ordinary patch.
+      for (const badDock of [
+        null,
+        {},
+        { placement: 'bottom' },
+        { placement: 'top', height: 260 },
+        { placement: 'bottom', height: 139 },
+        { placement: 'bottom', height: 2401 },
+        { placement: 'bottom', height: '260' },
+        { placement: 'side', height: 260, open: true },
+      ]) {
+        assert.equal(
+          (await invokeBoard({ action: 'rememberTerminalDock', terminalDock: badDock })).error,
+          'invalid_request',
+        )
+      }
+      assert.equal(
+        (
+          await invokeBoard({
+            action: 'rememberTerminalDock',
+            terminalDock: { placement: 'side', height: 260 },
+            extra: 1,
+          })
+        ).error,
+        'invalid_request',
+      )
+      assert.equal(
+        (
+          await invokeBoard({
+            action: 'patch',
+            patch: { terminalDock: { placement: 'bottom', height: 260 } },
+          })
+        ).error,
+        'unexpected_field',
+      )
+
+      // Concurrent terminalDock + boardView + preference patch serialize cleanly without loss.
+      const finalDock = { placement: 'side', height: 420 }
+      const [td1, bv1, td2] = await Promise.all([
+        boardSettings.rememberTerminalDock({ placement: 'bottom', height: 280 }),
+        boardSettings.rememberBoardView({ placement: 'side', newSession: 'last', lastOpen: true }),
+        boardSettings.rememberTerminalDock(finalDock),
+      ])
+      assert.ok(td2.revision > td1.revision)
+      assert.deepEqual(bv1.boardView, { placement: 'side', newSession: 'last', lastOpen: true })
+      assert.deepEqual(td2.terminalDock, finalDock)
+
+      // Reload persists terminalDock alongside boardView and language (even with restoreLastSession off).
+      const reloadedDock = new LiveSettings(boardProfile, 'en')
+      await reloadedDock.load()
+      const reloadedDockWire = await reloadedDock.handle(0, 1, get)
+      assert.deepEqual(reloadedDockWire.terminalDock, finalDock)
+      assert.deepEqual(reloadedDockWire.boardView, {
+        placement: 'side',
+        newSession: 'last',
+        lastOpen: true,
+      })
+
+      // Corrupt on-disk terminalDock falls back to null without losing boardView or other settings.
+      const dockDisk = JSON.parse(await readFile(join(boardProfile, 'settings.json'), 'utf8'))
+      await writeFile(
+        join(boardProfile, 'settings.json'),
+        JSON.stringify({ ...dockDisk, terminalDock: { placement: 'left', height: -50 } }) + '\n',
+      )
+      const recoveredDock = new LiveSettings(boardProfile, 'en')
+      await recoveredDock.load()
+      const recoveredDockWire = await recoveredDock.handle(0, 1, get)
+      assert.equal(recoveredDockWire.terminalDock, null)
+      assert.deepEqual(recoveredDockWire.boardView, {
+        placement: 'side',
+        newSession: 'last',
+        lastOpen: true,
+      })
+
+      // Legacy profile missing terminalDock loads cleanly as null.
+      delete dockDisk.terminalDock
+      await writeFile(join(boardProfile, 'settings.json'), JSON.stringify(dockDisk) + '\n')
+      const legacyNoDock = new LiveSettings(boardProfile, 'en')
+      await legacyNoDock.load()
+      assert.equal((await legacyNoDock.handle(0, 1, get)).terminalDock, null)
     } finally {
       await boardClient.close()
       await rm(boardProfile, { recursive: true, force: true, maxRetries: 3 })

@@ -17,6 +17,7 @@ mod board_view;
 mod close;
 mod onboarding;
 mod split;
+mod terminal_dock;
 mod updates;
 
 pub(crate) use agents::*;
@@ -24,6 +25,7 @@ use board_view::LiveBoardViewState;
 pub(crate) use onboarding::LiveOnboardingStep;
 use onboarding::{LiveOnboardingState, WireOnboarding};
 use split::LiveSplitState;
+use terminal_dock::LiveTerminalDockState;
 
 const PAGES: [&str; 6] = [
     "overview",
@@ -257,6 +259,8 @@ pub(super) struct Snapshot {
     pub(super) last_split: Option<Value>,
     #[serde(default, rename = "boardView")]
     pub(super) board_view: Option<Value>,
+    #[serde(default, rename = "terminalDock")]
+    pub(super) terminal_dock: Option<Value>,
     pub(super) general: General,
     #[serde(rename = "idleSessions", default)]
     idle_sessions: IdleSessions,
@@ -801,6 +805,7 @@ pub(crate) struct State {
     pub(crate) onboarding: LiveOnboardingState,
     pub(super) split: LiveSplitState,
     board_view: LiveBoardViewState,
+    terminal_dock: LiveTerminalDockState,
 }
 
 impl State {
@@ -873,6 +878,7 @@ impl State {
         self.onboarding.disconnected();
         self.split.disconnected();
         self.board_view.disconnected();
+        self.terminal_dock.disconnected();
     }
 
     pub(crate) fn active_agent_action(&self) -> Option<&'static str> {
@@ -1318,6 +1324,10 @@ impl Workbench {
                         self.live_settings.confirmed_revision,
                         &data,
                     );
+                    let ext_terminal_dock = terminal_dock::external_terminal_dock_update(
+                        self.live_settings.confirmed_revision,
+                        &data,
+                    );
                     if updates::apply_external_update(
                         &mut self.live_settings,
                         &mut self.settings,
@@ -1330,6 +1340,9 @@ impl Workbench {
                     }
                     if let Some((view, rev)) = ext_board_view {
                         self.handle_external_board_view_update(view, rev, cx);
+                    }
+                    if let Some((dock, rev)) = ext_terminal_dock {
+                        self.handle_external_terminal_dock_update(dock, rev, cx);
                     }
                     if let Some(wire) = ext_onboarding {
                         self.handle_external_onboarding_update(wire, window, cx);
@@ -1386,6 +1399,9 @@ impl Workbench {
             return;
         }
         if self.handle_remember_board_view_response(token, &result, cx) {
+            return;
+        }
+        if self.handle_remember_terminal_dock_response(token, &result, cx) {
             return;
         }
         if self.live_settings.today_token == Some(token) {
@@ -1559,6 +1575,7 @@ impl Workbench {
                 }
                 self.install_preferences(&saved, window, cx);
                 self.apply_initial_live_board_view(&saved, cx);
+                self.apply_initial_live_terminal_dock(&saved, cx);
                 self.sync_live_settings(cx);
                 let can_open_onboarding = self.restore_live_selection(&saved, window, cx);
                 self.handle_initial_live_onboarding(&saved, can_open_onboarding, cx);

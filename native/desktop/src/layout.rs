@@ -1,3 +1,7 @@
+mod terminal_dock;
+
+pub(crate) use terminal_dock::bottom_terminal_intercepts_close;
+
 use crate::{Pane, Workbench};
 use gpui::{
     Context, CursorStyle, DragMoveEvent, Empty, FocusHandle, KeyDownEvent, Window, div, prelude::*,
@@ -9,10 +13,18 @@ pub const HEADER: f32 = 52.;
 pub const BAND: f32 = if cfg!(target_os = "macos") { 0. } else { 40. };
 pub(crate) const MIN_FLOATING_BOARD_STAGE_PX: f32 = 720.;
 pub(crate) const WIDE_BOARD_WINDOW_PX: f32 = 1100.;
+pub(crate) const NARROW: f32 = 760.;
+const DEFAULT_BOTTOM_TERMINAL_HEIGHT: f32 = 260.;
 const SIDEBAR: f32 = 272.;
 const MIN_SHEET: f32 = 360.;
-const NARROW: f32 = 760.;
 const RESIZER_HIT: f32 = 14.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TerminalPlacement {
+    #[default]
+    Side,
+    Bottom,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Divider {
@@ -56,6 +68,12 @@ pub struct Layout {
     pub maximized: bool,
     pub tabs_menu: bool,
     pub(crate) board_last_open: bool,
+    pub(crate) terminal_placement: TerminalPlacement,
+    pub(crate) bottom_terminal_height: f32,
+    pub(crate) bottom_terminal_used: bool,
+    pub(crate) bottom_terminal_focus: Option<FocusHandle>,
+    viewport_width: Option<f32>,
+    reconciled_terminal_dock: Option<(TerminalPlacement, bool)>,
 }
 
 impl Default for Layout {
@@ -73,6 +91,12 @@ impl Default for Layout {
             maximized: false,
             tabs_menu: false,
             board_last_open: false,
+            terminal_placement: TerminalPlacement::Side,
+            bottom_terminal_height: DEFAULT_BOTTOM_TERMINAL_HEIGHT,
+            bottom_terminal_used: false,
+            bottom_terminal_focus: None,
+            viewport_width: None,
+            reconciled_terminal_dock: None,
         }
     }
 }
@@ -89,6 +113,8 @@ pub struct Panel {
     pub current: Option<Pane>,
     last: Pane,
     pub tabs: Vec<Pane>,
+    pub(crate) bottom_terminal_open: bool,
+    pub(super) narrow_parked_bottom_terminal: bool,
     pub(crate) floating_board_open: bool,
     pub(crate) floating_board_auto_hidden: bool,
     board_draft_seen: bool,
@@ -102,6 +128,8 @@ impl Default for Panel {
             current: None,
             last: Pane::Surfaces,
             tabs: vec![],
+            bottom_terminal_open: false,
+            narrow_parked_bottom_terminal: false,
             floating_board_open: false,
             floating_board_auto_hidden: false,
             board_draft_seen: false,
@@ -123,6 +151,9 @@ impl Panel {
     }
 
     fn close(&mut self, tab: Pane, collapse_empty: bool) {
+        if tab == Pane::Terminal {
+            self.narrow_parked_bottom_terminal = false;
+        }
         let Some(index) = self.tabs.iter().position(|&other| other == tab) else {
             return;
         };
@@ -282,6 +313,7 @@ impl Layout {
 
     pub fn frame(&mut self, w: f32, h: f32, pane: Option<Pane>) -> Frame {
         self.narrow = w < NARROW;
+        self.viewport_width = Some(w);
         if !self.narrow {
             self.drawer = false;
         }
@@ -292,6 +324,11 @@ impl Layout {
         let left = self.left(w);
         let available = (w - left - GAP).max(0.);
         available - GAP >= 2. * MIN_SHEET
+    }
+
+    pub(crate) fn panel_covers_chat_cached_width(&self, pane: Option<Pane>) -> bool {
+        pane.is_some()
+            && (self.maximized || self.viewport_width.is_some_and(|w| !self.can_split(w)))
     }
 
     pub(crate) fn show_expand_pane(&self, w: f32) -> bool {
@@ -420,6 +457,9 @@ impl Workbench {
             self.layout.drawer = !self.layout.drawer;
         } else {
             self.layout.collapsed = !self.layout.collapsed;
+            if self.layout.panel_covers_chat_cached_width(self.pane) {
+                self.layout.bottom_terminal_used = false;
+            }
         }
         cx.notify();
     }
@@ -623,10 +663,17 @@ impl Workbench {
             self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
             return;
         }
+        if pane == Some(Pane::Terminal) && self.terminal_in_bottom() {
+            self.open_bottom_terminal(cx);
+            return;
+        }
         let was_side_open = self.pane.is_some();
         self.pane = pane;
         self.tab_strip.dismiss();
         self.tab_strip.used = pane.is_some();
+        if pane.is_some() {
+            self.layout.bottom_terminal_used = false;
+        }
         self.sessions[self.active].panel.select(pane);
         let floating = self.board_uses_floating(self.active);
         let auto_hide = self.settings.auto_hide_floating_board;
@@ -670,6 +717,7 @@ impl Workbench {
         self.layout.tabs_menu = false;
         self.tab_strip.dismiss();
         self.tab_strip.used = false;
+        self.layout.bottom_terminal_used = false;
         if self.panel_covers_chat(window) {
             self.show_pane(None, cx);
         }
@@ -691,7 +739,11 @@ impl Workbench {
 
     pub(crate) fn activate_tab(&mut self, tab: Pane, window: &mut Window, cx: &mut Context<Self>) {
         self.show_pane(Some(tab), cx);
-        self.focus_panel(window, cx);
+        if tab == Pane::Terminal && self.terminal_in_bottom() {
+            self.focus_terminal_pane(window, cx);
+        } else {
+            self.focus_panel(window, cx);
+        }
     }
 
     pub(crate) fn close_panel_tab(
@@ -721,10 +773,19 @@ impl Workbench {
     }
 
     pub(crate) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self
+        let mut next = self
             .pane
             .is_none()
             .then_some(self.sessions[self.active].panel.last);
+        if self.terminal_in_bottom() && next == Some(Pane::Terminal) {
+            next = self.sessions[self.active]
+                .panel
+                .tabs
+                .iter()
+                .copied()
+                .find(|&p| p != Pane::Terminal)
+                .or(Some(Pane::Surfaces));
+        }
         self.show_pane(next, cx);
         self.focus_panel(window, cx);
     }

@@ -177,6 +177,8 @@ impl Workbench {
         self.pane = self.sessions[self.active].panel.current;
         self.tab_strip.dismiss();
         self.tab_strip.used = false;
+        self.layout.bottom_terminal_used = false;
+        self.reconcile_terminal_dock(self.layout.narrow);
         self.sync_request_panel(cx);
         self.sync_working_diff(cx);
         if place.settings.is_none() {

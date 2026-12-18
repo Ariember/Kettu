@@ -1,6 +1,6 @@
 use crate::{
     Page, Pane, Workbench,
-    layout::{BAND, ColumnEdge, Divider, GAP, HEADER},
+    layout::{BAND, ColumnEdge, Divider, GAP, HEADER, NARROW},
     sidebar,
     ui::{self, Theme, col, icon, row},
 };
@@ -18,6 +18,7 @@ pub(crate) mod greeting;
 pub(crate) mod narrow;
 mod start_list;
 pub(crate) mod tabs;
+pub(crate) mod terminal_dock;
 
 pub(super) fn button(
     id: &'static str,
@@ -88,7 +89,13 @@ impl Render for Workbench {
                 self.links.showing() || self.turn_undo_blocking_chat(),
                 |d| d.key_context("LinkConfirmation"),
             )
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.tab_strip.used = false))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                this.tab_strip.used = false;
+                this.layout.bottom_terminal_used = false;
+            }))
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
+                this.finish_bottom_terminal_mouse_up(cx);
+            }))
             .capture_key_down(cx.listener(|this, event, window, cx| {
                 if this.turn_undo_key(event, window, cx) {
                     return;
@@ -96,7 +103,11 @@ impl Render for Workbench {
                 this.handle_key(event, window, cx);
             }))
             .on_drag_move::<ColumnEdge>(cx.listener(Self::drag_column))
-            .on_drag_move::<Divider>(cx.listener(Self::drag_divider));
+            .on_drag_move::<Divider>(cx.listener(Self::drag_divider))
+            .on_drag_move::<terminal_dock::BottomTerminalEdge>(
+                cx.listener(Self::drag_bottom_terminal),
+            )
+            .on_drop(cx.listener(Self::finish_bottom_terminal_drag));
 
         if self.onboarding.is_some() {
             root = root.child(self.render_onboarding(w, h, window, cx));
@@ -104,6 +115,15 @@ impl Render for Workbench {
                 root = root.child(self.title_bar(0., true, window, cx));
             }
         } else {
+            let narrow = w < NARROW;
+            self.reconcile_terminal_dock(narrow);
+            terminal_dock::reconcile_drag_state(
+                self.active,
+                !narrow
+                    && self.page == Page::Chat
+                    && self.terminal_bottom_open()
+                    && self.pane != Some(Pane::Terminal),
+            );
             if self.page == Page::Chat {
                 self.sync_new_session_board_default(w);
             }
@@ -168,7 +188,9 @@ impl Render for Workbench {
                             .rounded(px(12.)),
                     );
                 }
-                let main = self.main_sheet(f.content, f.height, window, cx);
+                let allow_bottom_terminal =
+                    self.pane != Some(Pane::Terminal) && surface.pane != Some(Pane::Terminal);
+                let main = self.main_sheet(f.content, f.height, allow_bottom_terminal, window, cx);
                 root = root.child(
                     div()
                         .absolute()
@@ -503,10 +525,14 @@ impl Workbench {
         &mut self,
         width: f32,
         height: f32,
+        allow_bottom_terminal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.page == Page::Chat {
+            if allow_bottom_terminal && self.terminal_bottom_open() {
+                return self.render_chat_with_bottom_terminal(width, height, window, cx);
+            }
             return self.session_area(width, height, window, cx);
         }
         let (width, height) = (width - 2., height - 2.);
@@ -950,7 +976,10 @@ impl Workbench {
         ui::sheet(t)
             .relative()
             .track_focus(&focus)
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.tab_strip.used = true))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                this.tab_strip.used = true;
+                this.layout.bottom_terminal_used = false;
+            }))
             .child(self.tabs(pane, w, h, window, cx))
             .child(
                 div()

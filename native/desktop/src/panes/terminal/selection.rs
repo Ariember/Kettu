@@ -8,7 +8,7 @@ use gpui::{
 
 use super::TermSide;
 use crate::{
-    Page, Pane, Workbench,
+    Workbench,
     keys::matches_binding,
     pages::kit::agent_display_name,
     panes::Panes,
@@ -136,7 +136,7 @@ pub(super) fn overlay_highlights(
 
 impl Workbench {
     fn terminal_owner(&self, window: &Window) -> Option<Owner> {
-        if self.page != Page::Chat || self.pane != Some(Pane::Terminal) || self.overlay.is_some() {
+        if !self.terminal_visible() || self.overlay.is_some() {
             return None;
         }
         if self.live.is_some() {
@@ -216,7 +216,7 @@ impl Workbench {
             .map(str::to_owned)
     }
 
-    pub(super) fn clear_terminal_selection(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn clear_terminal_selection(&mut self, cx: &mut Context<Self>) -> bool {
         if self.panes.terminal.selection.take().is_some() {
             cx.notify();
             return true;

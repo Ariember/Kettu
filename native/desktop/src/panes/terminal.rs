@@ -8,7 +8,7 @@ use super::{
     widgets::{MONO_FONT, file_name, icon_tool_btn, is_double_click, isolation_badge, pane_btn},
 };
 use crate::{
-    Page, Pane, Workbench,
+    Workbench,
     keys::matches_binding,
     ui::{Theme, col, icon, row},
 };
@@ -256,14 +256,42 @@ impl Workbench {
         (ui.tabs.len(), focused.map(|t| t.name.as_str()))
     }
 
+    pub(crate) fn terminal_inner_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        if self.live.is_some() {
+            return self
+                .live_terminal
+                .panels
+                .get(&self.active)
+                .is_some_and(|panel| {
+                    panel.any_tab_focused(window)
+                        || panel.rename_focused(window, cx)
+                        || panel.search_focused(window, cx)
+                });
+        }
+        let Some(proj_idx) = self.terminal_project_index() else {
+            return false;
+        };
+        let ui = &self.panes.terminal.per_project[proj_idx];
+        ui.prompt_input
+            .as_ref()
+            .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+            || ui
+                .search_input
+                .as_ref()
+                .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+            || ui
+                .rename_input
+                .as_ref()
+                .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     pub(crate) fn terminal_find_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.page != Page::Chat
-            || self.pane != Some(Pane::Terminal)
+        if !self.terminal_visible()
             || self.overlay.is_some()
             || self.layout.drawer
             || self.layout.tabs_menu
@@ -306,8 +334,15 @@ impl Workbench {
         let Some(proj_idx) = self.terminal_project_index() else {
             return false;
         };
+        let in_bottom = self.terminal_bottom_open();
+        let bottom_active = !in_bottom
+            || self.layout.bottom_terminal_used
+            || self.bottom_terminal_has_focus(window, cx);
         let ui = &self.panes.terminal.per_project[proj_idx];
         if ui.search_open {
+            if !is_shift_find && !bottom_active {
+                return false;
+            }
             if ui
                 .search_input
                 .as_ref()
@@ -323,7 +358,7 @@ impl Workbench {
                 if let Some(prompt) = prompt {
                     prompt.update(cx, |s, cx| s.focus(window, cx));
                 } else {
-                    self.focus.focus(window, cx);
+                    self.focus_terminal_fallback(window, cx);
                 }
                 cx.notify();
                 return true;
@@ -356,6 +391,9 @@ impl Workbench {
             return false;
         }
         if is_esc && ui.renaming_id.is_some() {
+            if !bottom_active {
+                return false;
+            }
             if ui
                 .rename_input
                 .as_ref()
@@ -368,17 +406,22 @@ impl Workbench {
             return true;
         }
         if is_find && !ui.tabs.is_empty() {
-            let owns_focus = ui
-                .prompt_input
-                .as_ref()
-                .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
-                || ui
-                    .rename_input
+            let owns_focus = if in_bottom {
+                self.bottom_terminal_has_focus(window, cx)
+                    || (self.layout.bottom_terminal_used
+                        && !self.composer.editor_focused(window, cx))
+            } else {
+                ui.prompt_input
                     .as_ref()
                     .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
-                || self.has_terminal_selection(window, cx)
-                || self.panel_covers_chat(window)
-                || (self.focus.is_focused(window) && !self.composer.editor_focused(window, cx));
+                    || ui
+                        .rename_input
+                        .as_ref()
+                        .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+                    || self.has_terminal_selection(window, cx)
+                    || self.panel_covers_chat(window)
+                    || (self.focus.is_focused(window) && !self.composer.editor_focused(window, cx))
+            };
             if is_shift_find || owns_focus {
                 let ui = &mut self.panes.terminal.per_project[proj_idx];
                 ui.search_open = true;
@@ -407,7 +450,7 @@ impl Workbench {
             return;
         }
         let Some(proj_idx) = self.terminal_project_index() else {
-            self.focus.focus(window, cx);
+            self.focus_terminal_fallback(window, cx);
             return;
         };
         let ui = &self.panes.terminal.per_project[proj_idx];
@@ -417,7 +460,7 @@ impl Workbench {
         if let Some(prompt) = ui.prompt_input.clone() {
             prompt.update(cx, |s, cx| s.focus(window, cx));
         } else {
-            self.focus.focus(window, cx);
+            self.focus_terminal_fallback(window, cx);
         }
     }
 

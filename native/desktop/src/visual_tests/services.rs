@@ -4,6 +4,7 @@ use super::{frame, host::wait_for};
 use crate::{
     Page, Pane, Workbench,
     host::{Host, Request},
+    layout::TerminalPlacement,
     settings::SectionId,
 };
 use gpui::{AsyncWindowContext, Entity, Result};
@@ -102,6 +103,55 @@ pub(super) async fn exercise(
                     }
                     ("settings","remember" | "rememberProject") => {
                         app.receive_settings(id, token, Ok(json!({"remembered": true})), window, cx)
+                    }
+                    // Fixed isolated mock for terminal dock placement/height persistence.
+                    ("settings","rememberTerminalDock") => {
+                        let obj = data
+                            .as_object()
+                            .expect("settings/rememberTerminalDock payload object");
+                        assert_eq!(
+                            obj.len(),
+                            2,
+                            "unexpected settings/rememberTerminalDock fields: {data}",
+                        );
+                        assert_eq!(
+                            obj.get("action").and_then(Value::as_str),
+                            Some("rememberTerminalDock"),
+                        );
+                        let dock = obj
+                            .get("terminalDock")
+                            .and_then(Value::as_object)
+                            .expect("settings/rememberTerminalDock terminalDock object");
+                        assert_eq!(dock.len(), 2, "unexpected terminalDock fields: {data}");
+                        let placement = dock
+                            .get("placement")
+                            .and_then(Value::as_str)
+                            .expect("terminalDock placement string");
+                        assert!(
+                            matches!(placement, "side" | "bottom"),
+                            "unexpected terminalDock placement: {placement:?}",
+                        );
+                        let height = dock
+                            .get("height")
+                            .and_then(Value::as_u64)
+                            .expect("terminalDock height integer");
+                        assert!(
+                            (140..=2400).contains(&height),
+                            "unexpected terminalDock height: {height}",
+                        );
+                        app.receive_settings(
+                            id,
+                            token,
+                            Ok(json!({
+                                "remembered": true,
+                                "terminalDock": {
+                                    "placement": placement,
+                                    "height": height
+                                }
+                            })),
+                            window,
+                            cx,
+                        );
                     }
                     ("settings","today") => app.receive_settings(id,token,Ok(json!({
                         "total":48320,"cost":1.84,"unpriced":0,"recorded":true,"logs":[],"scanning":false
@@ -473,6 +523,65 @@ pub(super) async fn exercise(
     })
     .await?;
     frame(path, "shell", cx).await?;
+    let wide_dock = cx.update(|window, cx| {
+        let size = window.viewport_size();
+        size.width >= gpui::px(1100.)
+            && size.height >= gpui::px(560.)
+            && !view.read(cx).layout.narrow
+    })?;
+    if wide_dock {
+        let (tab_id, pty_id) = cx.update(|window, cx| {
+            view.update(cx, |app, cx| {
+                let panel = app
+                    .live_terminal
+                    .panels
+                    .get(&app.active)
+                    .expect("active terminal panel before bottom dock");
+                assert_eq!(panel.tabs.len(), 1);
+                let tab_id = panel.tabs[0].id;
+                let pty_id = panel.tabs[0].info.terminal.clone();
+                assert_eq!(pty_id, "pty");
+                app.move_terminal_placement(TerminalPlacement::Bottom, window, cx);
+                assert_eq!(app.layout.terminal_placement, TerminalPlacement::Bottom);
+                assert!(app.terminal_bottom_open());
+                assert!(app.terminal_visible());
+                assert_eq!(app.pane, Some(Pane::Git));
+                (tab_id, pty_id)
+            })
+        })?;
+        frame(path, "terminal-bottom", cx).await?;
+        cx.update(|window, cx| {
+            view.update(cx, |app, cx| {
+                assert_eq!(app.layout.terminal_placement, TerminalPlacement::Bottom);
+                assert!(app.terminal_bottom_open());
+                assert!(app.terminal_visible());
+                assert_eq!(app.pane, Some(Pane::Git));
+                assert_eq!(app.live_git.files().len(), 2);
+                let panel = app
+                    .live_terminal
+                    .panels
+                    .get(&app.active)
+                    .expect("active terminal panel while docked bottom");
+                assert_eq!(panel.tabs.len(), 1);
+                assert_eq!(panel.tabs[0].id, tab_id);
+                assert_eq!(panel.tabs[0].info.terminal, pty_id);
+                assert!(!panel.tabs[0].screen.lines.is_empty());
+                app.move_terminal_placement(TerminalPlacement::Side, window, cx);
+                assert_eq!(app.layout.terminal_placement, TerminalPlacement::Side);
+                assert!(!app.terminal_bottom_open());
+                assert!(app.terminal_visible());
+                assert_eq!(app.pane, Some(Pane::Terminal));
+                let panel = app
+                    .live_terminal
+                    .panels
+                    .get(&app.active)
+                    .expect("active terminal panel after returning to side");
+                assert_eq!(panel.tabs.len(), 1);
+                assert_eq!(panel.tabs[0].id, tab_id);
+                assert_eq!(panel.tabs[0].info.terminal, pty_id);
+            })
+        })?;
+    }
     session::exercise(path, view, cx, &tracker).await
 }
 

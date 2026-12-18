@@ -513,6 +513,7 @@ impl Workbench {
         if self.live_terminal.receive_background_busy(token, &result) {
             return;
         }
+        let visible = id == self.active && self.terminal_visible();
         let Some(row) = self.sessions.get(id) else {
             return;
         };
@@ -534,16 +535,20 @@ impl Workbench {
             return;
         };
         let reclaimed = std::mem::take(&mut panel.reclaimed_notice);
-        if id != self.active || self.pane != Some(Pane::Terminal) {
+        if !visible {
             panel.focus_requested = false;
             panel.new_requested = false;
             return;
         }
-        if matches!(action, Action::Kill { close_panel: true })
+        let should_close = matches!(action, Action::Kill { close_panel: true })
             && panel.tabs.is_empty()
-            && panel.error.is_none()
-        {
-            self.close_panel_tab(Pane::Terminal, window, cx);
+            && panel.error.is_none();
+        if should_close {
+            if self.terminal_bottom_open() {
+                self.hide_bottom_terminal(window, cx);
+            } else if self.pane == Some(Pane::Terminal) {
+                self.close_panel_tab(Pane::Terminal, window, cx);
+            }
         } else if reclaimed > 0 {
             let message = if self.theme.zh {
                 format!("已找回 {reclaimed} 个同项目后台终端。")

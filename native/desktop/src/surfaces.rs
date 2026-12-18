@@ -247,7 +247,10 @@ impl Workbench {
                 self.prompt_open_project(window, cx);
             }
             Pane::Requests => self.open_request_panel(window, cx),
-            Pane::Terminal => self.new_terminal_tab(cx),
+            Pane::Terminal => {
+                self.new_terminal_tab(cx);
+                self.focus_terminal_pane(window, cx);
+            }
             _ => self.activate_tab(tab, window, cx),
         }
     }

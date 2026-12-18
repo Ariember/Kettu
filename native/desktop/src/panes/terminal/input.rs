@@ -1,7 +1,7 @@
 //! Committed text goes through GPUI's native input handler. Only non-text
 //! keystrokes are encoded here; the PTY, including its line editor, owns echo.
 use crate::{
-    Page, Pane, Workbench,
+    Workbench,
     keys::matches_binding,
     terminal_live::{Action, TextInput},
 };
@@ -143,8 +143,7 @@ impl Workbench {
     ) {
         if text.is_empty()
             || self.active != id
-            || self.page != Page::Chat
-            || self.pane != Some(Pane::Terminal)
+            || !self.terminal_visible()
             || self.overlay.is_some()
             || !self.services_ready()
         {

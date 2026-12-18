@@ -201,13 +201,21 @@ impl Workbench {
         }
         let id = self.active;
         let Some(row) = self.sessions.get(id) else {
-            self.focus.focus(window, cx);
+            self.focus_terminal_fallback(window, cx);
             return;
         };
         let workspace = row.workspace_folder();
         let draft = row.live.is_draft();
+        let fallback_focus = self
+            .terminal_bottom_open()
+            .then(|| self.layout.bottom_terminal_focus.clone())
+            .flatten();
         let Some(panel) = self.live_terminal.panels.get_mut(&id) else {
-            self.focus.focus(window, cx);
+            if let Some(focus) = fallback_focus {
+                focus.focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
+            }
             return;
         };
         if panel.search.is_some() || panel.rename.is_some() || panel.confirm.is_some() {
@@ -223,8 +231,14 @@ impl Workbench {
                 focus.focus(window, cx);
             } else {
                 panel.focus_requested = true;
-                self.focus.focus(window, cx);
+                if let Some(focus) = fallback_focus {
+                    focus.focus(window, cx);
+                } else {
+                    self.focus.focus(window, cx);
+                }
             }
+        } else if let Some(focus) = fallback_focus {
+            focus.focus(window, cx);
         } else {
             self.focus.focus(window, cx);
         }
@@ -574,10 +588,17 @@ impl Workbench {
         if !is_find && !is_esc && !is_next && !is_prev {
             return false;
         }
+        let in_bottom = self.terminal_bottom_open();
+        let bottom_active = !in_bottom
+            || self.layout.bottom_terminal_used
+            || self.bottom_terminal_has_focus(window, cx);
         let Some(panel) = self.live_terminal.panels.get(&self.active) else {
             return false;
         };
         if let Some(search) = panel.search.as_ref() {
+            if !is_shift_find && !bottom_active {
+                return false;
+            }
             if search.input.read(cx).is_composing() {
                 return false;
             }
@@ -595,6 +616,9 @@ impl Workbench {
             return false;
         }
         if is_esc {
+            if !bottom_active {
+                return false;
+            }
             if panel.confirm.is_some() {
                 if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
                     panel.confirm = None;
@@ -617,10 +641,16 @@ impl Workbench {
             return false;
         }
         if is_find && panel.focused().is_some() {
-            let owns_focus = panel.any_tab_focused(window)
-                || panel.rename_focused(window, cx)
-                || self.panel_covers_chat(window)
-                || (self.focus.is_focused(window) && !self.composer.editor_focused(window, cx));
+            let owns_focus = if in_bottom {
+                self.bottom_terminal_has_focus(window, cx)
+                    || (self.layout.bottom_terminal_used
+                        && !self.composer.editor_focused(window, cx))
+            } else {
+                panel.any_tab_focused(window)
+                    || panel.rename_focused(window, cx)
+                    || self.panel_covers_chat(window)
+                    || (self.focus.is_focused(window) && !self.composer.editor_focused(window, cx))
+            };
             if is_shift_find || owns_focus {
                 self.open_live_terminal_search(window, cx);
                 return true;

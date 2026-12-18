@@ -75,6 +75,15 @@ impl Workbench {
         if self.page != Page::Chat {
             self.navigate(Page::Chat, window, cx);
         }
+        if tab == Pane::Terminal && self.terminal_in_bottom() {
+            if self.sessions[self.active].panel.bottom_terminal_open {
+                self.hide_bottom_terminal(window, cx);
+            } else {
+                self.show_pane(Some(Pane::Terminal), cx);
+                self.focus_terminal_pane(window, cx);
+            }
+            return;
+        }
         let hiding = self.pane == Some(tab);
         self.show_pane((!hiding).then_some(tab), cx);
         self.focus_panel(window, cx);
@@ -204,8 +213,7 @@ impl Workbench {
             self.sync_live_settings(cx);
         } else if self.overlay.is_some() || self.composer.is_composing(cx) {
             return;
-        } else if self.page == Page::Chat
-            && self.pane == Some(Pane::Terminal)
+        } else if self.terminal_shortcuts_active(window, cx)
             && ((matches("Mod+L") && self.ask_terminal_selection(window, cx))
                 || (terminal_copy_key(
                     stroke,
@@ -248,6 +256,7 @@ impl Workbench {
                 self.navigate(Page::Chat, window, cx);
             }
             self.new_terminal_tab(cx);
+            self.focus_terminal_pane(window, cx);
         } else if matches(if cfg!(target_os = "macos") {
             "Mod+["
         } else {

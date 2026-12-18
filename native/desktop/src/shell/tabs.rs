@@ -32,6 +32,7 @@ struct Menu {
 #[derive(Clone, Copy)]
 enum Action {
     Open(Pane),
+    MoveTerminalBottom,
     Close(Pane),
     Others(Pane),
     Right(Pane),
@@ -110,18 +111,29 @@ impl Workbench {
     }
 
     pub(crate) fn close_used_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(tab) = self.pane else { return false };
-        let focused = self
-            .tab_strip
-            .focus
-            .as_ref()
-            .is_some_and(|h| h.contains_focused(window, cx));
         if self.tab_strip.menu.is_some() {
             self.tab_strip.dismiss();
             self.focus_panel(window, cx);
             cx.notify();
             return true;
         }
+        if crate::layout::bottom_terminal_intercepts_close(
+            self.terminal_bottom_open(),
+            self.panel_covers_chat(window),
+            self.layout.bottom_terminal_used,
+            self.bottom_terminal_has_focus(window, cx),
+        ) {
+            if !self.close_active_terminal(window, cx) {
+                self.hide_bottom_terminal(window, cx);
+            }
+            return true;
+        }
+        let Some(tab) = self.pane else { return false };
+        let focused = self
+            .tab_strip
+            .focus
+            .as_ref()
+            .is_some_and(|h| h.contains_focused(window, cx));
         if !self.tab_strip.used && !focused && !self.panel_covers_chat(window) {
             return false;
         }
@@ -154,17 +166,34 @@ impl Workbench {
         cx.notify();
     }
 
+    fn visible_side_tabs(&self) -> Vec<Pane> {
+        let hide_terminal = self.terminal_in_bottom();
+        self.sessions[self.active]
+            .panel
+            .tabs
+            .iter()
+            .copied()
+            .filter(|&p| !hide_terminal || p != Pane::Terminal)
+            .collect()
+    }
+
     fn tab_actions(&self, menu: Menu) -> Vec<(SharedString, Action)> {
         let t = self.theme;
-        let tabs = &self.sessions[self.active].panel.tabs;
+        let tabs = self.visible_side_tabs();
         let Some(tab) = menu.tab else {
             return tabs
-                .iter()
-                .copied()
+                .into_iter()
                 .map(|p| (self.label_for_tab(p), Action::Open(p)))
                 .collect();
         };
-        let mut actions = vec![(t.tr("Close tab", "关闭标签页").into(), Action::Close(tab))];
+        let mut actions = Vec::new();
+        if tab == Pane::Terminal && !self.layout.narrow && !self.terminal_in_bottom() {
+            actions.push((
+                t.tr("Move to bottom", "移到底部").into(),
+                Action::MoveTerminalBottom,
+            ));
+        }
+        actions.push((t.tr("Close tab", "关闭标签页").into(), Action::Close(tab)));
         if tabs.len() > 1 {
             actions.push((
                 t.tr("Close other tabs", "关闭其他标签页").into(),
@@ -182,9 +211,13 @@ impl Workbench {
 
     fn run_tab_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_strip.dismiss();
-        let tabs = self.sessions[self.active].panel.tabs.clone();
+        let tabs = self.visible_side_tabs();
         match action {
             Action::Open(p) => self.activate_tab(p, window, cx),
+            Action::MoveTerminalBottom => {
+                self.move_terminal_placement(crate::layout::TerminalPlacement::Bottom, window, cx);
+                return;
+            }
             Action::Close(p) => self.close_surface(p, window, cx),
             Action::Others(keep) | Action::Right(keep) => {
                 let Some(index) = tabs.iter().position(|&p| p == keep) else {
@@ -264,7 +297,7 @@ impl Workbench {
                 cx.notify();
             }));
         if menu.tab.is_none() {
-            let count = self.sessions[self.active].panel.tabs.len();
+            let count = self.visible_side_tabs().len();
             panel = panel.child(
                 div()
                     .px(px(8.))
@@ -301,6 +334,8 @@ impl Workbench {
                 );
             if let Action::Open(tab) = action {
                 item = item.child(icon(tab.icon(), 15., t.c("shell-muted")));
+            } else if matches!(action, Action::MoveTerminalBottom) {
+                item = item.child(icon("SidebarBottomIcon", 15., t.c("shell-muted")));
             }
             item = item.child(div().flex_1().min_w_0().truncate().child(label));
             if matches!(action,Action::Open(p) if Some(p)==self.pane) {
@@ -328,7 +363,7 @@ impl Workbench {
     ) -> Div {
         let t = self.theme;
         let owner = self.active;
-        let open = &self.sessions[owner].panel.tabs;
+        let open = self.visible_side_tabs();
         let mut header = row()
             .h(px(HEADER))
             .flex_shrink_0()
@@ -337,10 +372,13 @@ impl Workbench {
             .gap(px(2.))
             .border_b_1()
             .border_color(t.c("border-subtle"));
+        let show_move_bottom =
+            !self.layout.narrow && !self.terminal_in_bottom() && active == Pane::Terminal;
         let show_expand = self
             .layout
             .show_expand_pane(window.viewport_size().width.as_f32());
-        let tools_w = if show_expand { 114. } else { 84. };
+        let tools_w =
+            if show_expand { 114. } else { 84. } + if show_move_bottom { 30. } else { 0. };
         let available = (width - tools_w).max(0.);
         let selected = open.iter().position(|&p| p == active).unwrap_or(0);
         let labels: Vec<_> = open.iter().map(|&p| self.label_for_tab(p)).collect();
@@ -616,6 +654,23 @@ impl Workbench {
                     .min_w_0()
                     .window_control_area(WindowControlArea::Drag),
             )
+            .when(show_move_bottom, |el| {
+                el.child(
+                    button(
+                        "move-terminal-bottom",
+                        "SidebarBottomIcon",
+                        t.tr("Move terminal to bottom", "将终端移到底部"),
+                        t,
+                    )
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.move_terminal_placement(
+                            crate::layout::TerminalPlacement::Bottom,
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+            })
             .when(show_expand, |el| {
                 el.child(
                     button(
@@ -639,6 +694,9 @@ impl Workbench {
                             cx.notify();
                         } else if app.layout.can_split(w) {
                             app.layout.maximized = true;
+                            app.layout.bottom_terminal_used = false;
+                            app.tab_strip.used = true;
+                            app.focus_panel(window, cx);
                             cx.notify();
                         }
                     })),
