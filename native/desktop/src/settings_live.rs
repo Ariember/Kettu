@@ -12,7 +12,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
+mod agents;
 mod close;
+
+pub(crate) use agents::*;
 
 const PAGES: [&str; 6] = [
     "overview",
@@ -567,6 +570,23 @@ pub(crate) struct LiveSettingsAgent {
     #[serde(default)]
     pub(crate) models: Vec<LiveSettingsChoice>,
     #[serde(default)]
+    pub(crate) pinned_models: Vec<String>,
+    #[serde(default)]
+    pub(crate) takes_auto_compact: bool,
+    #[serde(default)]
+    pub(crate) update_available: bool,
+    pub(crate) update_version: Option<String>,
+    #[serde(default)]
+    pub(crate) update_skipped: bool,
+    pub(crate) update_checked_at: Option<i64>,
+    pub(crate) cli_command: Option<String>,
+    pub(crate) cli_found: Option<bool>,
+    pub(crate) cli_version: Option<String>,
+    pub(crate) cli_problem: Option<String>,
+    pub(crate) cli_minimum_version: Option<String>,
+    #[serde(default)]
+    pub(crate) cli_checkable: bool,
+    #[serde(default)]
     pub(crate) can_be_light_task: bool,
 }
 
@@ -605,6 +625,10 @@ pub(crate) struct LiveAgentsOverview {
     #[serde(default)]
     pub(crate) addable: Vec<LiveAddableHarness>,
     pub(crate) idle_release: Option<LiveIdleReleaseState>,
+    #[serde(default)]
+    pub(crate) environment: Option<LiveEnvironmentInfo>,
+    #[serde(default = "default_max_pinned_models")]
+    pub(crate) max_pinned_models: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -652,6 +676,7 @@ pub(crate) struct State {
     agents_action_kind: Option<&'static str>,
     pub(crate) agent_details: HashMap<String, Vec<LiveAgentConfigPlace>>,
     agent_details_token: Option<u32>,
+    pub(crate) agents_extra: LiveAgentsExtra,
 }
 
 impl State {
@@ -717,6 +742,11 @@ impl State {
         self.agents_action_kind = None;
         self.agent_details.clear();
         self.agent_details_token = None;
+        self.agents_extra.clear();
+    }
+
+    pub(crate) fn active_agent_action(&self) -> Option<&'static str> {
+        self.agents_action_kind
     }
 
     pub(crate) fn effective_project(&self) -> Option<&str> {
@@ -1173,9 +1203,13 @@ impl Workbench {
             }
             return;
         }
+        if self.handle_agents_extra_response(token, &result, cx) {
+            return;
+        }
         if self.live_settings.agents_action_token == Some(token) {
             self.live_settings.agents_action_token = None;
             let kind = self.live_settings.agents_action_kind.take();
+            let target = self.live_settings.agents_extra.action_target.take();
             match result {
                 Ok(data) => {
                     if kind == Some("add") {
@@ -1193,9 +1227,22 @@ impl Workbench {
                                 Some(crate::settings::SubPage::AgentDetail(id.to_owned()));
                             self.settings.scroll_epoch += 1;
                             self.load_live_agent_details(id, cx);
+                            self.load_live_agent_auto_compact(id, cx);
                         }
                     } else if let Ok(overview) = serde_json::from_value::<LiveAgentsOverview>(data)
                     {
+                        if kind == Some("checkUpdates") {
+                            self.live_settings.agents_extra.last_updates_note =
+                                Some(summarize_update_check(&overview, self.theme));
+                            self.live_settings.agents_extra.last_env_error = None;
+                        } else if matches!(kind, Some("check" | "checkOne" | "reloadEnv")) {
+                            self.live_settings.agents_extra.last_env_error = None;
+                        } else if kind == Some("setPinned") {
+                            self.live_settings.agents_extra.pinned_unsupported = false;
+                            if let Some(id) = target.as_deref() {
+                                self.live_settings.agents_extra.pinned_error.remove(id);
+                            }
+                        }
                         self.live_settings.agents_overview = Some(overview);
                         self.live_settings.agents_overview_failed = false;
                         if kind == Some("remove") {
@@ -1205,16 +1252,42 @@ impl Workbench {
                         } else if kind == Some("rename") {
                             self.settings.rename_agent_open = false;
                         }
+                    } else {
+                        let msg = localize_agent_error("request_failed", kind, self.theme);
+                        if kind == Some("setPinned")
+                            && let Some(id) = target
+                        {
+                            self.live_settings.agents_extra.pinned_error.insert(id, msg);
+                        } else if matches!(kind, Some("check" | "reloadEnv" | "checkUpdates")) {
+                            self.live_settings.agents_extra.last_env_error = Some(msg);
+                        } else {
+                            self.notice(msg, cx);
+                        }
                     }
                     cx.notify();
                 }
-                Err(_) => {
-                    let msg = self.theme.tr(
-                        "Could not complete the agent action.",
-                        "智能体操作未能完成。",
-                    );
+                Err(code) => {
+                    let msg = localize_agent_error(&code, kind, self.theme);
                     if kind == Some("add") {
-                        self.settings.add_agent_error = Some(msg.to_owned());
+                        self.settings.add_agent_error = Some(msg);
+                    } else if matches!(kind, Some("check" | "reloadEnv" | "checkUpdates")) {
+                        if kind == Some("checkUpdates") && code == "agent_unavailable" {
+                            self.live_settings.agents_extra.last_updates_note = Some(msg);
+                            self.live_settings.agents_extra.last_env_error = None;
+                        } else {
+                            self.live_settings.agents_extra.last_env_error = Some(msg);
+                        }
+                    } else if kind == Some("setPinned") {
+                        if code == "unsupported_op" {
+                            self.live_settings.agents_extra.pinned_unsupported = true;
+                            if let Some(id) = target.as_deref() {
+                                self.live_settings.agents_extra.pinned_error.remove(id);
+                            }
+                        } else if let Some(id) = target {
+                            self.live_settings.agents_extra.pinned_error.insert(id, msg);
+                        } else {
+                            self.notice(msg, cx);
+                        }
                     } else {
                         self.notice(msg, cx);
                     }

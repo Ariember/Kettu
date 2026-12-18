@@ -2,7 +2,15 @@
 // for GPUI Settings > Agents.
 import { homedir } from 'node:os'
 import { basename, relative } from 'node:path'
-import type { AgentDetails, AgentOptions, AgentStatus, PlanLimit } from '@shared/agent-host'
+import {
+  MAX_PINNED_MODELS,
+  type AgentDetails,
+  type AgentOptions,
+  type AgentStatus,
+  type AutoCompactSettings,
+  type EnvironmentInfo,
+  type PlanLimit,
+} from '@shared/agent-host'
 import {
   harnessOf,
   isAgentId,
@@ -13,11 +21,14 @@ import {
   type AgentId,
   type HarnessId,
 } from '@shared/agents'
+import { compactSteps, takesAutoCompact, type CompactUnit } from '@shared/auto-compact'
 import type { IdleReleaseState } from '@shared/idle-release'
 import { redactLogText } from '@shared/log/process-log'
 import { limitLevel, summarizeAgentPlanLimits, type LimitLevel } from '@shared/plan-limits'
+import { portErrorCode } from '@shared/port-rpc'
 import { agentColor, type SettingsFile } from '@shared/settings'
 import { selectChoices } from './live-agents'
+import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
 export interface WireSettingsChoice {
@@ -66,7 +77,46 @@ export interface WireSettingsAgent {
   startMode: string | null
   modes: WireSettingsChoice[]
   models: WireSettingsChoice[]
+  pinnedModels: string[]
+  takesAutoCompact: boolean
+  updateAvailable: boolean
+  updateVersion: string | null
+  updateSkipped: boolean
+  updateCheckedAt: number | null
+  cliCommand: string | null
+  cliFound: boolean | null
+  cliVersion: string | null
+  cliProblem: 'unsupported' | 'failed' | 'too-old' | null
+  cliMinimumVersion: string | null
+  cliCheckable: boolean
   canBeLightTask: boolean
+}
+
+export interface WireEnvironmentInfo {
+  source: 'pending' | 'login-shell' | 'inherited' | 'fallback'
+  resolvedAt: number | null
+  nodeVersion: string | null
+  npmAvailable: boolean
+  warning: string | null
+}
+
+export interface WireAutoCompactRow {
+  model: string
+  name: string | null
+  value: number | null
+  other: string | null
+}
+
+export interface WireAutoCompactState {
+  agentId: AgentId
+  status: 'ready' | 'unsupported'
+  unit?: CompactUnit
+  min?: number
+  max?: number
+  steps?: number[]
+  all?: number | null
+  allOther?: string | null
+  models?: WireAutoCompactRow[] | null
 }
 
 export interface WireAddableHarness {
@@ -94,6 +144,8 @@ export interface WireAgentsOverview {
   agents: WireSettingsAgent[]
   addable: WireAddableHarness[]
   idleRelease: WireIdleReleaseState | null
+  environment: WireEnvironmentInfo | null
+  maxPinnedModels: number
 }
 
 export interface WireAgentConfigPlace {
@@ -204,17 +256,126 @@ function projectIdleRelease(raw: IdleReleaseState | null | undefined): WireIdleR
   return { memory, rule, fallback }
 }
 
+export function isUnsupportedPortError(error: unknown): boolean {
+  const code = portErrorCode(error)
+  return code === 'unknown_method' || code === 'unsupported' || code === 'unavailable'
+}
+
+export function mapAgentHostError(error: unknown, fallback: SafeErrorCode): PreviewError {
+  if (error instanceof PreviewError) return error
+  if (isUnsupportedPortError(error)) return new PreviewError('unsupported_op')
+  const code = portErrorCode(error)
+  switch (code) {
+    case 'conflict':
+      return new PreviewError('conflict')
+    case 'agent_unavailable':
+      return new PreviewError('agent_unavailable')
+    case 'invalid_params':
+      return new PreviewError('invalid_request')
+    case 'not_found':
+      return new PreviewError('not_found')
+    case 'auth_required':
+      return new PreviewError('auth_required')
+    case 'restricted':
+      return new PreviewError('operation_restricted')
+    case 'busy':
+      return new PreviewError('session_busy')
+    default:
+      return new PreviewError(toSafeErrorCode(error, fallback))
+  }
+}
+
+function safePinnedModels(raw: readonly string[] | undefined): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    const clean = safeText(item, 256)
+    if (!clean || out.includes(clean)) continue
+    out.push(clean)
+    if (out.length >= MAX_PINNED_MODELS) break
+  }
+  return out
+}
+
+function projectEnvironment(raw: EnvironmentInfo | null | undefined): WireEnvironmentInfo | null {
+  if (!raw || typeof raw !== 'object') return null
+  const source =
+    raw.source === 'pending' ||
+    raw.source === 'login-shell' ||
+    raw.source === 'inherited' ||
+    raw.source === 'fallback'
+      ? raw.source
+      : 'fallback'
+  return {
+    source,
+    resolvedAt:
+      typeof raw.resolvedAt === 'number' && Number.isFinite(raw.resolvedAt) ? raw.resolvedAt : null,
+    nodeVersion: safeText(raw.nodeVersion, 32),
+    npmAvailable: typeof raw.npmPath === 'string' && raw.npmPath.trim().length > 0,
+    warning: safeText(raw.warning, 200),
+  }
+}
+
+export function projectAutoCompact(
+  agentId: AgentId,
+  raw: AutoCompactSettings,
+): WireAutoCompactState {
+  const unit: CompactUnit =
+    raw.unit === 'window' ||
+    raw.unit === 'trigger' ||
+    raw.unit === 'percent' ||
+    raw.unit === 'reserve'
+      ? raw.unit
+      : 'trigger'
+  const min = typeof raw.min === 'number' && Number.isFinite(raw.min) ? raw.min : 0
+  const max = typeof raw.max === 'number' && Number.isFinite(raw.max) ? raw.max : min
+  const steps = compactSteps({ unit, min, max })
+  const models: WireAutoCompactRow[] | null = Array.isArray(raw.models)
+    ? raw.models
+        .map((row): WireAutoCompactRow | null => {
+          const model = safeText(row.model, 256)
+          if (!model) return null
+          return {
+            model,
+            name: safeText(row.name, 120),
+            value:
+              typeof row.value === 'number' && Number.isFinite(row.value)
+                ? Math.round(row.value)
+                : null,
+            other: safeText(row.other, 64),
+          }
+        })
+        .filter((row): row is WireAutoCompactRow => row !== null)
+    : null
+  return {
+    agentId,
+    status: 'ready',
+    unit,
+    min,
+    max,
+    steps,
+    all: typeof raw.all === 'number' && Number.isFinite(raw.all) ? Math.round(raw.all) : null,
+    allOther: safeText(raw.allOther, 64),
+    models,
+  }
+}
+
 export async function buildAgentsOverview(
   port: HostRequester,
   settings: SettingsFile,
+  opts?: { requireOptions?: boolean },
 ): Promise<WireAgentsOverview> {
-  const [statuses, optionsList, lightResult, idleResult] = await Promise.all([
+  const optionsPromise = opts?.requireOptions
+    ? port.request('agents.options', undefined)
+    : port.request('agents.options', undefined).catch((): AgentOptions[] => [])
+  const [statuses, optionsList, lightResult, idleResult, envResult] = await Promise.all([
     port.request('agents.list', undefined),
-    port.request('agents.options', undefined).catch((): AgentOptions[] => []),
+    optionsPromise,
     port
       .request('agents.lightAgents', undefined)
       .catch((): { agents: { agentId: AgentId }[] } => ({ agents: [] })),
     port.request('sessions.idleRelease', undefined).catch((): IdleReleaseState | null => null),
+    port.request('agents.environment', undefined).catch((): EnvironmentInfo | null => null),
   ])
 
   const optionsById = new Map<AgentId, AgentOptions>()
@@ -269,6 +430,25 @@ export async function buildAgentsOverview(
     const account = status.account && status.account.kind !== 'none' ? status.account : null
     const entry = optionsById.get(id)
     const disabled = status.disabled === true || settings.disabledAgents.includes(id)
+    const updateVersion = safeText(
+      status.cli?.update?.version ??
+        status.cli?.newerVersion ??
+        status.update?.cliVersion ??
+        status.update?.adapterVersion ??
+        null,
+      48,
+    )
+    const updateAvailable = Boolean(status.update || status.cli?.update || status.cli?.newerVersion)
+    const cliProblemRaw = status.cli?.installed?.problem ?? null
+    const cliProblem =
+      cliProblemRaw &&
+      (cliProblemRaw.kind === 'unsupported' ||
+        cliProblemRaw.kind === 'failed' ||
+        cliProblemRaw.kind === 'too-old')
+        ? cliProblemRaw.kind
+        : null
+    const cliMinimumVersion =
+      cliProblemRaw && cliProblemRaw.kind === 'too-old' ? safeText(cliProblemRaw.minimum, 32) : null
     agents.push({
       id,
       name: safeText(status.name, 80) ?? id,
@@ -303,6 +483,21 @@ export async function buildAgentsOverview(
       startMode: settings.startModes?.[id] ?? null,
       modes: safeChoices(id, entry, 'mode'),
       models: safeChoices(id, entry, 'model'),
+      pinnedModels: safePinnedModels(entry?.pinned),
+      takesAutoCompact: takesAutoCompact(id),
+      updateAvailable,
+      updateVersion,
+      updateSkipped: status.updateSkipped === true,
+      updateCheckedAt:
+        typeof status.updateCheckedAt === 'number' && Number.isFinite(status.updateCheckedAt)
+          ? status.updateCheckedAt
+          : null,
+      cliCommand: safeText(status.cli?.command, 48),
+      cliFound: status.cli ? status.cli.installed !== null : null,
+      cliVersion: safeText(status.cli?.installed?.version, 48),
+      cliProblem,
+      cliMinimumVersion,
+      cliCheckable: status.cli?.checkable === true,
       canBeLightTask: hasLightList ? lightIds.has(id) : !disabled,
     })
   }
@@ -311,5 +506,7 @@ export async function buildAgentsOverview(
     agents,
     addable,
     idleRelease: projectIdleRelease(idleResult),
+    environment: projectEnvironment(envResult),
+    maxPinnedModels: MAX_PINNED_MODELS,
   }
 }

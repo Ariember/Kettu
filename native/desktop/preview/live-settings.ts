@@ -3,7 +3,7 @@
 import { lstat, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { HostEvent } from '@shared/agent-host'
+import { MAX_PINNED_MODELS, type HostEvent } from '@shared/agent-host'
 import {
   addedAgentId,
   HARNESS_IDS,
@@ -16,6 +16,7 @@ import {
   type AgentId,
   type HarnessId,
 } from '@shared/agents'
+import { compactSpec, inCompactRange, takesAutoCompact } from '@shared/auto-compact'
 import { resolveLocale, type Locale } from '@shared/locale'
 import {
   DEFAULT_SETTINGS,
@@ -36,7 +37,13 @@ import {
   withRenamedAgent,
   withoutAgent,
 } from '../../../src/host-services/settings-schema'
-import { buildAgentsOverview, projectAgentDetails } from './live-settings-agents'
+import {
+  buildAgentsOverview,
+  isUnsupportedPortError,
+  mapAgentHostError,
+  projectAgentDetails,
+  projectAutoCompact,
+} from './live-settings-agents'
 import { PreviewError } from './protocol'
 import type { ServiceContext } from './live-services'
 
@@ -444,6 +451,7 @@ export class SettingsService {
     } else if (
       event.type === 'agent.status' ||
       event.type === 'agent.removed' ||
+      event.type === 'agent.options' ||
       event.type === 'idleRelease.changed'
     ) {
       this.ctx.emit(0, { event: 'agents' })
@@ -453,6 +461,48 @@ export class SettingsService {
   private async handleAgentAction(action: string, data: Record<string, unknown>): Promise<unknown> {
     if (action === 'agentsOverview') {
       if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+    }
+    if (action === 'agentCheck') {
+      const keys = Object.keys(data)
+      if (keys.length === 1) {
+        try {
+          await this.ctx.port.request('agents.check', {})
+        } catch (error) {
+          throw mapAgentHostError(error, 'agent_check_failed')
+        }
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      if (keys.length !== 2 || !Object.hasOwn(data, 'agentId')) {
+        throw new PreviewError('unexpected_field')
+      }
+      const target = data.agentId
+      if (!isAgentId(target) || harnessOf(target) === 'fake-agent') {
+        throw new PreviewError('invalid_request')
+      }
+      try {
+        await this.ctx.port.request('agents.check', { agentId: target })
+      } catch (error) {
+        throw mapAgentHostError(error, 'agent_check_failed')
+      }
+      return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+    }
+    if (action === 'agentReloadEnvironment') {
+      if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      try {
+        await this.ctx.port.request('agents.reloadEnvironment', undefined)
+      } catch (error) {
+        throw mapAgentHostError(error, 'agent_check_failed')
+      }
+      return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+    }
+    if (action === 'agentCheckUpdates') {
+      if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      try {
+        await this.ctx.port.request('agents.checkUpdates', undefined)
+      } catch (error) {
+        throw mapAgentHostError(error, 'request_failed')
+      }
       return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
     }
     if (action === 'agentAdd') {
@@ -580,6 +630,92 @@ export class SettingsService {
         await this.settings.mutate((current) => withAgentColor(current, agentId, color), true)
         return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
       }
+      case 'agentSetPinnedModels': {
+        if (Object.keys(data).length !== 3 || !Array.isArray(data.models)) {
+          throw new PreviewError('invalid_request')
+        }
+        const unique: string[] = []
+        for (const item of data.models) {
+          if (
+            typeof item !== 'string' ||
+            item.length === 0 ||
+            item.length > 256 ||
+            item.trim() !== item ||
+            /[\p{Cc}\ud800-\udfff]/u.test(item)
+          ) {
+            throw new PreviewError('invalid_request')
+          }
+          if (!unique.includes(item)) unique.push(item)
+        }
+        if (unique.length > MAX_PINNED_MODELS) {
+          throw new PreviewError('conflict')
+        }
+        try {
+          await this.ctx.port.request('agents.setPinnedModels', { agentId, models: unique })
+          return await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
+            requireOptions: true,
+          })
+        } catch (error) {
+          throw mapAgentHostError(error, 'request_failed')
+        }
+      }
+      case 'agentAutoCompact': {
+        if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        if (!takesAutoCompact(agentId)) {
+          return { agentId, status: 'unsupported' }
+        }
+        try {
+          const settings = await this.ctx.port.request('agents.autoCompact', { agentId })
+          return projectAutoCompact(agentId, settings)
+        } catch (error) {
+          if (isUnsupportedPortError(error)) return { agentId, status: 'unsupported' }
+          throw mapAgentHostError(error, 'request_failed')
+        }
+      }
+      case 'agentSetAutoCompact': {
+        if (
+          Object.keys(data).length !== 4 ||
+          !Object.hasOwn(data, 'model') ||
+          !Object.hasOwn(data, 'value')
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        const spec = compactSpec(harnessOf(agentId))
+        if (!spec) throw new PreviewError('unsupported_op')
+        const rawModel = data.model
+        let model: string | null = null
+        if (rawModel !== null) {
+          if (
+            typeof rawModel !== 'string' ||
+            rawModel.length === 0 ||
+            rawModel.length > 256 ||
+            rawModel.trim() !== rawModel ||
+            /[\s\p{Cc}\ud800-\udfff]/u.test(rawModel)
+          ) {
+            throw new PreviewError('invalid_request')
+          }
+          if (!spec.perModel) throw new PreviewError('invalid_request')
+          model = rawModel
+        }
+        const rawValue = data.value
+        let value: number | null = null
+        if (rawValue !== null) {
+          if (typeof rawValue !== 'number' || !inCompactRange(spec, rawValue)) {
+            throw new PreviewError('invalid_request')
+          }
+          value = rawValue
+        }
+        try {
+          await this.ctx.port.request('agents.setAutoCompact', {
+            agentId,
+            change: { model, value },
+          })
+          const settings = await this.ctx.port.request('agents.autoCompact', { agentId })
+          return projectAutoCompact(agentId, settings)
+        } catch (error) {
+          throw mapAgentHostError(error, 'request_failed')
+        }
+      }
       case 'agentRemove': {
         if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
         await this.settings.mutate((current) => withoutAgent(current, agentId), true)
@@ -596,6 +732,9 @@ export class SettingsService {
     const isAgentAction =
       typeof action === 'string' &&
       (action === 'agentsOverview' ||
+        action === 'agentCheck' ||
+        action === 'agentReloadEnvironment' ||
+        action === 'agentCheckUpdates' ||
         action === 'agentAdd' ||
         action === 'agentDetails' ||
         action === 'agentRefreshLimits' ||
@@ -606,6 +745,9 @@ export class SettingsService {
         action === 'agentStartMode' ||
         action === 'agentRename' ||
         action === 'agentSetColor' ||
+        action === 'agentSetPinnedModels' ||
+        action === 'agentAutoCompact' ||
+        action === 'agentSetAutoCompact' ||
         action === 'agentRemove')
     // Registration installs settings.apply. Reads can restore the workspace while it runs.
     if (

@@ -24,22 +24,34 @@ async function check() {
   process.env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null'
   const bundle = await buildLiveBundle(true)
   const { startLiveService, answerDesktopCall } = await import(bundle)
-  step = 'unsupported browser calls'
+  step = 'unsupported desktop calls'
   const replies = []
   const receiver = {
     browserResult: (...args) => replies.push(args),
     openBrowserResult: (...args) => replies.push(args),
+    settingsResult: (...args) => replies.push(args),
+    themeResult: (...args) => replies.push(args),
   }
   answerDesktopCall(receiver, { type: 'host:browser-call', callId: 11, tool: 'browser_snapshot' })
   answerDesktopCall(receiver, { type: 'host:open-browser', callId: 12 })
+  answerDesktopCall(receiver, { type: 'host:settings-call', callId: 13, call: { kind: 'read' } })
+  answerDesktopCall(receiver, {
+    type: 'host:settings-call',
+    callId: 14,
+    call: { kind: 'change', patch: { appearance: { theme: 'dark' } } },
+  })
+  answerDesktopCall(receiver, { type: 'host:theme-call', callId: 15, call: { kind: 'list' } })
   assert.deepEqual(
     replies.map(([id]) => id),
-    [11, 12],
+    [11, 12, 13, 14, 15],
   )
   assert.equal(replies[0][1], undefined)
   assert.equal(replies[0][2].code, 'unavailable')
   assert.match(replies[0][2].message, /browser is unavailable/)
   assert.equal(replies[1][1], false)
+  assert.deepEqual(replies[2][1], { error: 'settings_unavailable' })
+  assert.deepEqual(replies[3][1], { error: 'settings_unavailable' })
+  assert.deepEqual(replies[4][1], { error: 'themes_unavailable' })
   const start = () => startLiveService(() => {})
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gpui-live-check-')))
   const project = join(root, 'project')

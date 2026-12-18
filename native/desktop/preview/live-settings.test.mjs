@@ -1,9 +1,10 @@
 // Exercise the actual private-pipe dispatcher with a temporary profile. No
 // network, real agent, terminal or user repository is involved in these checks.
 import assert from 'node:assert/strict'
+import console from 'node:console'
 import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import path, { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 
 export async function verifyLiveSettings(LiveSettings, LiveClient) {
@@ -17,6 +18,40 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
   let gate
   const registration = Promise.withResolvers()
   let rejectHost = false
+  let mockAgents = []
+  let mockOptions = []
+  let mockEnvironment = {
+    source: 'login-shell',
+    shell: `/bin/${canary}`,
+    resolvedAt: 1_700_000_000_000,
+    durationMs: 42,
+    warning: null,
+    nodeVersion: 'v22.12.0',
+    npmPath: `/usr/local/bin/${canary}`,
+  }
+  let mockAutoCompact = {
+    unit: 'window',
+    min: 100_000,
+    max: 1_000_000,
+    all: 200_000,
+    allOther: null,
+    models: [
+      { model: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', value: 256_000, other: null },
+      { model: 'claude-opus-4-6', name: 'Claude Opus 4.6', value: null, other: null },
+    ],
+    file: `/home/user/${canary}/settings.json`,
+  }
+  let checkUpdatesError = null
+  let setPinnedError = null
+  let optionsReadError = null
+  let autoCompactReadError = null
+  let autoCompactWriteError = null
+  const makePortError = (code) => {
+    const err = new Error(canary)
+    err.name = 'PortRequestError'
+    err.code = code
+    return err
+  }
   const knownProject = join(profile, 'demo-project')
   const port = {
     async request(method, params) {
@@ -25,9 +60,84 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         case 'projects.list':
           return [{ path: knownProject, name: 'Demo', missing: false }]
         case 'agents.list':
-          return []
+          return mockAgents
         case 'agents.options':
-          return []
+          if (optionsReadError) throw optionsReadError
+          return mockOptions
+        case 'agents.environment':
+          return mockEnvironment
+        case 'agents.check':
+          if (params?.agentId) {
+            mockAgents = mockAgents.map((a) =>
+              a.id === params.agentId ? { ...a, version: '2.1.20', state: 'ready' } : a,
+            )
+          } else {
+            mockAgents = mockAgents.map((a) => ({ ...a, state: 'ready' }))
+          }
+          return mockAgents
+        case 'agents.reloadEnvironment':
+          mockEnvironment = { ...mockEnvironment, resolvedAt: 1_700_000_123_000 }
+          return mockAgents
+        case 'agents.checkUpdates':
+          if (checkUpdatesError) throw checkUpdatesError
+          mockAgents = mockAgents.map((a) =>
+            a.id === 'claude-code'
+              ? {
+                  ...a,
+                  updateCheckedAt: 1_700_000_200_000,
+                  cli: {
+                    command: 'claude',
+                    installed: {
+                      path: `/secret/${canary}/claude`,
+                      version: '2.1.20',
+                      variable: null,
+                      problem: null,
+                    },
+                    method: 'npm',
+                    update: { version: '2.2.0', command: `npm i -g ${canary}` },
+                    checkable: true,
+                    newerVersion: '2.2.0',
+                  },
+                }
+              : a,
+          )
+          return mockAgents
+        case 'agents.setPinnedModels': {
+          if (setPinnedError) throw setPinnedError
+          const existing = mockOptions.find((o) => o.agentId === params.agentId)
+          if (existing) {
+            existing.pinned = [...params.models]
+          } else {
+            mockOptions.push({
+              agentId: params.agentId,
+              config: [],
+              levels: {},
+              remembered: {},
+              observedAt: 1_700_000_000_000,
+              pinned: [...params.models],
+            })
+          }
+          return
+        }
+        case 'agents.autoCompact':
+          if (autoCompactReadError) throw autoCompactReadError
+          return structuredClone(mockAutoCompact)
+        case 'agents.setAutoCompact': {
+          if (autoCompactWriteError) throw autoCompactWriteError
+          if (params.change.model === null) {
+            mockAutoCompact = { ...mockAutoCompact, all: params.change.value, allOther: null }
+          } else {
+            mockAutoCompact = {
+              ...mockAutoCompact,
+              models: (mockAutoCompact.models ?? []).map((row) =>
+                row.model === params.change.model
+                  ? { ...row, value: params.change.value, other: null }
+                  : row,
+              ),
+            }
+          }
+          return
+        }
         case 'agents.lightAgents':
           return { agents: [] }
         case 'sessions.idleRelease':
@@ -53,7 +163,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         case 'usage.clearRecord':
           return
         default:
-          assert.fail('Unexpected agent host request')
+          assert.fail(`Unexpected agent host request: ${method}`)
       }
     },
   }
@@ -295,6 +405,334 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     const overview = (await invoke({ action: 'agentsOverview' })).data
     assert.deepEqual(overview.agents, [])
     assert.equal(overview.idleRelease.memory, 'plenty')
+    assert.equal(overview.environment.source, 'login-shell')
+    assert.equal(overview.environment.nodeVersion, 'v22.12.0')
+    assert.equal(overview.environment.npmAvailable, true)
+    assert.equal('shell' in overview.environment, false)
+    assert.equal('npmPath' in overview.environment, false)
+    assert.equal(overview.maxPinnedModels, 4)
+
+    // Populate mock agents + options to verify CLI check, environment reload,
+    // update status, pinned models, and auto-compact with readback and capability errors.
+    mockAgents = [
+      {
+        id: 'claude-code',
+        name: 'Claude Code',
+        harnessId: 'claude-code',
+        harnessName: 'Claude Code',
+        isDefault: true,
+        registered: true,
+        hidden: false,
+        disabled: false,
+        apiKey: { set: false, providers: false },
+        state: 'available',
+        version: '2.1.12',
+        package: null,
+        signIn: 'signed-in',
+        authMethods: [],
+        canLogout: true,
+        account: { kind: 'account', label: 'Claude Max', email: 'dev@example.com' },
+        limits: [],
+        detail: null,
+        installUrl: null,
+        progress: [],
+        launchCommand: `claude --secret ${canary}`,
+        binaryOverride: null,
+        binaryCommand: 'claude',
+        update: null,
+        updateCheckedAt: null,
+        updateSkipped: false,
+        task: null,
+        installMethods: [],
+        cli: {
+          command: 'claude',
+          installed: {
+            path: `/secret/${canary}/claude`,
+            version: '2.1.12',
+            variable: null,
+            problem: null,
+          },
+          method: 'npm',
+          update: null,
+          checkable: true,
+          newerVersion: null,
+        },
+        configDir: null,
+        kettuServer: { runs: true, active: true },
+        capabilities: {
+          loadSession: true,
+          listSessions: true,
+          resumeSession: true,
+          closeSession: true,
+          deleteSession: true,
+          forkSession: true,
+          forkAtMessage: false,
+          steering: true,
+          reports: true,
+          context: true,
+          liveContext: true,
+          account: true,
+          mcpHttp: true,
+          prompt: null,
+        },
+      },
+      {
+        id: 'antigravity',
+        name: 'Google Antigravity',
+        harnessId: 'antigravity',
+        harnessName: 'Google Antigravity',
+        isDefault: true,
+        registered: true,
+        hidden: false,
+        disabled: false,
+        apiKey: null,
+        state: 'ready',
+        version: '1.6.2',
+        package: null,
+        signIn: 'signed-in',
+        authMethods: [],
+        canLogout: false,
+        account: null,
+        limits: [],
+        detail: null,
+        installUrl: null,
+        progress: [],
+        launchCommand: 'agy acp',
+        binaryOverride: null,
+        binaryCommand: 'agy',
+        update: null,
+        updateCheckedAt: null,
+        updateSkipped: false,
+        task: null,
+        installMethods: [],
+        cli: null,
+        configDir: null,
+        kettuServer: { runs: true, active: true },
+        capabilities: {
+          loadSession: true,
+          listSessions: true,
+          resumeSession: true,
+          closeSession: true,
+          deleteSession: true,
+          forkSession: true,
+          forkAtMessage: false,
+          steering: true,
+          reports: false,
+          context: false,
+          liveContext: false,
+          account: false,
+          mcpHttp: true,
+          prompt: null,
+        },
+      },
+    ]
+    mockOptions = [
+      {
+        agentId: 'claude-code',
+        config: [
+          {
+            id: 'model',
+            name: 'Model',
+            type: 'select',
+            category: 'model',
+            currentValue: 'claude-sonnet-4-6',
+            options: [
+              { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+              { value: 'claude-opus-4-6', name: 'Claude Opus 4.6' },
+              { value: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' },
+            ],
+          },
+        ],
+        levels: {},
+        remembered: {},
+        observedAt: 1_700_000_000_000,
+        pinned: ['claude-sonnet-4-6'],
+      },
+    ]
+
+    // Re-detect single agent and all agents, reload environment, and check updates (never install/upgrade).
+    const checkedOne = await invoke({ action: 'agentCheck', agentId: 'claude-code' })
+    assert.equal(checkedOne.error, undefined)
+    assert.equal(checkedOne.data.agents[0].version, '2.1.20')
+    assert.equal(checkedOne.data.agents[0].cliCommand, 'claude')
+    assert.equal(checkedOne.data.agents[0].cliFound, true)
+    assert.equal(checkedOne.data.agents[0].takesAutoCompact, true)
+    assert.deepEqual(checkedOne.data.agents[0].pinnedModels, ['claude-sonnet-4-6'])
+
+    assert.equal(
+      (await invoke({ action: 'agentCheck', agentId: 'fake-agent' })).error,
+      'invalid_request',
+    )
+    const checkedAll = await invoke({ action: 'agentCheck' })
+    assert.equal(checkedAll.error, undefined)
+
+    const reloadedEnv = await invoke({ action: 'agentReloadEnvironment' })
+    assert.equal(reloadedEnv.error, undefined)
+    assert.equal(reloadedEnv.data.environment.resolvedAt, 1_700_000_123_000)
+
+    const updatesChecked = await invoke({ action: 'agentCheckUpdates' })
+    assert.equal(updatesChecked.error, undefined)
+    assert.equal(updatesChecked.data.agents[0].updateAvailable, true)
+    assert.equal(updatesChecked.data.agents[0].updateVersion, '2.2.0')
+    assert.equal(updatesChecked.data.agents[0].updateCheckedAt, 1_700_000_200_000)
+    assert(
+      !calls.some(
+        ([m]) => m === 'agents.update' || m === 'agents.updateCli' || m === 'agents.install',
+      ),
+    )
+
+    checkUpdatesError = makePortError('agent_unavailable')
+    assert.equal((await invoke({ action: 'agentCheckUpdates' })).error, 'agent_unavailable')
+    checkUpdatesError = makePortError('unknown_method')
+    assert.equal((await invoke({ action: 'agentCheckUpdates' })).error, 'unsupported_op')
+    checkUpdatesError = null
+
+    // Pinned models: persist + readback, limit enforcement, readback failure, and unsupported host.
+    const pinnedRes = await invoke({
+      action: 'agentSetPinnedModels',
+      agentId: 'claude-code',
+      models: ['claude-opus-4-6', 'claude-sonnet-4-6'],
+    })
+    assert.equal(pinnedRes.error, undefined)
+    assert.deepEqual(pinnedRes.data.agents[0].pinnedModels, [
+      'claude-opus-4-6',
+      'claude-sonnet-4-6',
+    ])
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentSetPinnedModels',
+          agentId: 'claude-code',
+          models: ['m1', 'm2', 'm3', 'm4', 'm5'],
+        })
+      ).error,
+      'conflict',
+    )
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentSetPinnedModels',
+          agentId: 'claude-code',
+          models: [' bad '],
+        })
+      ).error,
+      'invalid_request',
+    )
+    optionsReadError = new Error(canary)
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentSetPinnedModels',
+          agentId: 'claude-code',
+          models: ['claude-sonnet-4-6'],
+        })
+      ).error,
+      'request_failed',
+    )
+    optionsReadError = null
+    setPinnedError = makePortError('unknown_method')
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentSetPinnedModels',
+          agentId: 'claude-code',
+          models: ['claude-sonnet-4-6'],
+        })
+      ).error,
+      'unsupported_op',
+    )
+    setPinnedError = null
+
+    // Auto-compact: unsupported harness vs ready read + write readback + validation + host errors.
+    const unsupportedCompact = await invoke({
+      action: 'agentAutoCompact',
+      agentId: 'antigravity',
+    })
+    assert.deepEqual(unsupportedCompact.data, { agentId: 'antigravity', status: 'unsupported' })
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentSetAutoCompact',
+          agentId: 'antigravity',
+          model: null,
+          value: 200_000,
+        })
+      ).error,
+      'unsupported_op',
+    )
+
+    const compactRead = await invoke({ action: 'agentAutoCompact', agentId: 'claude-code' })
+    assert.equal(compactRead.data.status, 'ready')
+    assert.equal(compactRead.data.unit, 'window')
+    assert.equal(compactRead.data.all, 200_000)
+    assert.equal('file' in compactRead.data, false)
+    assert.equal(compactRead.data.models.length, 2)
+
+    const compactSaved = await invoke({
+      action: 'agentSetAutoCompact',
+      agentId: 'claude-code',
+      model: 'claude-opus-4-6',
+      value: 300_000,
+    })
+    assert.equal(compactSaved.error, undefined)
+    assert.equal(compactSaved.data.models.find((m) => m.model === 'claude-opus-4-6').value, 300_000)
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentSetAutoCompact',
+          agentId: 'claude-code',
+          model: null,
+          value: 5,
+        })
+      ).error,
+      'invalid_request',
+    )
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentSetAutoCompact',
+          agentId: 'codex',
+          model: 'gpt-5',
+          value: 200_000,
+        })
+      ).error,
+      'invalid_request',
+    )
+
+    autoCompactReadError = makePortError('unknown_method')
+    assert.deepEqual((await invoke({ action: 'agentAutoCompact', agentId: 'claude-code' })).data, {
+      agentId: 'claude-code',
+      status: 'unsupported',
+    })
+    autoCompactReadError = new Error(canary)
+    assert.equal(
+      (await invoke({ action: 'agentAutoCompact', agentId: 'claude-code' })).error,
+      'request_failed',
+    )
+    autoCompactReadError = null
+    autoCompactWriteError = makePortError('unsupported')
+    assert.equal(
+      (
+        await invoke({
+          action: 'agentSetAutoCompact',
+          agentId: 'claude-code',
+          model: null,
+          value: 256_000,
+        })
+      ).error,
+      'unsupported_op',
+    )
+    autoCompactWriteError = null
+
+    client.receive({
+      type: 'agent.options',
+      options: mockOptions[0],
+    })
+    assert(
+      frames.some((f) => f.service === 'settings' && f.token === 0 && f.data.event === 'agents'),
+    )
+    frames.length = 0
+
     const toggled = await invoke({ action: 'agentToggle', agentId: 'codex', enabled: false })
     assert.equal(toggled.error, undefined)
     assert.deepEqual(applied.at(-1).disabledAgents, ['codex'])
@@ -309,4 +747,14 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     await client.close()
     await rm(profile, { recursive: true, force: true, maxRetries: 3 })
   }
+}
+
+if (import.meta.main) {
+  const { runnerImport } = await import('vite')
+  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-client.ts'), {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  })
+  await verifyLiveSettings(module.LiveSettings, module.LiveClient)
+  console.log('Live settings checks passed.')
 }

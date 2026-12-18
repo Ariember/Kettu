@@ -4,7 +4,6 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
 import type { HostEvent } from '@shared/agent-host'
-import { BROWSER_UNAVAILABLE } from '@shared/browser'
 import type { HostToMain } from '@shared/host-control'
 import { matchLocale, type Locale } from '@shared/locale'
 import { captureConsole, openProcessLogFromEnv } from '@shared/log/process-log'
@@ -15,6 +14,11 @@ import { AgentHost } from '../../../src/agent-host/host'
 import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/paths'
 import { nodeThreadWorker } from '../../../src/agent-host/threads/store'
 import { nodeUsageWorker } from '../../../src/agent-host/usage/store'
+import {
+  answerUnboundDesktopCall,
+  LiveDesktopCalls,
+  type DesktopCallHost,
+} from './live-desktop-calls'
 import { LiveSettings } from './live-settings'
 import type { DesktopRuntime } from './live-services'
 import { AdapterPort } from './adapter-port'
@@ -80,29 +84,10 @@ async function lockProfile(): Promise<{ dir: string; lock: DatabaseSync }> {
   return { dir, lock }
 }
 
-// These calls wait for an explicit reply from the desktop. The local host
-// must settle them even when the corresponding window service is absent.
-export function answerDesktopCall(
-  host: Pick<AgentHost, 'browserResult' | 'openBrowserResult' | 'settingsResult' | 'themeResult'>,
-  message: HostToMain,
-): void {
-  switch (message.type) {
-    case 'host:browser-call':
-      host.browserResult(message.callId, undefined, {
-        code: 'unavailable',
-        message: BROWSER_UNAVAILABLE,
-      })
-      break
-    case 'host:open-browser':
-      host.openBrowserResult(message.callId, false)
-      break
-    case 'host:settings-call':
-      host.settingsResult(message.callId, { error: 'settings_unavailable' })
-      break
-    case 'host:theme-call':
-      host.themeResult(message.callId, { error: 'themes_unavailable' })
-      break
-  }
+// Unbound / standalone calls always receive an explicit refusal so no host
+// callId ever hangs without a live profile binding.
+export function answerDesktopCall(host: DesktopCallHost, message: HostToMain): void {
+  answerUnboundDesktopCall(host, message)
 }
 
 export async function startLiveService(
@@ -116,6 +101,7 @@ export async function startLiveService(
   const port = new AdapterPort(onEvent)
   let lock: DatabaseSync | undefined
   let host: AgentHost | undefined
+  let desktopCalls: LiveDesktopCalls | undefined
   let closing: Promise<void> | undefined
   let binding: Promise<void> | undefined
   async function shutdown(): Promise<void> {
@@ -123,6 +109,7 @@ export async function startLiveService(
       port.disconnect()
       // A settings update already handed to the host must finish before the profile unlocks.
       if (binding) await Promise.allSettled([binding])
+      await desktopCalls?.close()
       await host?.shutdown()
       lock?.close()
     } catch {
@@ -147,6 +134,7 @@ export async function startLiveService(
     configureAgyWorker(bundle('agy-worker'))
     const settings = new LiveSettings(profile.dir, locale)
     await settings.load()
+    desktopCalls = new LiveDesktopCalls(settings)
     const worker = (name: string, workerData: unknown): Worker => {
       const thread = new Worker(bundle(name), { workerData, stdout: true, stderr: true })
       thread.stdout.resume()
@@ -172,7 +160,7 @@ export async function startLiveService(
         host = created
       },
       send(message) {
-        if (host) answerDesktopCall(host, message)
+        if (host) desktopCalls?.handle(host, message)
       },
     })
     local.connect(port, null)

@@ -11,8 +11,10 @@ use crate::{
     Workbench,
     host::live::mark,
     settings_live::{
-        LiveAddableHarness, LiveAgentConfigPlace, LiveIdleReleaseState, LiveSettingsAgent,
-        LiveSettingsChoice, LiveSettingsLimit,
+        DEFAULT_MAX_PINNED_MODELS, LiveAddableHarness, LiveAgentConfigPlace, LiveAutoCompactLoad,
+        LiveAutoCompactSettings, LiveEnvironmentInfo, LiveIdleReleaseState, LiveSettingsAgent,
+        LiveSettingsChoice, LiveSettingsLimit, format_compact_value, move_pinned_model,
+        toggle_pinned_model,
     },
     sidebar::agent_mark_color,
     ui::{Theme, col, icon, row},
@@ -63,6 +65,18 @@ struct AgentViewItem {
     start_mode: Option<String>,
     modes: Vec<LiveSettingsChoice>,
     models: Vec<LiveSettingsChoice>,
+    pinned_models: Vec<String>,
+    takes_auto_compact: bool,
+    update_available: bool,
+    update_version: Option<String>,
+    update_skipped: bool,
+    update_checked_at: Option<i64>,
+    cli_command: Option<String>,
+    cli_found: Option<bool>,
+    cli_version: Option<String>,
+    cli_problem: Option<String>,
+    cli_minimum_version: Option<String>,
+    cli_checkable: bool,
     can_be_light_task: bool,
     preview_model_idx: Option<usize>,
     preview_compact_pct: Option<u8>,
@@ -100,6 +114,18 @@ impl From<&LiveSettingsAgent> for AgentViewItem {
             start_mode: a.start_mode.clone(),
             modes: a.modes.clone(),
             models: a.models.clone(),
+            pinned_models: a.pinned_models.clone(),
+            takes_auto_compact: a.takes_auto_compact,
+            update_available: a.update_available,
+            update_version: a.update_version.clone(),
+            update_skipped: a.update_skipped,
+            update_checked_at: a.update_checked_at,
+            cli_command: a.cli_command.clone(),
+            cli_found: a.cli_found,
+            cli_version: a.cli_version.clone(),
+            cli_problem: a.cli_problem.clone(),
+            cli_minimum_version: a.cli_minimum_version.clone(),
+            cli_checkable: a.cli_checkable,
             can_be_light_task: a.can_be_light_task,
             preview_model_idx: None,
             preview_compact_pct: None,
@@ -192,7 +218,7 @@ fn preview_modes_for(harness_id: &str) -> Vec<LiveSettingsChoice> {
     }
 }
 
-fn preview_item(p: &PreviewAgentProfile) -> AgentViewItem {
+fn preview_item(p: &PreviewAgentProfile, pinned: &[String]) -> AgentViewItem {
     let primary_limit = p
         .primary_window
         .map(|(window, used, lvl)| LiveSettingsLimit {
@@ -243,6 +269,18 @@ fn preview_item(p: &PreviewAgentProfile) -> AgentViewItem {
         start_mode: p.start_mode.clone(),
         modes: preview_modes_for(p.harness_id),
         models: preview_models_for(p.harness_id),
+        pinned_models: pinned.to_vec(),
+        takes_auto_compact: false,
+        update_available: false,
+        update_version: None,
+        update_skipped: false,
+        update_checked_at: None,
+        cli_command: None,
+        cli_found: None,
+        cli_version: None,
+        cli_problem: None,
+        cli_minimum_version: None,
+        cli_checkable: false,
         can_be_light_task: !p.disabled,
         preview_model_idx: Some(p.model_idx),
         preview_compact_pct: Some(p.autocompact_pct),
@@ -759,7 +797,16 @@ pub(super) fn render_preview_agents_page(
         .settings
         .preview_agents
         .iter()
-        .map(preview_item)
+        .map(|p| {
+            let pinned = this
+                .live_settings
+                .agents_extra
+                .preview_pinned
+                .get(&p.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            preview_item(p, pinned)
+        })
         .collect();
     let addable = preview_addable();
     let idle_release = LiveIdleReleaseState {
@@ -925,6 +972,7 @@ fn render_agents_common(
             };
 
             let open_id = agent.id.clone();
+            let open_takes_compact = agent.takes_auto_compact;
             let row_el = row()
                 .id(("agent-list-row", idx))
                 .role(gpui::Role::Button)
@@ -952,11 +1000,15 @@ fn render_agents_common(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings.subpage = Some(SubPage::AgentDetail(open_id.clone()));
                     this.settings.open_menu = None;
+                    this.live_settings.agents_extra.open_compact_menu = None;
                     this.settings.rename_agent_open = false;
                     this.settings.confirm_remove_agent = false;
                     this.settings.scroll_epoch += 1;
                     if live {
                         this.load_live_agent_details(&open_id, cx);
+                        if open_takes_compact {
+                            this.load_live_agent_auto_compact(&open_id, cx);
+                        }
                     }
                     cx.notify();
                 }))
@@ -1003,7 +1055,19 @@ fn render_agents_common(
                                                 PillTone::Neutral,
                                                 t.tr("Turned off", "已停用"),
                                             ))
-                                        }),
+                                        })
+                                        .when(
+                                            agent.update_available
+                                                && !agent.update_skipped
+                                                && !agent.disabled,
+                                            |el| {
+                                                el.child(status_pill(
+                                                    t,
+                                                    PillTone::Accent,
+                                                    t.tr("Update", "有更新"),
+                                                ))
+                                            },
+                                        ),
                                 )
                                 .when_some(subtitle, |el, sub| {
                                     el.child(
@@ -1441,6 +1505,17 @@ fn render_agents_common(
         )
     };
 
+    let host_cli_bar = if live && !loading {
+        let env = this
+            .live_settings
+            .agents_overview
+            .as_ref()
+            .and_then(|o| o.environment.as_ref());
+        Some(render_host_cli_toolbar(this, env, agents, cx))
+    } else {
+        None
+    };
+
     col()
         .child(page_header(
             t,
@@ -1452,6 +1527,7 @@ fn render_agents_common(
         ))
         .child(list_header)
         .when_some(add_panel, |el, panel| el.child(panel))
+        .when_some(host_cli_bar, |el, bar| el.child(bar))
         .child(list_section)
         .child(footer)
         .child(group_head(
@@ -2667,6 +2743,17 @@ fn render_agent_detail_page(
             ));
     };
 
+    if live
+        && agent.takes_auto_compact
+        && !this
+            .live_settings
+            .agents_extra
+            .auto_compact
+            .contains_key(&agent.id)
+    {
+        this.load_live_agent_auto_compact(&agent.id, cx);
+    }
+
     let flashed = this.settings.row_state();
     let open_menu = this.settings.open_menu;
     let show_left = this.settings.usage_show_left;
@@ -2714,11 +2801,22 @@ fn render_agent_detail_page(
     let id_for_rename = agent.id.clone();
     let name_for_rename = agent.name.clone();
     let id_for_retry = agent.id.clone();
+    let id_for_check = agent.id.clone();
+    let active_action = this.live_settings.active_agent_action();
 
     let back_row = row().child(
         row()
             .id("back-from-agent-detail")
             .role(gpui::Role::Button)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| {
+                s.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                        .spread_radius(px(1.5))
+                        .inset(),
+                ])
+            })
             .cursor_pointer()
             .gap(px(5.))
             .px(px(8.))
@@ -2734,6 +2832,7 @@ fn render_agent_detail_page(
                 this.settings.rename_agent_open = false;
                 this.settings.confirm_remove_agent = false;
                 this.settings.open_menu = None;
+                this.live_settings.agents_extra.open_compact_menu = None;
                 this.settings.scroll_epoch += 1;
                 cx.notify();
             }))
@@ -2822,21 +2921,45 @@ fn render_agent_detail_page(
                         ),
                 ),
         )
-        .when(live && agent.state == "failed", |el| {
-            el.child(secondary_btn(
+        .when(live, |el| {
+            let mut actions = row().flex_shrink_0().flex_wrap().gap(px(6.));
+            if agent.state == "failed" {
+                actions = actions.child(secondary_btn(
+                    t,
+                    "btn-agent-retry",
+                    t.tr("Retry", "重试"),
+                    Some("RefreshIcon"),
+                    cx,
+                    move |this, _, cx| {
+                        this.run_live_agent_action(
+                            "retry",
+                            json!({"action": "agentRetry", "agentId": id_for_retry}),
+                            cx,
+                        );
+                    },
+                ));
+            }
+            let checking_one = active_action == Some("checkOne");
+            actions = actions.child(secondary_btn(
                 t,
-                "btn-agent-retry",
-                t.tr("Retry", "重试"),
+                "btn-agent-redetect",
+                if checking_one {
+                    t.tr("Detecting…", "检测中…")
+                } else {
+                    t.tr("Re-detect", "重新检测")
+                },
                 Some("RefreshIcon"),
                 cx,
                 move |this, _, cx| {
-                    this.run_live_agent_action(
-                        "retry",
-                        json!({"action": "agentRetry", "agentId": id_for_retry}),
+                    this.run_live_agent_action_for(
+                        "checkOne",
+                        Some(id_for_check.clone()),
+                        json!({"action": "agentCheck", "agentId": id_for_check}),
                         cx,
                     );
                 },
-            ))
+            ));
+            el.child(actions)
         });
 
     let rename_bar = if this.settings.rename_agent_open {
@@ -3282,6 +3405,19 @@ fn render_agent_detail_page(
             })
     });
 
+    // Favorite / pinned models section (aligned with upstream FavoriteModelsGroup)
+    let max_pinned = if live {
+        this.live_settings
+            .agents_overview
+            .as_ref()
+            .map(|o| o.max_pinned_models)
+            .unwrap_or(DEFAULT_MAX_PINNED_MODELS)
+    } else {
+        DEFAULT_MAX_PINNED_MODELS
+    };
+    let favorites_section = (!agent.models.is_empty())
+        .then(|| render_favorite_models_section(this, live, agent, max_pinned, busy, cx));
+
     // Configuration card
     let mut cfg_card = card(t, false).child(setting_row(
         t,
@@ -3309,6 +3445,20 @@ fn render_agent_detail_page(
                 },
             )),
     ));
+
+    if live
+        && (agent.cli_command.is_some()
+            || agent.update_available
+            || agent.update_checked_at.is_some())
+    {
+        cfg_card = cfg_card.child(render_agent_cli_update_row(
+            t,
+            agent,
+            flashed,
+            active_action == Some("checkUpdates"),
+            cx,
+        ));
+    }
 
     if agent.takes_start_mode {
         let follow_label = follow_start_mode_label(&agent.harness_id, t);
@@ -3350,6 +3500,11 @@ fn render_agent_detail_page(
                     cx,
                 ))
             });
+    }
+
+    // Live auto-compact configuration (driven by real host capabilities + readback)
+    if live && agent.takes_auto_compact {
+        cfg_card = cfg_card.child(render_live_auto_compact_rows(this, agent, flashed, cx));
     }
 
     // Preview-only default model & auto-compact rows
@@ -3571,6 +3726,7 @@ fn render_agent_detail_page(
         .child(enable_card)
         .when_some(account_section, |el, sec| el.child(sec))
         .when_some(usage_section, |el, sec| el.child(sec))
+        .when_some(favorites_section, |el, sec| el.child(sec))
         .child(group_head(
             t,
             t.tr("Configuration", "配置"),
@@ -3580,6 +3736,1117 @@ fn render_agent_detail_page(
         ))
         .child(cfg_card)
         .child(div().mt(px(20.)).child(danger_card))
+}
+
+fn env_source_label(source: &str, t: Theme) -> &'static str {
+    match source {
+        "login-shell" => t.tr("Login shell", "登录 Shell"),
+        "inherited" => t.tr("Inherited env", "继承环境"),
+        "pending" => t.tr("Loading env", "加载环境"),
+        _ => t.tr("Fallback env", "回退环境"),
+    }
+}
+
+fn render_host_cli_toolbar(
+    this: &Workbench,
+    env: Option<&LiveEnvironmentInfo>,
+    agents: &[AgentViewItem],
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let active_action = this.live_settings.active_agent_action();
+    let busy = this.live_settings.agents_action_token.is_some();
+    let update_count = agents
+        .iter()
+        .filter(|a| a.update_available && !a.update_skipped)
+        .count();
+
+    let mut summary_parts: Vec<String> = Vec::new();
+    if let Some(env) = env {
+        summary_parts.push(env_source_label(&env.source, t).to_owned());
+        if let Some(node) = env.node_version.as_deref() {
+            summary_parts.push(format!("Node {node}"));
+        }
+        summary_parts.push(if env.npm_available {
+            t.tr("npm ready", "npm 可用").to_owned()
+        } else {
+            t.tr("npm not found", "未检测到 npm").to_owned()
+        });
+        if let Some(ts) = env.resolved_at {
+            summary_parts.push(format_observed_ago(ts, t));
+        }
+    }
+    if update_count > 0 {
+        summary_parts.push(if t.zh {
+            format!("{update_count} 个 CLI 有更新")
+        } else if update_count == 1 {
+            "1 CLI update available".to_owned()
+        } else {
+            format!("{update_count} CLI updates available")
+        });
+    }
+
+    let summary_text = if summary_parts.is_empty() {
+        t.tr(
+            "Re-detect installed CLIs, reload PATH environment, or check update status.",
+            "可重新检测本机已安装 CLI、重载环境变量，或检查更新状态（不执行安装/升级）。",
+        )
+        .to_owned()
+    } else {
+        summary_parts.join(" · ")
+    };
+
+    let controls = row()
+        .flex_wrap()
+        .gap(px(6.))
+        .child(secondary_btn(
+            t,
+            "btn-agents-redetect-all",
+            if active_action == Some("check") {
+                t.tr("Detecting…", "检测中…")
+            } else {
+                t.tr("Re-detect CLIs", "重新检测")
+            },
+            Some("RefreshIcon"),
+            cx,
+            move |this, _, cx| {
+                if busy {
+                    return;
+                }
+                this.run_live_agent_action("check", json!({"action": "agentCheck"}), cx);
+            },
+        ))
+        .child(secondary_btn(
+            t,
+            "btn-agents-reload-env",
+            if active_action == Some("reloadEnv") {
+                t.tr("Reloading…", "重载中…")
+            } else {
+                t.tr("Reload env", "重载环境")
+            },
+            None,
+            cx,
+            move |this, _, cx| {
+                if busy {
+                    return;
+                }
+                this.run_live_agent_action(
+                    "reloadEnv",
+                    json!({"action": "agentReloadEnvironment"}),
+                    cx,
+                );
+            },
+        ))
+        .child(secondary_btn(
+            t,
+            "btn-agents-check-updates",
+            if active_action == Some("checkUpdates") {
+                t.tr("Checking…", "检查中…")
+            } else {
+                t.tr("Check updates", "检查更新")
+            },
+            None,
+            cx,
+            move |this, _, cx| {
+                if busy {
+                    return;
+                }
+                this.run_live_agent_action(
+                    "checkUpdates",
+                    json!({"action": "agentCheckUpdates"}),
+                    cx,
+                );
+            },
+        ));
+
+    let header_bar = if this.settings.narrow_page {
+        col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .line_height(px(18.))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(summary_text)),
+            )
+            .child(controls)
+    } else {
+        row()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(t.ui - 1.))
+                    .line_height(px(18.))
+                    .text_color(t.c("shell-muted"))
+                    .child(SharedString::from(summary_text)),
+            )
+            .child(controls)
+    };
+
+    let mut box_card = card(t, false)
+        .px(px(14.))
+        .py(px(12.))
+        .gap(px(8.))
+        .child(header_bar);
+
+    if let Some(warning) = env.and_then(|e| e.warning.as_deref()) {
+        box_card = box_card.child(
+            div()
+                .text_size(px(t.ui - 1.5))
+                .line_height(px(17.))
+                .text_color(t.c("warning"))
+                .child(SharedString::from(warning.to_owned())),
+        );
+    }
+
+    if let Some(note) = this.live_settings.agents_extra.last_updates_note.as_deref() {
+        box_card = box_card.child(
+            row()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(t.ui - 1.5))
+                        .line_height(px(17.))
+                        .text_color(t.c("shell-ink"))
+                        .child(SharedString::from(note.to_owned())),
+                )
+                .child(ghost_btn(
+                    t,
+                    "btn-dismiss-updates-note",
+                    t.tr("Dismiss", "关闭"),
+                    cx,
+                    |this, _, cx| {
+                        this.live_settings.agents_extra.last_updates_note = None;
+                        cx.notify();
+                    },
+                )),
+        );
+    }
+
+    if let Some(err) = this.live_settings.agents_extra.last_env_error.as_deref() {
+        box_card = box_card.child(
+            row()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(t.ui - 1.5))
+                        .line_height(px(17.))
+                        .text_color(t.c("danger"))
+                        .child(SharedString::from(err.to_owned())),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(ghost_btn(
+                            t,
+                            "btn-retry-env-action",
+                            t.tr("Retry", "重试"),
+                            cx,
+                            |this, _, cx| {
+                                this.run_live_agent_action(
+                                    "check",
+                                    json!({"action": "agentCheck"}),
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(ghost_btn(
+                            t,
+                            "btn-dismiss-env-err",
+                            t.tr("Dismiss", "关闭"),
+                            cx,
+                            |this, _, cx| {
+                                this.live_settings.agents_extra.last_env_error = None;
+                                cx.notify();
+                            },
+                        )),
+                ),
+        );
+    }
+
+    box_card
+}
+
+fn render_agent_cli_update_row(
+    t: Theme,
+    agent: &AgentViewItem,
+    flashed: super::controls::RowState<'_>,
+    checking_updates: bool,
+    cx: &mut Context<Workbench>,
+) -> gpui::Stateful<Div> {
+    let cli_desc = match (
+        agent.cli_command.as_deref(),
+        agent.cli_found,
+        agent.cli_version.as_deref(),
+        agent.cli_problem.as_deref(),
+    ) {
+        (Some(cmd), Some(true), Some(ver), Some("too-old")) => {
+            let min_v = agent.cli_minimum_version.as_deref().unwrap_or("");
+            if t.zh {
+                format!("{cmd} {ver} 版本过旧（最低要求 {min_v}）。")
+            } else {
+                format!("{cmd} {ver} is too old (minimum {min_v}).")
+            }
+        }
+        (Some(cmd), Some(true), Some(ver), Some("unsupported")) => {
+            if t.zh {
+                format!("检测到 {cmd} {ver}，但当前启动方式不受支持。")
+            } else {
+                format!("Found {cmd} {ver}, but this executable wrapper is unsupported.")
+            }
+        }
+        (Some(cmd), Some(true), _, Some("failed")) => {
+            if t.zh {
+                format!("检测到 {cmd}，但无法读取版本号。")
+            } else {
+                format!("Found {cmd}, but its version could not be read.")
+            }
+        }
+        (Some(cmd), Some(true), Some(ver), None) => {
+            if t.zh {
+                format!("已检测到 {cmd} {ver}。")
+            } else {
+                format!("Detected {cmd} {ver}.")
+            }
+        }
+        (Some(cmd), Some(true), None, None) => {
+            if t.zh {
+                format!("已检测到 {cmd}。")
+            } else {
+                format!("Detected {cmd}.")
+            }
+        }
+        (Some(cmd), Some(false), _, _) => {
+            if t.zh {
+                format!("PATH 中未找到 {cmd}。")
+            } else {
+                format!("{cmd} was not found on PATH.")
+            }
+        }
+        _ => t
+            .tr(
+                "CLI detection and update status (check only).",
+                "CLI 检测与更新状态（仅检查状态，不自动升级）。",
+            )
+            .to_owned(),
+    };
+
+    let status_badge: AnyElement = if agent.update_available {
+        let label = match agent.update_version.as_deref() {
+            Some(ver) => {
+                if t.zh {
+                    format!("新版本 v{ver}")
+                } else {
+                    format!("Update v{ver}")
+                }
+            }
+            None => t.tr("Update available", "有新版本").to_owned(),
+        };
+        status_pill(t, PillTone::Accent, &label).into_any_element()
+    } else if agent.cli_problem.is_some() {
+        status_pill(t, PillTone::Warning, t.tr("Needs attention", "需处理")).into_any_element()
+    } else if agent.cli_found == Some(false) {
+        status_pill(t, PillTone::Neutral, t.tr("Missing", "未找到")).into_any_element()
+    } else if agent.update_checked_at.is_some() {
+        status_pill(t, PillTone::Success, t.tr("Up to date", "已是最新")).into_any_element()
+    } else {
+        status_pill(t, PillTone::Neutral, t.tr("Installed", "已检测")).into_any_element()
+    };
+
+    let control = row().flex_wrap().gap(px(6.)).child(status_badge).when(
+        agent.cli_checkable || agent.update_checked_at.is_some(),
+        |el| {
+            el.child(ghost_btn(
+                t,
+                "btn-detail-check-updates",
+                if checking_updates {
+                    t.tr("Checking…", "检查中…")
+                } else {
+                    t.tr("Check updates", "检查更新")
+                },
+                cx,
+                |this, _, cx| {
+                    this.run_live_agent_action(
+                        "checkUpdates",
+                        json!({"action": "agentCheckUpdates"}),
+                        cx,
+                    );
+                },
+            ))
+        },
+    );
+
+    setting_row(
+        t,
+        "agent-detail-cli-status",
+        flashed,
+        false,
+        t.tr("CLI & updates", "CLI 与更新状态"),
+        Some(&cli_desc),
+        control,
+    )
+}
+
+fn render_favorite_models_section(
+    this: &Workbench,
+    live: bool,
+    agent: &AgentViewItem,
+    max_pinned: usize,
+    busy: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let offered_ids: Vec<&str> = agent.models.iter().map(|m| m.id.as_str()).collect();
+    let active_pins: Vec<String> = agent
+        .pinned_models
+        .iter()
+        .filter(|id| offered_ids.contains(&id.as_str()))
+        .take(max_pinned)
+        .cloned()
+        .collect();
+    let pinned_items: Vec<&LiveSettingsChoice> = active_pins
+        .iter()
+        .filter_map(|id| agent.models.iter().find(|m| m.id == *id))
+        .collect();
+    let unpinned_items: Vec<&LiveSettingsChoice> = agent
+        .models
+        .iter()
+        .filter(|m| !active_pins.iter().any(|id| id == &m.id))
+        .collect();
+    let full = active_pins.len() >= max_pinned;
+    let unsupported = live && this.live_settings.agents_extra.pinned_unsupported;
+    let pin_error = live
+        .then(|| {
+            this.live_settings
+                .agents_extra
+                .pinned_error
+                .get(&agent.id)
+                .cloned()
+        })
+        .flatten();
+
+    let reset_id = agent.id.clone();
+    let header_right = (!unsupported && !active_pins.is_empty()).then(|| {
+        ghost_btn(
+            t,
+            "btn-reset-pinned-models",
+            t.tr("Reset", "重置"),
+            cx,
+            move |this, _, cx| {
+                if busy {
+                    return;
+                }
+                if live {
+                    this.set_live_agent_pinned_models(&reset_id, Vec::new(), cx);
+                } else {
+                    this.live_settings
+                        .agents_extra
+                        .preview_pinned
+                        .remove(&reset_id);
+                    cx.notify();
+                }
+            },
+        )
+        .into_any_element()
+    });
+
+    let desc = if t.zh {
+        format!("最多固定 {max_pinned} 个模型，置顶显示在该智能体的模型菜单顶部。")
+    } else {
+        format!("Pin up to {max_pinned} models to lead this agent’s model menu.")
+    };
+
+    let body: AnyElement = if unsupported {
+        card(t, false)
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(14.))
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.tr(
+                        "This host does not support managing pinned models.",
+                        "当前主机不支持管理固定模型。",
+                    )),
+            )
+            .into_any_element()
+    } else {
+        let mut c = card(t, false);
+        let mut row_index = 0usize;
+        for (idx, model) in pinned_items.iter().enumerate() {
+            let can_up = idx > 0;
+            let can_down = idx + 1 < pinned_items.len();
+            let id_up = agent.id.clone();
+            let pins_up = active_pins.clone();
+            let id_down = agent.id.clone();
+            let pins_down = active_pins.clone();
+            let id_toggle = agent.id.clone();
+            let pins_toggle = active_pins.clone();
+            let model_toggle = model.id.clone();
+            let sub = (model.name != model.id).then_some(model.id.as_str());
+
+            let order_controls = row()
+                .flex_shrink_0()
+                .gap(px(4.))
+                .child(
+                    row()
+                        .id(("pin-model-up", idx))
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::from(t.tr("Move up", "上移")))
+                        .focusable()
+                        .tab_stop(can_up)
+                        .focus_visible(|s| {
+                            s.shadow(vec![
+                                BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                                    .spread_radius(px(1.5))
+                                    .inset(),
+                            ])
+                        })
+                        .w(px(24.))
+                        .h(px(24.))
+                        .justify_center()
+                        .rounded(px(6.))
+                        .when(!can_up || busy, |el| el.opacity(0.35))
+                        .when(can_up && !busy, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(t.c("shell-hover")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(next) = move_pinned_model(&pins_up, idx, -1) {
+                                        if live {
+                                            this.set_live_agent_pinned_models(&id_up, next, cx);
+                                        } else {
+                                            this.live_settings
+                                                .agents_extra
+                                                .preview_pinned
+                                                .insert(id_up.clone(), next);
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                        })
+                        .child(icon("ArrowUp01Icon", 13., t.c("shell-muted"))),
+                )
+                .child(
+                    row()
+                        .id(("pin-model-down", idx))
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::from(t.tr("Move down", "下移")))
+                        .focusable()
+                        .tab_stop(can_down)
+                        .focus_visible(|s| {
+                            s.shadow(vec![
+                                BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                                    .spread_radius(px(1.5))
+                                    .inset(),
+                            ])
+                        })
+                        .w(px(24.))
+                        .h(px(24.))
+                        .justify_center()
+                        .rounded(px(6.))
+                        .when(!can_down || busy, |el| el.opacity(0.35))
+                        .when(can_down && !busy, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(t.c("shell-hover")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(next) = move_pinned_model(&pins_down, idx, 1) {
+                                        if live {
+                                            this.set_live_agent_pinned_models(&id_down, next, cx);
+                                        } else {
+                                            this.live_settings
+                                                .agents_extra
+                                                .preview_pinned
+                                                .insert(id_down.clone(), next);
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                        })
+                        .child(icon("ArrowDown01Icon", 13., t.c("shell-muted"))),
+                )
+                .child(switch_btn(
+                    t,
+                    ("sw-pin-model", idx),
+                    true,
+                    busy,
+                    cx,
+                    move |this, _, cx| {
+                        if let Ok(next) =
+                            toggle_pinned_model(&pins_toggle, &model_toggle, max_pinned)
+                        {
+                            if live {
+                                this.set_live_agent_pinned_models(&id_toggle, next, cx);
+                            } else {
+                                this.live_settings
+                                    .agents_extra
+                                    .preview_pinned
+                                    .insert(id_toggle.clone(), next);
+                                cx.notify();
+                            }
+                        }
+                    },
+                ));
+
+            c = c.child(
+                row()
+                    .min_h(px(50.))
+                    .py(px(8.))
+                    .pl(px(16.))
+                    .pr(px(12.))
+                    .gap(px(12.))
+                    .justify_between()
+                    .when(row_index > 0, |el| {
+                        el.border_t(px(0.5)).border_color(t.c("border-subtle"))
+                    })
+                    .child(row_label(t, &model.name, sub))
+                    .child(order_controls),
+            );
+            row_index += 1;
+        }
+
+        for (idx, model) in unpinned_items.iter().enumerate() {
+            let id_toggle = agent.id.clone();
+            let pins_toggle = active_pins.clone();
+            let model_toggle = model.id.clone();
+            let sub = (model.name != model.id).then_some(model.id.as_str());
+            c = c.child(
+                row()
+                    .min_h(px(48.))
+                    .py(px(8.))
+                    .pl(px(16.))
+                    .pr(px(12.))
+                    .gap(px(12.))
+                    .justify_between()
+                    .when(row_index > 0, |el| {
+                        el.border_t(px(0.5)).border_color(t.c("border-subtle"))
+                    })
+                    .child(row_label(t, &model.name, sub))
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .gap(px(8.))
+                            .when(full, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(t.ui - 2.))
+                                        .text_color(t.c("shell-faint"))
+                                        .child(if t.zh {
+                                            format!("已满 ({max_pinned})")
+                                        } else {
+                                            format!("Max {max_pinned}")
+                                        }),
+                                )
+                            })
+                            .child(switch_btn(
+                                t,
+                                ("sw-unpin-model", idx),
+                                false,
+                                busy || full,
+                                cx,
+                                move |this, _, cx| {
+                                    if let Ok(next) =
+                                        toggle_pinned_model(&pins_toggle, &model_toggle, max_pinned)
+                                    {
+                                        if live {
+                                            this.set_live_agent_pinned_models(&id_toggle, next, cx);
+                                        } else {
+                                            this.live_settings
+                                                .agents_extra
+                                                .preview_pinned
+                                                .insert(id_toggle.clone(), next);
+                                            cx.notify();
+                                        }
+                                    }
+                                },
+                            )),
+                    ),
+            );
+            row_index += 1;
+        }
+        c.into_any_element()
+    };
+
+    col()
+        .child(group_head(
+            t,
+            t.tr("Favorite models", "常用模型"),
+            (!active_pins.is_empty()).then_some(active_pins.len()),
+            header_right,
+            Some(&desc),
+        ))
+        .child(body)
+        .when_some(pin_error, |el, err| {
+            el.child(
+                div()
+                    .mt(px(6.))
+                    .px(px(2.))
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("danger"))
+                    .child(SharedString::from(err)),
+            )
+        })
+}
+
+fn auto_compact_description(
+    cfg: &LiveAutoCompactSettings,
+    harness_name: &str,
+    per_model: bool,
+    t: Theme,
+) -> String {
+    let base = match cfg.unit.as_str() {
+        "window" => t
+            .tr(
+                "Context window size in tokens before auto-compacting.",
+                "自动压缩前使用的上下文窗口大小（按 token 计）。",
+            )
+            .to_owned(),
+        "percent" => {
+            if t.zh {
+                format!("上下文占比达到该阈值时，{harness_name} 自动压缩历史对话。")
+            } else {
+                format!(
+                    "Share of the context window at which {harness_name} compacts automatically."
+                )
+            }
+        }
+        "reserve" => {
+            if t.zh {
+                format!("{harness_name} 为自动压缩预留的空闲 token 数量。")
+            } else {
+                format!("Tokens kept free of the context window before {harness_name} compacts.")
+            }
+        }
+        _ => {
+            if t.zh {
+                format!("上下文达到该 token 数时，{harness_name} 自动压缩。")
+            } else {
+                format!("Token threshold at which {harness_name} compacts automatically.")
+            }
+        }
+    };
+    let range = format!(
+        "{}–{}",
+        format_compact_value(&cfg.unit, cfg.min),
+        format_compact_value(&cfg.unit, cfg.max),
+    );
+    let range_note = if t.zh {
+        format!("范围 {range}。")
+    } else {
+        format!("Range {range}.")
+    };
+    if per_model {
+        let extra = t.tr(
+            "You can override the threshold per model.",
+            "支持按模型单独覆盖阈值。",
+        );
+        format!("{base} {range_note} {extra}")
+    } else {
+        format!("{base} {range_note}")
+    }
+}
+
+fn compact_select_trigger(
+    t: Theme,
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    open: bool,
+    disabled: bool,
+    menu_key: String,
+    cx: &mut Context<Workbench>,
+) -> gpui::Stateful<Div> {
+    row()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(SharedString::from(label.to_owned()))
+        .focusable()
+        .tab_stop(!disabled)
+        .focus_visible(|s| {
+            s.shadow(vec![
+                BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                    .spread_radius(px(1.5))
+                    .inset(),
+            ])
+        })
+        .h(px(30.))
+        .min_w(px(110.))
+        .max_w(px(220.))
+        .px(px(10.))
+        .gap(px(8.))
+        .rounded(px(7.))
+        .bg(t.c("bg-app"))
+        .border_1()
+        .border_color(if open {
+            t.c("border-strong")
+        } else {
+            t.c("border-default")
+        })
+        .justify_between()
+        .when(disabled, |el| el.opacity(0.5))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(t.c("shell-hover")).border_color(t.c("border-strong")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.open_menu = None;
+                    let cur = &mut this.live_settings.agents_extra.open_compact_menu;
+                    if cur.as_deref() == Some(menu_key.as_str()) {
+                        *cur = None;
+                    } else {
+                        *cur = Some(menu_key.clone());
+                    }
+                    cx.notify();
+                }))
+        })
+        .child(
+            div()
+                .truncate()
+                .text_size(px(t.ui - 0.5))
+                .text_color(t.c("shell-ink"))
+                .child(SharedString::from(label.to_owned())),
+        )
+        .child(icon("ArrowDown01Icon", 13., t.c("shell-muted")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_value_menu(
+    t: Theme,
+    agent_id: &str,
+    model: Option<String>,
+    cfg: &LiveAutoCompactSettings,
+    current: Option<u64>,
+    auto_label: &str,
+    menu_salt: usize,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let mut list = col()
+        .mx(px(12.))
+        .mb(px(10.))
+        .p(px(4.))
+        .gap(px(2.))
+        .rounded(px(9.))
+        .bg(t.c("bg-app"))
+        .border_1()
+        .border_color(t.c("border-default"));
+
+    let mut steps = cfg.steps.clone();
+    if let Some(val) = current
+        && !steps.contains(&val)
+    {
+        steps.push(val);
+        steps.sort_unstable();
+    }
+
+    let auto_active = current.is_none();
+    let auto_agent_id = agent_id.to_owned();
+    let auto_model = model.clone();
+    list = list.child(
+        row()
+            .id(("compact-opt-auto", menu_salt))
+            .role(gpui::Role::Button)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| {
+                s.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                        .spread_radius(px(1.5))
+                        .inset(),
+                ])
+            })
+            .cursor_pointer()
+            .min_h(px(30.))
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .justify_between()
+            .when(auto_active, |s| s.bg(t.c("shell-select")))
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.live_settings.agents_extra.open_compact_menu = None;
+                this.save_live_agent_auto_compact(&auto_agent_id, auto_model.clone(), None, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(t.ui - 0.5))
+                    .text_color(t.c("shell-ink"))
+                    .child(SharedString::from(auto_label.to_owned())),
+            )
+            .child(if auto_active {
+                icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
+            } else {
+                div().w(px(14.)).h(px(14.)).into_any_element()
+            }),
+    );
+
+    for (idx, step) in steps.into_iter().enumerate() {
+        let active = current == Some(step);
+        let pick_agent_id = agent_id.to_owned();
+        let pick_model = model.clone();
+        let step_label = format_compact_value(&cfg.unit, step);
+        list = list.child(
+            row()
+                .id(("compact-opt-step", menu_salt * 100 + idx))
+                .role(gpui::Role::Button)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| {
+                    s.shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
+                            .spread_radius(px(1.5))
+                            .inset(),
+                    ])
+                })
+                .cursor_pointer()
+                .min_h(px(30.))
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .justify_between()
+                .when(active, |s| s.bg(t.c("shell-select")))
+                .hover(|s| s.bg(t.c("bg-hover")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.live_settings.agents_extra.open_compact_menu = None;
+                    this.save_live_agent_auto_compact(
+                        &pick_agent_id,
+                        pick_model.clone(),
+                        Some(step),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .text_size(px(t.ui - 0.5))
+                        .text_color(t.c("shell-ink"))
+                        .child(SharedString::from(step_label)),
+                )
+                .child(if active {
+                    icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
+                } else {
+                    div().w(px(14.)).h(px(14.)).into_any_element()
+                }),
+        );
+    }
+
+    list
+}
+
+fn render_live_auto_compact_rows(
+    this: &Workbench,
+    agent: &AgentViewItem,
+    flashed: super::controls::RowState<'_>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let load_state = this
+        .live_settings
+        .agents_extra
+        .auto_compact
+        .get(&agent.id)
+        .cloned()
+        .unwrap_or(LiveAutoCompactLoad::Loading);
+    let saving = this
+        .live_settings
+        .agents_extra
+        .auto_compact_saving
+        .as_ref()
+        .is_some_and(|(_, id)| id == &agent.id);
+    let write_error = this
+        .live_settings
+        .agents_extra
+        .auto_compact_error
+        .get(&agent.id)
+        .cloned();
+    let open_key = this.live_settings.agents_extra.open_compact_menu.clone();
+    let title = t.tr("Auto-compact", "自动压缩");
+    let auto_word = t.tr("Auto", "自动");
+
+    let mut wrapper = col();
+    match load_state {
+        LiveAutoCompactLoad::Loading => {
+            wrapper = wrapper.child(setting_row(
+                t,
+                "agent-detail-autocompact",
+                flashed,
+                false,
+                title,
+                Some(t.tr(
+                    "Reading auto-compact settings from host…",
+                    "正在从主机读取自动压缩配置…",
+                )),
+                status_pill(t, PillTone::Neutral, t.tr("Loading…", "读取中…")),
+            ));
+        }
+        LiveAutoCompactLoad::Unsupported => {
+            wrapper = wrapper.child(setting_row(
+                t,
+                "agent-detail-autocompact",
+                flashed,
+                false,
+                title,
+                Some(t.tr(
+                    "This host or agent does not support configuring auto-compact.",
+                    "当前主机或智能体不支持配置自动压缩。",
+                )),
+                status_pill(t, PillTone::Neutral, t.tr("Unsupported", "不支持")),
+            ));
+        }
+        LiveAutoCompactLoad::Failed(err) => {
+            let retry_id = agent.id.clone();
+            wrapper = wrapper.child(setting_row(
+                t,
+                "agent-detail-autocompact",
+                flashed,
+                false,
+                title,
+                Some(&err),
+                secondary_btn(
+                    t,
+                    "btn-retry-autocompact",
+                    t.tr("Retry", "重试"),
+                    Some("RefreshIcon"),
+                    cx,
+                    move |this, _, cx| this.load_live_agent_auto_compact(&retry_id, cx),
+                ),
+            ));
+        }
+        LiveAutoCompactLoad::Ready(cfg) => {
+            let per_model = cfg.models.is_some();
+            let desc = auto_compact_description(&cfg, &agent.harness_name, per_model, t);
+            let all_label = cfg
+                .all_other
+                .clone()
+                .or_else(|| cfg.all.map(|v| format_compact_value(&cfg.unit, v)))
+                .unwrap_or_else(|| auto_word.to_owned());
+
+            let all_open = open_key.as_deref() == Some("all");
+            let all_title = if per_model {
+                t.tr("Auto-compact (all models)", "自动压缩（所有模型）")
+            } else {
+                title
+            };
+            wrapper = wrapper
+                .child(setting_row(
+                    t,
+                    "agent-detail-autocompact",
+                    flashed,
+                    false,
+                    all_title,
+                    Some(&desc),
+                    row()
+                        .gap(px(8.))
+                        .when(saving, |el| {
+                            el.child(status_pill(
+                                t,
+                                PillTone::Neutral,
+                                t.tr("Saving…", "保存中…"),
+                            ))
+                        })
+                        .child(compact_select_trigger(
+                            t,
+                            "compact-all-trigger",
+                            &all_label,
+                            all_open,
+                            saving,
+                            "all".to_owned(),
+                            cx,
+                        )),
+                ))
+                .when(all_open, |el| {
+                    el.child(render_compact_value_menu(
+                        t, &agent.id, None, &cfg, cfg.all, auto_word, 1, cx,
+                    ))
+                });
+
+            if let Some(models) = cfg.models.as_ref() {
+                let same_as_all = if cfg.all.is_none() && cfg.all_other.is_none() {
+                    auto_word
+                } else {
+                    t.tr("Same as all", "跟随全局")
+                };
+
+                for (idx, m_row) in models.iter().enumerate() {
+                    let key = format!("model:{}", m_row.model);
+                    let is_open = open_key.as_deref() == Some(key.as_str());
+                    let row_name = m_row
+                        .name
+                        .as_deref()
+                        .unwrap_or(m_row.model.as_str())
+                        .to_owned();
+                    let val_label = m_row
+                        .other
+                        .clone()
+                        .or_else(|| m_row.value.map(|v| format_compact_value(&cfg.unit, v)))
+                        .unwrap_or_else(|| same_as_all.to_owned());
+                    let sub = (row_name != m_row.model).then_some(m_row.model.as_str());
+                    let trigger = compact_select_trigger(
+                        t,
+                        ("compact-model-trigger", idx),
+                        &val_label,
+                        is_open,
+                        saving,
+                        key,
+                        cx,
+                    );
+                    let model_row = if flashed.narrow {
+                        col()
+                            .py(px(10.))
+                            .pl(px(22.))
+                            .pr(px(12.))
+                            .gap(px(8.))
+                            .border_t(px(0.5))
+                            .border_color(t.c("border-subtle"))
+                            .child(row_label(t, &row_name, sub).w_full())
+                            .child(row().child(trigger))
+                    } else {
+                        row()
+                            .min_h(px(48.))
+                            .py(px(8.))
+                            .pl(px(28.))
+                            .pr(px(12.))
+                            .gap(px(12.))
+                            .justify_between()
+                            .border_t(px(0.5))
+                            .border_color(t.c("border-subtle"))
+                            .child(row_label(t, &row_name, sub))
+                            .child(trigger)
+                    };
+
+                    wrapper = wrapper.child(model_row).when(is_open, |el| {
+                        el.child(render_compact_value_menu(
+                            t,
+                            &agent.id,
+                            Some(m_row.model.clone()),
+                            &cfg,
+                            m_row.value,
+                            same_as_all,
+                            idx + 2,
+                            cx,
+                        ))
+                    });
+                }
+            }
+
+            if let Some(err) = write_error {
+                wrapper = wrapper.child(
+                    div()
+                        .px(px(16.))
+                        .pb(px(10.))
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("danger"))
+                        .child(SharedString::from(err)),
+                );
+            }
+        }
+    }
+    wrapper
 }
 
 fn render_start_mode_menu(
