@@ -1,9 +1,12 @@
-// Live queue-undo service for GPUI --live mode. Verifies current row binding and
-// queue membership via ServiceContext.recoverySession, keeps the host itemId and
-// sessionId inside Node behind an expiring opaque handle, and delegates solely to
-// sessions.unqueue(holdForUndo: true), sessions.restoreUnqueued, and sessions.discardUnqueued.
+// Live queue-undo and main-session immediate queue send/steer service for GPUI --live mode.
+// Verifies current row binding, agent steering capability, and queue membership via
+// ServiceContext.recoverySession and agents.list, keeps host itemId/sessionId credentials
+// inside Node behind an expiring opaque handle for undo, and delegates explicitly to
+// sessions.unqueue(holdForUndo: true), sessions.restoreUnqueued, sessions.discardUnqueued,
+// sessions.steer, and sessions.sendNow without cancelling an active undo window.
 import { randomBytes } from 'node:crypto'
-import type { HostEvent } from '@shared/agent-host'
+import type { AgentStatus, HostEvent } from '@shared/agent-host'
+import { harnessOf, isAgentId } from '@shared/agents'
 import { PortRequestError } from '@shared/port-rpc'
 import type { QueuedPrompt, SessionView } from '@shared/thread'
 import type { ServiceContext } from './live-services'
@@ -18,6 +21,9 @@ const MAX_UNDO_WINDOW_MS = 60_000
 const REMOVE_KEYS = new Set(['action', 'entry'])
 const RESTORE_KEYS = new Set(['action', 'handle'])
 const DISCARD_KEYS = new Set(['action', 'handle'])
+const CAPABILITIES_KEYS = new Set(['action'])
+const IMMEDIATE_SEND_KEYS = new Set(['action', 'entry'])
+const SEND_FIRST_KEYS = new Set(['action', 'expectedEntry', 'mode'])
 
 export interface QueueundoServiceOptions {
   now?: () => number
@@ -41,11 +47,32 @@ export type WireQueueundoResponse =
       handle?: string
       discarded: boolean
     }
+  | {
+      kind: 'capabilities'
+      agentId: string
+      steering: boolean
+      canInterruptOrSteer: boolean
+      heldOutside: boolean
+      activeRunning: boolean
+      firstSendableEntry: string | null
+    }
+  | {
+      kind: 'steered'
+      entry: string
+    }
+  | {
+      kind: 'sentNow'
+      entry: string
+    }
 
-export interface WireQueueundoExpiredEvent {
-  kind: 'expired'
-  handle: string
-}
+export type WireQueueundoPushEvent =
+  | {
+      kind: 'expired'
+      handle: string
+    }
+  | {
+      kind: 'capabilitiesChanged'
+    }
 
 type QueueundoServiceContext = ServiceContext & {
   recoverySession?(id: number): SessionView | undefined
@@ -55,6 +82,10 @@ type ParsedRequest =
   | { action: 'remove'; entry: string }
   | { action: 'restore'; handle: string }
   | { action: 'discard'; handle?: string }
+  | { action: 'capabilities' }
+  | { action: 'steer'; entry: string }
+  | { action: 'sendNow'; entry: string }
+  | { action: 'sendFirst'; expectedEntry: string; mode: 'steer' | 'sendNow' }
 
 interface HeldQueueUndo {
   handle: string
@@ -65,6 +96,17 @@ interface HeldQueueUndo {
   createdAt: number
   expiresAt: number
   timer: ReturnType<typeof setTimeout> | null
+}
+
+interface WatchedRow {
+  sessionId: string
+  agentId: string
+}
+
+interface ImmediateSendState {
+  heldOutside: boolean
+  activeRunning: boolean
+  canInterruptOrSteer: boolean
 }
 
 const HOST_ERROR_CODES: Readonly<Record<string, SafeErrorCode>> = {
@@ -153,6 +195,25 @@ function parseRequest(data: unknown): ParsedRequest {
     const handle = data.handle === undefined ? undefined : parseHandle(data.handle)
     return handle === undefined ? { action: 'discard' } : { action: 'discard', handle }
   }
+  if (action === 'capabilities') {
+    checkAllowedKeys(data, CAPABILITIES_KEYS)
+    return { action: 'capabilities' }
+  }
+  if (action === 'steer' || action === 'sendNow') {
+    checkAllowedKeys(data, IMMEDIATE_SEND_KEYS)
+    const entry = parseEntryId(data.entry)
+    if (!entry) throw new PreviewError('invalid_entry')
+    return { action, entry }
+  }
+  if (action === 'sendFirst') {
+    checkAllowedKeys(data, SEND_FIRST_KEYS)
+    const expectedEntry = parseEntryId(data.expectedEntry)
+    if (!expectedEntry) throw new PreviewError('invalid_entry')
+    if (data.mode !== 'steer' && data.mode !== 'sendNow') {
+      throw new PreviewError('invalid_request')
+    }
+    return { action: 'sendFirst', expectedEntry, mode: data.mode }
+  }
   throw new PreviewError('unsupported_op')
 }
 
@@ -172,6 +233,53 @@ function countQueuedAttachments(item: QueuedPrompt): number {
   return count
 }
 
+function canSendQueuedPromptNow(item: QueuedPrompt): boolean {
+  return Array.isArray(item.content) && item.content.length > 0
+}
+
+function isQueuedPromptSendable(item: QueuedPrompt): boolean {
+  if (item.from?.ended) return false
+  if (item.kettu || item.approval) return false
+  return canSendQueuedPromptNow(item)
+}
+
+function isArrayValue(value: unknown): boolean {
+  return Array.isArray(value)
+}
+
+function isQueuedPromptItem(item: QueuedPrompt | undefined): item is QueuedPrompt {
+  return (
+    item !== null &&
+    item !== undefined &&
+    typeof item === 'object' &&
+    typeof item.id === 'string' &&
+    Array.isArray(item.content)
+  )
+}
+
+function firstSendableQueuedPrompt(
+  queue: readonly QueuedPrompt[] | undefined,
+): QueuedPrompt | null {
+  if (!queue || !isArrayValue(queue)) return null
+  for (const item of queue) {
+    if (isQueuedPromptItem(item) && isQueuedPromptSendable(item)) return item
+  }
+  return null
+}
+
+function evaluateImmediateSend(view: SessionView): ImmediateSendState {
+  const heldOutside = view.heldOutside === true
+  const waitingBackground = view.status === 'running' && view.waitingBackground === true
+  const activeRunning = view.status === 'running' && !waitingBackground
+  const canInterruptOrSteer =
+    !heldOutside && (view.origin !== 'subagent' || view.turnStartedAt != null)
+  return { heldOutside, activeRunning, canInterruptOrSteer }
+}
+
+function isRealLiveAgentId(agentId: unknown): agentId is string {
+  return typeof agentId === 'string' && isAgentId(agentId) && harnessOf(agentId) !== 'fake-agent'
+}
+
 function clampWindowMs(raw: number | undefined): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_UNDO_WINDOW_MS
   return Math.max(MIN_UNDO_WINDOW_MS, Math.min(MAX_UNDO_WINDOW_MS, Math.floor(raw)))
@@ -183,7 +291,10 @@ export class QueueundoService {
   private readonly windowMs: number
   private readonly heldByHandle = new Map<string, HeldQueueUndo>()
   private readonly heldBySession = new Map<string, HeldQueueUndo>()
-  private readonly inFlight = new Set<string>()
+  private readonly inFlightUndo = new Set<string>()
+  private readonly inFlightSend = new Set<string>()
+  private readonly watchedRows = new Map<number, WatchedRow>()
+  private agentSteering: Map<string, boolean> | null = null
   private closed = false
 
   constructor(context: ServiceContext, options?: QueueundoServiceOptions) {
@@ -196,15 +307,68 @@ export class QueueundoService {
     if (this.closed || !isRecord(event)) return
     if (event.type === 'session.removed' && typeof event.sessionId === 'string') {
       this.expireSessionLocal(event.sessionId)
+      this.invalidateWatchedSession(event.sessionId, true)
       return
     }
     if (
       event.type === 'session.summary' &&
       isRecord(event.summary) &&
-      typeof event.summary.id === 'string' &&
-      event.summary.archivedAt != null
+      typeof event.summary.id === 'string'
     ) {
-      this.expireSessionLocal(event.summary.id)
+      if (event.summary.archivedAt != null) {
+        this.expireSessionLocal(event.summary.id)
+        this.invalidateWatchedSession(event.summary.id, true)
+        return
+      }
+      if (typeof event.summary.agentId === 'string') {
+        for (const [rowId, watched] of this.watchedRows) {
+          if (watched.sessionId === event.summary.id && watched.agentId !== event.summary.agentId) {
+            watched.agentId = event.summary.agentId
+            this.emitPush(rowId, { kind: 'capabilitiesChanged' })
+          }
+        }
+      }
+      return
+    }
+    if (
+      event.type === 'session.patches' &&
+      isRecord(event.batch) &&
+      typeof event.batch.sessionId === 'string' &&
+      Array.isArray(event.batch.patches)
+    ) {
+      const touchesEligibility = event.batch.patches.some(
+        (patch) =>
+          isRecord(patch) &&
+          patch.op === 'session.update' &&
+          isRecord(patch.changes) &&
+          ('status' in patch.changes ||
+            'waitingBackground' in patch.changes ||
+            'heldOutside' in patch.changes ||
+            'turnStartedAt' in patch.changes ||
+            'agentId' in patch.changes ||
+            'queue' in patch.changes),
+      )
+      if (touchesEligibility) {
+        this.invalidateWatchedSession(event.batch.sessionId, false)
+      }
+      return
+    }
+    if (
+      event.type === 'agent.status' &&
+      isRecord(event.status) &&
+      typeof event.status.id === 'string'
+    ) {
+      const status = event.status as AgentStatus
+      const steering = isRecord(status.capabilities) && status.capabilities.steering === true
+      if (this.agentSteering) {
+        this.agentSteering.set(status.id, steering)
+      }
+      this.invalidateWatchedAgent(status.id)
+      return
+    }
+    if (event.type === 'agent.removed' && typeof event.agentId === 'string') {
+      this.agentSteering?.delete(event.agentId)
+      this.invalidateWatchedAgent(event.agentId)
     }
   }
 
@@ -222,6 +386,14 @@ export class QueueundoService {
         return this.handleRestore(rowId, request.handle)
       case 'discard':
         return this.handleDiscard(rowId, request.handle)
+      case 'capabilities':
+        return this.handleCapabilities(rowId)
+      case 'steer':
+        return this.handleImmediateSend(rowId, request.entry, 'steer', false)
+      case 'sendNow':
+        return this.handleImmediateSend(rowId, request.entry, 'sendNow', false)
+      case 'sendFirst':
+        return this.handleImmediateSend(rowId, request.expectedEntry, request.mode, true)
     }
   }
 
@@ -235,7 +407,10 @@ export class QueueundoService {
     }
     this.heldByHandle.clear()
     this.heldBySession.clear()
-    this.inFlight.clear()
+    this.inFlightUndo.clear()
+    this.inFlightSend.clear()
+    this.watchedRows.clear()
+    this.agentSteering = null
   }
 
   private resolveBoundSession(rowId: number): { sessionId: string; view: SessionView } {
@@ -260,6 +435,55 @@ export class QueueundoService {
     return { sessionId, view }
   }
 
+  private async resolveAgentSteering(agentId: string): Promise<boolean> {
+    if (!isRealLiveAgentId(agentId)) return false
+    if (this.agentSteering && this.agentSteering.has(agentId)) {
+      return this.agentSteering.get(agentId) === true
+    }
+    let raw: unknown
+    try {
+      raw = await this.context.port.request('agents.list', undefined)
+    } catch (error: unknown) {
+      throw new PreviewError(mapHostError(error, 'request_failed'))
+    }
+    if (this.closed) throw new PreviewError('request_failed')
+    if (!Array.isArray(raw)) {
+      throw new PreviewError('request_failed')
+    }
+    const next = new Map<string, boolean>()
+    for (const item of raw) {
+      if (!isRecord(item) || typeof item.id !== 'string') continue
+      const steering = isRecord(item.capabilities) && item.capabilities.steering === true
+      next.set(item.id, steering)
+    }
+    this.agentSteering = next
+    return next.get(agentId) === true
+  }
+
+  private emitPush(rowId: number, payload: WireQueueundoPushEvent): void {
+    if (this.closed) return
+    try {
+      this.context.emit(rowId, payload)
+    } catch {
+      // Ignore emit failures during teardown.
+    }
+  }
+
+  private invalidateWatchedSession(sessionId: string, remove: boolean): void {
+    for (const [rowId, watched] of [...this.watchedRows.entries()]) {
+      if (watched.sessionId !== sessionId) continue
+      if (remove) this.watchedRows.delete(rowId)
+      this.emitPush(rowId, { kind: 'capabilitiesChanged' })
+    }
+  }
+
+  private invalidateWatchedAgent(agentId: string): void {
+    for (const [rowId, watched] of [...this.watchedRows.entries()]) {
+      if (watched.agentId !== agentId) continue
+      this.emitPush(rowId, { kind: 'capabilitiesChanged' })
+    }
+  }
+
   private detachHeld(entry: HeldQueueUndo): void {
     if (entry.timer) {
       clearTimeout(entry.timer)
@@ -273,28 +497,18 @@ export class QueueundoService {
     }
   }
 
-  private emitExpired(entry: HeldQueueUndo): void {
-    if (this.closed) return
-    const payload: WireQueueundoExpiredEvent = { kind: 'expired', handle: entry.handle }
-    try {
-      this.context.emit(entry.rowId, payload)
-    } catch {
-      // Ignore emit failures during teardown.
-    }
-  }
-
   private expireSessionLocal(sessionId: string): void {
     const entry = this.heldBySession.get(sessionId)
     if (!entry) return
     this.detachHeld(entry)
-    this.emitExpired(entry)
+    this.emitPush(entry.rowId, { kind: 'expired', handle: entry.handle })
   }
 
   private expireAndDiscardOnHost(entry: HeldQueueUndo): void {
     if (this.heldByHandle.get(entry.handle) !== entry) return
-    if (this.inFlight.has(entry.sessionId)) return
+    if (this.inFlightUndo.has(entry.sessionId)) return
     this.detachHeld(entry)
-    this.emitExpired(entry)
+    this.emitPush(entry.rowId, { kind: 'expired', handle: entry.handle })
     if (this.closed) return
     void this.context.port
       .request('sessions.discardUnqueued', {
@@ -326,9 +540,132 @@ export class QueueundoService {
   private pruneExpired(): void {
     const current = this.now()
     for (const entry of [...this.heldByHandle.values()]) {
-      if (current >= entry.expiresAt && !this.inFlight.has(entry.sessionId)) {
+      if (current >= entry.expiresAt && !this.inFlightUndo.has(entry.sessionId)) {
         this.expireAndDiscardOnHost(entry)
       }
+    }
+  }
+
+  private async handleCapabilities(rowId: number): Promise<WireQueueundoResponse> {
+    const { sessionId, view } = this.resolveBoundSession(rowId)
+    if (!isRealLiveAgentId(view.agentId)) {
+      throw new PreviewError('operation_restricted')
+    }
+    const steering = await this.resolveAgentSteering(view.agentId)
+    const after = this.resolveBoundSession(rowId)
+    if (after.sessionId !== sessionId || after.view.agentId !== view.agentId) {
+      throw new PreviewError('conflict')
+    }
+    this.watchedRows.set(rowId, { sessionId, agentId: after.view.agentId })
+    const state = evaluateImmediateSend(after.view)
+    const firstSendable = firstSendableQueuedPrompt(after.view.queue)
+    return {
+      kind: 'capabilities',
+      agentId: after.view.agentId,
+      steering,
+      canInterruptOrSteer: state.canInterruptOrSteer,
+      heldOutside: state.heldOutside,
+      activeRunning: state.activeRunning,
+      firstSendableEntry: firstSendable ? firstSendable.id : null,
+    }
+  }
+
+  private async handleImmediateSend(
+    rowId: number,
+    entryId: string,
+    mode: 'steer' | 'sendNow',
+    requireFirstSendable: boolean,
+  ): Promise<WireQueueundoResponse> {
+    const { sessionId, view } = this.resolveBoundSession(rowId)
+    if (!isRealLiveAgentId(view.agentId)) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (this.inFlightSend.has(sessionId) || this.inFlightUndo.has(sessionId)) {
+      throw new PreviewError('session_busy')
+    }
+    const state = evaluateImmediateSend(view)
+    if (state.heldOutside || !state.canInterruptOrSteer) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (!state.activeRunning) {
+      throw new PreviewError('session_busy')
+    }
+    if (!Array.isArray(view.queue)) {
+      throw new PreviewError('not_found')
+    }
+    if (requireFirstSendable) {
+      const first = firstSendableQueuedPrompt(view.queue)
+      if (!first) {
+        throw new PreviewError('not_found')
+      }
+      if (first.id !== entryId) {
+        throw new PreviewError('conflict')
+      }
+    } else {
+      const target = view.queue.find(
+        (item) => isRecord(item) && item.id === entryId && !item.approval,
+      )
+      if (!target) {
+        throw new PreviewError('not_found')
+      }
+      if (!canSendQueuedPromptNow(target)) {
+        throw new PreviewError('operation_restricted')
+      }
+    }
+
+    this.inFlightSend.add(sessionId)
+    try {
+      if (mode === 'steer') {
+        const canSteer = await this.resolveAgentSteering(view.agentId)
+        if (!canSteer) {
+          throw new PreviewError('operation_restricted')
+        }
+        // Re-verify binding, eligibility, and queue membership after capability lookup
+        // so a row switch or concurrent removal never delivers to the wrong session.
+        const after = this.resolveBoundSession(rowId)
+        if (after.sessionId !== sessionId || after.view.agentId !== view.agentId) {
+          throw new PreviewError('conflict')
+        }
+        const afterState = evaluateImmediateSend(after.view)
+        if (afterState.heldOutside || !afterState.canInterruptOrSteer) {
+          throw new PreviewError('operation_restricted')
+        }
+        if (!afterState.activeRunning) {
+          throw new PreviewError('session_busy')
+        }
+        if (requireFirstSendable) {
+          const afterFirst = firstSendableQueuedPrompt(after.view.queue)
+          if (!afterFirst) {
+            throw new PreviewError('not_found')
+          }
+          if (afterFirst.id !== entryId) {
+            throw new PreviewError('conflict')
+          }
+        } else {
+          const stillQueued = Array.isArray(after.view.queue)
+            ? after.view.queue.find(
+                (item) => isRecord(item) && item.id === entryId && !item.approval,
+              )
+            : undefined
+          if (!stillQueued) {
+            throw new PreviewError('not_found')
+          }
+          if (!canSendQueuedPromptNow(stillQueued)) {
+            throw new PreviewError('operation_restricted')
+          }
+        }
+        await this.context.port.request('sessions.steer', { sessionId, itemId: entryId })
+        if (this.closed) throw new PreviewError('request_failed')
+        return { kind: 'steered', entry: entryId }
+      }
+
+      await this.context.port.request('sessions.sendNow', { sessionId, itemId: entryId })
+      if (this.closed) throw new PreviewError('request_failed')
+      return { kind: 'sentNow', entry: entryId }
+    } catch (error: unknown) {
+      throw new PreviewError(mapHostError(error, 'sendnow_failed'))
+    } finally {
+      this.inFlightSend.delete(sessionId)
     }
   }
 
@@ -345,10 +682,10 @@ export class QueueundoService {
     }
     const attachmentCount = countQueuedAttachments(target)
 
-    if (this.inFlight.has(sessionId)) {
+    if (this.inFlightUndo.has(sessionId) || this.inFlightSend.has(sessionId)) {
       throw new PreviewError('session_busy')
     }
-    this.inFlight.add(sessionId)
+    this.inFlightUndo.add(sessionId)
     try {
       await this.context.port.request('sessions.unqueue', {
         sessionId,
@@ -405,7 +742,7 @@ export class QueueundoService {
     } catch (error: unknown) {
       throw new PreviewError(mapHostError(error, 'unqueue_failed'))
     } finally {
-      this.inFlight.delete(sessionId)
+      this.inFlightUndo.delete(sessionId)
     }
   }
 
@@ -439,10 +776,10 @@ export class QueueundoService {
       throw new PreviewError('conflict')
     }
 
-    if (this.inFlight.has(stored.sessionId)) {
+    if (this.inFlightUndo.has(stored.sessionId)) {
       throw new PreviewError('session_busy')
     }
-    this.inFlight.add(stored.sessionId)
+    this.inFlightUndo.add(stored.sessionId)
     if (stored.timer) {
       clearTimeout(stored.timer)
       stored.timer = null
@@ -470,7 +807,7 @@ export class QueueundoService {
       }
       throw new PreviewError(code)
     } finally {
-      this.inFlight.delete(stored.sessionId)
+      this.inFlightUndo.delete(stored.sessionId)
       if (!settled && !this.closed && this.heldByHandle.get(handle) === stored) {
         const remaining = stored.expiresAt - this.now()
         if (remaining > 0) {
@@ -505,10 +842,10 @@ export class QueueundoService {
       stored = candidate
     }
 
-    if (this.inFlight.has(stored.sessionId)) {
+    if (this.inFlightUndo.has(stored.sessionId)) {
       throw new PreviewError('session_busy')
     }
-    this.inFlight.add(stored.sessionId)
+    this.inFlightUndo.add(stored.sessionId)
     if (stored.timer) {
       clearTimeout(stored.timer)
       stored.timer = null
@@ -539,7 +876,7 @@ export class QueueundoService {
       }
       throw new PreviewError(code)
     } finally {
-      this.inFlight.delete(stored.sessionId)
+      this.inFlightUndo.delete(stored.sessionId)
     }
   }
 }

@@ -1842,6 +1842,42 @@ impl Workbench {
         cx.notify();
     }
 
+    fn try_empty_composer_queue_send(
+        &mut self,
+        index: usize,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none()
+            || self.page != crate::Page::Chat
+            || self.active != index
+            || !self.composer.editor_focused(window, cx)
+            || !crate::queueundo_live::is_queue_send_now_shortcut(
+                &event.keystroke,
+                event.is_held,
+                self.settings.send_with_enter,
+                self.settings.queue_while_running,
+            )
+            || self.composer.has_pending_input(cx)
+            || self.composer.committed.len() > 0
+            || !self.composer.drafts.current.returned.is_empty()
+            || self.composer.drafts.current.launch_mode != LaunchMode::Chat
+            || self.composer.mention_target.is_some()
+            || self.composer.lightbox.is_some()
+            || self.inline_open(cx)
+            || self.overlay.is_some()
+            || self.layout.drawer
+            || self.layout.tabs_menu
+            || self.sidebar.has_popup()
+            || self.sidebar.peek.visible()
+            || self.panel_covers_chat(window)
+        {
+            return false;
+        }
+        self.trigger_live_queue_send_first(index, cx)
+    }
+
     fn composer_submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Never submit recovered text before the user has seen the combined draft.
         if self.composer.is_composing(cx) || self.flush_returned_draft(self.active, window, cx) {
@@ -3918,6 +3954,11 @@ impl Workbench {
             .when(focused, |d| {
                 d.capture_key_down(cx.listener(
                     move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if this.try_empty_composer_queue_send(index, event, window, cx) {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            return;
+                        }
                         if this.active == index
                             && !this.settings.send_with_enter
                             && this.composer.editor_focused(window, cx)

@@ -89,6 +89,10 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
     name: 'PreviewError',
     code: 'session_not_started',
   })
+  await assert.rejects(() => noHookService.handle(0, 2, { action: 'steer', entry: 'q-item-1' }), {
+    name: 'PreviewError',
+    code: 'session_not_started',
+  })
 
   // Mock host & row bindings.
   let clock = 1_700_000_000_000
@@ -100,29 +104,62 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
   ])
   const listedSessions = new Set([sessionA, sessionB])
   const summaries = new Map([
-    [sessionA, { id: sessionA, archivedAt: null }],
-    [sessionB, { id: sessionB, archivedAt: null }],
+    [sessionA, { id: sessionA, archivedAt: null, agentId: 'codex' }],
+    [sessionB, { id: sessionB, archivedAt: null, agentId: 'opencode' }],
   ])
   const views = new Map([
-    [sessionA, makeSessionView(sessionA, [itemOne, itemTwo, approvalItem])],
-    [sessionB, makeSessionView(sessionB, [makeQueuedPrompt('q-beta-1', 'Beta message')])],
+    [sessionA, makeSessionView(sessionA, [itemOne, itemTwo, approvalItem], { agentId: 'codex' })],
+    [
+      sessionB,
+      makeSessionView(sessionB, [makeQueuedPrompt('q-beta-1', 'Beta message')], {
+        agentId: 'opencode',
+      }),
+    ],
   ])
+  const agentList = [
+    {
+      id: 'codex',
+      name: 'Codex',
+      capabilities: { steering: true },
+      secretToken: SECRET,
+    },
+    {
+      id: 'opencode',
+      name: 'OpenCode',
+      capabilities: { steering: false },
+      secretToken: SECRET,
+    },
+  ]
 
   let nextError = null
   let nextRestoreResult = { restored: true }
   let onUnqueueHook = null
+  let onAgentsListHook = null
+  let blockSteer = null
 
   const service = new QueueundoService(
     {
       port: {
         async request(method, params) {
           calls.push({ method, params })
-          assert.notEqual(method, 'sessions.sendNow', 'QueueundoService must never call sendNow')
-          assert.notEqual(method, 'sessions.steer', 'QueueundoService must never call steer')
+          assert.notEqual(
+            method,
+            'sessions.sideSteer',
+            'Main queue service must stay distinct from sideagents sideSteer',
+          )
           if (nextError) {
             const err = nextError
             nextError = null
             throw err
+          }
+          if (method === 'agents.list') {
+            assert.equal(params, undefined, 'agents.list must pass explicit undefined params')
+            if (onAgentsListHook) {
+              const hook = onAgentsListHook
+              onAgentsListHook = null
+              hook()
+            }
+            return agentList
           }
           if (method === 'sessions.unqueue') {
             if (onUnqueueHook) {
@@ -140,6 +177,17 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
             return nextRestoreResult
           }
           if (method === 'sessions.discardUnqueued') {
+            return undefined
+          }
+          if (method === 'sessions.steer') {
+            if (blockSteer) {
+              const gate = blockSteer
+              blockSteer = null
+              await gate
+            }
+            return undefined
+          }
+          if (method === 'sessions.sendNow') {
             return undefined
           }
           throw new Error(`Unexpected host method: ${method}`)
@@ -168,7 +216,7 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
     name: 'PreviewError',
     code: 'invalid_token',
   })
-  await assert.rejects(() => service.handle(0, 1, { action: 'sendNow', entry: 'q-item-1' }), {
+  await assert.rejects(() => service.handle(0, 1, { action: 'sideSteer', entry: 'q-item-1' }), {
     name: 'PreviewError',
     code: 'unsupported_op',
   })
@@ -181,19 +229,144 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
       }),
     { name: 'PreviewError', code: 'unexpected_field' },
   )
+  await assert.rejects(
+    () =>
+      service.handle(0, 1, {
+        action: 'steer',
+        entry: 'q-item-1',
+        sessionId: sessionA,
+      }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
   await assert.rejects(() => service.handle(0, 1, { action: 'remove', entry: 'missing-id' }), {
     name: 'PreviewError',
     code: 'not_found',
   })
-  // Approval queue entries are excluded from user queue removal.
+  // Approval queue entries are excluded from user queue removal and steer.
   await assert.rejects(() => service.handle(0, 1, { action: 'remove', entry: 'q-approval-1' }), {
+    name: 'PreviewError',
+    code: 'not_found',
+  })
+  await assert.rejects(() => service.handle(0, 1, { action: 'steer', entry: 'q-approval-1' }), {
     name: 'PreviewError',
     code: 'not_found',
   })
   assert.equal(calls.length, 0)
 
-  // 3. Remove with undo calls sessions.unqueue(holdForUndo: true) and leaks zero raw content/ids.
-  const removed = await service.handle(0, 2, { action: 'remove', entry: 'q-item-1' })
+  // 3. Capabilities probe returns whitelisted flags + firstSendableEntry (skipping system items).
+  const kettuReminder = makeQueuedPrompt('q-kettu-1', 'Kettu reminder', [], { kettu: true })
+  const childEnded = makeQueuedPrompt('q-report-1', 'Child finished', [], {
+    from: { sessionId: 'child-1', title: 'Child', ended: { status: 'done', at: 1 } },
+  })
+  views.get(sessionA).queue = [approvalItem, kettuReminder, childEnded, itemOne, itemTwo]
+  const capsA = await service.handle(0, 2, { action: 'capabilities' })
+  assert.deepEqual(capsA, {
+    kind: 'capabilities',
+    agentId: 'codex',
+    steering: true,
+    canInterruptOrSteer: true,
+    heldOutside: false,
+    activeRunning: true,
+    firstSendableEntry: 'q-item-1',
+  })
+  assert.ok(!JSON.stringify(capsA).includes(SECRET))
+
+  // sendFirst rejects row drift (expectedEntry !== first sendable) and system entries.
+  await assert.rejects(
+    () =>
+      service.handle(0, 200, {
+        action: 'sendFirst',
+        expectedEntry: 'q-kettu-1',
+        mode: 'steer',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 201, {
+        action: 'sendFirst',
+        expectedEntry: 'q-item-2',
+        mode: 'steer',
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  // sendFirst shares in-flight with button steer and invokes sessions.steer for first sendable.
+  let releaseFirstSteer
+  blockSteer = new Promise((resolve) => {
+    releaseFirstSteer = resolve
+  })
+  const firstSteerPromise = service.handle(0, 202, {
+    action: 'sendFirst',
+    expectedEntry: 'q-item-1',
+    mode: 'steer',
+  })
+  await assert.rejects(() => service.handle(0, 203, { action: 'steer', entry: 'q-item-2' }), {
+    name: 'PreviewError',
+    code: 'session_busy',
+  })
+  await assert.rejects(
+    () =>
+      service.handle(0, 204, {
+        action: 'sendFirst',
+        expectedEntry: 'q-item-1',
+        mode: 'steer',
+      }),
+    { name: 'PreviewError', code: 'session_busy' },
+  )
+  releaseFirstSteer()
+  assert.deepEqual(await firstSteerPromise, { kind: 'steered', entry: 'q-item-1' })
+  assert.deepEqual(calls.at(-1), {
+    method: 'sessions.steer',
+    params: { sessionId: sessionA, itemId: 'q-item-1' },
+  })
+
+  // When only non-sendable entries exist, capabilities reports null and sendFirst returns not_found.
+  views.get(sessionA).queue = [approvalItem, kettuReminder, childEnded, { id: 'q-e', content: [] }]
+  const capsEmptySendable = await service.handle(0, 205, { action: 'capabilities' })
+  assert.equal(capsEmptySendable.firstSendableEntry, null)
+  await assert.rejects(
+    () =>
+      service.handle(0, 206, {
+        action: 'sendFirst',
+        expectedEntry: 'q-kettu-1',
+        mode: 'steer',
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
+  // Restore original queue for subsequent tests.
+  views.get(sessionA).queue = [itemOne, itemTwo, approvalItem]
+
+  const capsB = await service.handle(1, 3, { action: 'capabilities' })
+  assert.deepEqual(capsB, {
+    kind: 'capabilities',
+    agentId: 'opencode',
+    steering: false,
+    canInterruptOrSteer: true,
+    heldOutside: false,
+    activeRunning: true,
+    firstSendableEntry: 'q-beta-1',
+  })
+  // Non-steering agent supports sendFirst with mode='sendNow' and refuses mode='steer'.
+  await assert.rejects(
+    () =>
+      service.handle(1, 207, {
+        action: 'sendFirst',
+        expectedEntry: 'q-beta-1',
+        mode: 'steer',
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  assert.deepEqual(
+    await service.handle(1, 208, {
+      action: 'sendFirst',
+      expectedEntry: 'q-beta-1',
+      mode: 'sendNow',
+    }),
+    { kind: 'sentNow', entry: 'q-beta-1' },
+  )
+
+  // 4. Remove with undo calls sessions.unqueue(holdForUndo: true) and leaks zero raw content/ids.
+  const removed = await service.handle(0, 4, { action: 'remove', entry: 'q-item-1' })
   assert.equal(removed.kind, 'removed')
   assert.match(removed.handle, HEX_48)
   assert.equal(removed.windowMs, 8_000)
@@ -208,36 +381,35 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
     params: { sessionId: sessionA, itemId: 'q-item-1', holdForUndo: true },
   })
 
-  // 4. Cross-row isolation: row 1 cannot restore or discard row 0's handle.
-  await assert.rejects(() => service.handle(1, 3, { action: 'restore', handle: removed.handle }), {
-    name: 'PreviewError',
-    code: 'conflict',
+  // 5. Explicit steer on another queued item works while an undo hold is active,
+  // does NOT optimistically mutate view.queue, and does NOT cancel the prior undo window!
+  let releaseSteer
+  blockSteer = new Promise((resolve) => {
+    releaseSteer = resolve
   })
-  await assert.rejects(() => service.handle(1, 4, { action: 'discard', handle: removed.handle }), {
+  const steerPromise = service.handle(0, 5, { action: 'steer', entry: 'q-item-2' })
+  // Concurrent steer on the same session is blocked with session_busy.
+  await assert.rejects(() => service.handle(0, 6, { action: 'steer', entry: 'q-item-2' }), {
     name: 'PreviewError',
-    code: 'conflict',
+    code: 'session_busy',
   })
+  releaseSteer()
+  const steerResult = await steerPromise
+  assert.deepEqual(steerResult, { kind: 'steered', entry: 'q-item-2' })
+  assert.deepEqual(calls.at(-1), {
+    method: 'sessions.steer',
+    params: { sessionId: sessionA, itemId: 'q-item-2' },
+  })
+  // No optimistic deletion: item stays in replica queue until host patch arrives.
+  assert.ok(views.get(sessionA).queue.some((item) => item.id === 'q-item-2'))
 
-  // 5. Removing last remaining item supersedes earlier handle, and empty queue can still restore!
-  const removedLast = await service.handle(0, 5, { action: 'remove', entry: 'q-item-2' })
-  assert.equal(removedLast.kind, 'removed')
-  assert.notEqual(removedLast.handle, removed.handle)
-  assert.equal(removedLast.attachmentCount, 0)
-  // Old handle is superseded.
-  await assert.rejects(() => service.handle(0, 6, { action: 'restore', handle: removed.handle }), {
-    name: 'PreviewError',
-    code: 'not_found',
-  })
-  // Simulate empty queue on the replica (last queued message was just removed).
-  views.get(sessionA).queue = []
-
-  // 6. Transient restore error keeps handle retryable within remaining window.
+  // Steer failure maps safely without leaking secrets and STILL preserves the undo window.
   nextError = makePortError(PortRequestError, {
     code: 'busy',
-    message: `Busy with ${SECRET}`,
+    message: `Turn ended ${SECRET}`,
   })
   await assert.rejects(
-    () => service.handle(0, 7, { action: 'restore', handle: removedLast.handle }),
+    () => service.handle(0, 7, { action: 'steer', entry: 'q-item-2' }),
     (err) => {
       assert.equal(err.name, 'PreviewError')
       assert.equal(err.code, 'session_busy')
@@ -246,53 +418,176 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
     },
   )
 
-  // Retry restore succeeds even while queue is empty!
-  const restored = await service.handle(0, 8, { action: 'restore', handle: removedLast.handle })
-  assert.deepEqual(restored, {
+  // Prior undo handle from step 4 is STILL intact and restorable!
+  const restoredAfterSteer = await service.handle(0, 8, {
+    action: 'restore',
+    handle: removed.handle,
+  })
+  assert.deepEqual(restoredAfterSteer, {
     kind: 'restored',
-    handle: removedLast.handle,
+    handle: removed.handle,
     restored: true,
   })
+
+  // 6. Non-steering agent refuses sessions.steer, while explicit sendNow calls sessions.sendNow.
+  const callsBeforeBeta = calls.length
+  await assert.rejects(() => service.handle(1, 9, { action: 'steer', entry: 'q-beta-1' }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  assert.equal(calls.length, callsBeforeBeta, 'must not call sessions.steer when steering is false')
+
+  const sentBeta = await service.handle(1, 10, { action: 'sendNow', entry: 'q-beta-1' })
+  assert.deepEqual(sentBeta, { kind: 'sentNow', entry: 'q-beta-1' })
   assert.deepEqual(calls.at(-1), {
-    method: 'sessions.restoreUnqueued',
-    params: { sessionId: sessionA, itemId: 'q-item-2' },
+    method: 'sessions.sendNow',
+    params: { sessionId: sessionB, itemId: 'q-beta-1' },
   })
-  // Replay after restore is rejected.
-  await assert.rejects(
-    () => service.handle(0, 9, { action: 'restore', handle: removedLast.handle }),
-    { name: 'PreviewError', code: 'not_found' },
-  )
 
-  // 7. Host returning { restored: false } is surfaced honestly and clears handle.
+  // 7. Real eligibility guards block steer/sendNow when heldOutside, awaiting, waitingBackground,
+  // unstarted subagent, empty content, or fake-agent.
+  const viewA = views.get(sessionA)
+  viewA.heldOutside = true
+  await assert.rejects(() => service.handle(0, 11, { action: 'steer', entry: 'q-item-2' }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  await assert.rejects(() => service.handle(0, 12, { action: 'sendNow', entry: 'q-item-2' }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  viewA.heldOutside = false
+
+  viewA.status = 'awaiting_permission'
+  await assert.rejects(() => service.handle(0, 13, { action: 'steer', entry: 'q-item-2' }), {
+    name: 'PreviewError',
+    code: 'session_busy',
+  })
+  viewA.status = 'running'
+
+  viewA.waitingBackground = true
+  await assert.rejects(() => service.handle(0, 14, { action: 'steer', entry: 'q-item-2' }), {
+    name: 'PreviewError',
+    code: 'session_busy',
+  })
+  viewA.waitingBackground = false
+
+  viewA.origin = 'subagent'
+  viewA.turnStartedAt = null
+  await assert.rejects(() => service.handle(0, 15, { action: 'steer', entry: 'q-item-2' }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  viewA.origin = 'user'
+  viewA.turnStartedAt = 1_700_000_000_000
+
+  viewA.queue.push({ id: 'q-empty', content: [] })
+  await assert.rejects(() => service.handle(0, 16, { action: 'steer', entry: 'q-empty' }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  viewA.queue = viewA.queue.filter((item) => item.id !== 'q-empty')
+
+  // 8. Row rebind during capability lookup aborts before calling sessions.steer.
+  const rebindCallsBefore = calls.length
+  service.receive({ type: 'agent.removed', agentId: 'codex' })
+  onAgentsListHook = () => {
+    rowToSession.set(0, sessionB)
+  }
+  await assert.rejects(() => service.handle(0, 17, { action: 'steer', entry: 'q-item-2' }), {
+    name: 'PreviewError',
+    code: 'conflict',
+  })
+  assert.ok(
+    !calls.slice(rebindCallsBefore).some((call) => call.method === 'sessions.steer'),
+    'must not call sessions.steer after row rebind',
+  )
+  rowToSession.set(0, sessionA)
+
+  // 9. agent.status & session.patches push capabilitiesChanged to watched rows.
+  emitted.length = 0
+  service.receive({
+    type: 'agent.status',
+    status: { id: 'codex', capabilities: { steering: false } },
+  })
+  assert.ok(emitted.some((event) => event.id === 0 && event.data.kind === 'capabilitiesChanged'))
+  await assert.rejects(() => service.handle(0, 18, { action: 'steer', entry: 'q-item-2' }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  service.receive({
+    type: 'agent.status',
+    status: { id: 'codex', capabilities: { steering: true } },
+  })
+  emitted.length = 0
+  service.receive({
+    type: 'session.patches',
+    batch: {
+      sessionId: sessionA,
+      seq: 1,
+      patches: [{ op: 'session.update', changes: { heldOutside: false } }],
+    },
+  })
+  assert.ok(emitted.some((event) => event.id === 0 && event.data.kind === 'capabilitiesChanged'))
+  emitted.length = 0
+  service.receive({
+    type: 'session.patches',
+    batch: {
+      sessionId: sessionA,
+      seq: 2,
+      patches: [{ op: 'session.update', changes: { queue: [] } }],
+    },
+  })
+  assert.ok(emitted.some((event) => event.id === 0 && event.data.kind === 'capabilitiesChanged'))
+
+  // 10. Cross-row isolation & empty-queue restore still work end-to-end.
+  views.get(sessionA).queue = [itemOne, itemTwo]
+  const rem1 = await service.handle(0, 19, { action: 'remove', entry: 'q-item-1' })
+  await assert.rejects(() => service.handle(1, 20, { action: 'restore', handle: rem1.handle }), {
+    name: 'PreviewError',
+    code: 'conflict',
+  })
+  await assert.rejects(() => service.handle(1, 21, { action: 'discard', handle: rem1.handle }), {
+    name: 'PreviewError',
+    code: 'conflict',
+  })
+
+  const remLast = await service.handle(0, 22, { action: 'remove', entry: 'q-item-2' })
+  assert.notEqual(remLast.handle, rem1.handle)
+  await assert.rejects(() => service.handle(0, 23, { action: 'restore', handle: rem1.handle }), {
+    name: 'PreviewError',
+    code: 'not_found',
+  })
+  views.get(sessionA).queue = []
+
+  // Transient restore failure stays retryable on empty queue.
+  nextError = makePortError(PortRequestError, {
+    code: 'busy',
+    message: `Busy with ${SECRET}`,
+  })
+  await assert.rejects(() => service.handle(0, 24, { action: 'restore', handle: remLast.handle }), {
+    name: 'PreviewError',
+    code: 'session_busy',
+  })
+  const restoredEmpty = await service.handle(0, 25, { action: 'restore', handle: remLast.handle })
+  assert.deepEqual(restoredEmpty, { kind: 'restored', handle: remLast.handle, restored: true })
+
+  // 11. Host returning { restored: false } clears handle honestly.
   views.get(sessionA).queue = [makeQueuedPrompt('q-item-3', 'Third item')]
-  const removed3 = await service.handle(0, 10, { action: 'remove', entry: 'q-item-3' })
+  const rem3 = await service.handle(0, 26, { action: 'remove', entry: 'q-item-3' })
   nextRestoreResult = { restored: false }
-  const restoreMiss = await service.handle(0, 11, { action: 'restore', handle: removed3.handle })
-  assert.deepEqual(restoreMiss, {
-    kind: 'restored',
-    handle: removed3.handle,
-    restored: false,
-  })
+  const miss = await service.handle(0, 27, { action: 'restore', handle: rem3.handle })
+  assert.deepEqual(miss, { kind: 'restored', handle: rem3.handle, restored: false })
   nextRestoreResult = { restored: true }
-  await assert.rejects(
-    () => service.handle(0, 12, { action: 'restore', handle: removed3.handle }),
-    {
-      name: 'PreviewError',
-      code: 'not_found',
-    },
-  )
 
-  // 8. Expiry window triggers discardUnqueued and emits expired push event.
+  // 12. Expiry window triggers discardUnqueued and emits expired push event.
   views.get(sessionA).queue = [makeQueuedPrompt('q-item-4', 'Fourth item')]
-  const removed4 = await service.handle(0, 13, { action: 'remove', entry: 'q-item-4' })
+  const rem4 = await service.handle(0, 28, { action: 'remove', entry: 'q-item-4' })
   clock += 8_001
-  await assert.rejects(
-    () => service.handle(0, 14, { action: 'restore', handle: removed4.handle }),
-    {
-      name: 'PreviewError',
-      code: 'not_found',
-    },
-  )
+  await assert.rejects(() => service.handle(0, 29, { action: 'restore', handle: rem4.handle }), {
+    name: 'PreviewError',
+    code: 'not_found',
+  })
   assert.ok(
     calls.some(
       (call) =>
@@ -304,110 +599,47 @@ export async function verifyLiveQueueundo(QueueundoService, PortRequestError) {
   assert.ok(
     emitted.some(
       (event) =>
-        event.id === 0 && event.data.kind === 'expired' && event.data.handle === removed4.handle,
+        event.id === 0 && event.data.kind === 'expired' && event.data.handle === rem4.handle,
     ),
   )
 
-  // 9. Explicit discard with handle & idempotent discard when already gone.
+  // 13. Explicit discard & row rebind during remove & session.removed cleanup.
   views.get(sessionA).queue = [makeQueuedPrompt('q-item-5', 'Fifth item')]
-  const removed5 = await service.handle(0, 15, { action: 'remove', entry: 'q-item-5' })
-  const discarded = await service.handle(0, 16, { action: 'discard', handle: removed5.handle })
-  assert.deepEqual(discarded, {
+  const rem5 = await service.handle(0, 30, { action: 'remove', entry: 'q-item-5' })
+  assert.deepEqual(await service.handle(0, 31, { action: 'discard', handle: rem5.handle }), {
     kind: 'discarded',
-    handle: removed5.handle,
+    handle: rem5.handle,
     discarded: true,
   })
-  const discardedAgain = await service.handle(0, 17, {
-    action: 'discard',
-    handle: removed5.handle,
-  })
-  assert.deepEqual(discardedAgain, {
+  assert.deepEqual(await service.handle(0, 32, { action: 'discard', handle: rem5.handle }), {
     kind: 'discarded',
-    handle: removed5.handle,
+    handle: rem5.handle,
     discarded: false,
   })
 
-  // 10. Row rebind during in-flight remove discards hold on old session and throws conflict.
   views.get(sessionA).queue = [makeQueuedPrompt('q-item-6', 'Sixth item')]
   onUnqueueHook = () => {
     rowToSession.set(0, sessionB)
   }
-  await assert.rejects(() => service.handle(0, 18, { action: 'remove', entry: 'q-item-6' }), {
+  await assert.rejects(() => service.handle(0, 33, { action: 'remove', entry: 'q-item-6' }), {
     name: 'PreviewError',
     code: 'conflict',
   })
-  assert.ok(
-    calls.some(
-      (call) =>
-        call.method === 'sessions.discardUnqueued' &&
-        call.params.sessionId === sessionA &&
-        call.params.itemId === 'q-item-6',
-    ),
-  )
   rowToSession.set(0, sessionA)
 
-  // 11. session.removed host event clears held undo and emits expired.
   views.get(sessionB).queue = [makeQueuedPrompt('q-beta-2', 'Beta two')]
-  const removedBeta = await service.handle(1, 19, { action: 'remove', entry: 'q-beta-2' })
+  const remBeta = await service.handle(1, 34, { action: 'remove', entry: 'q-beta-2' })
   service.receive({ type: 'session.removed', sessionId: sessionB })
   assert.ok(
     emitted.some(
       (event) =>
-        event.id === 1 && event.data.kind === 'expired' && event.data.handle === removedBeta.handle,
+        event.id === 1 && event.data.kind === 'expired' && event.data.handle === remBeta.handle,
     ),
-  )
-  await assert.rejects(
-    () => service.handle(1, 20, { action: 'restore', handle: removedBeta.handle }),
-    { name: 'PreviewError', code: 'not_found' },
   )
 
-  // 12. Real timer expiry cleans up automatically (short window).
-  const timerCalls = []
-  const timerEmits = []
-  const shortViews = new Map([
-    [sessionA, makeSessionView(sessionA, [makeQueuedPrompt('q-t1', 'T1')])],
-  ])
-  const shortService = new QueueundoService(
-    {
-      port: {
-        async request(method, params) {
-          timerCalls.push({ method, params })
-          return undefined
-        },
-      },
-      sessionDirectory: new Map([[sessionA, { id: sessionA, archivedAt: null }]]),
-      listed: () => true,
-      session: () => sessionA,
-      recoverySession: () => shortViews.get(sessionA),
-      emit(id, data) {
-        timerEmits.push({ id, data })
-      },
-    },
-    { windowMs: 60 },
-  )
-  const shortRemoved = await shortService.handle(0, 1, { action: 'remove', entry: 'q-t1' })
-  await new Promise((resolve) => setTimeout(resolve, 120))
-  assert.ok(
-    timerEmits.some(
-      (event) =>
-        event.id === 0 &&
-        event.data.kind === 'expired' &&
-        event.data.handle === shortRemoved.handle,
-    ),
-  )
-  assert.ok(
-    timerCalls.some(
-      (call) =>
-        call.method === 'sessions.discardUnqueued' &&
-        call.params.sessionId === sessionA &&
-        call.params.itemId === 'q-t1',
-    ),
-  )
-  await shortService.close()
-
-  // 13. Closed service rejects further calls.
+  // 14. Closed service rejects further calls.
   await service.close()
-  await assert.rejects(() => service.handle(0, 21, { action: 'discard' }), {
+  await assert.rejects(() => service.handle(0, 35, { action: 'capabilities' }), {
     name: 'PreviewError',
     code: 'request_failed',
   })

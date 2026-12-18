@@ -4,6 +4,7 @@ use crate::{
     Workbench,
     composer::Submission,
     host::Request,
+    queueundo_live::{ImmediateMode, QueueSendAction},
     ui::{col, icon, row},
 };
 use gpui::{BoxShadow, Context, Div, FontWeight, Window, div, prelude::*, px};
@@ -220,7 +221,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let id = self.active;
-        if self.is_queue_entry_busy_undo(id, entry) {
+        if self.is_queue_entry_busy_live(id, entry) {
             return;
         }
         let queue = &self.sessions[id].queue;
@@ -285,7 +286,7 @@ impl Workbench {
         let target = &self.sessions[id];
         if !target.running
             || target.queue.editing.contains_key(entry)
-            || self.is_queue_entry_busy_undo(id, entry)
+            || self.is_queue_entry_busy_live(id, entry)
             || !target.queue.items.iter().any(|item| item.entry == entry)
         {
             return;
@@ -447,6 +448,14 @@ impl Workbench {
                 "Paused · resume to send them top to bottom",
                 "已暂停，点继续后从上往下依次发出",
             )
+        } else if self.sessions[session].running
+            && !self.sessions[session].waiting
+            && self.live_queue_steering(session)
+        {
+            t.tr(
+                "Steer supported · Click ↵ to send into this turn",
+                "支持引导插队 · 点 ↵ 立即插入当前对话",
+            )
         } else {
             t.tr(
                 "Sent top to bottom after this turn",
@@ -515,28 +524,167 @@ impl Workbench {
         let mut actions = row().gap(px(1.)).flex_shrink_0();
         let focused = self.active == session;
         let busy = queue.editing.contains_key(&item.entry)
-            || self.is_queue_entry_busy_undo(session, &item.entry);
+            || self.is_queue_entry_busy_live(session, &item.entry);
+        let live_send = self
+            .live
+            .is_some()
+            .then(|| self.live_queue_send_action(session, &item.entry));
+        if let Some(send_state) = live_send {
+            match send_state {
+                QueueSendAction::Hidden => {}
+                QueueSendAction::Checking => {
+                    let tip = t.tr("Checking agent capabilities…", "正在检查智能体能力…");
+                    actions = actions.child(
+                        row()
+                            .id(("queue-action", index * 3))
+                            .size(px(26.))
+                            .rounded(px(7.))
+                            .justify_center()
+                            .opacity(0.55)
+                            .text_size(px(13.))
+                            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                            .child("…"),
+                    );
+                }
+                QueueSendAction::Busy { mode, this_entry } => {
+                    let tip = match mode {
+                        ImmediateMode::Steer => {
+                            t.tr("Steering queued message…", "正在引导插队发送…")
+                        }
+                        ImmediateMode::SendNow => {
+                            t.tr("Sending queued message now…", "正在立即发送排队消息…")
+                        }
+                    };
+                    let button = row()
+                        .id(("queue-action", index * 3))
+                        .size(px(26.))
+                        .rounded(px(7.))
+                        .justify_center()
+                        .when(queue.items.len() > 1 && !this_entry, |d| {
+                            d.opacity(0.)
+                                .group_hover("queue-row", |s| s.opacity(0.5))
+                                .in_focus(|s| s.opacity(0.5))
+                        })
+                        .when(this_entry, |d| d.opacity(0.75))
+                        .text_size(px(if this_entry { 13. } else { 14. }))
+                        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                        .child(if this_entry { "…" } else { "↵" });
+                    actions = actions.child(button);
+                }
+                QueueSendAction::Ready {
+                    mode,
+                    shortcut_hint,
+                } => {
+                    let (label, base_tip) = match mode {
+                        ImmediateMode::Steer => (
+                            t.tr("Steer now", "引导插队"),
+                            t.tr("Steer now: send into the running turn", "立即插入当前对话"),
+                        ),
+                        ImmediateMode::SendNow => (
+                            t.tr("Send now", "立即发送"),
+                            t.tr(
+                                "Stop this turn and send this message next",
+                                "停止本轮，接着发送这条消息",
+                            ),
+                        ),
+                    };
+                    let tip: gpui::SharedString = if shortcut_hint {
+                        let key = if cfg!(target_os = "macos") {
+                            "⌘↵"
+                        } else {
+                            "Ctrl+Enter"
+                        };
+                        format!("{base_tip} · {key}").into()
+                    } else {
+                        base_tip.into()
+                    };
+                    let entry = item.entry.clone();
+                    let button = row()
+                        .id(("queue-action", index * 3))
+                        .size(px(26.))
+                        .rounded(px(7.))
+                        .justify_center()
+                        .when(queue.items.len() > 1 && !busy, |d| {
+                            d.opacity(0.)
+                                .group_hover("queue-row", |s| s.opacity(1.))
+                                .in_focus(|s| s.opacity(1.))
+                        })
+                        .when(focused && !busy, |d| {
+                            d.cursor_pointer()
+                                .role(gpui::Role::Button)
+                                .aria_label(label)
+                                .focusable()
+                                .tab_stop(true)
+                                .hover(|s| s.bg(t.c("bg-selected")))
+                                .focus_visible(|s| s.opacity(1.).bg(t.c("control-on-tint")))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.active != session {
+                                        return;
+                                    }
+                                    this.trigger_live_queue_send(session, &entry, mode, cx);
+                                }))
+                        })
+                        .text_size(px(14.))
+                        .child("↵");
+                    actions = actions.child(button);
+                }
+            }
+        } else if target.running && !target.waiting {
+            let entry = item.entry.clone();
+            let label = t.tr("Send now", "立即发送");
+            let button = row()
+                .id(("queue-action", index * 3))
+                .size(px(26.))
+                .rounded(px(7.))
+                .justify_center()
+                .when(queue.items.len() > 1 && !busy, |d| {
+                    d.opacity(0.)
+                        .group_hover("queue-row", |s| s.opacity(1.))
+                        .in_focus(|s| s.opacity(1.))
+                })
+                .when(focused && !busy, |d| {
+                    d.cursor_pointer()
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .focusable()
+                        .tab_stop(true)
+                        .hover(|s| s.bg(t.c("bg-selected")))
+                        .focus_visible(|s| s.opacity(1.).bg(t.c("control-on-tint")))
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.active != session {
+                                return;
+                            }
+                            this.send_queued_now(&entry, cx);
+                        }))
+                })
+                .text_size(px(14.))
+                .child("↵");
+            actions = actions.child(button);
+        }
         for (action, (symbol, label)) in [
-            (None, t.tr("Send now", "立即发送")),
             (
-                Some("PencilEdit02Icon"),
+                "PencilEdit02Icon",
                 t.tr("Edit in the composer", "在输入框中编辑"),
             ),
-            (Some("Cancel01Icon"), t.tr("Remove", "移除")),
+            ("Cancel01Icon", t.tr("Remove", "移除")),
         ]
         .into_iter()
         .enumerate()
         {
-            if action == 0 && (!target.running || target.waiting) {
-                continue;
-            }
+            let action = action + 1;
             let entry = item.entry.clone();
             let button = row()
                 .id(("queue-action", index * 3 + action))
                 .size(px(26.))
                 .rounded(px(7.))
                 .justify_center()
-                .when(queue.items.len() > 1, |d| {
+                .when(queue.items.len() > 1 && !busy, |d| {
                     d.opacity(0.)
                         .group_hover("queue-row", |s| s.opacity(1.))
                         .in_focus(|s| s.opacity(1.))
@@ -556,7 +704,6 @@ impl Workbench {
                                 return;
                             }
                             match action {
-                                0 => this.send_queued_now(&entry, cx),
                                 1 => this.remove_queued(&entry, true, window, cx),
                                 _ if this.live.is_some() => {
                                     this.sessions[session].queue.confirm_remove_all = false;
@@ -566,11 +713,7 @@ impl Workbench {
                             }
                         }))
                 });
-            actions = actions.child(if let Some(symbol) = symbol {
-                button.child(icon(symbol, 14., t.c("composer-muted")))
-            } else {
-                button.text_size(px(14.)).child("↵")
-            });
+            actions = actions.child(button.child(icon(symbol, 14., t.c("composer-muted"))));
         }
         actions
     }
@@ -581,9 +724,10 @@ impl Workbench {
         width: f32,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        self.schedule_queue_capabilities(session, cx);
         let queue = &self.sessions[session].queue;
         let count = queue.items.len();
-        let undo_bar = self.queue_undo_bar(session, width, cx);
+        let status_bars = self.queue_status_bars(session, width, cx);
         let t = self.theme;
         let depth = queue.depth();
         let tray = col()
@@ -594,7 +738,7 @@ impl Workbench {
             .line_height(px(20.))
             .text_color(t.c("composer-muted"));
         let Some(first) = queue.items.first() else {
-            return undo_bar.map(|bar| tray.child(bar));
+            return (!status_bars.is_empty()).then(|| tray.children(status_bars));
         };
         let shadow = || {
             vec![
@@ -708,10 +852,7 @@ impl Workbench {
                             .child(icon("ArrowUp01Icon", 12., t.c("composer-ink"))),
                     )
                 });
-            return Some(
-                tray.child(stack.child(card))
-                    .when_some(undo_bar, |t, bar| t.child(bar)),
-            );
+            return Some(tray.child(stack.child(card)).children(status_bars));
         }
 
         let compact = count > 5;
@@ -759,7 +900,7 @@ impl Workbench {
                         .shadow(shadow())
                         .child(rows),
                 )
-                .when_some(undo_bar, |t, bar| t.child(bar)),
+                .children(status_bars),
         )
     }
 }

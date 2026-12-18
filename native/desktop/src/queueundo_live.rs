@@ -1,13 +1,15 @@
-//! Live queued-message undo state, wire protocol decoding, and composer tray bar
-//! for GPUI `--live` mode (`sessions.unqueue(holdForUndo: true)`,
-//! `sessions.restoreUnqueued`, `sessions.discardUnqueued`).
+//! Live queued-message undo and main-session immediate send/steer state, wire
+//! protocol decoding, and composer tray bars for GPUI `--live` mode
+//! (`sessions.unqueue(holdForUndo: true)`, `sessions.restoreUnqueued`,
+//! `sessions.discardUnqueued`, `sessions.steer`, `sessions.sendNow`).
 //!
 //! Real host session/item credentials stay inside Node (`preview/live-queueundo.ts`).
-//! The desktop UI only holds an opaque, expiring 48-hex handle per row and re-verifies
-//! row binding, session key, and request token before updating or sending actions.
+//! The desktop UI only holds an opaque, expiring 48-hex handle per row for undo,
+//! probes main-session steering capabilities on demand, and re-verifies row binding,
+//! session key, agent capability, and request token before updating or sending actions.
 use std::collections::BTreeMap;
 
-use gpui::{BoxShadow, Context, Div, FontWeight, Role, Window, div, prelude::*, px};
+use gpui::{BoxShadow, Context, Div, FontWeight, Keystroke, Role, Window, div, prelude::*, px};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -36,6 +38,92 @@ fn is_permanent_restore_error(code: &str) -> bool {
             | "invalid_request"
             | "invalid_entry"
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImmediateMode {
+    Steer,
+    SendNow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueSendAction {
+    Hidden,
+    Checking,
+    Busy {
+        mode: ImmediateMode,
+        this_entry: bool,
+    },
+    Ready {
+        mode: ImmediateMode,
+        shortcut_hint: bool,
+    },
+}
+
+/// Matches upstream `isQueueSendNowShortcut`:
+/// - `Mod+Enter` across all send settings
+/// - `Mod+Shift+Enter` additionally when `sendKey === 'mod-enter'` (`!send_with_enter`)
+///   and `runningSend === 'queue'` (`queue_while_running`).
+/// Uses `keys::is_ime_preedit` instead of GPUI's `is_ime_in_progress` directly so
+/// Windows Enter without `key_char` is not falsely treated as IME composition.
+pub(crate) fn is_queue_send_now_shortcut(
+    stroke: &Keystroke,
+    is_held: bool,
+    send_with_enter: bool,
+    queue_while_running: bool,
+) -> bool {
+    if is_held || crate::keys::is_ime_preedit(stroke) {
+        return false;
+    }
+    if crate::keys::matches_binding(stroke, "Mod+Enter") {
+        return true;
+    }
+    !send_with_enter
+        && queue_while_running
+        && crate::keys::matches_binding(stroke, "Mod+Shift+Enter")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueueCapabilities {
+    agent_id: String,
+    steering: bool,
+    can_interrupt_or_steer: bool,
+    held_outside: bool,
+    active_running: bool,
+    first_sendable_entry: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum CapState {
+    #[default]
+    Idle,
+    Loading {
+        token: u32,
+        agent_id: String,
+    },
+    Ready(QueueCapabilities),
+    Failed {
+        agent_id: String,
+        code: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingSend {
+    token: u32,
+    session_key: String,
+    entry: String,
+    mode: ImmediateMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SendFeedback {
+    Failed {
+        entry: String,
+        mode: ImmediateMode,
+        code: String,
+    },
+    Disconnected,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,39 +163,76 @@ struct RowState {
     held: Option<HeldUndo>,
     pending: Option<PendingRequest>,
     feedback: Option<Feedback>,
+    caps: CapState,
+    caps_dirty: bool,
+    send_pending: Option<PendingSend>,
+    send_feedback: Option<SendFeedback>,
 }
 
 impl RowState {
     fn is_empty(&self) -> bool {
-        self.held.is_none() && self.pending.is_none() && self.feedback.is_none()
+        self.held.is_none()
+            && self.pending.is_none()
+            && self.feedback.is_none()
+            && self.send_pending.is_none()
+            && self.send_feedback.is_none()
+            && matches!(self.caps, CapState::Idle)
+            && !self.caps_dirty
+    }
+
+    fn has_undo_bar(&self) -> bool {
+        self.held.is_some() || self.pending.is_some() || self.feedback.is_some()
     }
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind")]
 enum WireResponse {
-    #[serde(rename_all = "camelCase")]
+    #[serde(rename = "removed", rename_all = "camelCase")]
     Removed {
         handle: String,
         window_ms: u64,
         #[serde(default)]
         attachment_count: usize,
     },
+    #[serde(rename = "restored")]
     Restored {
         handle: String,
         #[serde(default)]
         restored: bool,
     },
+    #[serde(rename = "discarded")]
     Discarded {
         #[serde(default)]
         handle: Option<String>,
     },
+    #[serde(rename = "capabilities", rename_all = "camelCase")]
+    Capabilities {
+        agent_id: String,
+        #[serde(default)]
+        steering: bool,
+        #[serde(default)]
+        can_interrupt_or_steer: bool,
+        #[serde(default)]
+        held_outside: bool,
+        #[serde(default)]
+        active_running: bool,
+        #[serde(default)]
+        first_sendable_entry: Option<String>,
+    },
+    #[serde(rename = "steered")]
+    Steered { entry: String },
+    #[serde(rename = "sentNow")]
+    SentNow { entry: String },
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind")]
 enum WirePushEvent {
+    #[serde(rename = "expired")]
     Expired { handle: String },
+    #[serde(rename = "capabilitiesChanged")]
+    CapabilitiesChanged,
 }
 
 #[derive(Default)]
@@ -135,6 +260,10 @@ impl State {
             held: None,
             pending: None,
             feedback: None,
+            caps: CapState::Idle,
+            caps_dirty: false,
+            send_pending: None,
+            send_feedback: None,
         })
     }
 
@@ -144,17 +273,25 @@ impl State {
         }
     }
 
-    fn is_busy(&self, id: usize, session_key: &str) -> bool {
+    fn is_undo_busy(&self, id: usize, session_key: &str) -> bool {
         self.row_for(id, session_key)
             .is_some_and(|row| row.pending.is_some())
     }
 
-    fn is_entry_removing(&self, id: usize, session_key: &str, entry: &str) -> bool {
+    fn is_send_busy(&self, id: usize, session_key: &str) -> bool {
+        self.row_for(id, session_key)
+            .is_some_and(|row| row.send_pending.is_some())
+    }
+
+    fn is_entry_busy(&self, id: usize, session_key: &str, entry: &str) -> bool {
         self.row_for(id, session_key).is_some_and(|row| {
             matches!(
                 row.pending.as_ref().map(|pending| &pending.op),
                 Some(PendingOp::Remove { entry: active }) if active == entry
-            )
+            ) || row
+                .send_pending
+                .as_ref()
+                .is_some_and(|pending| pending.entry == entry)
         })
     }
 
@@ -165,8 +302,158 @@ impl State {
             .map(|held| held.handle.as_str())
     }
 
+    fn needs_capabilities(&self, id: usize, session_key: &str, agent_id: &str) -> bool {
+        if agent_id.is_empty() {
+            return false;
+        }
+        let Some(row) = self.row_for(id, session_key) else {
+            return true;
+        };
+        if matches!(row.caps, CapState::Loading { .. }) {
+            return false;
+        }
+        if row.caps_dirty {
+            return true;
+        }
+        match &row.caps {
+            CapState::Idle => true,
+            CapState::Ready(caps) => caps.agent_id != agent_id,
+            CapState::Failed {
+                agent_id: failed_agent,
+                ..
+            } => failed_agent != agent_id,
+            CapState::Loading { .. } => false,
+        }
+    }
+
+    fn allows_immediate_send(
+        &self,
+        id: usize,
+        session_key: &str,
+        agent_id: &str,
+        mode: ImmediateMode,
+    ) -> bool {
+        let Some(CapState::Ready(caps)) = self.row_for(id, session_key).map(|row| &row.caps) else {
+            return false;
+        };
+        caps.agent_id == agent_id
+            && !caps.held_outside
+            && caps.can_interrupt_or_steer
+            && caps.active_running
+            && (mode == ImmediateMode::SendNow || caps.steering)
+    }
+
+    fn first_sendable_target(
+        &self,
+        id: usize,
+        session_key: &str,
+        agent_id: &str,
+    ) -> Option<(String, ImmediateMode)> {
+        let row = self.row_for(id, session_key)?;
+        if row.caps_dirty || row.send_pending.is_some() || row.pending.is_some() {
+            return None;
+        }
+        let CapState::Ready(caps) = &row.caps else {
+            return None;
+        };
+        if caps.agent_id != agent_id
+            || caps.held_outside
+            || !caps.can_interrupt_or_steer
+            || !caps.active_running
+        {
+            return None;
+        }
+        let entry = caps.first_sendable_entry.as_deref()?;
+        if entry.trim().is_empty() {
+            return None;
+        }
+        let mode = if caps.steering {
+            ImmediateMode::Steer
+        } else {
+            ImmediateMode::SendNow
+        };
+        Some((entry.to_owned(), mode))
+    }
+
+    fn begin_capabilities(
+        &mut self,
+        id: usize,
+        session_key: &str,
+        agent_id: String,
+        token: u32,
+    ) -> bool {
+        if token == 0 || agent_id.is_empty() {
+            return false;
+        }
+        let row = self.ensure_row(id, session_key);
+        if matches!(row.caps, CapState::Loading { .. }) {
+            return false;
+        }
+        row.caps = CapState::Loading { token, agent_id };
+        row.caps_dirty = false;
+        true
+    }
+
+    fn record_capabilities_failed(
+        &mut self,
+        id: usize,
+        session_key: &str,
+        agent_id: String,
+        code: &str,
+    ) {
+        let row = self.ensure_row(id, session_key);
+        row.caps = CapState::Failed {
+            agent_id,
+            code: code.to_owned(),
+        };
+        row.caps_dirty = false;
+    }
+
+    fn begin_send(
+        &mut self,
+        id: usize,
+        session_key: &str,
+        entry: String,
+        mode: ImmediateMode,
+        token: u32,
+    ) -> bool {
+        if token == 0 || self.is_send_busy(id, session_key) || self.is_undo_busy(id, session_key) {
+            return false;
+        }
+        let row = self.ensure_row(id, session_key);
+        row.send_pending = Some(PendingSend {
+            token,
+            session_key: session_key.to_owned(),
+            entry,
+            mode,
+        });
+        row.send_feedback = None;
+        true
+    }
+
+    fn record_send_disconnected(&mut self, id: usize, session_key: &str) {
+        let row = self.ensure_row(id, session_key);
+        row.send_pending = None;
+        row.send_feedback = Some(SendFeedback::Disconnected);
+    }
+
+    fn clear_send_feedback(&mut self, id: usize, session_key: &str) -> bool {
+        let Some(row) = self
+            .rows
+            .get_mut(&id)
+            .filter(|row| row.session_key == session_key)
+        else {
+            return false;
+        };
+        if row.send_feedback.take().is_none() {
+            return false;
+        }
+        self.prune_if_empty(id);
+        true
+    }
+
     fn begin_remove(&mut self, id: usize, session_key: &str, entry: String, token: u32) -> bool {
-        if token == 0 || self.is_busy(id, session_key) {
+        if token == 0 || self.is_undo_busy(id, session_key) || self.is_send_busy(id, session_key) {
             return false;
         }
         let row = self.ensure_row(id, session_key);
@@ -180,7 +467,7 @@ impl State {
     }
 
     fn begin_restore(&mut self, id: usize, session_key: &str, handle: String, token: u32) -> bool {
-        if token == 0 || self.is_busy(id, session_key) {
+        if token == 0 || self.is_undo_busy(id, session_key) {
             return false;
         }
         if self.active_handle(id, session_key) != Some(handle.as_str()) {
@@ -197,7 +484,7 @@ impl State {
     }
 
     fn begin_discard(&mut self, id: usize, session_key: &str, handle: String, token: u32) -> bool {
-        if token == 0 || self.is_busy(id, session_key) {
+        if token == 0 || self.is_undo_busy(id, session_key) {
             return false;
         }
         if self.active_handle(id, session_key) != Some(handle.as_str()) {
@@ -252,6 +539,92 @@ impl State {
             self.rows.remove(&id);
             return true;
         }
+
+        if let CapState::Loading {
+            token: cap_token,
+            agent_id: expected_agent,
+        } = &row.caps
+            && *cap_token == token
+        {
+            let expected_agent = expected_agent.clone();
+            match result {
+                Ok(value) => match serde_json::from_value::<WireResponse>(value) {
+                    Ok(WireResponse::Capabilities {
+                        agent_id,
+                        steering,
+                        can_interrupt_or_steer,
+                        held_outside,
+                        active_running,
+                        first_sendable_entry,
+                    }) if !agent_id.is_empty() && agent_id == expected_agent => {
+                        row.caps = CapState::Ready(QueueCapabilities {
+                            agent_id,
+                            steering,
+                            can_interrupt_or_steer,
+                            held_outside,
+                            active_running,
+                            first_sendable_entry: first_sendable_entry
+                                .filter(|value| !value.trim().is_empty()),
+                        });
+                    }
+                    _ => {
+                        row.caps = CapState::Failed {
+                            agent_id: expected_agent,
+                            code: "request_failed".into(),
+                        };
+                    }
+                },
+                Err(code) => {
+                    row.caps = CapState::Failed {
+                        agent_id: expected_agent,
+                        code: normalize_code(code),
+                    };
+                }
+            }
+            self.prune_if_empty(id);
+            return true;
+        }
+
+        if let Some(pending_send) = row.send_pending.take_if(|pending| pending.token == token) {
+            if bound_session_key != Some(pending_send.session_key.as_str()) {
+                self.rows.remove(&id);
+                return true;
+            }
+            match result {
+                Ok(value) => match (
+                    pending_send.mode,
+                    serde_json::from_value::<WireResponse>(value),
+                ) {
+                    (ImmediateMode::Steer, Ok(WireResponse::Steered { entry }))
+                    | (ImmediateMode::SendNow, Ok(WireResponse::SentNow { entry }))
+                        if entry == pending_send.entry =>
+                    {
+                        row.send_feedback = None;
+                    }
+                    _ => {
+                        row.send_feedback = Some(SendFeedback::Failed {
+                            entry: pending_send.entry,
+                            mode: pending_send.mode,
+                            code: "request_failed".into(),
+                        });
+                    }
+                },
+                Err(code) => {
+                    let code = normalize_code(code);
+                    if matches!(code.as_str(), "conflict" | "operation_restricted") {
+                        row.caps_dirty = true;
+                    }
+                    row.send_feedback = Some(SendFeedback::Failed {
+                        entry: pending_send.entry,
+                        mode: pending_send.mode,
+                        code,
+                    });
+                }
+            }
+            self.prune_if_empty(id);
+            return true;
+        }
+
         let Some(pending) = row.pending.take_if(|pending| pending.token == token) else {
             return false;
         };
@@ -376,12 +749,9 @@ impl State {
         let Ok(value) = result else {
             return false;
         };
-        let Ok(WirePushEvent::Expired { handle }) = serde_json::from_value(value) else {
+        let Ok(event) = serde_json::from_value::<WirePushEvent>(value) else {
             return false;
         };
-        if !is_valid_hex48(&handle) {
-            return false;
-        }
         let Some(row) = self.rows.get_mut(&id) else {
             return false;
         };
@@ -389,27 +759,38 @@ impl State {
             self.rows.remove(&id);
             return true;
         }
-        if matches!(
-            row.pending.as_ref().map(|pending| &pending.op),
-            Some(PendingOp::Restore { handle: active }) if *active == handle
-        ) {
-            return false;
+        match event {
+            WirePushEvent::CapabilitiesChanged => {
+                row.caps_dirty = true;
+                true
+            }
+            WirePushEvent::Expired { handle } => {
+                if !is_valid_hex48(&handle) {
+                    return false;
+                }
+                if matches!(
+                    row.pending.as_ref().map(|pending| &pending.op),
+                    Some(PendingOp::Restore { handle: active }) if *active == handle
+                ) {
+                    return false;
+                }
+                if !row.held.as_ref().is_some_and(|held| held.handle == handle) {
+                    return false;
+                }
+                row.held = None;
+                if matches!(
+                    row.feedback,
+                    Some(Feedback::RestoreFailed {
+                        retryable: true,
+                        ..
+                    })
+                ) {
+                    row.feedback = Some(Feedback::RestoreExpired);
+                }
+                self.prune_if_empty(id);
+                true
+            }
         }
-        if !row.held.as_ref().is_some_and(|held| held.handle == handle) {
-            return false;
-        }
-        row.held = None;
-        if matches!(
-            row.feedback,
-            Some(Feedback::RestoreFailed {
-                retryable: true,
-                ..
-            })
-        ) {
-            row.feedback = Some(Feedback::RestoreExpired);
-        }
-        self.prune_if_empty(id);
-        true
     }
 }
 
@@ -439,20 +820,24 @@ fn error_label(code: &str, t: Theme) -> &'static str {
             "会话状态已变化，请先核对队列再重试。",
         ),
         "session_busy" => t.tr(
-            "Another queue operation is already in progress.",
-            "当前有队列操作正在进行，请稍候重试。",
+            "Another queue operation or turn state blocks this action right now.",
+            "当前有队列操作或回合状态冲突，请稍候重试。",
         ),
         "session_not_started" | "session_closed" => t.tr(
             "Session is not active. Reopen it before updating the queue.",
             "会话未处于活动状态，请重新打开后再操作队列。",
         ),
         "operation_restricted" => t.tr(
-            "This queued message cannot be updated right now.",
-            "当前无法操作这条排队消息。",
+            "This session or agent does not allow this queue action right now.",
+            "当前会话或智能体暂不支持此队列操作。",
         ),
         "unqueue_failed" => t.tr(
             "Could not update the queued message. Try again.",
             "未能更新该排队消息，请重试。",
+        ),
+        "sendnow_failed" => t.tr(
+            "Could not send the queued message now. It remains in the queue.",
+            "未能立即发送该排队消息，消息仍保留在队列中。",
         ),
         other => live::label(other, t),
     }
@@ -476,8 +861,112 @@ fn held_sub_note(held: &HeldUndo, t: Theme) -> String {
     }
 }
 
+fn bar_shadow(t: Theme) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.), px(0.), t.c("composer-line-strong")).spread_radius(px(0.5)),
+        BoxShadow::new(
+            px(0.),
+            px(1.),
+            t.c("canvas-ink").opacity(if t.dark { 0.4 } else { 0.05 }),
+        )
+        .blur_radius(px(1.)),
+    ]
+}
+
+struct StatusCard {
+    glyph: &'static str,
+    glyph_color: gpui::Hsla,
+    title: String,
+    detail: Option<String>,
+    detail_color: gpui::Hsla,
+    actions: Div,
+}
+
+fn render_status_card(t: Theme, narrow: bool, spec: StatusCard) -> Div {
+    let StatusCard {
+        glyph,
+        glyph_color,
+        title,
+        detail,
+        detail_color,
+        actions,
+    } = spec;
+    let card = div()
+        .min_w_0()
+        .rounded(px(10.))
+        .bg(t.c("composer-bg"))
+        .shadow(bar_shadow(t))
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(t.c("composer-ink"));
+
+    if narrow {
+        card.px(px(9.)).py(px(6.)).child(
+            col()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    row()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .child(icon(glyph, 14., glyph_color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                        .child(actions),
+                )
+                .when_some(detail, |d, note| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(detail_color)
+                            .child(note),
+                    )
+                }),
+        )
+    } else {
+        card.h(px(34.)).pl(px(9.)).pr(px(5.)).child(
+            row()
+                .h_full()
+                .min_w_0()
+                .gap(px(7.))
+                .child(icon(glyph, 14., glyph_color))
+                .child(
+                    row()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                        .when_some(detail, |d, note| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_color(detail_color)
+                                    .child(format!("· {note}")),
+                            )
+                        }),
+                )
+                .child(actions),
+        )
+    }
+}
+
 impl Workbench {
-    pub(crate) fn is_queue_entry_busy_undo(&self, session_ix: usize, entry: &str) -> bool {
+    pub(crate) fn is_queue_entry_busy_live(&self, session_ix: usize, entry: &str) -> bool {
         if self.live.is_none() {
             return false;
         }
@@ -485,7 +974,299 @@ impl Workbench {
             return false;
         };
         self.live_queueundo
-            .is_entry_removing(session_ix, session_key, entry)
+            .is_entry_busy(session_ix, session_key, entry)
+    }
+
+    pub(crate) fn live_queue_steering(&self, session_ix: usize) -> bool {
+        if self.live.is_none() {
+            return false;
+        }
+        let Some(session) = self.sessions.get(session_ix) else {
+            return false;
+        };
+        let Some(session_key) = live_session_key(session) else {
+            return false;
+        };
+        self.live_queueundo.allows_immediate_send(
+            session_ix,
+            session_key,
+            &session.live.agent_id,
+            ImmediateMode::Steer,
+        )
+    }
+
+    pub(crate) fn live_queue_send_action(&self, session_ix: usize, entry: &str) -> QueueSendAction {
+        if self.live.is_none() {
+            return QueueSendAction::Hidden;
+        }
+        let Some(session) = self.sessions.get(session_ix) else {
+            return QueueSendAction::Hidden;
+        };
+        if !session.running || session.waiting {
+            return QueueSendAction::Hidden;
+        }
+        let Some(session_key) = live_session_key(session) else {
+            return QueueSendAction::Hidden;
+        };
+        let row = self.live_queueundo.row_for(session_ix, session_key);
+        if let Some(pending) = row.and_then(|r| r.send_pending.as_ref()) {
+            return QueueSendAction::Busy {
+                mode: pending.mode,
+                this_entry: pending.entry == entry,
+            };
+        }
+        match row.map(|r| &r.caps) {
+            Some(CapState::Ready(caps)) if caps.agent_id == session.live.agent_id => {
+                if caps.held_outside || !caps.can_interrupt_or_steer || !caps.active_running {
+                    QueueSendAction::Hidden
+                } else {
+                    let shortcut_hint = row.is_some_and(|r| !r.caps_dirty)
+                        && caps.first_sendable_entry.as_deref() == Some(entry);
+                    let mode = if caps.steering {
+                        ImmediateMode::Steer
+                    } else {
+                        ImmediateMode::SendNow
+                    };
+                    QueueSendAction::Ready {
+                        mode,
+                        shortcut_hint,
+                    }
+                }
+            }
+            Some(CapState::Failed { agent_id, .. }) if *agent_id == session.live.agent_id => {
+                QueueSendAction::Hidden
+            }
+            _ if self.services_ready() && !session.live.agent_id.is_empty() => {
+                QueueSendAction::Checking
+            }
+            _ => QueueSendAction::Hidden,
+        }
+    }
+
+    pub(crate) fn schedule_queue_capabilities(&self, session_ix: usize, cx: &mut Context<Self>) {
+        if self.live.is_none() || session_ix != self.active || !self.services_ready() {
+            return;
+        }
+        let Some(session) = self.sessions.get(session_ix) else {
+            return;
+        };
+        if session.queue.items.is_empty() || !session.running || session.waiting {
+            return;
+        }
+        let Some(session_key) = live_session_key(session) else {
+            return;
+        };
+        if !self
+            .live_queueundo
+            .needs_capabilities(session_ix, session_key, &session.live.agent_id)
+        {
+            return;
+        }
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |this, cx| {
+                if this.active == session_ix {
+                    this.ensure_queue_capabilities(session_ix, false, cx);
+                }
+            });
+        });
+    }
+
+    fn ensure_queue_capabilities(
+        &mut self,
+        session_ix: usize,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || session_ix != self.active {
+            return;
+        }
+        let Some(session) = self.sessions.get(session_ix) else {
+            return;
+        };
+        let Some(session_key) = live_session_key(session).map(str::to_owned) else {
+            return;
+        };
+        let agent_id = session.live.agent_id.clone();
+        if agent_id.is_empty() {
+            return;
+        }
+        if !force
+            && !self
+                .live_queueundo
+                .needs_capabilities(session_ix, &session_key, &agent_id)
+        {
+            return;
+        }
+        if !self.services_ready() {
+            self.live_queueundo.record_capabilities_failed(
+                session_ix,
+                &session_key,
+                agent_id,
+                "disconnected",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(token) = self.send_service(
+            "queueundo",
+            session_ix,
+            json!({ "action": "capabilities" }),
+            cx,
+        ) else {
+            self.live_queueundo.record_capabilities_failed(
+                session_ix,
+                &session_key,
+                agent_id,
+                "disconnected",
+            );
+            cx.notify();
+            return;
+        };
+        if self
+            .live_queueundo
+            .begin_capabilities(session_ix, &session_key, agent_id, token)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn trigger_live_queue_send_first(
+        &mut self,
+        session_ix: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.is_none() || session_ix != self.active || !self.services_ready() {
+            return false;
+        }
+        let Some(session) = self.sessions.get(session_ix) else {
+            return false;
+        };
+        if session.is_draft()
+            || !session.running
+            || session.waiting
+            || session.live.changing()
+            || session.live.permissions > 0
+            || session.messages.iter().any(crate::Message::pending)
+            || !session.queue.pending.is_empty()
+            || !session.queue.editing.is_empty()
+            || !session.draft.is_empty()
+            || session.stash.has_unsent_draft()
+        {
+            return false;
+        }
+        let Some(session_key) = live_session_key(session).map(str::to_owned) else {
+            return false;
+        };
+        let agent_id = session.live.agent_id.clone();
+        let Some((expected_entry, mode)) =
+            self.live_queueundo
+                .first_sendable_target(session_ix, &session_key, &agent_id)
+        else {
+            return false;
+        };
+        if !session
+            .queue
+            .items
+            .iter()
+            .any(|item| item.entry == expected_entry)
+        {
+            return false;
+        }
+        let mode_wire = match mode {
+            ImmediateMode::Steer => "steer",
+            ImmediateMode::SendNow => "sendNow",
+        };
+        let Some(token) = self.send_service(
+            "queueundo",
+            session_ix,
+            json!({
+                "action": "sendFirst",
+                "expectedEntry": expected_entry,
+                "mode": mode_wire,
+            }),
+            cx,
+        ) else {
+            self.live_queueundo
+                .record_send_disconnected(session_ix, &session_key);
+            cx.notify();
+            return true;
+        };
+        if self
+            .live_queueundo
+            .begin_send(session_ix, &session_key, expected_entry, mode, token)
+        {
+            cx.notify();
+        }
+        true
+    }
+
+    pub(crate) fn trigger_live_queue_send(
+        &mut self,
+        session_ix: usize,
+        entry: &str,
+        mode: ImmediateMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || session_ix != self.active {
+            return;
+        }
+        let Some(session) = self.sessions.get(session_ix) else {
+            return;
+        };
+        if !session.running || session.waiting {
+            return;
+        }
+        let Some(session_key) = live_session_key(session).map(str::to_owned) else {
+            return;
+        };
+        let agent_id = session.live.agent_id.clone();
+        if session.queue.editing.contains_key(entry)
+            || !session.queue.items.iter().any(|item| item.entry == entry)
+        {
+            return;
+        }
+        if self.live_queueundo.is_send_busy(session_ix, &session_key)
+            || self.live_queueundo.is_undo_busy(session_ix, &session_key)
+        {
+            return;
+        }
+        if !self
+            .live_queueundo
+            .allows_immediate_send(session_ix, &session_key, &agent_id, mode)
+        {
+            return;
+        }
+        if !self.services_ready() {
+            self.live_queueundo
+                .record_send_disconnected(session_ix, &session_key);
+            cx.notify();
+            return;
+        }
+        let action = match mode {
+            ImmediateMode::Steer => "steer",
+            ImmediateMode::SendNow => "sendNow",
+        };
+        let Some(token) = self.send_service(
+            "queueundo",
+            session_ix,
+            json!({
+                "action": action,
+                "entry": entry,
+            }),
+            cx,
+        ) else {
+            self.live_queueundo
+                .record_send_disconnected(session_ix, &session_key);
+            cx.notify();
+            return;
+        };
+        if self
+            .live_queueundo
+            .begin_send(session_ix, &session_key, entry.to_owned(), mode, token)
+        {
+            cx.notify();
+        }
     }
 
     pub(crate) fn remove_queued_with_undo(
@@ -508,7 +1289,9 @@ impl Workbench {
         {
             return;
         }
-        if self.live_queueundo.is_busy(session_ix, &session_key) {
+        if self.live_queueundo.is_undo_busy(session_ix, &session_key)
+            || self.live_queueundo.is_send_busy(session_ix, &session_key)
+        {
             return;
         }
         if !self.services_ready() {
@@ -551,7 +1334,7 @@ impl Workbench {
         else {
             return;
         };
-        if self.live_queueundo.is_busy(session_ix, &session_key) {
+        if self.live_queueundo.is_undo_busy(session_ix, &session_key) {
             return;
         }
         let Some(handle) = self
@@ -601,7 +1384,7 @@ impl Workbench {
         else {
             return;
         };
-        if self.live_queueundo.is_busy(session_ix, &session_key) {
+        if self.live_queueundo.is_undo_busy(session_ix, &session_key) {
             return;
         }
         let Some(handle) = self
@@ -657,6 +1440,23 @@ impl Workbench {
         }
     }
 
+    fn dismiss_queue_send_feedback(&mut self, session_ix: usize, cx: &mut Context<Self>) {
+        if self.live.is_none() || session_ix != self.active {
+            return;
+        }
+        if let Some(session_key) = self
+            .sessions
+            .get(session_ix)
+            .and_then(live_session_key)
+            .map(str::to_owned)
+            && self
+                .live_queueundo
+                .clear_send_feedback(session_ix, &session_key)
+        {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn receive_queueundo(
         &mut self,
         id: usize,
@@ -678,17 +1478,264 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn queue_undo_bar(
+    pub(crate) fn queue_status_bars(
         &self,
         session_ix: usize,
         width: f32,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    ) -> Vec<Div> {
+        let mut bars = Vec::new();
+        if let Some(send_bar) = self.queue_send_bar(session_ix, width, cx) {
+            bars.push(send_bar);
+        }
+        if let Some(undo_bar) = self.queue_undo_bar(session_ix, width, cx) {
+            bars.push(undo_bar);
+        }
+        bars
+    }
+
+    fn queue_send_bar(&self, session_ix: usize, width: f32, cx: &mut Context<Self>) -> Option<Div> {
         self.live.as_ref()?;
         let session = self.sessions.get(session_ix)?;
         let session_key = live_session_key(session)?;
         let row_state = self.live_queueundo.row_for(session_ix, session_key)?;
-        if row_state.is_empty() {
+        let t = self.theme;
+        let focused = self.active == session_ix;
+        let ready = self.services_ready();
+        let narrow = width < NARROW_BAR_WIDTH;
+
+        let make_ghost_button = |id: (&'static str, usize), label: &'static str, enabled: bool| {
+            row()
+                .id(id)
+                .h(px(24.))
+                .px(px(7.))
+                .gap(px(4.))
+                .rounded(px(6.))
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if enabled {
+                    t.c("composer-muted")
+                } else {
+                    t.c("composer-muted").opacity(0.55)
+                })
+                .when(enabled, |d| {
+                    d.role(Role::Button)
+                        .aria_label(label)
+                        .tab_stop(true)
+                        .focusable()
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(t.c("composer-chip-hover"))
+                                .text_color(t.c("composer-ink"))
+                        })
+                        .focus_visible(|s| {
+                            s.bg(t.c("control-on-tint"))
+                                .border_1()
+                                .border_color(t.c("focus-ring-color"))
+                        })
+                })
+                .child(label)
+        };
+
+        let make_dismiss_icon = |id: (&'static str, usize), enabled: bool| {
+            let label = t.tr("Dismiss", "关闭");
+            row()
+                .id(id)
+                .size(px(24.))
+                .rounded(px(6.))
+                .justify_center()
+                .flex_shrink_0()
+                .when(enabled, |d| {
+                    d.role(Role::Button)
+                        .aria_label(label)
+                        .tab_stop(true)
+                        .focusable()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("bg-selected")))
+                        .focus_visible(|s| {
+                            s.bg(t.c("control-on-tint"))
+                                .border_1()
+                                .border_color(t.c("focus-ring-color"))
+                        })
+                })
+                .child(icon(
+                    "Cancel01Icon",
+                    13.,
+                    if enabled {
+                        t.c("composer-muted")
+                    } else {
+                        t.c("composer-muted").opacity(0.5)
+                    },
+                ))
+        };
+
+        if let Some(pending) = &row_state.send_pending {
+            let title = match pending.mode {
+                ImmediateMode::Steer => t.tr("Steering queued message…", "正在引导插队发送…"),
+                ImmediateMode::SendNow => {
+                    t.tr("Sending queued message now…", "正在立即发送排队消息…")
+                }
+            };
+            return Some(render_status_card(
+                t,
+                narrow,
+                StatusCard {
+                    glyph: "RefreshIcon",
+                    glyph_color: t.c("composer-muted"),
+                    title: title.to_owned(),
+                    detail: None,
+                    detail_color: t.c("composer-muted"),
+                    actions: row().flex_shrink_0(),
+                },
+            ));
+        }
+
+        if let Some(feedback) = &row_state.send_feedback {
+            return match feedback {
+                SendFeedback::Failed { entry, mode, code } => {
+                    let can_retry = focused
+                        && ready
+                        && row_state.pending.is_none()
+                        && session.running
+                        && !session.waiting
+                        && session.queue.items.iter().any(|item| item.entry == *entry)
+                        && !session.queue.editing.contains_key(entry)
+                        && self.live_queueundo.allows_immediate_send(
+                            session_ix,
+                            session_key,
+                            &session.live.agent_id,
+                            *mode,
+                        );
+                    let retry_entry = entry.clone();
+                    let retry_mode = *mode;
+                    let mut btns = row().gap(px(4.)).flex_shrink_0();
+                    if can_retry {
+                        btns = btns.child(
+                            make_ghost_button(
+                                ("queueundo-retry-send", session_ix),
+                                t.tr("Retry", "重试"),
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.trigger_live_queue_send(
+                                        session_ix,
+                                        &retry_entry,
+                                        retry_mode,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        );
+                    }
+                    btns =
+                        btns.child(
+                            make_dismiss_icon(("queueundo-dismiss-send", session_ix), focused)
+                                .when(focused, |d| {
+                                    d.on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_queue_send_feedback(session_ix, cx);
+                                    }))
+                                }),
+                        );
+                    let title = match mode {
+                        ImmediateMode::Steer => t.tr("Steer failed", "引导插队失败"),
+                        ImmediateMode::SendNow => t.tr("Send now failed", "立即发送失败"),
+                    };
+                    Some(render_status_card(
+                        t,
+                        narrow,
+                        StatusCard {
+                            glyph: "AlertCircleIcon",
+                            glyph_color: t.c("danger"),
+                            title: title.to_owned(),
+                            detail: Some(error_label(code, t).to_owned()),
+                            detail_color: t.c("danger"),
+                            actions: btns,
+                        },
+                    ))
+                }
+                SendFeedback::Disconnected => {
+                    let btns = row().gap(px(4.)).flex_shrink_0().child(
+                        make_dismiss_icon(("queueundo-dismiss-send-disc", session_ix), focused)
+                            .when(focused, |d| {
+                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.dismiss_queue_send_feedback(session_ix, cx);
+                                }))
+                            }),
+                    );
+                    Some(render_status_card(
+                        t,
+                        narrow,
+                        StatusCard {
+                            glyph: "AlertCircleIcon",
+                            glyph_color: t.c("danger"),
+                            title: t
+                                .tr("Local services disconnected", "本机服务已断开")
+                                .to_owned(),
+                            detail: Some(
+                                t.tr(
+                                    "Reconnect before sending queued messages now.",
+                                    "请先重新连接本机服务，再立即发送或插队。",
+                                )
+                                .to_owned(),
+                            ),
+                            detail_color: t.c("danger"),
+                            actions: btns,
+                        },
+                    ))
+                }
+            };
+        }
+
+        if let CapState::Failed { agent_id, code } = &row_state.caps
+            && !session.queue.items.is_empty()
+            && session.running
+            && !session.waiting
+            && *agent_id == session.live.agent_id
+        {
+            let can_retry = focused && ready;
+            let btns = row().gap(px(4.)).flex_shrink_0().child(
+                make_ghost_button(
+                    ("queueundo-retry-caps", session_ix),
+                    t.tr("Retry", "重试"),
+                    can_retry,
+                )
+                .when(can_retry, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.ensure_queue_capabilities(session_ix, true, cx);
+                    }))
+                }),
+            );
+            return Some(render_status_card(
+                t,
+                narrow,
+                StatusCard {
+                    glyph: "AlertCircleIcon",
+                    glyph_color: t.c("tone-amber"),
+                    title: t
+                        .tr("Could not check queue capabilities", "未能检查队列能力")
+                        .to_owned(),
+                    detail: Some(error_label(code, t).to_owned()),
+                    detail_color: t.c("composer-muted"),
+                    actions: btns,
+                },
+            ));
+        }
+
+        None
+    }
+
+    fn queue_undo_bar(&self, session_ix: usize, width: f32, cx: &mut Context<Self>) -> Option<Div> {
+        self.live.as_ref()?;
+        let session = self.sessions.get(session_ix)?;
+        let session_key = live_session_key(session)?;
+        let row_state = self.live_queueundo.row_for(session_ix, session_key)?;
+        if !row_state.has_undo_bar() {
             return None;
         }
 
@@ -698,16 +1745,6 @@ impl Workbench {
         let busy = row_state.pending.is_some();
         let narrow = width < NARROW_BAR_WIDTH;
         let interactive = focused && ready && !busy;
-
-        let shadow = vec![
-            BoxShadow::new(px(0.), px(0.), t.c("composer-line-strong")).spread_radius(px(0.5)),
-            BoxShadow::new(
-                px(0.),
-                px(1.),
-                t.c("canvas-ink").opacity(if t.dark { 0.4 } else { 0.05 }),
-            )
-            .blur_radius(px(1.)),
-        ];
 
         let make_ghost_button = |id: (&'static str, usize), label: &'static str, enabled: bool| {
             row()
@@ -836,6 +1873,7 @@ impl Workbench {
             match feedback {
                 Feedback::RemoveFailed { entry, code } => {
                     let can_retry = interactive
+                        && row_state.send_pending.is_none()
                         && session.queue.items.iter().any(|item| item.entry == *entry)
                         && !session.queue.editing.contains_key(entry);
                     let retry_entry = entry.clone();
@@ -1063,82 +2101,18 @@ impl Workbench {
             return None;
         };
 
-        let card = div()
-            .min_w_0()
-            .rounded(px(10.))
-            .bg(t.c("composer-bg"))
-            .shadow(shadow)
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .text_color(t.c("composer-ink"));
-
-        if narrow {
-            Some(
-                card.px(px(9.)).py(px(6.)).child(
-                    col()
-                        .min_w_0()
-                        .gap(px(4.))
-                        .child(
-                            row()
-                                .min_w_0()
-                                .gap(px(6.))
-                                .child(icon(glyph, 14., glyph_color))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(title),
-                                )
-                                .child(actions),
-                        )
-                        .when_some(detail, |d, note| {
-                            d.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(detail_color)
-                                    .child(note),
-                            )
-                        }),
-                ),
-            )
-        } else {
-            Some(
-                card.h(px(34.)).pl(px(9.)).pr(px(5.)).child(
-                    row()
-                        .h_full()
-                        .min_w_0()
-                        .gap(px(7.))
-                        .child(icon(glyph, 14., glyph_color))
-                        .child(
-                            row()
-                                .min_w_0()
-                                .flex_1()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(title),
-                                )
-                                .when_some(detail, |d, note| {
-                                    d.child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_color(detail_color)
-                                            .child(format!("· {note}")),
-                                    )
-                                }),
-                        )
-                        .child(actions),
-                ),
-            )
-        }
+        Some(render_status_card(
+            t,
+            narrow,
+            StatusCard {
+                glyph,
+                glyph_color,
+                title,
+                detail,
+                detail_color,
+                actions,
+            },
+        ))
     }
 }
 
@@ -1158,7 +2132,7 @@ mod tests {
     fn remove_hold_and_restore_lifecycle_updates_row_state() {
         let mut state = State::default();
         assert!(state.begin_remove(0, "sess-1", "item-1".into(), 11));
-        assert!(state.is_entry_removing(0, "sess-1", "item-1"));
+        assert!(state.is_entry_busy(0, "sess-1", "item-1"));
         assert!(!state.begin_remove(0, "sess-1", "item-2".into(), 12));
 
         assert!(state.apply_response(
@@ -1172,7 +2146,7 @@ mod tests {
                 "attachmentCount": 2,
             })),
         ));
-        assert!(!state.is_entry_removing(0, "sess-1", "item-1"));
+        assert!(!state.is_entry_busy(0, "sess-1", "item-1"));
         assert_eq!(state.active_handle(0, "sess-1"), Some(handle_a().as_str()));
 
         assert!(state.begin_restore(0, "sess-1", handle_a(), 13));
@@ -1193,7 +2167,6 @@ mod tests {
     fn stale_tokens_and_session_switches_are_rejected() {
         let mut state = State::default();
         assert!(state.begin_remove(1, "sess-old", "item-1".into(), 21));
-        // Wrong token is ignored.
         assert!(!state.apply_response(
             1,
             99,
@@ -1205,9 +2178,8 @@ mod tests {
                 "attachmentCount": 0,
             })),
         ));
-        assert!(state.is_busy(1, "sess-old"));
+        assert!(state.is_undo_busy(1, "sess-old"));
 
-        // Session switch on row 1 drops the old row state instead of binding to sess-new.
         assert!(state.apply_response(
             1,
             21,
@@ -1239,7 +2211,6 @@ mod tests {
             })),
         ));
 
-        // Transient host failure keeps handle retryable.
         assert!(state.begin_restore(0, "sess-1", handle_a(), 2));
         assert!(state.apply_response(0, 2, Some("sess-1"), Err("session_busy".into())));
         assert_eq!(state.active_handle(0, "sess-1"), Some(handle_a().as_str()));
@@ -1251,7 +2222,6 @@ mod tests {
             })
         );
 
-        // Host reporting restored: false marks expired and clears handle.
         assert!(state.begin_restore(0, "sess-1", handle_a(), 3));
         assert!(state.apply_response(
             0,
@@ -1286,7 +2256,6 @@ mod tests {
             })),
         ));
 
-        // Unrelated handle expiry is ignored.
         assert!(!state.apply_response(
             0,
             0,
@@ -1295,7 +2264,6 @@ mod tests {
         ));
         assert_eq!(state.active_handle(0, "sess-1"), Some(handle_a().as_str()));
 
-        // Matching handle expiry clears row state cleanly.
         assert!(state.apply_response(
             0,
             0,
@@ -1319,11 +2287,9 @@ mod tests {
             })
         );
 
-        // Explicit dismiss clears remove error feedback.
         assert!(state.clear_feedback(2, "sess-2"));
         assert!(state.row_for(2, "sess-2").is_none());
 
-        // Malformed handle in removed reply is rejected instead of storing an unsafe handle.
         assert!(state.begin_remove(2, "sess-2", "item-9".into(), 8));
         assert!(state.apply_response(
             2,
@@ -1344,5 +2310,238 @@ mod tests {
                 code: "request_failed".into(),
             })
         );
+    }
+
+    #[test]
+    fn steer_and_send_now_respect_capabilities_and_preserve_active_undo_window() {
+        let mut state = State::default();
+        // Establish an active undo hold first.
+        assert!(state.begin_remove(0, "sess-1", "item-1".into(), 10));
+        assert!(state.apply_response(
+            0,
+            10,
+            Some("sess-1"),
+            Ok(json!({
+                "kind": "removed",
+                "handle": handle_a(),
+                "windowMs": 8000,
+                "attachmentCount": 1,
+            })),
+        ));
+        assert_eq!(state.active_handle(0, "sess-1"), Some(handle_a().as_str()));
+
+        // Load capabilities: steering supported.
+        assert!(state.needs_capabilities(0, "sess-1", "codex"));
+        assert!(state.begin_capabilities(0, "sess-1", "codex".into(), 11));
+        assert!(!state.needs_capabilities(0, "sess-1", "codex"));
+        assert!(state.apply_response(
+            0,
+            11,
+            Some("sess-1"),
+            Ok(json!({
+                "kind": "capabilities",
+                "agentId": "codex",
+                "steering": true,
+                "canInterruptOrSteer": true,
+                "heldOutside": false,
+                "activeRunning": true,
+            })),
+        ));
+        assert!(state.allows_immediate_send(0, "sess-1", "codex", ImmediateMode::Steer));
+        assert!(state.allows_immediate_send(0, "sess-1", "codex", ImmediateMode::SendNow));
+        // Wrong agent id is refused.
+        assert!(!state.allows_immediate_send(0, "sess-1", "claude-code", ImmediateMode::Steer));
+
+        // Trigger steer on another item: blocks concurrent sends, never drops held undo.
+        assert!(state.begin_send(0, "sess-1", "item-2".into(), ImmediateMode::Steer, 12));
+        assert!(state.is_entry_busy(0, "sess-1", "item-2"));
+        assert!(!state.begin_send(0, "sess-1", "item-3".into(), ImmediateMode::Steer, 13));
+        assert_eq!(state.active_handle(0, "sess-1"), Some(handle_a().as_str()));
+
+        // Failure surfaces send_feedback and marks caps dirty on conflict, while undo handle remains.
+        assert!(state.apply_response(0, 12, Some("sess-1"), Err("conflict".into())));
+        assert!(!state.is_entry_busy(0, "sess-1", "item-2"));
+        assert_eq!(state.active_handle(0, "sess-1"), Some(handle_a().as_str()));
+        assert!(state.needs_capabilities(0, "sess-1", "codex"));
+        assert_eq!(
+            state.row_for(0, "sess-1").unwrap().send_feedback,
+            Some(SendFeedback::Failed {
+                entry: "item-2".into(),
+                mode: ImmediateMode::Steer,
+                code: "conflict".into(),
+            })
+        );
+
+        // Retry steer succeeds and clears send_feedback while keeping undo handle intact.
+        assert!(state.begin_send(0, "sess-1", "item-2".into(), ImmediateMode::Steer, 14));
+        assert!(state.apply_response(
+            0,
+            14,
+            Some("sess-1"),
+            Ok(json!({ "kind": "steered", "entry": "item-2" })),
+        ));
+        assert!(state.row_for(0, "sess-1").unwrap().send_feedback.is_none());
+        assert_eq!(state.active_handle(0, "sess-1"), Some(handle_a().as_str()));
+    }
+
+    #[test]
+    fn non_steering_and_held_outside_or_push_invalidation_update_eligibility() {
+        let mut state = State::default();
+        assert!(state.begin_capabilities(0, "sess-1", "opencode".into(), 20));
+        assert!(state.apply_response(
+            0,
+            20,
+            Some("sess-1"),
+            Ok(json!({
+                "kind": "capabilities",
+                "agentId": "opencode",
+                "steering": false,
+                "canInterruptOrSteer": true,
+                "heldOutside": false,
+                "activeRunning": true,
+            })),
+        ));
+        assert!(!state.allows_immediate_send(0, "sess-1", "opencode", ImmediateMode::Steer));
+        assert!(state.allows_immediate_send(0, "sess-1", "opencode", ImmediateMode::SendNow));
+
+        // Push invalidation marks capabilities dirty for refresh without clearing held state.
+        assert!(state.apply_response(
+            0,
+            0,
+            Some("sess-1"),
+            Ok(json!({ "kind": "capabilitiesChanged" })),
+        ));
+        assert!(state.needs_capabilities(0, "sess-1", "opencode"));
+
+        // Re-loaded as heldOutside: blocks both steer and sendNow.
+        assert!(state.begin_capabilities(0, "sess-1", "opencode".into(), 21));
+        assert!(state.apply_response(
+            0,
+            21,
+            Some("sess-1"),
+            Ok(json!({
+                "kind": "capabilities",
+                "agentId": "opencode",
+                "steering": true,
+                "canInterruptOrSteer": false,
+                "heldOutside": true,
+                "activeRunning": true,
+            })),
+        ));
+        assert!(!state.allows_immediate_send(0, "sess-1", "opencode", ImmediateMode::Steer));
+        assert!(!state.allows_immediate_send(0, "sess-1", "opencode", ImmediateMode::SendNow));
+    }
+
+    #[test]
+    fn empty_composer_shortcut_matches_upstream_and_handles_windows_enter() {
+        let (mod_enter_spec, mod_shift_enter_spec, mod_alt_enter_spec) =
+            if cfg!(target_os = "macos") {
+                ("cmd-enter", "cmd-shift-enter", "cmd-alt-enter")
+            } else {
+                ("ctrl-enter", "ctrl-shift-enter", "ctrl-alt-enter")
+            };
+        let mut mod_enter = Keystroke::parse(mod_enter_spec).unwrap();
+        let mut mod_shift_enter = Keystroke::parse(mod_shift_enter_spec).unwrap();
+        if cfg!(windows) {
+            // Windows native Enter drops key_char; keys::is_ime_preedit must not misclassify it.
+            mod_enter.key_char = None;
+            mod_shift_enter.key_char = None;
+        }
+        let mod_alt_enter = Keystroke::parse(mod_alt_enter_spec).unwrap();
+        let plain_enter = Keystroke::parse("enter").unwrap();
+
+        // Mod+Enter matches across all send settings, including Windows key_char=None.
+        assert!(is_queue_send_now_shortcut(&mod_enter, false, true, true));
+        assert!(is_queue_send_now_shortcut(&mod_enter, false, false, false));
+        // Held repeat is rejected.
+        assert!(!is_queue_send_now_shortcut(&mod_enter, true, true, true));
+        // Mod+Shift+Enter matches ONLY when sendKey=mod-enter (!send_with_enter) & runningSend=queue.
+        assert!(is_queue_send_now_shortcut(
+            &mod_shift_enter,
+            false,
+            false,
+            true
+        ));
+        assert!(!is_queue_send_now_shortcut(
+            &mod_shift_enter,
+            false,
+            true,
+            true
+        ));
+        assert!(!is_queue_send_now_shortcut(
+            &mod_shift_enter,
+            false,
+            false,
+            false
+        ));
+        // Plain Enter and Alt+Mod+Enter never match.
+        assert!(!is_queue_send_now_shortcut(&plain_enter, false, true, true));
+        assert!(!is_queue_send_now_shortcut(
+            &mod_alt_enter,
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn first_sendable_target_shares_inflight_and_rejects_dirty_or_empty_target() {
+        let mut state = State::default();
+        assert!(state.begin_capabilities(0, "sess-1", "codex".into(), 30));
+        assert!(state.apply_response(
+            0,
+            30,
+            Some("sess-1"),
+            Ok(json!({
+                "kind": "capabilities",
+                "agentId": "codex",
+                "steering": true,
+                "canInterruptOrSteer": true,
+                "heldOutside": false,
+                "activeRunning": true,
+                "firstSendableEntry": "item-user-2",
+            })),
+        ));
+        assert_eq!(
+            state.first_sendable_target(0, "sess-1", "codex"),
+            Some(("item-user-2".into(), ImmediateMode::Steer))
+        );
+
+        // Starting a send blocks both keyboard and button until settled.
+        assert!(state.begin_send(0, "sess-1", "item-user-2".into(), ImmediateMode::Steer, 31));
+        assert_eq!(state.first_sendable_target(0, "sess-1", "codex"), None);
+        assert!(state.apply_response(
+            0,
+            31,
+            Some("sess-1"),
+            Ok(json!({ "kind": "steered", "entry": "item-user-2" })),
+        ));
+
+        // Capabilities invalidation blocks shortcut until fresh snapshot arrives.
+        assert!(state.apply_response(
+            0,
+            0,
+            Some("sess-1"),
+            Ok(json!({ "kind": "capabilitiesChanged" })),
+        ));
+        assert_eq!(state.first_sendable_target(0, "sess-1", "codex"), None);
+
+        // Null firstSendableEntry (e.g. only kettu/approval/subagent-ended rows) returns None.
+        assert!(state.begin_capabilities(0, "sess-1", "codex".into(), 32));
+        assert!(state.apply_response(
+            0,
+            32,
+            Some("sess-1"),
+            Ok(json!({
+                "kind": "capabilities",
+                "agentId": "codex",
+                "steering": true,
+                "canInterruptOrSteer": true,
+                "heldOutside": false,
+                "activeRunning": true,
+                "firstSendableEntry": null,
+            })),
+        ));
+        assert_eq!(state.first_sendable_target(0, "sess-1", "codex"), None);
     }
 }
