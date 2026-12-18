@@ -15,7 +15,9 @@ impl Workbench {
     fn rollup(&self, id: Section) -> String {
         let t = self.theme;
         let group = &self.board.groups[id.index()];
-        let count = group.shown.len() + group.history.len();
+        let shown = self.board.section_shown_len(id);
+        let history = self.board.section_history_len(id);
+        let count = shown + history;
         match id {
             Section::Git => format!(
                 "{} · {}",
@@ -40,11 +42,13 @@ impl Workbench {
                     "条引用"
                 )
             ),
-            _ if group.history_only() => format!("{count} {}", t.tr("ended", "条历史")),
+            _ if self.board.section_history_only(id) => {
+                format!("{count} {}", t.tr("ended", "条历史"))
+            }
             _ => {
                 let mut parts = Vec::new();
                 let waiting = group.waiting;
-                let running = group.shown.len() - waiting;
+                let running = shown.saturating_sub(waiting);
                 if waiting > 0 {
                     parts.push(format!("{waiting} {}", t.tr("waiting", "待答")));
                 }
@@ -59,17 +63,19 @@ impl Workbench {
     pub(super) fn board_header(&self, id: Section, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let group = &self.board.groups[id.index()];
+        let shown_len = self.board.section_shown_len(id);
+        let failed = self.board.section_failed(id);
         let open = self.board.open(id);
         let first = self.board.visible.first() == Some(&id) && self.board.plan.is_none();
         let multi = self.board.visible.len() > 1;
         let dot = if group.waiting > 0 || (id == Section::Git && self.board.project.behind > 0) {
             Some(t.c("attention-dot"))
-        } else if (matches!(id, Section::Agents | Section::Terminals) && !group.shown.is_empty())
+        } else if (matches!(id, Section::Agents | Section::Terminals) && shown_len > 0)
             || (id == Section::Git
                 && (self.board.project.changed > 0 || self.board.project.ahead > 0))
         {
             Some(t.c("code-success"))
-        } else if group.failed {
+        } else if failed {
             Some(t.c("danger"))
         } else {
             None
@@ -179,26 +185,57 @@ impl Workbench {
             );
         }
         top = top.child(title);
-        if id == Section::Terminals
-            && let Some(&entry) = group.shown.first().or(group.history.first())
-        {
-            let tip = t.tr(
-                "Inspect all command run logs in this session",
-                "查看当前会话全部命令运行记录与完整日志",
-            );
-            top = top.child(
-                trigger("board-logs", tip, t)
-                    .px(px(5.))
-                    .h(px(22.))
-                    .gap(px(4.))
-                    .flex_none()
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child(icon("ArrowExpand01Icon", 11., t.c("text-tertiary")))
-                    .child(hint(t.tr("Logs", "运行记录"), t))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_board_logs(entry, window, cx)
+        if id == Section::Terminals {
+            let active = self.active;
+            if self.live.is_some()
+                && self
+                    .sessions
+                    .get(active)
+                    .is_some_and(|s| s.live.current() && !s.is_draft())
+            {
+                top = top.child(
+                    icon_button(
+                        "board-bg-refresh",
+                        "RefreshIcon",
+                        t.tr("Refresh background tasks", "刷新后台任务"),
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.refresh_live_board(active, cx);
                     })),
-            );
+                );
+            }
+            let bg_first = self
+                .board
+                .bg_shown
+                .first()
+                .or(self.board.bg_history.first())
+                .and_then(|&ix| self.board.bg_tasks.get(ix))
+                .map(|b| b.task.id.clone());
+            let cmd_first = group.shown.first().or(group.history.first()).copied();
+            if bg_first.is_some() || cmd_first.is_some() {
+                let tip = t.tr(
+                    "Inspect all command run logs in this session",
+                    "查看当前会话全部命令运行记录与完整日志",
+                );
+                top = top.child(
+                    trigger("board-logs", tip, t)
+                        .px(px(5.))
+                        .h(px(22.))
+                        .gap(px(4.))
+                        .flex_none()
+                        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                        .child(icon("ArrowExpand01Icon", 11., t.c("text-tertiary")))
+                        .child(hint(t.tr("Logs", "运行记录"), t))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(task_id) = bg_first.clone() {
+                                this.open_board_bg_logs(task_id, window, cx);
+                            } else if let Some(entry) = cmd_first {
+                                this.open_board_logs(entry, window, cx);
+                            }
+                        })),
+                );
+            }
         }
         col()
             .w_full()
@@ -222,14 +259,15 @@ impl Workbench {
 
     pub(super) fn board_drawer(&self, id: Section, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let group = &self.board.groups[id.index()];
+        let history_len = self.board.section_history_len(id);
+        let failed = self.board.section_failed(id);
         let open = self.board.drawer_open(id);
         let label = match id {
             Section::Artifacts => t.tr("More artifacts", "展开其余产物"),
             Section::Status => t.tr("More references", "展开其余引用"),
             _ => t.tr("Ended", "已结束"),
         };
-        let label = format!("{label} · {}", group.history.len());
+        let label = format!("{label} · {history_len}");
         col()
             .mx(px(14.))
             .mt(px(4.))
@@ -242,7 +280,7 @@ impl Workbench {
                     .aria_expanded(open)
                     .gap(px(6.))
                     .px(px(6.))
-                    .when(group.failed, |d| {
+                    .when(failed, |d| {
                         d.child(div().size(px(5.)).rounded_full().bg(t.c("danger")))
                     })
                     .child(hint(label, t).flex_1().truncate())

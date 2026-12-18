@@ -1,18 +1,67 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 
-use crate::{Message, Session, Workbench};
+use crate::{
+    Message, Session, Workbench,
+    board_live::{BackgroundTask, TaskKind, TaskStatus},
+};
 use gpui::{Context, ListAlignment, ListState, Task, px};
 
 use super::{
     DemoArtifact, ProjectInfo,
     model::{
-        BOARD_STATUS_DEFAULT_LIMIT, BoardSectionId as Section, Entry, IndexedEntry, PlanProgress,
-        Revision, RunState, index_messages, move_visible_section,
+        BOARD_STATUS_DEFAULT_LIMIT, BoardSectionId as Section, CommandRunKind, Entry, IndexedEntry,
+        PlanProgress, Revision, RunState, index_messages, move_visible_section,
     },
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LiveBgTask {
+    pub(super) task: BackgroundTask,
+    pub(super) msg_ix: Option<usize>,
+    pub(super) fallback_output: Arc<str>,
+}
+
+pub(super) fn bg_run_state(task: &BackgroundTask) -> RunState {
+    match task.status {
+        TaskStatus::Running => RunState::Running,
+        TaskStatus::Failed => RunState::Failed,
+        TaskStatus::Stopped => RunState::Stopped,
+        TaskStatus::Completed => {
+            if let Some(summary) = task.summary.as_deref()
+                && let Some(code) = parse_bg_exit_code(summary)
+            {
+                return RunState::Exit(code);
+            }
+            RunState::Exit(0)
+        }
+    }
+}
+
+fn parse_bg_exit_code(summary: &str) -> Option<i32> {
+    let lower = summary.to_ascii_lowercase();
+    let idx = lower.find("exit code ")?;
+    let rest = &summary[idx + "exit code ".len()..];
+    let token: String = rest
+        .chars()
+        .enumerate()
+        .take_while(|&(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
+        .map(|(_, c)| c)
+        .collect();
+    token.parse::<i32>().ok()
+}
+
+pub(super) fn bg_command_kind(kind: TaskKind) -> CommandRunKind {
+    match kind {
+        TaskKind::Monitor => CommandRunKind::Monitor,
+        TaskKind::Timer => CommandRunKind::Timer,
+        TaskKind::Cron => CommandRunKind::Cron,
+        TaskKind::Shell | TaskKind::Workflow | TaskKind::Other => CommandRunKind::Shell,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Group {
@@ -23,10 +72,6 @@ pub(super) struct Group {
 }
 
 impl Group {
-    pub(super) fn history_only(&self) -> bool {
-        self.shown.is_empty() && !self.history.is_empty()
-    }
-
     fn insert(&mut self, index: usize, state: RunState) {
         if state.live() {
             self.waiting += usize::from(state == RunState::Waiting);
@@ -51,6 +96,7 @@ pub(super) enum Row {
     Step(usize),
     Header(Section),
     Git,
+    BgTask(usize),
     Item(usize),
     Demo(usize),
     Drawer(Section),
@@ -74,10 +120,16 @@ pub(crate) struct BoardState {
     pub(super) visible: Vec<Section>,
     pub(super) groups: [Group; 5],
     pub(super) items: Vec<IndexedEntry>,
+    pub(super) bg_tasks: Vec<LiveBgTask>,
+    pub(super) bg_shown: Vec<usize>,
+    pub(super) bg_history: Vec<usize>,
+    pub(super) bg_failed: bool,
+    pub(super) claimed_msg_ix: BTreeSet<usize>,
     pub(super) project: ProjectInfo,
     pub(super) demo: Vec<DemoArtifact>,
     pub(super) plan: Option<PlanProgress>,
     pub(super) expanded: Option<usize>,
+    pub(crate) expanded_bg: Option<String>,
     pub(super) revision: Option<Revision>,
     processing: Option<(Revision, Task<()>)>,
     pub(super) logs: Option<super::logs::LogView>,
@@ -96,10 +148,16 @@ impl Default for BoardState {
             visible: Vec::new(),
             groups: Default::default(),
             items: Vec::new(),
+            bg_tasks: Vec::new(),
+            bg_shown: Vec::new(),
+            bg_history: Vec::new(),
+            bg_failed: false,
+            claimed_msg_ix: BTreeSet::new(),
             project: ProjectInfo::default(),
             demo: Vec::new(),
             plan: None,
             expanded: None,
+            expanded_bg: None,
             revision: None,
             processing: None,
             logs: None,
@@ -115,13 +173,102 @@ impl BoardState {
             self.revision = None;
             self.processing = None;
             self.expanded = None;
+            self.expanded_bg = None;
             self.logs = None;
             self.rows.clear();
             self.list.reset(0);
             self.items.clear();
+            self.bg_tasks.clear();
+            self.bg_shown.clear();
+            self.bg_history.clear();
+            self.bg_failed = false;
+            self.claimed_msg_ix.clear();
             self.groups = Default::default();
             self.plan = None;
         }
+    }
+
+    pub(super) fn sync_background(
+        &mut self,
+        tasks: &[BackgroundTask],
+        resolve_anchor: impl Fn(&str) -> Option<usize>,
+    ) {
+        let mut next_claimed = BTreeSet::new();
+        let mut next_bg = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let msg_ix = task.entry_anchor.as_deref().and_then(&resolve_anchor);
+            if let Some(ix) = msg_ix {
+                next_claimed.insert(ix);
+            }
+            let fallback_output = msg_ix
+                .and_then(|ix| {
+                    self.items.iter().find_map(|entry| match &entry.item {
+                        Entry::Command(cmd) if entry.msg_ix == ix => Some(cmd.output.clone()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| Arc::from(""));
+            next_bg.push(LiveBgTask {
+                task: task.clone(),
+                msg_ix,
+                fallback_output,
+            });
+        }
+        if next_bg == self.bg_tasks && next_claimed == self.claimed_msg_ix {
+            return;
+        }
+        self.bg_tasks = next_bg;
+        self.claimed_msg_ix = next_claimed;
+        self.bg_shown.clear();
+        self.bg_history.clear();
+        self.bg_failed = false;
+        for (ix, item) in self.bg_tasks.iter().enumerate() {
+            let state = bg_run_state(&item.task);
+            if state.live() {
+                self.bg_shown.push(ix);
+            } else {
+                self.bg_failed |= state.failed();
+                self.bg_history.push(ix);
+            }
+        }
+        if self
+            .expanded_bg
+            .as_deref()
+            .is_some_and(|id| !self.bg_tasks.iter().any(|t| t.task.id == id))
+        {
+            self.expanded_bg = None;
+        }
+        if let Some(log) = &mut self.logs {
+            log.invalidate_runs();
+        }
+        self.rebuild_groups();
+        self.list.remeasure();
+    }
+
+    pub(super) fn section_shown_len(&self, id: Section) -> usize {
+        let base = self.groups[id.index()].shown.len();
+        if id == Section::Terminals {
+            base + self.bg_shown.len()
+        } else {
+            base
+        }
+    }
+
+    pub(super) fn section_history_len(&self, id: Section) -> usize {
+        let base = self.groups[id.index()].history.len();
+        if id == Section::Terminals {
+            base + self.bg_history.len()
+        } else {
+            base
+        }
+    }
+
+    pub(super) fn section_history_only(&self, id: Section) -> bool {
+        self.section_shown_len(id) == 0 && self.section_history_len(id) > 0
+    }
+
+    pub(super) fn section_failed(&self, id: Section) -> bool {
+        self.groups[id.index()].failed || (id == Section::Terminals && self.bg_failed)
     }
 
     pub(super) fn sync(&mut self, id: usize, s: &Session, cx: &mut Context<Workbench>) {
@@ -266,7 +413,7 @@ impl BoardState {
         for (ix, entry) in self.items.iter().enumerate().rev() {
             match &entry.item {
                 Entry::Agent(agent) => self.groups[Section::Agents.index()].insert(ix, agent.state),
-                Entry::Command(command) => {
+                Entry::Command(command) if !self.claimed_msg_ix.contains(&entry.msg_ix) => {
                     self.groups[Section::Terminals.index()].insert(ix, command.state)
                 }
                 Entry::Reference(reference) if refs.insert(reference.canonical_key()) => {
@@ -323,14 +470,14 @@ impl BoardState {
             .unwrap_or_else(|| self.peek.contains_key(&id))
     }
     pub(super) fn open(&self, id: Section) -> bool {
-        if self.groups[id.index()].history_only() {
+        if self.section_history_only(id) {
             self.drawer_open(id)
         } else {
             !self.closed.contains(&id)
         }
     }
     pub(super) fn toggle(&mut self, id: Section, history: bool) {
-        if history || self.groups[id.index()].history_only() {
+        if history || self.section_history_only(id) {
             let open = self.drawer_open(id);
             self.preferences
                 .entry(self.session)
@@ -371,7 +518,9 @@ impl BoardState {
             let group = &self.groups[id.index()];
             let git = id == Section::Git && self.project.branch.is_some();
             let demo = id == Section::Artifacts && !self.demo.is_empty();
-            if !git && !demo && group.shown.is_empty() && group.history.is_empty() {
+            let shown_len = self.section_shown_len(id);
+            let history_len = self.section_history_len(id);
+            if !git && !demo && shown_len == 0 && history_len == 0 {
                 continue;
             }
             self.visible.push(id);
@@ -385,12 +534,18 @@ impl BoardState {
             if demo {
                 rows.extend((0..self.demo.len()).map(Row::Demo));
             }
+            if id == Section::Terminals {
+                rows.extend(self.bg_shown.iter().copied().map(Row::BgTask));
+            }
             rows.extend(group.shown.iter().copied().map(Row::Item));
-            if !group.history.is_empty() {
-                if !group.history_only() {
+            if history_len > 0 {
+                if !self.section_history_only(id) {
                     rows.push(Row::Drawer(id));
                 }
                 if self.drawer_open(id) {
+                    if id == Section::Terminals {
+                        rows.extend(self.bg_history.iter().copied().map(Row::BgTask));
+                    }
                     rows.extend(group.history.iter().copied().map(Row::Item));
                 }
             }
@@ -567,5 +722,73 @@ mod tests {
         board.project.branch = Some("feat/local-streaks".into());
         board.prepare_rows(None);
         assert_eq!(board.rows, [Row::Header(Section::Git), Row::Git]);
+    }
+
+    #[test]
+    fn background_tasks_deduplicate_matching_entry_commands_and_split_running_history() {
+        let mut board = snapshot(&[
+            tool("Run pnpm dev", "server ready on :3000"),
+            tool("Run cargo test", "ok"),
+        ]);
+        board.sync_background(
+            &[
+                BackgroundTask {
+                    id: "bg-dev".into(),
+                    kind: TaskKind::Shell,
+                    title: "Dev server".into(),
+                    command: Some("pnpm dev".into()),
+                    status: TaskStatus::Running,
+                    summary: None,
+                    entry_anchor: Some("anchor-0".into()),
+                    stop_capability: crate::board_live::StopCapability::ProcessTree,
+                    output_readable: true,
+                    daemon: true,
+                },
+                BackgroundTask {
+                    id: "bg-old".into(),
+                    kind: TaskKind::Monitor,
+                    title: "Watch build".into(),
+                    command: None,
+                    status: TaskStatus::Failed,
+                    summary: Some("Exited with exit code 1".into()),
+                    entry_anchor: None,
+                    stop_capability: crate::board_live::StopCapability::None,
+                    output_readable: false,
+                    daemon: false,
+                },
+            ],
+            |anchor| (anchor == "anchor-0").then_some(0),
+        );
+        board.prepare_rows(None);
+        // Tool index 0 is claimed by bg-dev; tool index 1 stays in history beside bg-old.
+        assert_eq!(board.bg_shown, [0]);
+        assert_eq!(board.bg_history, [1]);
+        assert!(board.bg_failed);
+        assert_eq!(
+            board.bg_tasks[0].fallback_output.as_ref(),
+            "server ready on :3000"
+        );
+        assert_eq!(board.groups[Section::Terminals.index()].shown.len(), 0);
+        assert_eq!(board.groups[Section::Terminals.index()].history.len(), 1);
+        assert_eq!(
+            board.rows,
+            [
+                Row::Header(Section::Terminals),
+                Row::BgTask(0),
+                Row::Drawer(Section::Terminals),
+            ]
+        );
+        board.toggle(Section::Terminals, true);
+        board.prepare_rows(None);
+        assert_eq!(
+            board.rows,
+            [
+                Row::Header(Section::Terminals),
+                Row::BgTask(0),
+                Row::Drawer(Section::Terminals),
+                Row::BgTask(1),
+                Row::Item(1),
+            ]
+        );
     }
 }

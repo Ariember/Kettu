@@ -3,10 +3,12 @@ use super::{
         BoardSectionId as Section, Command, Entry, GitHubRefKind, GitHubReference, ROOMY_LIVE_ROWS,
         RunState, artifact_icon, last_line, strip_ansi, title_for_command,
     },
+    state::{LiveBgTask, bg_command_kind, bg_run_state},
     widgets::*,
 };
 use crate::{
     Message, Page, Pane, Workbench,
+    board_live::{StopCapability, TaskStatus},
     sidebar::agent_mark_color,
     ui::{Theme, col, icon, row},
 };
@@ -111,16 +113,15 @@ impl Workbench {
         let msg = entry.msg_ix;
         let active = self.active;
         let open = self.board.expanded == Some(ix);
-        let compact = [Section::Agents, Section::Terminals]
-            .iter()
-            .map(|id| self.board.groups[id.index()].shown.len())
-            .sum::<usize>()
+        let compact = self.board.section_shown_len(Section::Agents)
+            + self.board.section_shown_len(Section::Terminals)
             > ROOMY_LIVE_ROWS;
         let mut body = col().w_full().min_w_0().gap(px(3.));
         let toggle = cx.listener(move |this: &mut Workbench, _: &gpui::ClickEvent, _, cx| {
             if this.active != active {
                 return;
             }
+            this.board.expanded_bg = None;
             this.board.expanded = (this.board.expanded != Some(ix)).then_some(ix);
             this.board.list.remeasure();
             cx.notify();
@@ -448,5 +449,389 @@ impl Workbench {
                     ))
                     .child(self.locate_button(msg, cx)),
             )
+    }
+
+    pub(super) fn board_bg_task(&self, ix: usize, cx: &mut Context<Self>) -> Div {
+        let Some(item) = self.board.bg_tasks.get(ix) else {
+            return div();
+        };
+        let t = self.theme;
+        let active = self.active;
+        let task = &item.task;
+        let state = bg_run_state(task);
+        let open = self.board.expanded_bg.as_deref() == Some(task.id.as_str());
+        let compact = self.board.section_shown_len(Section::Agents)
+            + self.board.section_shown_len(Section::Terminals)
+            > ROOMY_LIVE_ROWS;
+        let label = title_for_command(&task.title);
+        let row_key = self.live_board_row_key(active);
+        let live_output = row_key
+            .as_ref()
+            .and_then(|key| self.live_board.output_for(active, key, &task.id));
+        let subtitle_source = live_output
+            .filter(|out| !out.text.is_empty())
+            .map(|out| out.text.as_ref())
+            .or_else(|| {
+                (!item.fallback_output.is_empty()).then_some(item.fallback_output.as_ref())
+            });
+
+        let mut info = col().flex_1().min_w_0().gap(px(2.)).child(
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(5.))
+                .child(title(label.clone(), t).font_family(self.settings.code_family()))
+                .when(task.daemon && state.live(), |d| {
+                    d.child(pill(
+                        t.tr("Daemon", "常驻"),
+                        t.c("bg-selected"),
+                        t.c("text-tertiary"),
+                        t,
+                    ))
+                })
+                .child(state_pill(state, t)),
+        );
+        if state.live() && !compact {
+            let subtitle = subtitle_source
+                .and_then(last_line)
+                .unwrap_or_else(|| t.tr("Running", "运行中").to_owned());
+            info = info.child(hint(title_for_command(&subtitle), t).truncate());
+        }
+
+        let toggle_id = task.id.clone();
+        let readable = task.output_readable;
+        let detail_toggle = trigger(("board-bg-task", ix), label.clone(), t)
+            .w_full()
+            .min_w_0()
+            .aria_expanded(open)
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(if state.live() { 8. } else { 5. }))
+            .when(open, |d| d.bg(t.c("bg-selected")))
+            .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+            .child(mark(
+                command_icon(bg_command_kind(task.kind)),
+                t.c("bg-hover"),
+                t.c("text-tertiary"),
+            ))
+            .child(info)
+            .child(icon(
+                if open {
+                    "ArrowUp01Icon"
+                } else {
+                    "ArrowDown01Icon"
+                },
+                12.,
+                t.c("text-tertiary"),
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.active != active {
+                    return;
+                }
+                this.board.expanded = None;
+                let opening = this.board.expanded_bg.as_deref() != Some(toggle_id.as_str());
+                this.board.expanded_bg = opening.then(|| toggle_id.clone());
+                if opening && readable {
+                    this.request_board_task_output(active, toggle_id.clone(), None, false, cx);
+                }
+                this.board.list.remeasure();
+                cx.notify();
+            }));
+
+        col()
+            .w_full()
+            .min_w_0()
+            .gap(px(3.))
+            .child(detail_toggle)
+            .when(open, |d| d.child(self.board_bg_task_detail(ix, item, cx)))
+    }
+
+    fn board_bg_task_detail(&self, ix: usize, item: &LiveBgTask, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let active = self.active;
+        let code = self.settings.code_family();
+        let task = &item.task;
+        let live = task.status == TaskStatus::Running;
+        let command_text = task.command.as_deref().unwrap_or(&task.title);
+        let row_key = self.live_board_row_key(active);
+        let row_state = row_key
+            .as_ref()
+            .and_then(|key| self.live_board.row_for(active, key));
+        let live_output = row_state.and_then(|r| r.outputs.get(&task.id));
+        let confirming =
+            row_state.and_then(|r| r.confirm_stop.as_deref()) == Some(task.id.as_str());
+        let stopping = row_state.is_some_and(|r| r.stopping.contains(&task.id));
+        let stop_requested = row_state.is_some_and(|r| r.stop_requested.contains(&task.id));
+        let stop_error = row_state
+            .and_then(|r| r.stop_errors.get(&task.id))
+            .map(|code| crate::host::live::label(code, t));
+
+        let output_raw = live_output
+            .filter(|out| out.loaded || !out.text.is_empty())
+            .map(|out| out.text.as_ref())
+            .unwrap_or(item.fallback_output.as_ref());
+        let start = output_raw.ceil_char_boundary(output_raw.len().saturating_sub(8192));
+        let output = strip_ansi(&output_raw[start..]);
+        let preview = output
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let output_loading = live_output.is_some_and(|o| o.loading);
+        let loading_earlier = live_output.is_some_and(|o| o.loading_earlier);
+        let earlier_offset = live_output
+            .filter(|o| o.has_earlier && o.start_offset > 0)
+            .map(|o| o.start_offset);
+        let output_error = live_output
+            .and_then(|o| o.error.as_deref())
+            .map(|code| crate::host::live::label(code, t));
+
+        let mut box_el = detail(t).child(hint(t.tr("Command", "命令"), t)).child(
+            div()
+                .font_family(code)
+                .line_clamp(4)
+                .child(command_text.to_owned()),
+        );
+
+        if let Some(summary) = task.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            box_el = box_el.child(hint(summary.to_owned(), t));
+        }
+
+        let output_heading = row()
+            .w_full()
+            .gap(px(6.))
+            .child(hint(t.tr("Output", "输出"), t))
+            .when(live || output_loading, |d| {
+                d.child(working_dots(t.c("success"), t))
+            });
+
+        let preview_text = if !preview.is_empty() {
+            preview
+        } else if output_loading {
+            t.tr("Loading output…", "正在读取输出…").to_owned()
+        } else if task.output_readable {
+            t.tr("No output yet.", "还没有输出。").to_owned()
+        } else {
+            t.tr(
+                "Live output is unavailable for this task.",
+                "此任务不支持读取实时输出。",
+            )
+            .to_owned()
+        };
+
+        box_el = box_el.child(output_heading).child(
+            div()
+                .p(px(7.))
+                .w_full()
+                .overflow_hidden()
+                .rounded(px(6.))
+                .bg(t.c("bg-code-block"))
+                .font_family(code)
+                .line_clamp(8)
+                .child(preview_text),
+        );
+
+        if let Some(err) = output_error {
+            let retry_id = task.id.clone();
+            box_el = box_el.child(
+                row()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(hint(err, t).flex_1().text_color(t.c("danger")))
+                    .child(
+                        action(
+                            ("board-bg-output-retry", ix),
+                            Some("RefreshIcon"),
+                            t.tr("Retry", "重试"),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.request_board_task_output(
+                                active,
+                                retry_id.clone(),
+                                None,
+                                true,
+                                cx,
+                            );
+                        })),
+                    ),
+            );
+        }
+
+        if live && task.stop_capability == StopCapability::None {
+            box_el = box_el.child(hint(
+                t.tr(
+                    "This task cannot be stopped from the board.",
+                    "此任务不支持在看板中停止。",
+                ),
+                t,
+            ));
+        } else if stop_requested && live {
+            box_el = box_el.child(hint(
+                t.tr(
+                    "Stop requested — waiting for host update…",
+                    "已请求停止，等待主机更新状态…",
+                ),
+                t,
+            ));
+        }
+        if let Some(err) = stop_error {
+            box_el = box_el.child(hint(err, t).text_color(t.c("danger")));
+        }
+
+        let mut acts = detail_actions();
+        if live || task.output_readable {
+            let refresh_id = task.id.clone();
+            let readable = task.output_readable;
+            acts = acts.child(
+                action(
+                    ("board-bg-refresh-row", ix),
+                    Some("RefreshIcon"),
+                    t.tr("Refresh", "刷新"),
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if readable {
+                        this.request_board_task_output(active, refresh_id.clone(), None, true, cx);
+                    }
+                    if live {
+                        this.refresh_live_board(active, cx);
+                    }
+                })),
+            );
+        }
+        if let Some(offset) = earlier_offset {
+            let earlier_id = task.id.clone();
+            acts = acts.child(
+                action(
+                    ("board-bg-earlier", ix),
+                    Some("ArrowUp01Icon"),
+                    if loading_earlier {
+                        t.tr("Loading…", "加载中…")
+                    } else {
+                        t.tr("Load earlier", "加载更早")
+                    },
+                    t,
+                )
+                .when(!loading_earlier, |b| {
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.request_board_task_output(
+                            active,
+                            earlier_id.clone(),
+                            Some(offset),
+                            true,
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+        let log_id = task.id.clone();
+        acts = acts.child(
+            action(
+                ("board-bg-full-log", ix),
+                Some("ArrowExpand01Icon"),
+                t.tr("Full log", "完整运行记录"),
+                t,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_board_bg_logs(log_id.clone(), window, cx);
+            })),
+        );
+
+        if live && task.stop_capability != StopCapability::None {
+            let is_ask = task.stop_capability == StopCapability::AskAgent;
+            let stop_id = task.id.clone();
+            if confirming {
+                let confirm_id = stop_id.clone();
+                acts = acts
+                    .child(
+                        action(
+                            ("board-bg-stop-confirm", ix),
+                            Some("StopCircleIcon"),
+                            if is_ask {
+                                t.tr("Confirm cancel", "确认请求取消")
+                            } else {
+                                t.tr("Confirm stop", "确认停止")
+                            },
+                            t,
+                        )
+                        .bg(t.c("danger-tint"))
+                        .border_color(t.c("danger-border"))
+                        .text_color(t.c("danger"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.confirm_stop_board_task(active, confirm_id.clone(), cx);
+                        })),
+                    )
+                    .child(
+                        action(
+                            ("board-bg-stop-dismiss", ix),
+                            None,
+                            t.tr("Cancel", "取消"),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_stop_board_task(active, cx);
+                        })),
+                    );
+            } else if stopping {
+                acts = acts.child(pill(
+                    t.tr("Stopping…", "正在停止…"),
+                    t.c("danger-tint"),
+                    t.c("danger"),
+                    t,
+                ));
+            } else {
+                acts = acts.child(
+                    action(
+                        ("board-bg-stop", ix),
+                        Some(if is_ask {
+                            "Message01Icon"
+                        } else {
+                            "StopCircleIcon"
+                        }),
+                        if is_ask {
+                            t.tr("Request cancel", "请求取消")
+                        } else {
+                            t.tr("Stop", "停止")
+                        },
+                        t,
+                    )
+                    .when(!is_ask, |b| {
+                        b.bg(t.c("danger-tint"))
+                            .border_color(t.c("danger-border"))
+                            .text_color(t.c("danger"))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.arm_stop_board_task(active, stop_id.clone(), cx);
+                    })),
+                );
+            }
+        }
+
+        acts = acts.child(copy_button(
+            ("board-bg-copy", ix),
+            t.tr("Copy command", "复制命令"),
+            command_text.to_owned(),
+            t,
+            cx,
+        ));
+        if let Some(msg) = item.msg_ix {
+            acts = acts.child(self.locate_button(msg, cx));
+        }
+
+        box_el.child(acts)
     }
 }

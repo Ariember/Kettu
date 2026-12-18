@@ -1,12 +1,14 @@
 use super::{
     model::{
-        AnsiTone, Command, Entry, LogLineLevel, RunState, ansi_runs, classify_log_line,
+        AnsiTone, CommandRunKind, Entry, LogLineLevel, RunState, ansi_runs, classify_log_line,
         format_byte_size, title_for_command,
     },
+    state::{bg_command_kind, bg_run_state},
     widgets::*,
 };
 use crate::{
     Workbench,
+    board_live::{StopCapability, TaskStatus},
     ui::{Theme, col, icon, row},
 };
 use gpui::{
@@ -94,10 +96,27 @@ impl Output {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LogTarget {
+    Message(usize),
+    Background(String),
+}
+
+#[derive(Clone, Debug)]
+struct LogRun {
+    target: LogTarget,
+    command: String,
+    output: Arc<str>,
+    state: RunState,
+    kind: CommandRunKind,
+    msg_ix: Option<usize>,
+    task_id: Option<String>,
+}
+
 pub(super) struct LogView {
-    selected: usize,
+    selected: LogTarget,
     filter: Filter,
-    runs: Option<Rc<Vec<(usize, Command)>>>,
+    runs: Option<Rc<Vec<LogRun>>>,
     list_open: bool,
     command_open: bool,
     input: Entity<InputState>,
@@ -116,9 +135,9 @@ impl LogView {
         self.runs = None;
     }
 
-    fn select(&mut self, index: usize) {
-        if self.selected != index {
-            self.selected = index;
+    fn select(&mut self, target: LogTarget) {
+        if self.selected != target {
+            self.selected = target;
             self.command_open = false;
             self.source = None;
             self.hit = 0;
@@ -272,6 +291,34 @@ impl Workbench {
         let Some(selected) = self.board.items.get(item).map(|e| e.msg_ix) else {
             return;
         };
+        self.open_board_log_target(LogTarget::Message(selected), window, cx);
+    }
+
+    pub(super) fn open_board_bg_logs(
+        &mut self,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active;
+        let readable = self
+            .board
+            .bg_tasks
+            .iter()
+            .find(|t| t.task.id == task_id)
+            .is_some_and(|t| t.task.output_readable);
+        if readable {
+            self.request_board_task_output(active, task_id.clone(), None, false, cx);
+        }
+        self.open_board_log_target(LogTarget::Background(task_id), window, cx);
+    }
+
+    fn open_board_log_target(
+        &mut self,
+        selected: LogTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let t = self.theme;
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t.tr("Search log…", "搜索日志…")));
@@ -343,6 +390,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let active = self.active;
+        let row_key = self.live_board_row_key(active);
         let log = self.board.logs.as_mut().expect("log view");
         let filter = log.filter;
         // The input, focus and hover state can change without modifying a single run.
@@ -350,33 +399,70 @@ impl Workbench {
         let runs = log
             .runs
             .get_or_insert_with(|| {
-                let mut runs = self
-                    .board
-                    .items
-                    .iter()
-                    .rev()
-                    .filter_map(|entry| match &entry.item {
-                        Entry::Command(cmd) if filter.includes(cmd.state) => {
-                            Some((entry.msg_ix, cmd.clone()))
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                runs.sort_by_key(|(_, cmd)| !cmd.state.live());
+                let mut runs = Vec::new();
+                for item in &self.board.bg_tasks {
+                    let state = bg_run_state(&item.task);
+                    if !filter.includes(state) {
+                        continue;
+                    }
+                    runs.push(LogRun {
+                        target: LogTarget::Background(item.task.id.clone()),
+                        command: item
+                            .task
+                            .command
+                            .clone()
+                            .unwrap_or_else(|| item.task.title.clone()),
+                        output: item.fallback_output.clone(),
+                        state,
+                        kind: bg_command_kind(item.task.kind),
+                        msg_ix: item.msg_ix,
+                        task_id: Some(item.task.id.clone()),
+                    });
+                }
+                for entry in self.board.items.iter().rev() {
+                    if self.board.claimed_msg_ix.contains(&entry.msg_ix) {
+                        continue;
+                    }
+                    if let Entry::Command(cmd) = &entry.item
+                        && filter.includes(cmd.state)
+                    {
+                        runs.push(LogRun {
+                            target: LogTarget::Message(entry.msg_ix),
+                            command: cmd.command.clone(),
+                            output: cmd.output.clone(),
+                            state: cmd.state,
+                            kind: cmd.kind,
+                            msg_ix: Some(entry.msg_ix),
+                            task_id: None,
+                        });
+                    }
+                }
+                runs.sort_by_key(|run| !run.state.live());
                 Rc::new(runs)
             })
             .clone();
         let selected = runs
             .iter()
-            .find(|(index, _)| *index == log.selected)
+            .find(|run| run.target == log.selected)
             .or_else(|| runs.first())
-            .cloned();
-        if let Some((index, cmd)) = &selected {
-            log.select(*index);
-            log.refresh(cmd.output.clone(), cx);
+            .cloned()
+            .map(|mut run| {
+                if let Some(task_id) = run.task_id.as_deref()
+                    && let Some(out) = row_key
+                        .as_ref()
+                        .and_then(|key| self.live_board.output_for(active, key, task_id))
+                    && (out.loaded || !out.text.is_empty())
+                {
+                    run.output = out.text.clone();
+                }
+                run
+            });
+        if let Some(run) = &selected {
+            log.select(run.target.clone());
+            log.refresh(run.output.clone(), cx);
         }
         let list_open = log.list_open;
-        let selected_id = log.selected;
+        let selected_target = log.selected.clone();
         let mut root =
             col()
                 .id("board-log-view")
@@ -463,25 +549,34 @@ impl Workbench {
                 let run_list = uniform_list("board-log-runs", runs.len(), move |range, _, _| {
                     range
                         .map(|index| {
-                            let (msg, cmd) = &runs[index];
-                            let msg = *msg;
+                            let run = &runs[index];
+                            let target = run.target.clone();
                             let weak = weak.clone();
-                            let label = title_for_command(&cmd.command);
-                            trigger(("board-run", msg), label.clone(), t)
+                            let label = title_for_command(&run.command);
+                            trigger(("board-run", index), label.clone(), t)
                                 .h(px(t.ui + 17.))
                                 .w_full()
                                 .px(px(9.))
                                 .gap(px(6.))
-                                .when(selected_id == msg, |d| d.bg(t.c("bg-selected")))
-                                .child(icon(command_icon(cmd.kind), 13., t.c("text-tertiary")))
+                                .when(selected_target == target, |d| d.bg(t.c("bg-selected")))
+                                .child(icon(command_icon(run.kind), 13., t.c("text-tertiary")))
                                 .child(title(label, t))
-                                .child(state_pill(cmd.state, t))
+                                .child(state_pill(run.state, t))
                                 .on_click(move |_, _, cx| {
                                     let _ = weak.update(cx, |this, cx| {
                                         if let Some(log) = &mut this.board.logs {
-                                            log.select(msg);
-                                            cx.notify();
+                                            log.select(target.clone());
                                         }
+                                        if let LogTarget::Background(task_id) = &target {
+                                            this.request_board_task_output(
+                                                active,
+                                                task_id.clone(),
+                                                None,
+                                                false,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
                                     });
                                 })
                         })
@@ -497,7 +592,7 @@ impl Workbench {
                 );
             }
         }
-        let Some((msg, command)) = selected else {
+        let Some(run) = selected else {
             return root
                 .child(
                     hint(
@@ -508,16 +603,31 @@ impl Workbench {
                 )
                 .into_any_element();
         };
-        root.child(self.board_log_details(msg, &command, cx))
+        root.child(self.board_log_details(&run, cx))
             .into_any_element()
     }
 
-    fn board_log_details(&self, msg: usize, command: &Command, cx: &mut Context<Self>) -> Div {
+    fn board_log_details(&self, run: &LogRun, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
+        let active = self.active;
         let code = self.settings.code_family();
         let code_px = self.settings.code_px();
         let log = self.board.logs.as_ref().expect("log details");
         let expanded = log.command_open;
+        let row_key = self.live_board_row_key(active);
+        let row_state = row_key
+            .as_ref()
+            .and_then(|key| self.live_board.row_for(active, key));
+        let bg_task = run
+            .task_id
+            .as_deref()
+            .and_then(|id| self.board.bg_tasks.iter().find(|b| b.task.id == id))
+            .map(|b| &b.task);
+        let live_out = run
+            .task_id
+            .as_deref()
+            .and_then(|id| row_state.and_then(|r| r.outputs.get(id)));
+
         let mut heading = col()
             .w_full()
             .flex_none()
@@ -530,8 +640,8 @@ impl Workbench {
                     .w_full()
                     .gap(px(6.))
                     .child(title(t.tr("Command", "命令"), t))
-                    .child(state_pill(command.state, t))
-                    .child(self.locate_button(msg, cx)),
+                    .child(state_pill(run.state, t))
+                    .when_some(run.msg_ix, |r, msg| r.child(self.locate_button(msg, cx))),
             )
             .child(
                 trigger(
@@ -553,7 +663,7 @@ impl Workbench {
                         .text_color(t.c("text-secondary"))
                         .when(!expanded, |d| d.truncate())
                         .when(expanded, |d| d.max_h(px(92.)).overflow_y_scroll())
-                        .child(command.command.clone()),
+                        .child(run.command.clone()),
                 )
                 .child(icon(
                     if expanded {
@@ -574,7 +684,7 @@ impl Workbench {
         let mut tools = detail_actions().child(copy_button(
             "log-copy-command",
             t.tr("Copy command", "复制命令"),
-            command.command.clone(),
+            run.command.clone(),
             t,
             cx,
         ));
@@ -594,19 +704,160 @@ impl Workbench {
                 })),
             );
         }
+        if let Some(task) = bg_task {
+            let live = task.status == TaskStatus::Running;
+            if live || task.output_readable {
+                let task_id = task.id.clone();
+                let readable = task.output_readable;
+                tools = tools.child(
+                    action(
+                        "log-bg-refresh",
+                        Some("RefreshIcon"),
+                        t.tr("Refresh", "刷新"),
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if readable {
+                            this.request_board_task_output(active, task_id.clone(), None, true, cx);
+                        }
+                        if live {
+                            this.refresh_live_board(active, cx);
+                        }
+                    })),
+                );
+            }
+            if let Some(out) = live_out
+                && out.has_earlier
+                && out.start_offset > 0
+            {
+                let offset = out.start_offset;
+                let task_id = task.id.clone();
+                let loading_earlier = out.loading_earlier;
+                tools = tools.child(
+                    action(
+                        "log-bg-earlier",
+                        Some("ArrowUp01Icon"),
+                        if loading_earlier {
+                            t.tr("Loading…", "加载中…")
+                        } else {
+                            t.tr("Load earlier", "加载更早日志")
+                        },
+                        t,
+                    )
+                    .when(!loading_earlier, |b| {
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_board_task_output(
+                                active,
+                                task_id.clone(),
+                                Some(offset),
+                                true,
+                                cx,
+                            );
+                        }))
+                    }),
+                );
+            }
+            if live && task.stop_capability != StopCapability::None {
+                let confirming =
+                    row_state.and_then(|r| r.confirm_stop.as_deref()) == Some(task.id.as_str());
+                let stopping = row_state.is_some_and(|r| r.stopping.contains(&task.id));
+                let is_ask = task.stop_capability == StopCapability::AskAgent;
+                let stop_id = task.id.clone();
+                if confirming {
+                    let confirm_id = stop_id.clone();
+                    tools = tools
+                        .child(
+                            action(
+                                "log-bg-stop-confirm",
+                                Some("StopCircleIcon"),
+                                if is_ask {
+                                    t.tr("Confirm cancel", "确认请求取消")
+                                } else {
+                                    t.tr("Confirm stop", "确认停止")
+                                },
+                                t,
+                            )
+                            .bg(t.c("danger-tint"))
+                            .border_color(t.c("danger-border"))
+                            .text_color(t.c("danger"))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.confirm_stop_board_task(active, confirm_id.clone(), cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            action("log-bg-stop-cancel", None, t.tr("Cancel", "取消"), t).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cancel_stop_board_task(active, cx);
+                                }),
+                            ),
+                        );
+                } else if stopping {
+                    tools = tools.child(pill(
+                        t.tr("Stopping…", "正在停止…"),
+                        t.c("danger-tint"),
+                        t.c("danger"),
+                        t,
+                    ));
+                } else {
+                    tools = tools.child(
+                        action(
+                            "log-bg-stop",
+                            Some(if is_ask {
+                                "Message01Icon"
+                            } else {
+                                "StopCircleIcon"
+                            }),
+                            if is_ask {
+                                t.tr("Request cancel", "请求取消")
+                            } else {
+                                t.tr("Stop", "停止")
+                            },
+                            t,
+                        )
+                        .when(!is_ask, |b| {
+                            b.bg(t.c("danger-tint"))
+                                .border_color(t.c("danger-border"))
+                                .text_color(t.c("danger"))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.arm_stop_board_task(active, stop_id.clone(), cx);
+                        })),
+                    );
+                }
+            }
+        }
         heading = heading.child(tools);
+        if let Some(err) = live_out
+            .and_then(|o| o.error.as_deref())
+            .map(|code| crate::host::live::label(code, t))
+        {
+            heading = heading.child(hint(err, t).text_color(t.c("danger")));
+        }
+        if let Some(task) = bg_task
+            && let Some(err) = row_state
+                .and_then(|r| r.stop_errors.get(&task.id))
+                .map(|code| crate::host::live::label(code, t))
+        {
+            heading = heading.child(hint(err, t).text_color(t.c("danger")));
+        }
         let mut body = col().flex_1().min_h_0().w_full().child(heading);
-        if command.output.is_empty() {
-            return body.child(
-                hint(
-                    t.tr(
-                        "This command has not produced any captured output yet.",
-                        "该命令尚未产生可捕获的标准输出。",
-                    ),
-                    t,
+        if run.output.is_empty() {
+            let empty_msg = if live_out.is_some_and(|o| o.loading) {
+                t.tr("Loading output…", "正在读取输出…")
+            } else if bg_task.is_some_and(|task| !task.output_readable) {
+                t.tr(
+                    "Live output is unavailable for this task.",
+                    "此任务不支持读取实时输出。",
                 )
-                .p(px(14.)),
-            );
+            } else {
+                t.tr(
+                    "This command has not produced any captured output yet.",
+                    "该命令尚未产生可捕获的标准输出。",
+                )
+            };
+            return body.child(hint(empty_msg, t).p(px(14.)));
         }
         let n = if log.pending.is_some() {
             0
@@ -696,8 +947,18 @@ impl Workbench {
                         }
                     })),
             )
-            .child(hint(format_byte_size(command.output.len()), t).ml_auto());
-        if command.state.live() {
+            .child(
+                hint(
+                    format_byte_size(
+                        live_out
+                            .map(|o| (o.total_bytes as usize).max(run.output.len()))
+                            .unwrap_or(run.output.len()),
+                    ),
+                    t,
+                )
+                .ml_auto(),
+            );
+        if run.state.live() {
             tools = tools.child(
                 icon_button(
                     "log-tail",

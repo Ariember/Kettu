@@ -13,6 +13,7 @@ enum Service {
     Account,
     Admin,
     Artifacts,
+    Board,
     Bots,
     Commands,
     Files,
@@ -105,6 +106,7 @@ impl Workbench {
             Service::Account => self.receive_account(id, token, result, window, cx),
             Service::Admin => self.receive_admin(id, token, result, window, cx),
             Service::Artifacts => self.receive_artifacts(id, token, result, window, cx),
+            Service::Board => self.receive_board(id, token, result, window, cx),
             Service::Bots => self.receive_bots(id, token, result, window, cx),
             Service::Commands => self.receive_commands(id, token, result, window, cx),
             Service::Files => self.receive_files(id, token, result, window, cx),
@@ -169,6 +171,7 @@ impl Workbench {
         self.live_commands = Default::default();
         self.live_rewind = Default::default();
         self.live_queueundo = Default::default();
+        self.live_board = Default::default();
     }
 }
 
@@ -238,6 +241,7 @@ mod tests {
             ("commands", Service::Commands),
             ("rewind", Service::Rewind),
             ("queueundo", Service::Queueundo),
+            ("board", Service::Board),
         ] {
             let frame: Response = serde_json::from_value(json!({
                 "v": 1,
@@ -270,6 +274,9 @@ mod tests {
             "admin.reset",
             "sessions.rewind",
             "sessions.restoreUnqueued",
+            "sessions.taskLog",
+            "sessions.taskOutput",
+            "sessions.stopTask",
         ] {
             assert!(
                 serde_json::from_value::<Response>(json!({

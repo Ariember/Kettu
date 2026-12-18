@@ -30,6 +30,8 @@ pub(crate) struct HostInfo {
     pub(crate) swarm_supported: bool,
     #[serde(default)]
     pub(crate) swarm: Option<SwarmSnapshot>,
+    #[serde(default)]
+    pub(crate) background_digest: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]

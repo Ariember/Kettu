@@ -101,6 +101,7 @@ export async function verifyLiveBindings({
     'commands',
     'rewind',
     'queueundo',
+    'board',
   ]) {
     const parsed = parseLiveRequest(
       JSON.stringify({ v: 1, op: 'service', id: 0, service, token: 1, data: { action: 'list' } }),
@@ -119,6 +120,9 @@ export async function verifyLiveBindings({
     'admin.reset',
     'sessions.rewind',
     'sessions.restoreUnqueued',
+    'sessions.taskLog',
+    'sessions.taskOutput',
+    'sessions.stopTask',
   ]) {
     assert.throws(
       () =>
@@ -498,6 +502,17 @@ export async function verifyLiveBindings({
       data: { action: 'inspect' },
     }),
   )
+  // Service: board -> resolves recoverySession via LiveClient binding & ReplicaManager.
+  client.processLine(
+    JSON.stringify({
+      v: 1,
+      op: 'service',
+      id: 0,
+      service: 'board',
+      token: 14,
+      data: { action: 'list' },
+    }),
+  )
   await client.drain()
 
   const serviceFrame = (token) => clientFrames.find((f) => f.op === 'service' && f.token === token)
@@ -505,6 +520,12 @@ export async function verifyLiveBindings({
   assert.equal(serviceFrame(11)?.data?.resumed, true)
   assert.equal(serviceFrame(12)?.data?.revision, 1)
   assert.equal(serviceFrame(13)?.data?.kind, 'none')
+  assert.deepEqual(serviceFrame(14)?.data, {
+    action: 'list',
+    tasks: [],
+    totalTasks: 0,
+    truncated: false,
+  })
   assert.ok(
     hostCalls.some(([m, p]) => m === 'sessions.resumeInterrupted' && p.sessionId === 'sess-live'),
   )
@@ -552,10 +573,21 @@ export async function verifyLiveBindings({
       },
     }),
   )
+  client.processLine(
+    JSON.stringify({
+      v: 1,
+      op: 'service',
+      id: 0,
+      service: 'board',
+      token: 22,
+      data: { action: 'list' },
+    }),
+  )
   await client.drain()
 
   assert.equal(serviceFrame(20)?.error, 'not_found')
   assert.equal(serviceFrame(21)?.error, 'session_not_started')
+  assert.equal(serviceFrame(22)?.error, 'session_not_started')
   assert.equal(hostCalls.length, callsBeforeDetached)
   assert.ok(!JSON.stringify(clientFrames).includes(SECRET))
 

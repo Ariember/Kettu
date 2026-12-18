@@ -7,6 +7,7 @@ import { AccessService } from './live-access'
 import { AccountService } from './live-account'
 import { AdminService } from './live-admin'
 import { ArtifactsService } from './live-artifacts'
+import { BoardService } from './live-board'
 import { BotsService } from './live-bots'
 import { CommandsService } from './live-commands'
 import { FilesService } from './live-files'
@@ -159,6 +160,8 @@ export class LiveServices {
         return new RewindService(context)
       case 'queueundo':
         return new QueueundoService(context)
+      case 'board':
+        return new BoardService(context)
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new SettingsService(context, runtime.settings, runtime.agentsReady)

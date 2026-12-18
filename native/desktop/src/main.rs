@@ -9,6 +9,7 @@ mod actions;
 mod admin_live;
 mod artifacts_live;
 mod board;
+mod board_live;
 mod bots_live;
 mod catalog;
 mod channels;
@@ -265,6 +266,7 @@ struct Workbench {
     live_account: account_live::State,
     live_admin: admin_live::State,
     live_artifacts: artifacts_live::State,
+    live_board: board_live::State,
     live_bots: bots_live::State,
     live_commands: commands_live::State,
     live_files: files_live::State,
@@ -409,6 +411,7 @@ impl Workbench {
             live_account: Default::default(),
             live_admin: Default::default(),
             live_artifacts: Default::default(),
+            live_board: Default::default(),
             live_bots: Default::default(),
             live_commands: Default::default(),
             live_files: Default::default(),

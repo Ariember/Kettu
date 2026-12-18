@@ -8,7 +8,7 @@ mod widgets;
 
 use crate::{
     Workbench,
-    ui::{Theme, col, icon},
+    ui::{Theme, col, icon, row},
 };
 use gpui::{AnyElement, Context, FontWeight, Window, div, list, prelude::*, px};
 use gpui_component::scroll::Scrollbar;
@@ -42,8 +42,30 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let session = &self.sessions[self.active];
-        self.board.sync(self.active, session, cx);
+        let active = self.active;
+        if self.live.is_some() {
+            self.sync_live_board(active, cx);
+        }
+        let session = &self.sessions[active];
+        self.board.sync(active, session, cx);
+        let bg_error = if self.live.is_some() {
+            let key = self.live_board_row_key(active);
+            let row_state = key
+                .as_ref()
+                .and_then(|k| self.live_board.row_for(active, k));
+            let tasks = row_state.map(|r| r.tasks.as_slice()).unwrap_or(&[]);
+            let host = self.host.as_ref();
+            self.board.sync_background(tasks, |anchor| {
+                host.and_then(|h| h.message_index(active, anchor))
+            });
+            row_state
+                .and_then(|r| r.error.as_deref())
+                .map(|code| crate::host::live::label(code, t))
+        } else {
+            self.board.sync_background(&[], |_| None);
+            None
+        };
+        let session = &self.sessions[active];
         self.board.project = self
             .panes
             .board_project(&session.project)
@@ -65,6 +87,30 @@ impl Workbench {
             || session.context_percent.is_some()
         {
             board = board.child(self.board_project_card(width, cx));
+        }
+        if let Some(err) = bg_error {
+            board = board.child(
+                row()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .bg(t.c("danger-tint"))
+                    .border_b_1()
+                    .border_color(t.c("danger-border"))
+                    .child(widgets::hint(err, t).flex_1().text_color(t.c("danger")))
+                    .child(
+                        widgets::action(
+                            "board-bg-error-retry",
+                            Some("RefreshIcon"),
+                            t.tr("Retry", "重试"),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_live_board(active, cx);
+                        })),
+                    ),
+            );
         }
         if self.board.revision.is_none() {
             return board
@@ -108,6 +154,7 @@ impl Workbench {
         let inner = match row {
             Row::Header(id) => self.board_header(id, cx),
             Row::Git => self.board_git(cx),
+            Row::BgTask(index) => self.board_bg_task(index, cx),
             Row::Item(index) => self.board_item(index, cx),
             Row::Demo(index) => self.board_demo_row(index, cx),
             Row::Drawer(id) => self.board_drawer(id, cx),
@@ -117,9 +164,10 @@ impl Workbench {
         div()
             .w_full()
             .min_w_0()
-            .when(matches!(row, Row::Git | Row::Item(_) | Row::Demo(_)), |d| {
-                d.px(px(6.)).pb(px(1.))
-            })
+            .when(
+                matches!(row, Row::Git | Row::BgTask(_) | Row::Item(_) | Row::Demo(_)),
+                |d| d.px(px(6.)).pb(px(1.)),
+            )
             .when(ix + 1 == self.board.rows.len(), |d| d.pb(px(24.)))
             .child(inner)
             .into_any_element()

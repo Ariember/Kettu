@@ -1880,6 +1880,38 @@ function hasSwarmSlashCommand(commands: SessionView['commands'] | undefined): bo
   )
 }
 
+const backgroundDigestCache = new WeakMap<object, string | undefined>()
+
+function displayBackgroundDigest(background: SessionView['background']): string | undefined {
+  if (!Array.isArray(background) || background.length === 0) return undefined
+  if (backgroundDigestCache.has(background)) return backgroundDigestCache.get(background)
+  const hash = createHash('sha256')
+  let count = 0
+  for (const task of background) {
+    if (!task || typeof task !== 'object' || typeof task.id !== 'string' || !task.id) continue
+    count++
+    hash.update(
+      JSON.stringify([
+        task.id,
+        task.kind,
+        task.status,
+        task.startedAt,
+        task.endedAt ?? null,
+        task.entryId ?? null,
+        task.stopCapability ?? null,
+        task.outputReadable ?? null,
+        task.daemon === true,
+        task.schedule?.mode ?? null,
+        typeof task.summary === 'string' && task.summary.length > 0,
+      ]),
+    )
+    hash.update('\n')
+  }
+  const digest = count > 0 ? hash.digest('hex').slice(0, 16) : undefined
+  backgroundDigestCache.set(background, digest)
+  return digest
+}
+
 // Limit the UI replica to display values. Full choices, paths, environment,
 // commands and connection settings stay in the host.
 export interface DisplayInfo {
@@ -1902,6 +1934,7 @@ export interface DisplayInfo {
   interruption?: WireInterruption | null
   swarmSupported?: boolean
   swarm?: DisplaySwarm
+  backgroundDigest?: string
 }
 
 export function displayInfo(session: SessionView, plan: DisplayPlan | null = null): DisplayInfo {
@@ -1922,6 +1955,7 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
   const interruption = projectInterruption(session)
   const swarmSupported = hasSwarmSlashCommand(session.commands)
   const swarm = displaySwarm(session)
+  const backgroundDigest = displayBackgroundDigest(session.background)
   return {
     title: session.title,
     createdAt: session.createdAt,
@@ -1940,6 +1974,7 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
     ...(interruption ? { interruption } : {}),
     ...(swarmSupported ? { swarmSupported: true } : {}),
     ...(swarm ? { swarm } : {}),
+    ...(backgroundDigest ? { backgroundDigest } : {}),
   }
 }
 
@@ -1959,6 +1994,7 @@ function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
     a.contextUsed === b.contextUsed &&
     a.contextSize === b.contextSize &&
     a.swarmSupported === b.swarmSupported &&
+    a.backgroundDigest === b.backgroundDigest &&
     (a.swarm === b.swarm || isDeepStrictEqual(a.swarm, b.swarm)) &&
     isDeepStrictEqual(a.context, b.context) &&
     isDeepStrictEqual(a.usage, b.usage) &&
