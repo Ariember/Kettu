@@ -1,10 +1,16 @@
-use crate::{Session, Theme, Workbench, composer::Submission, files_live::Document};
+use crate::{
+    Session, Theme, Workbench,
+    composer::Submission,
+    files_live::Document,
+    settings::{InputCommit, Settings},
+};
 use gpui::{App, Context, PromptButton, PromptLevel, Window};
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Warning {
     Unsaved,
     Writing,
+    UnsavedSettings,
     Running,
     Draft,
 }
@@ -12,6 +18,7 @@ enum Warning {
 fn warning(
     dirty: bool,
     writing: bool,
+    unsaved_settings: bool,
     running: bool,
     draft: bool,
     confirm: bool,
@@ -20,6 +27,8 @@ fn warning(
         Some(Warning::Unsaved)
     } else if writing {
         Some(Warning::Writing)
+    } else if unsaved_settings {
+        Some(Warning::UnsavedSettings)
     } else if running && confirm {
         Some(Warning::Running)
     } else if draft {
@@ -39,6 +48,10 @@ fn detail(reason: Warning, t: Theme) -> &'static str {
             "A write is still in progress. Quitting now may interrupt it.",
             "仍在写入数据，现在退出可能中断操作。",
         ),
+        Warning::UnsavedSettings => t.tr(
+            "Unsaved settings changes will be lost. Finish or apply them in Settings before quitting.",
+            "关闭后将丢失尚未保存的设置修改。可先在设置中完成或应用后再退出。",
+        ),
         Warning::Running => t.tr(
             "An agent or terminal command is still running. Quitting may interrupt it.",
             "智能体或终端命令仍在运行，退出可能中断任务。",
@@ -48,6 +61,31 @@ fn detail(reason: Warning, t: Theme) -> &'static str {
             "关闭后将丢失未发送的草稿、暂存内容、附件或侧聊草稿。",
         ),
     }
+}
+
+fn has_unsent_settings_delta(state: &super::State, settings: &Settings) -> bool {
+    state
+        .baseline
+        .as_ref()
+        .is_some_and(|previous| super::delta(previous, &super::capture(settings)).is_some())
+}
+
+fn settings_write_in_flight(state: &super::State) -> bool {
+    state.pending.as_ref().is_some_and(|p| p.sent.is_some())
+        || state.remembering.is_some()
+        || state.remembering_project.is_some()
+}
+
+fn evaluate_settings_close(
+    state: &super::State,
+    settings: &Settings,
+    flushed: InputCommit,
+    had_unsent_delta: bool,
+) -> (bool, bool) {
+    let writing = settings_write_in_flight(state);
+    let unsaved = flushed.uncommitted
+        || (!writing && (had_unsent_delta || has_unsent_settings_delta(state, settings)));
+    (writing, unsaved)
 }
 
 fn has_text(text: &str) -> bool {
@@ -96,6 +134,18 @@ impl Workbench {
         if self.live_settings.close_prompt {
             return false;
         }
+        let flushed = self.commit_live_settings_inputs(window, cx);
+        let had_unsent_delta =
+            flushed.changed || has_unsent_settings_delta(&self.live_settings, &self.settings);
+        if had_unsent_delta {
+            self.sync_live_settings(cx);
+        }
+        let (settings_writing, unsaved_settings) = evaluate_settings_close(
+            &self.live_settings,
+            &self.settings,
+            flushed,
+            had_unsent_delta,
+        );
         let dirty = self
             .live_files
             .projects
@@ -107,12 +157,7 @@ impl Workbench {
                 .projects
                 .values()
                 .any(|workspace| workspace.busy())
-            || self
-                .live_settings
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.sent.is_some())
-            || self.live_settings.remembering.is_some();
+            || settings_writing;
         let running = self.sessions.iter().any(|s| s.running || s.waiting)
             || self.live_terminal.panels.values().any(|p| {
                 p.creating()
@@ -121,8 +166,14 @@ impl Workbench {
                         .any(|tab| tab.info.exit_code.is_none() && tab.info.busy)
             });
         let draft = self.has_unsent_draft(cx);
-        let Some(reason) = warning(dirty, writing, running, draft, self.settings.confirm_quit)
-        else {
+        let Some(reason) = warning(
+            dirty,
+            writing,
+            unsaved_settings,
+            running,
+            draft,
+            self.settings.confirm_quit,
+        ) else {
             return true;
         };
         let t = self.theme;
@@ -176,40 +227,107 @@ mod tests {
     #[test]
     fn disabling_task_confirmation_does_not_discard_edits_saves_or_drafts() {
         assert_eq!(
-            warning(true, true, true, true, false),
+            warning(true, true, true, true, true, false),
             Some(Warning::Unsaved)
         );
         assert_eq!(
-            warning(false, true, true, true, false),
+            warning(false, true, true, true, true, false),
             Some(Warning::Writing)
         );
-        assert_eq!(warning(false, false, true, false, false), None);
         assert_eq!(
-            warning(false, false, true, true, false),
+            warning(false, false, true, true, true, false),
+            Some(Warning::UnsavedSettings)
+        );
+        assert_eq!(warning(false, false, false, true, false, false), None);
+        assert_eq!(
+            warning(false, false, false, true, true, false),
             Some(Warning::Draft)
         );
         assert_eq!(
-            warning(false, false, true, true, true),
+            warning(false, false, false, true, true, true),
             Some(Warning::Running)
         );
         assert_eq!(
-            warning(false, false, false, true, false),
+            warning(false, false, false, false, true, false),
             Some(Warning::Draft)
         );
         assert_eq!(
-            warning(false, false, false, true, true),
+            warning(false, false, false, false, true, true),
             Some(Warning::Draft)
         );
-        assert_eq!(warning(false, false, false, false, true), None);
+        assert_eq!(warning(false, false, false, false, false, true), None);
     }
 
     #[test]
     fn warning_copy_is_present_in_english_and_chinese() {
-        let en = detail(Warning::Draft, theme(false));
-        let zh = detail(Warning::Draft, theme(true));
-        assert!(!en.is_empty());
-        assert!(!zh.is_empty());
-        assert_ne!(en, zh);
+        for reason in [
+            Warning::Unsaved,
+            Warning::Writing,
+            Warning::UnsavedSettings,
+            Warning::Running,
+            Warning::Draft,
+        ] {
+            let en = detail(reason, theme(false));
+            let zh = detail(reason, theme(true));
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
+    }
+
+    #[test]
+    fn settings_close_guard_sees_in_flight_writes_unsent_deltas_and_uncommitted_inputs() {
+        let mut settings = Settings::default();
+        let mut state = super::super::State::default();
+
+        // Offline startup without edits does not trap window close.
+        assert_eq!(
+            evaluate_settings_close(&state, &settings, InputCommit::default(), false),
+            (false, false)
+        );
+
+        // Loaded baseline with no edits allows clean close.
+        state.baseline = Some(super::super::capture(&settings));
+        assert!(!has_unsent_settings_delta(&state, &settings));
+        assert_eq!(
+            evaluate_settings_close(&state, &settings, InputCommit::default(), false),
+            (false, false)
+        );
+
+        // Committed title rule or started-session cap without an active write blocks silently dropping it.
+        settings.session_title_constraints = "English only".to_owned();
+        settings.started_working = Some(3);
+        assert!(has_unsent_settings_delta(&state, &settings));
+        assert_eq!(
+            evaluate_settings_close(&state, &settings, InputCommit::default(), true),
+            (false, true)
+        );
+
+        // Once sync starts a settings.patch, window close reports an active write instead.
+        state.pending = Some(super::super::Pending {
+            token: 7,
+            sent: Some(super::super::capture(&settings)),
+            patch: None,
+        });
+        assert_eq!(
+            evaluate_settings_close(&state, &settings, InputCommit::default(), true),
+            (true, false)
+        );
+
+        // Uncommitted IME composition or invalid limit input still warns without a deadlock.
+        state.pending = None;
+        state.baseline = Some(super::super::capture(&settings));
+        assert_eq!(
+            evaluate_settings_close(&state, &settings, InputCommit::uncommitted(), false),
+            (false, true)
+        );
+
+        // Disconnected flush (baseline cleared after failed send) still warns once via had_unsent_delta.
+        state.baseline = None;
+        assert_eq!(
+            evaluate_settings_close(&state, &settings, InputCommit::default(), true),
+            (false, true)
+        );
     }
 
     #[test]

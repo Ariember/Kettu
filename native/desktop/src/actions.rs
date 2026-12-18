@@ -176,7 +176,9 @@ impl Workbench {
     }
 
     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay == Some(Overlay::Settings) {
+        let closing_settings = self.overlay == Some(Overlay::Settings);
+        if closing_settings {
+            self.commit_live_settings_inputs(window, cx);
             self.history.push(self.place());
         }
         self.overlay = None;
@@ -186,6 +188,9 @@ impl Workbench {
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
         self.focus_page(window, cx);
+        if closing_settings && self.live.is_some() {
+            self.sync_live_settings(cx);
+        }
         cx.notify();
     }
 

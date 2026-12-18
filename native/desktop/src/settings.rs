@@ -220,6 +220,96 @@ pub(crate) fn parse_started_limit(raw: &str) -> Result<Option<u16>, ()> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct InputCommit {
+    pub(crate) changed: bool,
+    normalized: bool,
+    pub(crate) uncommitted: bool,
+}
+
+impl InputCommit {
+    pub(crate) const fn uncommitted() -> Self {
+        Self {
+            changed: false,
+            normalized: false,
+            uncommitted: true,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.changed |= other.changed;
+        self.normalized |= other.normalized;
+        self.uncommitted |= other.uncommitted;
+    }
+}
+
+fn apply_title_rule_edit(
+    current: &mut String,
+    raw: &str,
+    composing: bool,
+) -> (Option<String>, InputCommit) {
+    if composing {
+        return (None, InputCommit::uncommitted());
+    }
+    let clean = normalize_title_constraints(raw);
+    let changed = *current != clean;
+    if changed {
+        *current = clean.clone();
+    }
+    let display = (raw != clean).then_some(clean);
+    let normalized = display.is_some();
+    (
+        display,
+        InputCommit {
+            changed,
+            normalized,
+            uncommitted: false,
+        },
+    )
+}
+
+fn apply_started_limit_edit(
+    current: &mut Option<u16>,
+    invalid: &mut bool,
+    raw: &str,
+    composing: bool,
+) -> (Option<String>, InputCommit) {
+    if composing {
+        return (None, InputCommit::uncommitted());
+    }
+    match parse_started_limit(raw) {
+        Ok(parsed) => {
+            let invalid_cleared = std::mem::replace(invalid, false);
+            let changed = *current != parsed;
+            if changed {
+                *current = parsed;
+            }
+            let shown = parsed.map(|v| v.to_string()).unwrap_or_default();
+            let display = (raw != shown).then_some(shown);
+            let normalized = display.is_some() || invalid_cleared;
+            (
+                display,
+                InputCommit {
+                    changed,
+                    normalized,
+                    uncommitted: false,
+                },
+            )
+        }
+        Err(()) => {
+            let marked_invalid = !std::mem::replace(invalid, true);
+            (
+                None,
+                InputCommit {
+                    changed: false,
+                    normalized: marked_invalid,
+                    uncommitted: true,
+                },
+            )
+        }
+    }
+}
+
 pub(crate) struct Settings {
     pub(crate) section: SectionId,
     pub(crate) subpage: Option<SubPage>,
@@ -1231,21 +1321,8 @@ impl Workbench {
                     .default_value(initial)
             });
             let sub = cx.subscribe_in(&input, window, |this, inp, ev: &InputEvent, window, cx| {
-                let commit = match ev {
-                    InputEvent::Blur => true,
-                    InputEvent::PressEnter { .. } => !inp.read(cx).is_composing(),
-                    _ => false,
-                };
-                if commit {
-                    let normalized = normalize_title_constraints(&inp.read(cx).value());
-                    if inp.read(cx).value().as_str() != normalized {
-                        let val = normalized.clone();
-                        inp.update(cx, |state, cx| state.set_value(val, window, cx));
-                    }
-                    if this.settings.session_title_constraints != normalized {
-                        this.settings.session_title_constraints = normalized;
-                        cx.notify();
-                    }
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    this.commit_title_rule_input(inp, true, window, cx);
                 }
             });
             self.settings.title_rule_input = Some(input);
@@ -1268,48 +1345,22 @@ impl Workbench {
                 let sub = cx.subscribe_in(
                     &input,
                     window,
-                    move |this, inp, ev: &InputEvent, window, cx| {
-                        let raw = inp.read(cx).value().to_string();
-                        match ev {
-                            InputEvent::Change => {
-                                let invalid = parse_started_limit(&raw).is_err();
-                                if this.settings.started_invalid[idx] != invalid {
-                                    this.settings.started_invalid[idx] = invalid;
-                                    cx.notify();
-                                }
+                    move |this, inp, ev: &InputEvent, window, cx| match ev {
+                        InputEvent::Change => {
+                            if inp.read(cx).is_composing() {
+                                return;
                             }
-                            InputEvent::Blur => {
-                                if let Ok(parsed) = parse_started_limit(&raw) {
-                                    this.settings.started_invalid[idx] = false;
-                                    let shown = parsed.map(|v| v.to_string()).unwrap_or_default();
-                                    if raw != shown {
-                                        inp.update(cx, |s, cx| s.set_value(shown, window, cx));
-                                    }
-                                    match idx {
-                                        0 => this.settings.started_working = parsed,
-                                        1 => this.settings.started_reports = parsed,
-                                        _ => this.settings.started_unarchived = parsed,
-                                    }
-                                    cx.notify();
-                                }
+                            let raw = inp.read(cx).value().to_string();
+                            let invalid = parse_started_limit(&raw).is_err();
+                            if this.settings.started_invalid[idx] != invalid {
+                                this.settings.started_invalid[idx] = invalid;
+                                cx.notify();
                             }
-                            InputEvent::PressEnter { .. } if !inp.read(cx).is_composing() => {
-                                if let Ok(parsed) = parse_started_limit(&raw) {
-                                    this.settings.started_invalid[idx] = false;
-                                    let shown = parsed.map(|v| v.to_string()).unwrap_or_default();
-                                    if raw != shown {
-                                        inp.update(cx, |s, cx| s.set_value(shown, window, cx));
-                                    }
-                                    match idx {
-                                        0 => this.settings.started_working = parsed,
-                                        1 => this.settings.started_reports = parsed,
-                                        _ => this.settings.started_unarchived = parsed,
-                                    }
-                                    cx.notify();
-                                }
-                            }
-                            _ => {}
                         }
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            this.commit_started_limit_input(idx, inp, true, window, cx);
+                        }
+                        _ => {}
                     },
                 );
                 *slot = Some(input);
@@ -1396,6 +1447,93 @@ impl Workbench {
             self.settings.proxy_url_input.as_ref().unwrap().clone(),
             self.settings.proxy_bypass_input.as_ref().unwrap().clone(),
         )
+    }
+
+    fn commit_title_rule_input(
+        &mut self,
+        inp: &Entity<InputState>,
+        sync: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> InputCommit {
+        let (raw, composing) = {
+            let state = inp.read(cx);
+            (state.value().to_string(), state.is_composing())
+        };
+        let (display, outcome) = apply_title_rule_edit(
+            &mut self.settings.session_title_constraints,
+            &raw,
+            composing,
+        );
+        if let Some(val) = display {
+            inp.update(cx, |state, cx| state.set_value(val, window, cx));
+        }
+        if outcome.changed {
+            if sync && self.live.is_some() {
+                self.sync_live_settings(cx);
+            }
+            cx.notify();
+        }
+        outcome
+    }
+
+    fn commit_started_limit_input(
+        &mut self,
+        idx: usize,
+        inp: &Entity<InputState>,
+        sync: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> InputCommit {
+        let (raw, composing) = {
+            let state = inp.read(cx);
+            (state.value().to_string(), state.is_composing())
+        };
+        let slot = match idx {
+            0 => &mut self.settings.started_working,
+            1 => &mut self.settings.started_reports,
+            _ => &mut self.settings.started_unarchived,
+        };
+        let (display, outcome) = apply_started_limit_edit(
+            slot,
+            &mut self.settings.started_invalid[idx],
+            &raw,
+            composing,
+        );
+        if let Some(val) = display {
+            inp.update(cx, |state, cx| state.set_value(val, window, cx));
+        }
+        if outcome.changed {
+            if sync && self.live.is_some() {
+                self.sync_live_settings(cx);
+            }
+            cx.notify();
+        } else if outcome.normalized {
+            cx.notify();
+        }
+        outcome
+    }
+
+    pub(crate) fn commit_live_settings_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> InputCommit {
+        let mut total = InputCommit::default();
+        if let Some(inp) = self.settings.title_rule_input.clone() {
+            total.merge(self.commit_title_rule_input(&inp, false, window, cx));
+        }
+        let started = [
+            self.settings.started_working_input.clone(),
+            self.settings.started_reports_input.clone(),
+            self.settings.started_unarchived_input.clone(),
+        ];
+        for (idx, inp) in started.into_iter().enumerate() {
+            if let Some(inp) = inp {
+                total.merge(self.commit_started_limit_input(idx, &inp, false, window, cx));
+            }
+        }
+        total
     }
 
     fn render_settings_sidebar(
@@ -2177,5 +2315,50 @@ mod tests {
             assert_eq!(explicit.is_zh(!system_zh), system_zh);
             assert_eq!(explicit.label(system_title), title);
         }
+    }
+
+    #[test]
+    fn title_rule_and_started_limit_commits_preserve_ime_and_invalid_drafts() {
+        let mut rule = "Keep short".to_owned();
+        let (display, outcome) = apply_title_rule_edit(&mut rule, "Keep short zhong", true);
+        assert_eq!(display, None);
+        assert_eq!(rule, "Keep short");
+        assert!(!outcome.changed && outcome.uncommitted);
+
+        let (display, outcome) = apply_title_rule_edit(&mut rule, "  Use\tEnglish\nnow  ", false);
+        assert_eq!(display.as_deref(), Some("Use English now"));
+        assert_eq!(rule, "Use English now");
+        assert!(outcome.changed && outcome.normalized && !outcome.uncommitted);
+
+        // Equivalent whitespace normalizes display without triggering a redundant settings sync.
+        let (display, outcome) = apply_title_rule_edit(&mut rule, "  Use   English now ", false);
+        assert_eq!(display.as_deref(), Some("Use English now"));
+        assert!(!outcome.changed && outcome.normalized && !outcome.uncommitted);
+
+        let mut limit = Some(4u16);
+        let mut invalid = false;
+        let (display, outcome) = apply_started_limit_edit(&mut limit, &mut invalid, "12", true);
+        assert_eq!(display, None);
+        assert_eq!(limit, Some(4));
+        assert!(!invalid);
+        assert!(!outcome.changed && outcome.uncommitted);
+
+        let (display, outcome) = apply_started_limit_edit(&mut limit, &mut invalid, "0", false);
+        assert_eq!(display, None);
+        assert_eq!(limit, Some(4));
+        assert!(invalid);
+        assert!(!outcome.changed && outcome.normalized && outcome.uncommitted);
+
+        let (display, outcome) = apply_started_limit_edit(&mut limit, &mut invalid, " 8 ", false);
+        assert_eq!(display.as_deref(), Some("8"));
+        assert_eq!(limit, Some(8));
+        assert!(!invalid);
+        assert!(outcome.changed && outcome.normalized && !outcome.uncommitted);
+
+        let (display, outcome) = apply_started_limit_edit(&mut limit, &mut invalid, "   ", false);
+        assert_eq!(display.as_deref(), Some(""));
+        assert_eq!(limit, None);
+        assert!(!invalid);
+        assert!(outcome.changed && !outcome.uncommitted);
     }
 }
