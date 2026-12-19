@@ -123,6 +123,25 @@ export async function verifyLiveAgents(LiveAgents) {
   assert.throws(() => agents.createParams('codex', project + '-other'), unavailable)
   assert.throws(() => agents.createParams(agy.id, project), unavailable)
 
+  const speed = { id: 'fast-mode', category: 'model_config', type: 'boolean', value: false }
+  const tier = select('service-tier', 'model_config', 'default', [
+    'default',
+    'priority',
+    'ultrafast',
+  ])
+  responses['agents.options'] = [
+    { ...freshOptions(), config: [...options.config, speed], speeds: { two: tier } },
+  ]
+  await agents.check('codex', project)
+  const firstSpeed = agents.draftSettings('one')
+  firstSpeed.pick('speed', true)
+  assert.deepEqual(create('two').options, { model: 'two', 'service-tier': 'priority' })
+  assert.throws(() => firstSpeed.pick('speed', false), { code: 'conflict' })
+  agents.draftSettings('two').pick('speed', 'ultrafast')
+  assert.deepEqual(create('two').options, { model: 'two', 'service-tier': 'ultrafast' })
+  assert.deepEqual(create('one').options, { model: 'one' })
+  responses['agents.options'] = [agyOptions, freshOptions()]
+
   // Custom models are scoped to the local agent and admitted only after profile persistence.
   // A preview may outlive an edit, so recheck the saved list when the user actually chooses.
   let saved = ['one', 'proxy/Alpha', 'proxy/Alpha', 'kettu-provider:rogue/unsaved', 'kettu_raw']
@@ -170,6 +189,14 @@ export async function verifyLiveAgents(LiveAgents) {
   const relayId = onlyRelay.models[0].id
   await local.validateModelSource('codex', project, relayId)
   assert.deepEqual(custom(relayId).options, { model: relayId })
+  const providerOptions = local.draftSettings(relayId)
+  assert.ok(
+    providerOptions.controls
+      .find((c) => c.kind === 'effort')
+      .option.choices.some((c) => c.value === 'high'),
+  )
+  providerOptions.pick('effort', 'high')
+  assert.deepEqual(custom(relayId).options, { model: relayId, reasoning_effort: 'high' })
   config = { bindings: [] }
   await assert.rejects(local.validateModelSource('codex', project, relayId), unavailable)
   config = { officialDisabled: true, bindings: [] }

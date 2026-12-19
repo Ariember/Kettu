@@ -15,6 +15,9 @@ use gpui_component::{
 pub(super) enum PickerHint {
     Effort,
     Speed,
+    Ultracode,
+    Thinking,
+    Context,
 }
 
 pub(super) struct Picker {
@@ -27,6 +30,7 @@ pub(super) struct Picker {
     pub(super) effort_expanded: bool,
     pub(super) effort_pinned: bool,
     pub(super) more_open: bool,
+    pub(super) main_cap: std::cell::Cell<usize>,
     pub(super) saving_model: Option<(usize, String, String)>,
     reset: bool,
     pub(super) scroll: ScrollHandle,
@@ -61,6 +65,7 @@ impl Picker {
             effort_expanded: false,
             effort_pinned: false,
             more_open: false,
+            main_cap: std::cell::Cell::new(6),
             saving_model: None,
             reset: true,
             scroll: ScrollHandle::default(),
@@ -112,25 +117,43 @@ impl Workbench {
     }
 
     fn model_rows(&self) -> Vec<(usize, bool)> {
+        let picker = &self.composer.model_picker;
+        let filter = |rows: Vec<(&str, bool)>| {
+            let selected = rows.iter().position(|(_, active)| *active);
+            let (main, more) =
+                super::live::partition_models(rows.len(), selected, picker.main_cap.get());
+            let indices = if picker.more_open {
+                more
+            } else if picker.has_filter() || picker.reset {
+                (0..rows.len()).collect()
+            } else {
+                main
+            };
+            indices
+                .into_iter()
+                .filter(|i| self.model_visible(*i, rows[*i].0))
+                .map(|i| (i, rows[i].1))
+                .collect()
+        };
         if let Some(agent) = self.sessions[self.active].live.picker_agent() {
-            return agent
-                .models
-                .iter()
-                .enumerate()
-                .filter(|(i, m)| self.model_visible(*i, &m.name))
-                .map(|(i, m)| (i, agent.model.as_ref() == Some(&m.id)))
-                .collect();
+            return filter(
+                agent
+                    .models
+                    .iter()
+                    .map(|m| (m.name.as_str(), agent.model.as_ref() == Some(&m.id)))
+                    .collect(),
+            );
         }
         let Some((_, models)) = self.session_models() else {
             return Vec::new();
         };
-        models
-            .choices
-            .iter()
-            .enumerate()
-            .filter(|(i, m)| self.model_visible(*i, &m.name))
-            .map(|(i, m)| (i, m.selected))
-            .collect()
+        filter(
+            models
+                .choices
+                .iter()
+                .map(|m| (m.name.as_str(), m.selected))
+                .collect(),
+        )
     }
 
     pub(super) fn prepare_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -278,7 +301,11 @@ impl Workbench {
                 (false, i) => (i.unwrap_or(0) + rows.len() - 1) % rows.len(),
             };
             picker.highlighted = Some(rows[next].0);
-            picker.scroll.scroll_to_item(next);
+            if picker.more_open {
+                picker.more_scroll.scroll_to_item(next);
+            } else {
+                picker.scroll.scroll_to_item(next);
+            }
             cx.notify();
         }
         true
@@ -295,7 +322,9 @@ impl Workbench {
             .or_else(|| rows.iter().find(|(_, selected)| *selected))
             .or_else(|| rows.first())
         else {
-            self.use_custom_draft_model(cx);
+            if !self.composer.model_picker.more_open {
+                self.use_custom_draft_model(cx);
+            }
             return true;
         };
         let id = self.active;

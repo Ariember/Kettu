@@ -2,20 +2,20 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { clearTimeout, setTimeout } from 'node:timers'
 import type { HostEvent } from '@shared/agent-host'
-import { harnessOf, isAgentId } from '@shared/agents'
-import { isSpeedOption } from '@shared/speed-option'
-import { isConfigValue, type ConfigOption } from '@shared/thread'
-import { selectChoices } from './live-agents'
+import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
+import { booleanConfigValue, isConfigValue, type ConfigOption } from '@shared/thread'
+import { controlKind, selectChoices, type ControlKind } from './live-agents'
 import type { ServiceContext } from './live-services'
 import { parseEntryId, parseU32, PreviewError, toSafeErrorCode } from './protocol'
 import type { ActiveOptions } from './replica'
 
-type Kind = 'model' | 'mode' | 'effort' | 'speed'
+type Kind = 'model' | 'mode' | ControlKind
 interface Group {
   kind: Kind
   optionId: string
   value?: string | boolean
   pending?: string
+  toggle?: boolean
   disabled: boolean
   choices: { id: string | boolean; name: string; fullAccess?: boolean }[]
 }
@@ -29,8 +29,18 @@ interface PickRequest {
 type Request =
   | { action: 'list'; epoch: number }
   | ({ action: 'set'; epoch: number; kind: Kind } & PickRequest)
-  | { action: 'draft'; model?: string }
-  | ({ action: 'setDraft'; model?: string } & PickRequest)
+  | { action: 'draft'; model?: string; preview?: number }
+  | ({ action: 'setDraft'; model?: string; preview?: number; kind: ControlKind } & PickRequest)
+
+function isControl(kind: unknown): kind is ControlKind {
+  return (
+    kind === 'speed' ||
+    kind === 'effort' ||
+    kind === 'ultracode' ||
+    kind === 'context' ||
+    kind === 'thinking'
+  )
+}
 
 function parse(data: unknown): Request {
   if (!data || typeof data !== 'object' || Array.isArray(data))
@@ -52,12 +62,15 @@ function parse(data: unknown): Request {
     const model = parseEntryId(raw.model)
     if (raw.model !== undefined && (!model || /[\ud800-\udfff]/u.test(model)))
       throw new PreviewError('invalid_request')
+    const preview = parseU32(raw.preview)
+    if (raw.preview !== undefined && !preview) throw new PreviewError('invalid_request')
     if (action === 'draft') {
-      fields('model')
-      return { action, model }
+      fields('model', 'preview')
+      return { action, model, preview }
     }
-    fields('model', 'index', 'revision')
-    return { action, model, ...pick() }
+    fields('model', 'preview', 'index', 'revision', 'kind')
+    if (kind !== undefined && !isControl(kind)) throw new PreviewError('invalid_request')
+    return { action, model, preview, kind: kind ?? 'effort', ...pick() }
   }
   if (action !== 'list' && action !== 'set') throw new PreviewError('unsupported_op')
   const epoch = parseU32(raw.epoch)
@@ -67,7 +80,7 @@ function parse(data: unknown): Request {
     return { action, epoch }
   }
   fields('epoch', 'kind', 'index', 'revision', 'confirmed')
-  if (kind !== 'mode' && kind !== 'model' && kind !== 'effort' && kind !== 'speed')
+  if (kind !== 'mode' && kind !== 'model' && !isControl(kind))
     throw new PreviewError('invalid_request')
   const request = pick()
   // Even an unfamiliar mode may grant more authority than the current one.
@@ -78,13 +91,38 @@ function parse(data: unknown): Request {
 function kindOf(option: ConfigOption): Kind | undefined {
   if (option.type === 'select') {
     if (option.category === 'model' || option.category === 'mode') return option.category
-    if (option.category === 'thought_level') return 'effort'
   }
-  if (
-    isSpeedOption(option) &&
-    ['service-tier', 'service_tier', 'fast-mode', 'fast_mode', 'fast'].includes(option.id)
-  )
-    return 'speed'
+  return controlKind(option)
+}
+
+function groupOf(
+  agent: AgentId,
+  kind: Kind,
+  option: ConfigOption,
+  zh: boolean,
+  disabled: boolean,
+  value: ConfigOption['value'] | undefined,
+): Group {
+  const speed = kind === 'speed'
+  const choices =
+    option.type === 'boolean'
+      ? [
+          { id: false, name: speed ? (zh ? '标准' : 'Standard') : zh ? '关闭' : 'Off' },
+          { id: true, name: speed ? (zh ? '快速' : 'Fast') : zh ? '开启' : 'On' },
+          ...('defaultValue' in option ? [{ id: 'default', name: zh ? '默认' : 'Default' }] : []),
+        ]
+      : selectChoices(agent, option)
+  return {
+    kind,
+    optionId: option.id,
+    value,
+    pending: option.pending?.value,
+    disabled,
+    choices,
+    ...(option.type === 'boolean' && {
+      toggle: typeof value === 'boolean' ? value : booleanConfigValue(option) === true,
+    }),
+  }
 }
 
 function groupsOf(session: ActiveOptions, zh: boolean): Group[] {
@@ -98,22 +136,16 @@ function groupsOf(session: ActiveOptions, zh: boolean): Group[] {
       session.config.some((other) => other !== option && other.id === option.id)
     )
       throw new PreviewError('operation_restricted')
-    const choices =
-      option.type === 'boolean'
-        ? [
-            { id: false, name: zh ? '标准' : 'Standard' },
-            { id: true, name: zh ? '快速' : 'Fast' },
-            ...('defaultValue' in option ? [{ id: 'default', name: zh ? '默认' : 'Default' }] : []),
-          ]
-        : selectChoices(session.agentId, option)
-    groups.push({
-      kind,
-      optionId: option.id,
-      value: option.value,
-      pending: option.pending?.value,
-      disabled: (busy && !!option.idleOnly) || option.pending?.wait === 'restarting',
-      choices,
-    })
+    groups.push(
+      groupOf(
+        session.agentId,
+        kind,
+        option,
+        zh,
+        (busy && !!option.idleOnly) || option.pending?.wait === 'restarting',
+        option.value,
+      ),
+    )
   }
   return groups
 }
@@ -123,7 +155,8 @@ function groupsOf(session: ActiveOptions, zh: boolean): Group[] {
 function menu(revision: string, groups: Group[]) {
   return {
     revision,
-    groups: groups.map(({ kind, disabled, value, pending, choices }) => ({
+    groups: groups.map(({ kind, disabled, value, pending, choices, toggle }) => ({
+      ...(toggle !== undefined && { toggle }),
       kind,
       disabled,
       choices: choices.map(({ id, name, fullAccess }) => ({
@@ -173,25 +206,25 @@ export class OptionsService {
   }
 
   private draft(id: number, req: Extract<Request, { action: 'draft' | 'setDraft' }>) {
-    const draft = this.ctx.draftOptions(id)
+    const draft = this.ctx.draftOptions(id, req.preview)
     if (!draft) throw new PreviewError('agent_unavailable')
-    const effort = draft.draftEffort(req.model)
-    if (req.action === 'setDraft') {
-      if (!effort || req.revision !== effort.revision) throw new PreviewError('conflict')
-      const choice = effort.choices[req.index]
-      if (!choice) throw new PreviewError('invalid_request')
-      effort.picked = choice.id
+    const read = () => {
+      const { revision, controls, pick, agentId } = draft.draftSettings(req.model)
+      const zh = this.ctx.locale() === 'zh-CN'
+      const groups = controls.map(({ kind, option, value }) =>
+        groupOf(agentId, kind, option, zh, false, value),
+      )
+      return { revision, groups, pick }
     }
-    if (!effort) return menu('', [])
-    return menu(effort.revision, [
-      {
-        kind: 'effort',
-        optionId: effort.optionId,
-        value: effort.picked ?? effort.value,
-        disabled: false,
-        choices: effort.choices,
-      },
-    ])
+    let settings = read()
+    if (req.action === 'setDraft') {
+      if (req.revision !== settings.revision) throw new PreviewError('conflict')
+      const choice = settings.groups.find((g) => g.kind === req.kind)?.choices[req.index]
+      if (!choice) throw new PreviewError('invalid_request')
+      settings.pick(req.kind, choice.id)
+      settings = read()
+    }
+    return menu(settings.groups.length ? settings.revision : '', settings.groups)
   }
 
   receive(event: HostEvent): void {

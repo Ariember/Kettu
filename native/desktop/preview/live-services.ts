@@ -95,7 +95,10 @@ interface Bindings {
   restoredProject(session: string): Promise<import('@shared/agent-host').Project | undefined>
   listed(session: string): boolean
   activeOptions(id: number, epoch: number): import('./replica').ActiveOptions | undefined
-  draftOptions(id: number): Pick<import('./live-agents').LiveAgents, 'draftEffort'> | undefined
+  draftOptions(
+    id: number,
+    preview?: number,
+  ): Pick<import('./live-agents').LiveAgents, 'draftSettings'> | undefined
   project(path: unknown): string
   workspace(id: number, path: unknown): string
   session(id: number): string

@@ -13,9 +13,16 @@ pub(crate) enum Kind {
     Mode,
     Effort,
     Speed,
+    Ultracode,
+    Context,
+    Thinking,
 }
 
 impl Kind {
+    pub(crate) fn is_control(self) -> bool {
+        !matches!(self, Self::Model | Self::Mode)
+    }
+
     pub(crate) fn menu(self) -> ComposerMenu {
         match self {
             Self::Mode => ComposerMenu::Permission,
@@ -37,6 +44,7 @@ pub(crate) struct Item {
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 pub(crate) struct Group {
     pub kind: Kind,
+    pub toggle: Option<bool>,
     pub disabled: bool,
     pub choices: Vec<Item>,
 }
@@ -53,7 +61,10 @@ impl Menu {
         if (!menu.groups.is_empty() && menu.revision.is_empty())
             || menu.revision.len() > 64
             || menu.groups.iter().enumerate().any(|(i, group)| {
-                (draft && group.kind != Kind::Effort)
+                (draft && !group.kind.is_control())
+                    || (group.toggle.is_some()
+                        && (!matches!(group.kind, Kind::Speed | Kind::Ultracode | Kind::Thinking)
+                            || !(2..=3).contains(&group.choices.len())))
                     || menu.groups[..i].iter().any(|g| g.kind == group.kind)
                     || group.choices.iter().filter(|c| c.selected).count() > 1
                     || group.choices.iter().filter(|c| c.pending).count() > 1
@@ -78,6 +89,7 @@ pub(crate) struct Pick {
 enum Target {
     Session(u32),
     Draft {
+        preview: Option<u32>,
         project: String,
         agent: String,
         model: Option<String>,
@@ -87,8 +99,9 @@ enum Target {
 impl Target {
     fn current(row: &Session) -> Option<Self> {
         if row.is_draft() {
-            let agent = row.live.checked.as_ref()?;
+            let agent = row.live.picker_agent()?;
             return Some(Self::Draft {
+                preview: row.live.preview.as_ref().map(|p| p.token),
                 project: row.project.clone(),
                 agent: agent.id.clone(),
                 model: agent.model.clone(),
@@ -104,17 +117,23 @@ impl Target {
         match self {
             Self::Session(epoch) => row.live.current() && row.live.epoch == Some(*epoch),
             Self::Draft {
+                preview,
                 project,
                 agent,
                 model,
             } => {
                 row.is_draft()
                     && row.project == *project
-                    && row
-                        .live
-                        .checked
-                        .as_ref()
-                        .is_some_and(|a| a.id == *agent && a.model == *model)
+                    && match preview {
+                        Some(token) => row
+                            .live
+                            .preview
+                            .as_ref()
+                            .filter(|p| p.token == *token)
+                            .and_then(|p| p.checked.as_deref()),
+                        None => row.live.checked.as_deref(),
+                    }
+                    .is_some_and(|a| a.id == *agent && a.model == *model)
             }
         }
     }
@@ -122,8 +141,16 @@ impl Target {
     fn read(&self) -> Value {
         match self {
             Self::Session(epoch) => json!({"action":"list", "epoch":epoch}),
-            Self::Draft { model: Some(m), .. } => json!({"action":"draft", "model":m}),
-            Self::Draft { model: None, .. } => json!({"action":"draft"}),
+            Self::Draft { model, preview, .. } => {
+                let mut data = json!({"action":"draft"});
+                if let Some(key) = model {
+                    data["model"] = json!(key);
+                }
+                if let Some(token) = preview {
+                    data["preview"] = json!(token);
+                }
+                data
+            }
         }
     }
 }
@@ -166,7 +193,10 @@ impl State {
                     data["confirmed"] = json!(true);
                 }
             }
-            Target::Draft { .. } if pick.kind == Kind::Effort => data["action"] = json!("setDraft"),
+            Target::Draft { .. } if pick.kind.is_control() => {
+                data["action"] = json!("setDraft");
+                data["kind"] = json!(pick.kind);
+            }
             Target::Draft { .. } => return None,
         }
         data["index"] = json!(pick.index);
@@ -185,7 +215,8 @@ impl State {
             let menu = Menu::parse(data, true)?;
             if !menu
                 .groups
-                .first()
+                .iter()
+                .find(|g| g.kind == pick.kind)
                 .and_then(|g| g.choices.get(pick.index))
                 .is_some_and(|c| c.selected)
             {
@@ -210,6 +241,16 @@ impl Session {
             .filter(|s| s.target.matches(self))
     }
 
+    pub(crate) fn picker_option_state(&self) -> Option<&State> {
+        match &self.live.preview {
+            Some(preview) => preview
+                .options
+                .as_deref()
+                .filter(|s| s.target.matches(self)),
+            None => self.option_state(),
+        }
+    }
+
     pub(crate) fn draft_effort(&self) -> Option<&str> {
         let Phase::Ready(menu) = &self.option_state()?.phase else {
             return None;
@@ -218,7 +259,8 @@ impl Session {
             return None;
         }
         menu.groups
-            .first()?
+            .iter()
+            .find(|g| g.kind == Kind::Effort)?
             .choices
             .iter()
             .find(|c| c.selected)
@@ -257,6 +299,13 @@ impl Session {
 }
 
 impl Slot {
+    fn picker_options_mut(&mut self) -> &mut Option<Box<State>> {
+        match &mut self.preview {
+            Some(preview) => &mut preview.options,
+            None => &mut self.options,
+        }
+    }
+
     pub(crate) fn clear_options(&mut self) {
         self.options = None;
     }
@@ -297,7 +346,7 @@ impl Workbench {
         if self.live.is_none()
             || self.page != Page::Chat
             || row
-                .option_state()
+                .picker_option_state()
                 .is_some_and(|s| matches!(s.phase, Phase::Saving(_)))
         {
             return;
@@ -306,7 +355,7 @@ impl Workbench {
             return;
         };
         let token = self.send_service("options", id, target.read(), cx);
-        self.sessions[id].live.options = Some(Box::new(State {
+        *self.sessions[id].live.picker_options_mut() = Some(Box::new(State {
             target,
             token: token.unwrap_or_default(),
             phase: if token.is_some() {
@@ -328,19 +377,21 @@ impl Workbench {
         if self.active != id || self.page != Page::Chat || self.live.is_none() {
             return;
         }
-        if let Some(reason) = self.live_reason(id) {
+        if self.sessions[id].live.preview.is_none()
+            && let Some(reason) = self.live_reason(id)
+        {
             self.notice(super::label(reason, self.theme), cx);
             return;
         }
         let Some(data) = self.sessions[id]
-            .option_state()
+            .picker_option_state()
             .and_then(|s| s.change(pick, confirmed))
         else {
             self.notice(error_label("conflict", self.theme), cx);
             return;
         };
         let token = self.send_service("options", id, data, cx);
-        let Some(state) = &mut self.sessions[id].live.options else {
+        let Some(state) = self.sessions[id].live.picker_options_mut() else {
             return;
         };
         if let Some(token) = token {
@@ -364,18 +415,29 @@ impl Workbench {
         let Some(row) = self.sessions.get_mut(id) else {
             return;
         };
-        let Some(state) = row.option_state() else {
+        let preview = row
+            .live
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.options.as_ref().is_some_and(|s| s.token == token));
+        let state = if preview {
+            row.picker_option_state()
+        } else {
+            row.option_state()
+        };
+        let Some(state) = state.filter(|s| token != 0 && s.token == token) else {
             return;
         };
-        if token == 0 || state.token != token {
-            return;
-        }
         let saving = match state.phase {
-            Phase::Saving(pick) => Some(pick.kind.menu()),
+            Phase::Saving(pick) => Some(pick.kind),
             Phase::Loading => None,
             _ => return,
         };
-        let Some(state) = &mut row.live.options else {
+        let Some(state) = (if preview {
+            row.live.picker_options_mut()
+        } else {
+            &mut row.live.options
+        }) else {
             return;
         };
         let visible = self.active == id && self.page == Page::Chat;
@@ -388,15 +450,24 @@ impl Workbench {
                 }
             }
             Ok(queued) if saving.is_some() => {
-                if matches!(state.target, Target::Session(_)) {
+                let session = matches!(state.target, Target::Session(_));
+                if session {
                     row.live.clear_options();
                 }
-                if visible && self.composer.open_menu == saving {
+                if visible && session {
+                    self.load_options(cx);
+                }
+                if visible
+                    && !preview
+                    && saving.is_some_and(|kind| {
+                        !kind.is_control() && self.composer.open_menu == Some(kind.menu())
+                    })
+                {
                     self.composer.open_menu = None;
                     self.composer.focus(window, cx);
                 }
                 if visible && queued {
-                    let message = if saving == Some(ComposerMenu::Permission) {
+                    let message = if saving == Some(Kind::Mode) {
                         self.theme.tr(
                             "Permission change queued. Some actions may already be allowed without asking.",
                             "权限切换已排队，部分操作可能已无需询问即可执行。",
@@ -512,6 +583,7 @@ mod tests {
             target: Target::Draft {
                 agent: "codex".into(),
                 project: "/project".into(),
+                preview: None,
                 model: Some("one".into()),
             },
             token: 7,
@@ -524,7 +596,7 @@ mod tests {
         };
         assert_eq!(
             state.change(pick, false).unwrap(),
-            json!({"action":"setDraft","model":"one","revision":"current","index":1})
+            json!({"action":"setDraft","kind":"effort","model":"one","revision":"current","index":1})
         );
         state.phase = Phase::Saving(pick);
         assert!(state.receive(Ok(choices("effort"))).is_err());

@@ -179,6 +179,7 @@ impl Live {
 }
 
 pub(crate) struct AgentPreview {
+    options: Option<Box<options::State>>,
     pub id: String,
     token: u32,
     pub checked: Option<Box<Agent>>,
@@ -510,6 +511,7 @@ impl Workbench {
             let session = &mut self.sessions[id];
             if preview {
                 session.live.preview = Some(Box::new(AgentPreview {
+                    options: None,
                     id: agent,
                     token,
                     checked: None,

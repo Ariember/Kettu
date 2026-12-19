@@ -119,7 +119,7 @@ pub(super) async fn exercise(
                         app.receive_search(id,token,Ok(pages::search_resources(&data)),window,cx)
                     }
                     ("options","list") => app.receive_options(id,token,Ok(session::options()),window,cx),
-                    ("options","draft") => app.receive_options(id,token,Ok(session::draft_options()),window,cx),
+                    ("options","draft"|"setDraft") => app.receive_options(id,token,Ok(session::draft_options(&data)),window,cx),
                     ("settings", "themeState" | "themeAssets") => {
                         let reply = crate::settings::themes::visual::response(&data);
                         app.receive_settings(id, token, Ok(reply), window, cx);

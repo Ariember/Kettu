@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { platform } from 'node:process'
 import type { AgentOptions, AgentStatus, HostParams } from '@shared/agent-host'
-import { decodeProviderModelChoice, supportsModelProviders } from '@shared/agent-providers'
+import {
+  decodeProviderModelChoice,
+  encodeProviderModelChoice,
+  buildProviderEffortOption,
+  supportsModelProviders,
+} from '@shared/agent-providers'
 import type { Platform } from '@shared/platform'
 import {
   harnessOf,
@@ -13,7 +18,8 @@ import {
 } from '@shared/agents'
 import { modelHasNoLevels } from '@shared/effort'
 import { redactLogText } from '@shared/log/process-log'
-import type { ConfigOption } from '@shared/thread'
+import { isSpeedOption, modelHasNoSpeeds, speedValueForOption } from '@shared/speed-option'
+import { isConfigValue, type ConfigOption } from '@shared/thread'
 import { withAgyModes } from '../../../src/agent-host/acp/agy-access'
 import { isValidAgyModelId } from '../../../src/agent-host/acp/agy-model'
 import { modeOf } from '../../../src/agent-host/codex/config'
@@ -63,7 +69,11 @@ interface CheckedAgent {
   model?: Selection
   customModelStart?: number
   mode?: Selection
-  efforts: Map<string | undefined, Selection & { revision: string; picked?: string }>
+  entry?: AgentOptions
+  providerLevels?: Map<string, ConfigOption>
+  revisions: Map<string | undefined, string>
+  picks: Map<ControlKind, { id: string; value: string | boolean }>
+  efforts: Map<string | undefined, string>
 }
 
 function isTrackable(status: AgentStatus | undefined): status is AgentStatus {
@@ -339,33 +349,89 @@ function selection(
   }
 }
 
-function draftLevels(entry: AgentOptions | undefined, model?: Selection): CheckedAgent['efforts'] {
-  const levels: CheckedAgent['efforts'] = new Map()
-  if (!entry) return levels
-  const ownModel = entry.config.find((o) => o.category === 'model' && o.type === 'select')
-  const ownLevel = entry.config.find((o) => o.category === 'thought_level' && o.type === 'select')
-  // Do not reuse the default model's effort choices for an unobserved model.
-  for (const key of model?.choices.map((c) => c.id) ?? [undefined]) {
-    if (modelHasNoLevels(entry.noLevels, key)) continue
-    const known = key && entry.levels && Object.hasOwn(entry.levels, key) ? entry.levels[key] : null
-    const level = known ?? (ownModel?.value === key ? ownLevel : undefined)
-    if (!level || level.category !== 'thought_level' || level.type !== 'select') continue
-    if (entry.config.some((o) => o.id === level.id && o !== ownLevel)) continue
-    const choices = selectChoices(entry.agentId, level)
-    if (!choices.length) continue
-    const value = entry.remembered[level.id] ?? (entry.provisional ? undefined : level.value)
-    levels.set(key, {
-      revision: randomUUID(),
-      optionId: level.id,
-      choices,
-      value: choices.find((c) => c.id === value)?.id,
-    })
+export type ControlKind = 'effort' | 'speed' | 'ultracode' | 'thinking' | 'context'
+
+export function controlKind(option: ConfigOption): ControlKind | undefined {
+  if (option.category === 'thought_level' && option.type === 'select') return 'effort'
+  if (
+    isSpeedOption(option) &&
+    ['service-tier', 'service_tier', 'fast-mode', 'fast_mode', 'fast'].includes(option.id)
+  )
+    return 'speed'
+  if (option.id === '__ultracode' && option.category === 'other' && option.type === 'boolean')
+    return 'ultracode'
+  if (
+    option.id === 'thinking' &&
+    option.type === 'boolean' &&
+    (option.category === 'model_config' || option.category === 'thought_level')
+  )
+    return 'thinking'
+  if (
+    option.category === 'model_config' &&
+    option.type === 'select' &&
+    (option.id === 'context' || option.id === 'context_window')
+  )
+    return 'context'
+}
+
+function draftControls(checked: CheckedAgent, key?: string) {
+  const { entry, picks } = checked
+  const config = entry?.config ?? []
+  const ownModel = config.find((o) => o.category === 'model' && o.type === 'select')
+  const controls: {
+    kind: ControlKind
+    option: ConfigOption
+    value?: string | boolean
+    picked?: string | boolean
+  }[] = []
+  const provider = key ? checked.providerLevels?.get(key) : undefined
+  function add(kind: ControlKind, option?: ConfigOption) {
+    if (!option || controlKind(option) !== kind) return
+    if (
+      controls.some((c) => c.kind === kind || c.option.id === option.id) ||
+      config.some((o) => o.id === option.id && controlKind(o) !== kind) ||
+      checked.mode?.optionId === option.id ||
+      checked.model?.optionId === option.id
+    )
+      throw new PreviewError('operation_restricted')
+    const pick = picks.get(kind)
+    const picked =
+      kind === 'speed'
+        ? (speedValueForOption(option, pick && { [pick.id]: pick.value }) ?? undefined)
+        : kind === 'effort'
+          ? checked.efforts.get(key)
+          : pick?.value
+    const remembered =
+      kind === 'speed'
+        ? speedValueForOption(option, entry?.remembered)
+        : entry?.remembered[option.id]
+    // Provisional effort is the last session's selection, not a new-session default.
+    const initial = kind === 'effort' && entry?.provisional && !provider ? undefined : option.value
+    const value =
+      picked ?? (remembered != null && isConfigValue(option, remembered) ? remembered : initial)
+    if (option.type === 'select' && !selectChoices(checked.agentId, option).length) return
+    controls.push({ kind, option, value, picked })
   }
-  return levels
+  const own = (kind: ControlKind) => config.find((o) => controlKind(o) === kind)
+  const level =
+    key && entry?.levels && Object.hasOwn(entry.levels, key) ? entry.levels[key] : undefined
+  if (provider || !modelHasNoLevels(entry?.noLevels, key)) {
+    add('effort', provider ?? level ?? (ownModel?.value === key ? own('effort') : undefined))
+  }
+  if (!modelHasNoSpeeds(entry?.noSpeeds, key)) {
+    const speed =
+      key && entry?.speeds && Object.hasOwn(entry.speeds, key) ? entry.speeds[key] : undefined
+    add('speed', speed ?? own('speed'))
+  }
+  for (const option of config) {
+    const kind = controlKind(option)
+    if (kind && kind !== 'speed' && kind !== 'effort') add(kind, option)
+  }
+  return controls
 }
 
 function setChoice(
-  options: Record<string, string>,
+  options: Record<string, string | boolean>,
   selection: Selection | undefined,
   value: string | undefined,
 ): void {
@@ -392,7 +458,7 @@ export class LiveAgents {
     status: AgentStatus,
     entry: AgentOptions | undefined,
     model: Selection | undefined,
-  ): Promise<Pick<CheckedAgent, 'model' | 'customModelStart'>> {
+  ): Promise<Pick<CheckedAgent, 'model' | 'customModelStart' | 'providerLevels'>> {
     // Remote hosts never read the local profile. Their advertised choices remain authoritative.
     if (!this.savedModels) return { model }
     const harnessId = harnessOf(status.id)
@@ -405,16 +471,25 @@ export class LiveAgents {
       : (model?.choices ?? []).filter(
           (c) => !c.id.startsWith('kettu_') && !decodeProviderModelChoice(c.id),
         )
+    const providerLevels = new Map<string, ConfigOption>()
     let value = disabled ? undefined : model?.value
     if (config?.bindings.length) {
       // Share route compatibility, default selection and enabled-model semantics with workflows.
       // Only the bound provider choices are needed here, never any provider credentials.
+      const providers = await this.port.request('providers.list', undefined)
+      for (const provider of providers) {
+        if (!config.bindings.some((binding) => binding.providerId === provider.id)) continue
+        for (const model of provider.models) {
+          const level = buildProviderEffortOption(harnessId, model)
+          if (level) providerLevels.set(encodeProviderModelChoice(provider.id, model.id), level)
+        }
+      }
       const [bound] = workflowAgents({
         statuses: [{ ...status, harnessId }],
         catalog: [],
         marketplace: { mcp: [], skills: [] },
         options: () => null,
-        providers: await this.port.request('providers.list', undefined),
+        providers,
         agentProviders: () => config,
       })
       for (const { value: id, name } of bound?.models ?? []) {
@@ -439,6 +514,7 @@ export class LiveAgents {
         choices,
         value: choices.some((c) => c.id === value) ? value : undefined,
       },
+      providerLevels,
       ...(!disabled && { customModelStart: choices.length }),
     }
   }
@@ -597,7 +673,10 @@ export class LiveAgents {
         project,
         ...sources,
         mode,
-        efforts: draftLevels(entry, model),
+        entry,
+        revisions: new Map(),
+        picks: new Map(),
+        efforts: new Map(),
       }
       return {
         id: agent,
@@ -615,7 +694,7 @@ export class LiveAgents {
     }
   }
 
-  draftEffort(model: string | undefined) {
+  draftSettings(model: string | undefined) {
     const checked = this.checked
     if (!checked) throw new PreviewError('agent_unavailable')
     this.catalog?.assertUsable(checked.agentId)
@@ -624,7 +703,22 @@ export class LiveAgents {
       !this.currentModel(checked)?.choices.some((choice) => choice.id === model)
     )
       throw new PreviewError('invalid_request')
-    return checked.efforts.get(model)
+    const revision = checked.revisions.get(model) ?? randomUUID()
+    checked.revisions.set(model, revision)
+    const controls = draftControls(checked, model)
+    return {
+      agentId: checked.agentId,
+      revision,
+      controls,
+      pick(kind: ControlKind, value: string | boolean) {
+        if (checked.revisions.get(model) !== revision) throw new PreviewError('conflict')
+        const option = controls.find((c) => c.kind === kind)?.option
+        if (!option || !isConfigValue(option, value)) throw new PreviewError('invalid_request')
+        if (kind === 'effort' && typeof value === 'string') checked.efforts.set(model, value)
+        else checked.picks.set(kind, { id: option.id, value })
+        checked.revisions.clear()
+      },
+    }
   }
 
   createParams(
@@ -639,10 +733,12 @@ export class LiveAgents {
     }
     this.catalog?.assertUsable(checked.agentId)
     // Only user picks override the host's current defaults, especially its permission mode.
-    const options: Record<string, string> = {}
-    const effort = this.draftEffort(model)
+    const options: Record<string, string | boolean> = {}
+    const { controls } = this.draftSettings(model)
     setChoice(options, checked.model, model)
-    setChoice(options, effort, effort?.picked)
+    for (const { option, picked } of controls) {
+      if (picked !== undefined) options[option.id] = picked
+    }
     setChoice(options, checked.mode, mode)
     return {
       agentId: checked.agentId,

@@ -22,6 +22,19 @@ export async function verifyLiveOptions(LiveClient) {
   const mode = select('mode', 'mode', 'read-only', ['read-only', 'agent-full-access'])
   const effort = select('reasoning_effort', 'thought_level', 'low', ['low', 'high'])
   const speed = { id: 'fast-mode', category: 'model_config', type: 'boolean', value: false }
+  const tiers = select('service-tier', 'model_config', 'default', [
+    'default',
+    'priority',
+    'ultra_fast',
+  ])
+  const ultra = {
+    id: '__ultracode',
+    category: 'other',
+    type: 'boolean',
+    value: 'default',
+    defaultValue: true,
+    idleOnly: true,
+  }
   const other = select('private', 'other', hidden, [hidden])
   const status = { id: 'codex', name: 'Codex', state: 'ready' }
   const saved = {
@@ -51,16 +64,24 @@ export async function verifyLiveOptions(LiveClient) {
           return [{ name: 'project', path: project, missing: false }]
         case 'agents.list':
         case 'agents.check':
-          return [status]
+          return [status, { ...status, id: 'claude-code', name: 'Claude Code' }]
         case 'agents.readOptions':
           return
         case 'agents.options':
           return [
             {
               agentId: 'codex',
-              config: [model, mode, effort],
+              config: [model, mode, effort, speed],
+              speeds: { two: tiers },
+              noSpeeds: ['unknown'],
               levels: { two: select('level', 'thought_level', 'medium', ['medium', 'max']) },
               noLevels: ['unknown'],
+              remembered: { 'fast-mode': true },
+            },
+            {
+              agentId: 'claude-code',
+              config: [model, mode, { ...speed, id: 'fast' }, ultra],
+              levels: {},
               remembered: {},
             },
           ]
@@ -215,6 +236,24 @@ export async function verifyLiveOptions(LiveClient) {
   assert.equal((await options(unconfirmed)).error, 'conflict')
   assert.equal((await options(unconfirmed)).error, 'conflict')
   assert.equal(writes.length, 8)
+  publish([model, ultra], 'running')
+  const locked = (await options(list)).data
+  assert.equal(locked.groups[1].toggle, true)
+  assert.equal((await options(pick(locked, 'ultracode', 0))).error, 'session_busy')
+  publish([model, ultra], 'ready')
+  onWrite = ({ value }) => publish([model, { ...ultra, value }])
+  assert.deepEqual((await choose('ultracode', 0)).data, { queued: false })
+  assert.deepEqual(writes.pop(), { sessionId: 'saved', optionId: '__ultracode', value: false })
+  publish([
+    model,
+    { id: 'thinking', type: 'boolean', category: 'model_config', value: true },
+    select('context', 'model_config', 'short', ['short', 'long']),
+  ])
+  assert.deepEqual(
+    (await options(list)).data.groups.map((g) => g.kind),
+    ['model', 'thinking', 'context'],
+  )
+
   for (const invalid of [
     [{ ...model, id: '__mode' }],
     [{ ...effort, id: 'mode' }],
@@ -268,8 +307,60 @@ export async function verifyLiveOptions(LiveClient) {
   const revision = (await options(draft, 2)).data.revision
   const picked = await options({ ...setDraft, revision }, 2)
   assert.ok(picked.data.groups[0].choices[1].selected)
+  assert.equal(picked.data.groups[1].choices[1].selected, true)
+  const setSpeed = { ...setDraft, kind: 'speed', index: 2, revision: picked.data.revision }
+  assert.equal((await options({ ...setSpeed, kind: 'mode' }, 2)).error, 'invalid_request')
+  const fast = await options(setSpeed, 2)
+  assert.equal(fast.data.groups[1].choices[2].selected, true)
+  assert.equal((await options(setSpeed, 2)).error, 'conflict')
+  const preview = { ...check, token: 45, agent: 'claude-code', preview: true }
+  await send(preview)
+  const readPreview = { action: 'draft', model: 'one', preview: 45 }
+  const viewed = (await options(readPreview, 2)).data
+  assert.deepEqual(
+    viewed.groups.map((g) => [g.kind, g.toggle]),
+    [
+      ['speed', false],
+      ['ultracode', true],
+    ],
+  )
+  const override = {
+    ...readPreview,
+    action: 'setDraft',
+    kind: 'ultracode',
+    index: 0,
+    revision: viewed.revision,
+  }
+  assert.equal((await options({ ...override, preview: 46 }, 2)).error, 'agent_unavailable')
+  assert.equal((await options(override, 2)).data.groups[1].toggle, false)
+  assert.equal((await options(draft, 2)).data.groups[1].choices[2].selected, true)
   await send({ op: 'create', id: 2, epoch: 9, agent: 'codex', model: 'two', project, text: 'hi' })
-  assert.deepEqual(creates[0].options, { engine: 'two', level: 'max' })
+  assert.deepEqual(creates[0].options, {
+    engine: 'two',
+    level: 'max',
+    'service-tier': 'ultra_fast',
+  })
+  await send({ ...check, agent: 'claude-code', id: 3, token: 46 })
+  const claude = { action: 'draft', model: 'one' }
+  const firstMenu = (await options(claude, 3)).data
+  const enabled = await options(
+    { ...claude, action: 'setDraft', kind: 'speed', revision: firstMenu.revision, index: 1 },
+    3,
+  )
+  await options(
+    { ...claude, action: 'setDraft', kind: 'ultracode', revision: enabled.data.revision, index: 0 },
+    3,
+  )
+  await send({
+    op: 'create',
+    id: 3,
+    epoch: 10,
+    agent: 'claude-code',
+    model: 'one',
+    project,
+    text: 'hi',
+  })
+  assert.deepEqual(creates[1].options, { engine: 'one', fast: true, __ultracode: false })
   assert.ok((await options(draft, 2)).error)
   assert.equal(writes.length, 8)
   await client.close()

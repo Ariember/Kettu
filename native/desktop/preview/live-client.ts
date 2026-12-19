@@ -155,10 +155,16 @@ export class LiveClient {
         listed: (session) => this.sessions.has(session),
         activeOptions: (id, epoch) =>
           this.epochs.get(id) === epoch ? this.replicas.activeOptions(id) : undefined,
-        draftOptions: (id) =>
-          this.bindings.has(id) || this.pending.has(id) || this.activeDraftChecks.has(id)
-            ? undefined
-            : this.drafts.get(id),
+        draftOptions: (id, preview) => {
+          if (this.bindings.has(id) || this.pending.has(id)) return
+          if (preview !== undefined) {
+            const active = this.preview
+            return active?.agent && active.req.id === id && active.req.token === preview
+              ? active.draft
+              : undefined
+          }
+          if (!this.activeDraftChecks.has(id)) return this.drafts.get(id)
+        },
         project: (path) => {
           if (typeof path !== 'string') throw new PreviewError('invalid_path')
           return this.project(path)

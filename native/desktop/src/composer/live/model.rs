@@ -217,7 +217,7 @@ pub(crate) fn model_mark(id: &str, name: &str, fallback_agent: &str) -> &'static
 }
 
 /// Partition model indices into visible primary rows and overflow "More models" rows.
-pub(super) fn partition_models(
+pub(in crate::composer) fn partition_models(
     total: usize,
     selected: Option<usize>,
     max_main: usize,
@@ -237,19 +237,31 @@ pub(super) fn partition_models(
     (main, more)
 }
 
-/// Detect whether a Speed option group is a 2-state Standard/Fast toggle switch.
-pub(super) fn is_fast_mode_toggle(group: &Group) -> Option<(usize, usize, bool)> {
-    if group.kind != Kind::Speed || group.choices.len() != 2 {
-        return None;
+pub(super) fn draft_display_name(choice: &Choice) -> &str {
+    if choice.id.starts_with("kettu-provider:")
+        && let Some((_, display)) = choice.name.split_once(" · ")
+    {
+        return display;
     }
-    let first_fast = speed_badge_tone(&group.choices[0].name).is_some();
-    let second_fast = speed_badge_tone(&group.choices[1].name).is_some();
-    if first_fast == second_fast {
-        return None;
+    &choice.name
+}
+
+/// Provider entries use the workflow catalog's "provider · display name" label.
+pub(super) fn draft_model_label(choice: &Choice) -> (&str, Option<String>) {
+    if let Some(encoded) = choice.id.strip_prefix("kettu-provider:")
+        && let Some((_, model)) = encoded.split_once('/')
+        && let Some((source, display)) = choice.name.split_once(" · ")
+    {
+        let (name, qualifier) = split_qualifier(display);
+        let detail = match qualifier {
+            Some(sub) => format!("{sub} · via {source}"),
+            None if model != display => format!("{source} · {model}"),
+            None => source.to_owned(),
+        };
+        return (name, Some(detail));
     }
-    let (off_idx, on_idx) = if second_fast { (0, 1) } else { (1, 0) };
-    let on = group.choices[on_idx].selected || group.choices[on_idx].pending;
-    Some((off_idx, on_idx, on))
+    let (name, sub) = split_qualifier(&choice.name);
+    (name, sub.map(str::to_owned))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -498,13 +510,10 @@ impl PickerLayout {
     }
 
     pub(super) fn main_model_cap(self, settings_rows: usize) -> usize {
-        if self.compact {
-            return 4;
-        }
-        match settings_rows {
-            0 | 1 => 6,
-            _ => 5,
-        }
+        // Header, footer, More, borders and settings padding. A two-line row
+        // needs both line heights (18 + 16) plus 4px of padding on each edge.
+        let available = self.height - 110. - settings_rows as f32 * 32.;
+        ((available / self.row_height.max(42.)).floor() as usize).clamp(1, 6)
     }
 }
 
@@ -555,6 +564,16 @@ impl<'a> OptionsView<'a> {
             Phase::Failed(err) => Self::Failed(err.as_str()),
             Phase::Ready(menu) => Self::Ready(&menu.groups),
         }
+    }
+
+    pub(super) fn controls(&self) -> impl Iterator<Item = &'a Group> {
+        let groups = match self {
+            Self::Ready(groups) => *groups,
+            _ => &[],
+        };
+        groups
+            .iter()
+            .filter(|group| group.kind.is_control() && !group.choices.is_empty())
     }
 
     pub(super) fn group(&self, kind: Kind) -> Option<&'a Group> {
@@ -648,7 +667,11 @@ impl<'a> SessionSnapshot<'a> {
 
     pub(super) fn active_speed_badge(&self) -> Option<(&'a str, SpeedTone)> {
         let group = self.options.group(Kind::Speed)?;
-        let choice = group.choices.iter().find(|c| c.selected)?;
+        let choice = match group.toggle {
+            Some(false) => return None,
+            Some(true) => group.choices.get(1)?,
+            None => selected_or_pending_choice(group)?,
+        };
         let tone = speed_badge_tone(&choice.name)?;
         Some((choice.name.as_str(), tone))
     }
@@ -975,7 +998,25 @@ pub(super) fn build_header(
         };
     }
     if let Some(checked) = snap.checked {
+        let has_provider = checked
+            .models
+            .iter()
+            .any(|m| m.id.starts_with("kettu-provider:"));
+        let mixed = has_provider
+            && checked
+                .models
+                .iter()
+                .any(|m| !m.id.starts_with("kettu-provider:"));
         let subtitle = plan_tier.or_else(|| {
+            if mixed {
+                return Some(
+                    t.tr("Official · Custom providers", "官方登录 · 自定义模型网关")
+                        .into(),
+                );
+            }
+            if has_provider {
+                return Some(t.tr("Custom providers", "自定义模型网关").into());
+            }
             checked
                 .models
                 .is_empty()
@@ -1137,8 +1178,7 @@ pub(super) fn classify_body<'a>(snap: &SessionSnapshot<'a>, t: Theme) -> BodyVie
             }),
             OptionsView::Ready(_) => {
                 let has_models = snap.options.group(Kind::Model).is_some();
-                let has_settings = snap.options.group(Kind::Effort).is_some()
-                    || snap.options.group(Kind::Speed).is_some();
+                let has_settings = snap.options.controls().next().is_some();
                 if !has_models && !has_settings {
                     BodyView::State(StateCard {
                         icon: snap.session_mark,
@@ -1440,7 +1480,10 @@ pub(super) fn build_trigger(snap: &SessionSnapshot<'_>, width: f32, t: Theme) ->
 
     if let Some(checked) = snap.checked {
         let label = checked
-            .label(false)
+            .models
+            .iter()
+            .find(|choice| Some(&choice.id) == checked.model.as_ref())
+            .map(draft_display_name)
             .unwrap_or_else(|| {
                 if checked.models.is_empty() {
                     checked.name.as_str()
@@ -1553,6 +1596,23 @@ mod tests {
         assert_eq!(wide.height, 386.);
         assert_eq!(wide.rail_width, 48.);
         assert!(!wide.compact);
+        assert_eq!(wide.main_model_cap(2), 5);
+        assert_eq!(
+            PickerLayout {
+                height: 369.,
+                ..wide
+            }
+            .main_model_cap(2),
+            4
+        );
+        assert_eq!(
+            PickerLayout {
+                height: 300.,
+                ..wide
+            }
+            .main_model_cap(2),
+            3
+        );
 
         let small = PickerLayout::compute(280., 300., 360.);
         assert_eq!(small.width, 284.);
@@ -1716,6 +1776,7 @@ mod tests {
         let groups = [
             Group {
                 kind: Kind::Effort,
+                toggle: None,
                 disabled: false,
                 choices: vec![
                     Item {
@@ -1734,6 +1795,7 @@ mod tests {
             },
             Group {
                 kind: Kind::Speed,
+                toggle: Some(true),
                 disabled: false,
                 choices: vec![
                     Item {
@@ -1856,25 +1918,36 @@ mod tests {
         );
         assert_eq!(partition_models(3, Some(0), 6), (vec![0, 1, 2], vec![]));
 
-        let toggle_group = Group {
+        let toggle = Group {
             kind: Kind::Speed,
+            toggle: Some(true),
             disabled: false,
-            choices: vec![
-                Item {
-                    name: "标准".into(),
-                    selected: false,
+            choices: ["标准", "快速"]
+                .map(|label| Item {
+                    name: label.to_string(),
+                    selected: label == "快速",
                     pending: false,
                     full_access: false,
-                },
-                Item {
-                    name: "快速".into(),
-                    selected: true,
-                    pending: false,
-                    full_access: false,
-                },
-            ],
+                })
+                .into(),
         };
-        assert_eq!(is_fast_mode_toggle(&toggle_group), Some((0, 1, true)));
+        let mut draft = base_draft(None);
+        let options = [toggle];
+        draft.options = OptionsView::Ready(&options);
+        assert_eq!(
+            draft.active_speed_badge(),
+            Some(("快速", SpeedTone::Accent))
+        );
+
+        let gateway = Choice {
+            id: "kettu-provider:relay/codex/gpt-6.1-terra".into(),
+            name: "Relay · GPT-6.1 Terra".into(),
+            full_access: false,
+        };
+        assert_eq!(
+            draft_model_label(&gateway),
+            ("GPT-6.1 Terra", Some("Relay · codex/gpt-6.1-terra".into()))
+        );
     }
 
     #[test]

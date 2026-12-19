@@ -2,9 +2,9 @@
 use super::model::{
     BodyView, DotTone, FlyoutLayout, FlyoutSide, HeaderTagTone, HeaderView, ModelRating,
     OptionsView, PickerContext, PickerLayout, RailItem, RectF, SessionSnapshot, SpeedTone,
-    StateCard, StateCardAction, build_header, build_rail, classify_body, is_fast_mode_toggle,
-    model_mark, model_rating, partition_models, plan_header_meta, show_model_filter,
-    speed_badge_tone, split_qualifier,
+    StateCard, StateCardAction, build_header, build_rail, classify_body, draft_display_name,
+    draft_model_label, model_mark, model_rating, partition_models, plan_header_meta,
+    show_model_filter, speed_badge_tone, split_qualifier,
 };
 use crate::{
     Page, Workbench,
@@ -158,7 +158,6 @@ struct RowStyle<'a> {
     highlighted: bool,
     hovered: bool,
     lit: bool,
-    dimmed: bool,
     pending: bool,
     disabled: bool,
 }
@@ -196,7 +195,7 @@ fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
         .w_full()
         .flex_shrink_0()
         .px(px(8.))
-        .py(px(5.))
+        .py(px(4.))
         .gap(px(10.))
         .rounded(px(6.))
         .aria_label(SharedString::new(style.title))
@@ -207,7 +206,6 @@ fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
             d.shadow(inset_ring(t.c("focus-ring-color")))
         })
         .when(style.disabled, |d| d.role(gpui::Role::Group).opacity(0.55))
-        .when(!style.disabled && style.dimmed, |d| d.opacity(0.68))
         .when(!style.disabled, |d| {
             d.cursor_pointer()
                 .role(gpui::Role::Button)
@@ -233,7 +231,6 @@ fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
             col()
                 .min_w_0()
                 .flex_1()
-                .gap(px(1.))
                 .child(
                     row()
                         .min_w_0()
@@ -245,7 +242,7 @@ fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
                                 .truncate()
                                 .text_size(px(t.ui))
                                 .line_height(px(18.))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.c("text-primary"))
                                 .child(style.title.to_owned()),
                         )
@@ -265,7 +262,11 @@ fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
                             )
                         })
                         .when(style.selected, |d| {
-                            d.child(icon("Tick02Icon", 14., t.c("control-on")))
+                            d.child(div().flex_shrink_0().child(icon(
+                                "Tick02Icon",
+                                14.,
+                                t.c("control-on"),
+                            )))
                         }),
                 )
                 .when_some(style.subtitle, |d, sub| {
@@ -401,7 +402,7 @@ impl Workbench {
             snap.checked = preview.checked.as_deref();
             snap.slot_error = preview.error.as_deref();
             snap.checking = snap.checked.is_none() && snap.slot_error.is_none();
-            snap.options = OptionsView::Ready(&[]);
+            snap.options = OptionsView::from_state(session.picker_option_state());
         }
 
         // Load options lazily when a checked draft or active session has not fetched them yet.
@@ -414,7 +415,7 @@ impl Workbench {
                 let _ = view.update(cx, |this, cx| {
                     if this.active == id
                         && this.composer.open_menu == Some(ComposerMenu::Model)
-                        && this.sessions[id].option_state().is_none()
+                        && this.sessions[id].picker_option_state().is_none()
                     {
                         this.load_options(cx);
                     }
@@ -423,16 +424,18 @@ impl Workbench {
         }
 
         let rail_items = build_rail(&snap, t);
-        let token = session.option_state().map_or(0, |s| s.token);
+        let token = session.picker_option_state().map_or(0, |s| s.token);
         let rail_loading = snap.is_draft && snap.live_agents.is_none() && rail_items.is_empty();
 
         let body = classify_body(&snap, t);
-        let settings_rows = self.count_settings_rows(&snap, &body);
+        let settings_rows = self.count_settings_rows(&snap, &body, layout);
+        let main_cap = layout.main_model_cap(settings_rows);
+        self.composer.model_picker.main_cap.set(main_cap);
         let (right, flyout_items) = self.render_picker_right_column(
             id,
             &snap,
             &body,
-            settings_rows,
+            main_cap,
             token,
             layout,
             placement.flyout.side,
@@ -456,6 +459,16 @@ impl Workbench {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
+            .child(rail)
+            .child(right);
+
+        let flyout =
+            flyout_items.filter(|items| self.composer.model_picker.more_open && !items.is_empty());
+        let mut left = placement.left;
+        let mut container = row()
+            .relative()
+            .items_end()
+            .gap(px(6.))
             .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                 if this.composer.open_menu == Some(ComposerMenu::Model) {
                     this.composer.dismissed_at = Some((ComposerMenu::Model, ev.position));
@@ -463,23 +476,18 @@ impl Workbench {
                     cx.notify();
                 }
             }))
-            .child(rail)
-            .child(right);
-
-        let show_flyout = self.composer.model_picker.more_open
-            && flyout_items.as_ref().is_some_and(|items| !items.is_empty());
-
-        let container = div().relative().child(surface).when(show_flyout, |d| {
-            if let Some(items) = flyout_items {
-                d.child(self.render_more_flyout(id, items, layout, placement.flyout, cx))
-            } else {
-                d
+            .child(surface);
+        if let Some(items) = flyout {
+            if placement.flyout.side == FlyoutSide::Left {
+                left -= placement.flyout.width + 6.;
+                container = container.flex_row_reverse();
             }
-        });
+            container = container.child(self.render_more_flyout(id, items, placement.flyout, cx));
+        }
 
         deferred(
             anchored()
-                .position(point(px(placement.left), px(placement.top)))
+                .position(point(px(left), px(placement.top)))
                 .anchor(Anchor::TopLeft)
                 .snap_to_window_with_margin(px(8.))
                 .child(container),
@@ -488,26 +496,24 @@ impl Workbench {
         .into_any_element()
     }
 
-    fn count_settings_rows(&self, snap: &SessionSnapshot<'_>, body: &BodyView<'_>) -> usize {
-        match body {
-            BodyView::DraftModels { .. } => match snap.options {
-                OptionsView::Missing
-                | OptionsView::Loading
-                | OptionsView::Saving
-                | OptionsView::Failed(_) => 1,
-                OptionsView::Ready(_) => [Kind::Effort, Kind::Speed]
-                    .into_iter()
-                    .filter(|&k| snap.options.group(k).is_some())
-                    .count(),
-            },
-            BodyView::SessionReady {
-                has_settings: true, ..
-            } => [Kind::Effort, Kind::Speed]
-                .into_iter()
-                .filter(|&k| snap.options.group(k).is_some())
-                .count(),
-            _ => 0,
+    fn count_settings_rows(
+        &self,
+        snap: &SessionSnapshot<'_>,
+        body: &BodyView<'_>,
+        layout: PickerLayout,
+    ) -> usize {
+        if matches!(body, BodyView::DraftModels { .. })
+            && !matches!(snap.options, OptionsView::Ready(_))
+        {
+            return 1;
         }
+        let toggles = snap
+            .options
+            .controls()
+            .filter(|g| g.toggle.is_some())
+            .count();
+        snap.options.controls().count() - toggles
+            + toggles.div_ceil(if layout.width >= 360. { 2 } else { 1 })
     }
 
     fn render_picker_rail(
@@ -615,7 +621,7 @@ impl Workbench {
                             d.child(
                                 div()
                                     .absolute()
-                                    .left(px(2.))
+                                    .left(px(0.))
                                     .w(px(3.))
                                     .h(px(14.))
                                     .rounded_full()
@@ -656,6 +662,7 @@ impl Workbench {
                     .child(icon("Settings02Icon", 16., t.c("icon-default"))),
             );
 
+        let roles = t.tr("Agent roles", "智能体角色");
         col()
             .w(px(layout.rail_width))
             .h_full()
@@ -664,6 +671,36 @@ impl Workbench {
             .justify_between()
             .border_r_1()
             .border_color(t.c("border-subtle"))
+            .when(!layout.compact && self.sessions[id].is_draft(), |rail| {
+                rail.child(
+                    col()
+                        .items_center()
+                        .pt(px(6.))
+                        .gap(px(5.))
+                        .child(
+                            row()
+                                .id("live-roles")
+                                .size(px(layout.slot_size))
+                                .justify_center()
+                                .rounded(px(8.))
+                                .role(gpui::Role::Button)
+                                .aria_label(roles)
+                                .cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                                .hover(|s| s.bg(t.c("bg-hover")))
+                                .tooltip(move |window, cx| Tooltip::new(roles).build(window, cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.composer.open_menu = None;
+                                    this.settings.open_section(SectionId::Roles);
+                                    this.navigate(Page::Settings, window, cx);
+                                }))
+                                .child(icon("UserStar01Icon", 16., t.c("icon-default"))),
+                        )
+                        .child(div().w(px(24.)).h(px(1.)).bg(t.c("border-subtle"))),
+                )
+            })
             .child(list)
             .child(manage_btn)
     }
@@ -674,7 +711,7 @@ impl Workbench {
         id: usize,
         snap: &SessionSnapshot<'a>,
         body: &BodyView<'a>,
-        settings_rows: usize,
+        main_cap: usize,
         token: u32,
         layout: PickerLayout,
         flyout_side: FlyoutSide,
@@ -696,7 +733,8 @@ impl Workbench {
         let header = build_header(snap, plan_tier, quota_tag, t);
 
         let (any_rated, lit_name) = self.inspect_body_models(snap, body);
-        let show_strength_cols = layout.show_bars() && any_rated;
+        let show_strength_cols =
+            layout.show_bars() && any_rated && self.composer.model_picker.hovered_model.is_some();
 
         let head =
             self.render_picker_head(id, snap.agent_id, &header, show_strength_cols, layout, cx);
@@ -715,7 +753,7 @@ impl Workbench {
                     agent_id,
                     choices,
                     *selected,
-                    settings_rows,
+                    main_cap,
                     layout,
                     flyout_side,
                     cx,
@@ -738,7 +776,7 @@ impl Workbench {
                         group,
                         snap.running,
                         token,
-                        settings_rows,
+                        main_cap,
                         layout,
                         flyout_side,
                         cx,
@@ -808,7 +846,7 @@ impl Workbench {
                     .and_then(|idx| choices.get(idx))
                     .or_else(|| selected.and_then(|sel| choices.iter().find(|c| c.id == sel)))
                     .or_else(|| choices.first())
-                    .map(|c| c.name.clone());
+                    .map(|c| draft_model_label(c).1.unwrap_or_else(|| c.name.clone()));
                 (any_rated, lit)
             }
             BodyView::SessionReady {
@@ -823,7 +861,7 @@ impl Workbench {
                         .and_then(|idx| group.choices.get(idx))
                         .or_else(|| group.choices.iter().find(|c| c.selected))
                         .or_else(|| group.choices.first())
-                        .map(|c| c.name.clone());
+                        .map(|c| split_qualifier(&c.name).1.unwrap_or(&c.name).to_owned());
                     (any_rated, lit)
                 } else {
                     (false, snap.host_model.map(str::to_owned))
@@ -878,32 +916,38 @@ impl Workbench {
                         .child(icon("SquareLock02Icon", 11.5, t.c("text-tertiary"))),
                 )
             })
-            .when_some(header.subtitle.as_ref(), |d, sub| {
-                d.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(sub_color)
-                        .child(format!("· {sub}")),
-                )
-            })
-            .when_some(header.quota_tag.as_ref(), |d, (tag, tone)| {
-                let color = match tone {
-                    HeaderTagTone::Muted => t.c("text-tertiary"),
-                    HeaderTagTone::Accent => t.c("control-on"),
-                    HeaderTagTone::Attention => t.c("attention"),
-                    HeaderTagTone::Danger => t.c("danger"),
-                };
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color)
-                        .child(tag.clone()),
-                )
-            });
+            .when_some(
+                header.subtitle.as_ref().filter(|_| !show_strength_cols),
+                |d, sub| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(sub_color)
+                            .child(format!("· {sub}")),
+                    )
+                },
+            )
+            .when_some(
+                header.quota_tag.as_ref().filter(|_| !show_strength_cols),
+                |d, (tag, tone)| {
+                    let color = match tone {
+                        HeaderTagTone::Muted => t.c("text-tertiary"),
+                        HeaderTagTone::Accent => t.c("control-on"),
+                        HeaderTagTone::Attention => t.c("attention"),
+                        HeaderTagTone::Danger => t.c("danger"),
+                    };
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(tag.clone()),
+                    )
+                },
+            );
 
         let mut head = row()
             .h(px(30.))
@@ -993,7 +1037,7 @@ impl Workbench {
         agent_id: &str,
         choices: &[Choice],
         selected: Option<&str>,
-        settings_rows: usize,
+        main_cap: usize,
         layout: PickerLayout,
         flyout_side: FlyoutSide,
         cx: &mut Context<Self>,
@@ -1068,11 +1112,7 @@ impl Workbench {
                 .collect();
             (matched, Vec::new())
         } else {
-            partition_models(
-                choices.len(),
-                selected_idx,
-                layout.main_model_cap(settings_rows),
-            )
+            partition_models(choices.len(), selected_idx, main_cap)
         };
 
         let pointing = picker.hovered_model.or(picker.highlighted);
@@ -1100,8 +1140,7 @@ impl Workbench {
                 let highlighted = self.model_highlighted(index);
                 let hovered = picker.hovered_model == Some(index);
                 let lit = lit_index == Some(index);
-                let dimmed = pointing.is_some() && pointing != Some(index);
-                let (short_title, qualifier) = split_qualifier(&choice.name);
+                let (short_title, qualifier) = draft_model_label(choice);
                 let rating = model_rating(&choice.id, &choice.name);
                 let mark_name = model_mark(&choice.id, &choice.name, agent_id);
                 let key = choice.id.clone();
@@ -1113,14 +1152,13 @@ impl Workbench {
                     mark_name,
                     show_mark,
                     title: short_title,
-                    subtitle: qualifier,
+                    subtitle: qualifier.as_deref(),
                     rating,
                     show_bars,
                     selected: active,
                     highlighted,
                     hovered,
                     lit,
-                    dimmed,
                     pending: false,
                     disabled: false,
                 };
@@ -1248,7 +1286,7 @@ impl Workbench {
         group: &Group,
         running: bool,
         token: u32,
-        settings_rows: usize,
+        main_cap: usize,
         layout: PickerLayout,
         flyout_side: FlyoutSide,
         cx: &mut Context<Self>,
@@ -1281,11 +1319,7 @@ impl Workbench {
                 .collect();
             (matched, Vec::new())
         } else {
-            partition_models(
-                group.choices.len(),
-                selected_idx,
-                layout.main_model_cap(settings_rows),
-            )
+            partition_models(group.choices.len(), selected_idx, main_cap)
         };
 
         let pointing = picker.hovered_model.or(picker.highlighted);
@@ -1317,7 +1351,6 @@ impl Workbench {
                 let highlighted = self.model_highlighted(index);
                 let hovered = picker.hovered_model == Some(index);
                 let lit = lit_index == Some(index);
-                let dimmed = pointing.is_some() && pointing != Some(index);
                 let (short_title, qualifier) = split_qualifier(&choice.name);
                 let rating = model_rating("", &choice.name);
                 let mark_name = model_mark("", &choice.name, agent_id);
@@ -1335,7 +1368,6 @@ impl Workbench {
                     highlighted,
                     hovered,
                     lit,
-                    dimmed,
                     pending: choice.pending,
                     disabled: group.disabled,
                 };
@@ -1407,7 +1439,7 @@ impl Workbench {
         } else {
             "ArrowRight01Icon"
         };
-        div()
+        crate::ui::test_target(div(), "picker-more")
             .w_full()
             .flex_shrink_0()
             .px(px(4.))
@@ -1417,7 +1449,7 @@ impl Workbench {
                 row()
                     .id("live-more-models")
                     .w_full()
-                    .h(px(32.))
+                    .h(px(30.))
                     .px(px(8.))
                     .gap(px(8.))
                     .rounded(px(6.))
@@ -1443,6 +1475,7 @@ impl Workbench {
                             } else {
                                 t.c("text-secondary")
                             })
+                            .underline()
                             .child(label),
                     )
                     .child(
@@ -1460,7 +1493,6 @@ impl Workbench {
         &self,
         id: usize,
         items: FlyoutItems<'_>,
-        layout: PickerLayout,
         flyout: FlyoutLayout,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1490,6 +1522,7 @@ impl Workbench {
                     let active = self.sessions[id].live.preview.is_none()
                         && selected == Some(choice.id.as_str());
                     let mark_name = model_mark(&choice.id, &choice.name, agent_id);
+                    let display = draft_display_name(choice);
                     let tip = model_tooltip(
                         &choice.name,
                         None,
@@ -1501,6 +1534,7 @@ impl Workbench {
                     list = list.child(
                         row()
                             .id(("live-more-choice", index))
+                            .when(self.model_highlighted(index), |d| d.bg(t.c("bg-selected")))
                             .w_full()
                             .min_h(px(32.))
                             .flex_shrink_0()
@@ -1549,7 +1583,7 @@ impl Workbench {
                                     .text_size(px(t.ui))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.c("text-primary"))
-                                    .child(choice.name.clone()),
+                                    .child(display.to_owned()),
                             )
                             .when(active, |d| {
                                 d.child(icon("Tick02Icon", 14., t.c("control-on")))
@@ -1581,6 +1615,7 @@ impl Workbench {
                     list = list.child(
                         row()
                             .id(("live-more-model", index))
+                            .when(self.model_highlighted(index), |d| d.bg(t.c("bg-selected")))
                             .w_full()
                             .min_h(px(32.))
                             .flex_shrink_0()
@@ -1641,15 +1676,9 @@ impl Workbench {
 
         col()
             .id("live-more-flyout")
-            .absolute()
-            .bottom(px(34.))
-            .when(flyout.side == FlyoutSide::Right, |d| {
-                d.left(px(layout.width + 6.))
+            .when(flyout.side == FlyoutSide::Inside, |d| {
+                d.absolute().bottom(px(0.)).right(px(6.))
             })
-            .when(flyout.side == FlyoutSide::Left, |d| {
-                d.right(px(layout.width + 6.))
-            })
-            .when(flyout.side == FlyoutSide::Inside, |d| d.right(px(6.)))
             .w(px(flyout.width))
             .p(px(4.))
             .rounded(px(10.))
@@ -1663,7 +1692,11 @@ impl Workbench {
                 cx.stop_propagation();
             })
             .child(self.model_filter_bar())
-            .child(list)
+            .child(div().relative().child(list).child(crate::ui::scrollbar(
+                "picker-more-scroll",
+                &self.composer.model_picker.more_scroll,
+                t,
+            )))
             .children(self.custom_model_button(id, cx))
     }
 
@@ -1966,33 +1999,38 @@ impl Workbench {
         layout: PickerLayout,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let effort = snap.options.group(Kind::Effort);
-        let speed = snap.options.group(Kind::Speed);
-        if effort.is_none() && speed.is_none() {
-            return None;
-        }
         let t = self.theme;
-        Some(
-            col()
-                .flex_shrink_0()
-                .px(px(4.))
-                .py(px(4.))
-                .gap(px(2.))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .when_some(effort, |d, group| {
-                    d.child(self.render_effort_row(id, group, token, cx))
-                })
-                .when_some(speed, |d, group| {
-                    if let Some((off_idx, on_idx, is_on)) = is_fast_mode_toggle(group) {
-                        d.child(self.render_fast_mode_switch_row(
-                            id, group, off_idx, on_idx, is_on, token, cx,
-                        ))
-                    } else {
-                        d.child(self.render_speed_segmented_row(id, group, token, layout, cx))
-                    }
-                }),
-        )
+        let toggles: Vec<_> = snap
+            .options
+            .controls()
+            .filter(|g| g.toggle.is_some())
+            .collect();
+        snap.options.controls().next()?;
+        let columns = if layout.width >= 360. { 2 } else { 1 };
+        let mut controls = col()
+            .flex_shrink_0()
+            .px(px(4.))
+            .py(px(2.))
+            .border_t_1()
+            .border_color(t.c("border-subtle"));
+        if let Some(group) = snap.options.group(Kind::Effort) {
+            controls = controls.child(self.render_effort_row(id, group, token, cx));
+        }
+        for group in snap
+            .options
+            .controls()
+            .filter(|g| g.toggle.is_none() && g.kind != Kind::Effort)
+        {
+            controls = controls.child(self.render_select_row(id, group, token, layout, cx));
+        }
+        for pair in toggles.chunks(columns) {
+            let mut line = row().w_full().gap(px(6.));
+            for group in pair {
+                line = line.child(self.render_switch(id, group, token, cx));
+            }
+            controls = controls.child(line);
+        }
+        Some(controls)
     }
 
     fn render_effort_row(
@@ -2019,7 +2057,7 @@ impl Workbench {
             self.settings.effort_style,
             EffortOptions {
                 id: "live-effort-row",
-                label: t.tr("Thinking Level", "思考强度"),
+                label: t.tr("Effort", "思考强度"),
                 levels: &levels,
                 active,
                 disabled: group.disabled,
@@ -2079,31 +2117,46 @@ impl Workbench {
             .child(control)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_fast_mode_switch_row(
+    fn render_switch(
         &self,
         id: usize,
         group: &Group,
-        off_idx: usize,
-        on_idx: usize,
-        is_on: bool,
         token: u32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
-        let label = t.tr("Fast mode", "快速模式");
-        let target_idx = if is_on { off_idx } else { on_idx };
+        let (key, label, glyph, hint) = match group.kind {
+            Kind::Ultracode => (
+                "live-ultracode-toggle",
+                "Ultracode",
+                "WorkflowSquare01Icon",
+                PickerHint::Ultracode,
+            ),
+            Kind::Thinking => (
+                "live-thinking-toggle",
+                t.tr("Thinking", "思考"),
+                "AiBrain01Icon",
+                PickerHint::Thinking,
+            ),
+            _ => (
+                "live-speed-toggle",
+                t.tr("Fast mode", "快速模式"),
+                "FlashIcon",
+                PickerHint::Speed,
+            ),
+        };
+        let is_on = group.toggle == Some(true);
         let pick = Pick {
             token,
-            kind: Kind::Speed,
-            index: target_idx,
+            kind: group.kind,
+            index: usize::from(!is_on),
         };
-
-        row()
-            .id("live-speed-toggle")
-            .h(px(32.))
-            .w_full()
-            .flex_shrink_0()
+        let ultra = group.kind == Kind::Ultracode && is_on;
+        crate::ui::test_target(row(), key)
+            .id(key)
+            .h(px(30.))
+            .flex_1()
+            .min_w_0()
             .px(px(8.))
             .gap(px(10.))
             .rounded(px(6.))
@@ -2118,15 +2171,14 @@ impl Workbench {
                     .tab_stop(true)
                     .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
                     .hover(|s| s.bg(t.c("bg-selected")))
-                    .on_hover(cx.listener(|this, is_hovered, _, cx| {
+                    .on_hover(cx.listener(move |this, is_hovered, _, cx| {
                         if *is_hovered {
-                            this.composer.model_picker.hint = Some(PickerHint::Speed);
+                            this.composer.model_picker.hint = Some(hint);
                             this.composer.model_picker.hovered_model = None;
-                            cx.notify();
-                        } else if this.composer.model_picker.hint == Some(PickerHint::Speed) {
+                        } else if this.composer.model_picker.hint == Some(hint) {
                             this.composer.model_picker.hint = None;
-                            cx.notify();
                         }
+                        cx.notify();
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.active != id || this.composer.open_menu != Some(ComposerMenu::Model)
@@ -2143,7 +2195,7 @@ impl Workbench {
                     .flex_shrink_0()
                     .justify_center()
                     .child(icon(
-                        "FlashIcon",
+                        glyph,
                         16.,
                         if is_on {
                             t.c("control-on")
@@ -2158,7 +2210,12 @@ impl Workbench {
                     .min_w_0()
                     .truncate()
                     .text_size(px(t.ui))
-                    .text_color(t.c("text-primary"))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if ultra {
+                        t.c("composer-ultra-text")
+                    } else {
+                        t.c("text-primary")
+                    })
                     .child(label),
             )
             .child(
@@ -2179,7 +2236,7 @@ impl Workbench {
             )
     }
 
-    fn render_speed_segmented_row(
+    fn render_select_row(
         &self,
         id: usize,
         group: &Group,
@@ -2189,6 +2246,12 @@ impl Workbench {
     ) -> Stateful<Div> {
         let t = self.theme;
         let queued = group.choices.iter().any(|c| c.pending);
+        let context = group.kind == Kind::Context;
+        let (key, row_key, hint) = if context {
+            ("live-context", "live-context-row", PickerHint::Context)
+        } else {
+            ("live-speed", "live-speed-row", PickerHint::Speed)
+        };
         let thumb_border = segment_thumb_border(t);
         let wrap = group.choices.len() > 4 || (layout.compact && group.choices.len() > 3);
 
@@ -2204,11 +2267,12 @@ impl Workbench {
             .children(group.choices.iter().enumerate().map(|(index, choice)| {
                 let pick = Pick {
                     token,
-                    kind: Kind::Speed,
+                    kind: group.kind,
                     index,
                 };
                 let unchanged = choice.pending || (choice.selected && !queued);
-                let intense = speed_badge_tone(&choice.name) == Some(SpeedTone::Intense);
+                let intense =
+                    !context && speed_badge_tone(&choice.name) == Some(SpeedTone::Intense);
                 let fg = if choice.pending {
                     t.c("control-on")
                 } else if choice.selected && intense {
@@ -2220,7 +2284,7 @@ impl Workbench {
                 };
 
                 row()
-                    .id(("live-speed", index))
+                    .id((key, index))
                     .flex_1()
                     .min_w(px(if wrap { 54. } else { 0. }))
                     .h(px(20.))
@@ -2278,7 +2342,7 @@ impl Workbench {
             }));
 
         row()
-            .id("live-speed-row")
+            .id(row_key)
             .min_h(px(32.))
             .w_full()
             .flex_shrink_0()
@@ -2286,12 +2350,12 @@ impl Workbench {
             .gap(px(8.))
             .rounded(px(6.))
             .items_center()
-            .on_hover(cx.listener(|this, is_hovered, _, cx| {
+            .on_hover(cx.listener(move |this, is_hovered, _, cx| {
                 if *is_hovered {
-                    this.composer.model_picker.hint = Some(PickerHint::Speed);
+                    this.composer.model_picker.hint = Some(hint);
                     this.composer.model_picker.hovered_model = None;
                     cx.notify();
-                } else if this.composer.model_picker.hint == Some(PickerHint::Speed) {
+                } else if this.composer.model_picker.hint == Some(hint) {
                     this.composer.model_picker.hint = None;
                     cx.notify();
                 }
@@ -2302,7 +2366,11 @@ impl Workbench {
                     .h(px(20.))
                     .flex_shrink_0()
                     .justify_center()
-                    .child(icon("FlashIcon", 16., t.c("icon-default"))),
+                    .child(icon(
+                        if context { "Layers01Icon" } else { "FlashIcon" },
+                        16.,
+                        t.c("icon-default"),
+                    )),
             )
             .child(track)
     }
@@ -2322,6 +2390,14 @@ impl Workbench {
                     "强度越高，思考越久，消耗的套餐额度也越多 · Alt+E",
                 )
                 .into(),
+            Some(PickerHint::Ultracode) => t
+                .tr(
+                    "Ultracode workflows for large tasks",
+                    "Ultracode · 用于大型任务的工作流",
+                )
+                .into(),
+            Some(PickerHint::Thinking) => t.tr("Thinking", "思考").into(),
+            Some(PickerHint::Context) => t.tr("Context window", "上下文窗口").into(),
             Some(PickerHint::Speed) => t
                 .tr(
                     "Faster responses, uses more of your plan",

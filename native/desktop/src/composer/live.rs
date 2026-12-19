@@ -1,7 +1,7 @@
 //! Drafts choose an agent. An open conversation can only change its own host options.
 mod model;
 mod picker;
-pub(super) use model::{model_rating, show_model_filter};
+pub(super) use model::{model_rating, partition_models, show_model_filter};
 pub(super) use picker::render_rating_bars;
 
 use self::model::{DotTone, SessionSnapshot, SpeedTone, build_trigger};
@@ -280,7 +280,7 @@ impl Workbench {
                 div()
                     .min_w_0()
                     .text_color(if model_open {
-                        t.c("composer-ink")
+                        t.c("control-on")
                     } else if trig.muted_label {
                         t.c("composer-muted")
                     } else {
@@ -323,6 +323,23 @@ impl Workbench {
                         ),
                 )
             })
+            .when(
+                width >= 400.
+                    && snap
+                        .options
+                        .group(Kind::Ultracode)
+                        .is_some_and(|g| g.toggle == Some(true)),
+                |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("composer-ultra-text"))
+                            .child("Ultracode"),
+                    )
+                },
+            )
             .when_some(trig.effort, |d, level| {
                 d.child(
                     div()

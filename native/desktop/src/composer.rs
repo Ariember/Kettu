@@ -3553,6 +3553,8 @@ impl Workbench {
         }
         if focused && self.live.is_some() && self.composer.open_menu == Some(ComposerMenu::Model) {
             self.prepare_model_picker(window, cx);
+        } else if self.sessions[index].live.preview.is_some() {
+            self.sessions[index].live.preview = None;
         }
         if focused && self.composer.open_menu == Some(ComposerMenu::Project) {
             self.prepare_project_picker(window, cx);

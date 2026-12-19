@@ -47,18 +47,32 @@ pub(super) fn agents() -> Value {
         "agents": [
             {"id":"codex","name":"Codex","state":"available","models":[],"modes":[]},
             {"id":"antigravity","name":"Google Antigravity","state":"unchecked","models":[],"modes":[]},
-            {"id":"claude-code","name":"Claude Code","state":"auth_required","models":[],"modes":[]},
+            {"id":"claude-code","name":"Claude Code","state":"available","models":[],"modes":[]},
             {"id":"devin","name":"Devin","state":"missing","models":[],"modes":[]}
         ]
     })
 }
 
-pub(super) fn draft_options() -> Value {
+pub(super) fn draft_options(data: &Value) -> Value {
     let choices: Vec<_> = ["Low", "Medium", "High", "Extra High"]
         .iter()
         .map(|name| json!({"name":name,"selected":*name == "High","pending":false}))
         .collect();
-    json!({"revision":"draft","groups":[{"kind":"effort","disabled":false,"choices":choices}]})
+    let mut groups = vec![json!({"kind":"effort","disabled":false,"choices":choices})];
+    if data["model"] == "opus" {
+        assert!(data["preview"].is_number());
+        if data["action"] == "setDraft" {
+            assert_eq!(data["kind"], "ultracode");
+            assert_eq!(data["index"], 1);
+        }
+        for kind in ["speed", "ultracode"] {
+            let on = data["kind"] == kind;
+            groups.push(json!({"kind":kind,"disabled":false,"toggle":on,"choices":[
+                {"name":"Standard","selected":!on,"pending":false},{"name":"Fast","selected":on,"pending":false}
+            ]}));
+        }
+    }
+    json!({"revision":"draft","groups":groups})
 }
 
 pub(super) fn search() -> Value {
@@ -73,7 +87,8 @@ pub(super) fn options() -> Value {
         |name: &str, selected: bool| json!({"name":name,"selected":selected,"pending":false});
     json!({"revision":"first","groups":[
         {"kind":"model","disabled":false,"choices":[choice("Codex",true),choice("Codex Mini",false)]},
-        {"kind":"effort","disabled":false,"choices":[choice("Medium",true),choice("High",false)]}
+        {"kind":"effort","disabled":false,"choices":[choice("Medium",true),choice("High",false)]},
+        {"kind":"speed","disabled":false,"choices":[choice("Standard",false),choice("Fast",false),choice("Ultrafast",true)]}
     ]})
 }
 
@@ -103,6 +118,27 @@ impl Chat {
                 model,
             } => {
                 assert_eq!(project, PROJECT);
+                if agent == "claude-code" {
+                    assert!(preview);
+                    send(json!({"op":"agent","id":id,"token":token,"agent":{
+                        "id":agent,"name":"Claude Code","state":"available","modes":[],"model":"opus","models":[
+                            {"id":"astra","name":"GPT-6.3 Astra (ChatGPT · via magpie)"},
+                            {"id":"sonnet","name":"Claude Sonnet (Sonnet · via magpie)"},
+                            {"id":"opus","name":"devin/claude-opus-5-5[1m] (Haiku · via magpie)"},
+                            {"id":"kettu-provider:local/codex/gpt-6.2-astra","name":"127.0.0.1:3425 · GPT-6.2 Astra"},
+                            {"id":"kettu-provider:local/codex/gpt-6.2-sol","name":"127.0.0.1:3425 · GPT-6.2 Sol"},
+                            {"id":"terra","name":"GPT-6.1 Terra"},
+                            {"id":"sol","name":"GPT-6.1 Sol"},
+                            {"id":"haiku","name":"Claude Haiku"},
+                            {"id":"gemini","name":"Gemini 4 Neon"},
+                            {"id":"carbon","name":"Gemini 4 Carbon"},
+                            {"id":"luna","name":"GPT-6 Luna"},
+                            {"id":"astra-6","name":"GPT-6 Astra"},
+                            {"id":"sol-6","name":"GPT-6 Sol"}
+                        ]
+                    }}));
+                    return;
+                }
                 if agent == "codex" {
                     assert_eq!(preview, accept.is_none());
                     if !preview {
@@ -386,6 +422,43 @@ pub(super) async fn exercise(
     })
     .await?;
     cx.update(|_, cx| assert!(view.read(cx).composer.value(cx).is_empty()))?;
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.toggle_composer_menu(ComposerMenu::Model, Default::default(), cx);
+            app.preview_agent("claude-code".into(), cx);
+        })
+    })?;
+    let ultra = |app: &Workbench| {
+        let state = app.sessions[app.active].picker_option_state()?;
+        let Phase::Ready(menu) = &state.phase else {
+            return None;
+        };
+        menu.groups
+            .iter()
+            .find(|g| g.kind == crate::host::live::options::Kind::Ultracode)?
+            .toggle
+    };
+    wait_for("Claude preview controls", view, cx, |app| {
+        ultra(app) == Some(false)
+    })
+    .await?;
+    frame(path, "claude-models", cx).await?;
+    hit("live-ultracode-toggle", cx).await?;
+    wait_for("Ultracode enabled in preview", view, cx, |app| {
+        ultra(app) == Some(true) && app.composer.open_menu == Some(ComposerMenu::Model)
+    })
+    .await?;
+    hit("picker-more", cx).await?;
+    frame(path, "more-models", cx).await?;
+    key("escape", cx).await?;
+    cx.update(|_, cx| assert_eq!(view.read(cx).composer.open_menu, Some(ComposerMenu::Model)))?;
+    key("escape", cx).await?;
+    wait_for("preview settings discarded", view, cx, |app| {
+        app.composer.open_menu.is_none()
+            && app.sessions[app.active].draft_effort() == Some("High")
+            && ultra(app).is_none()
+    })
+    .await?;
     for cancel in [true, false] {
         cx.update(|window, cx| {
             view.update(cx, |app, cx| {
