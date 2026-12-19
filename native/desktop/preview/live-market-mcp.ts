@@ -3,8 +3,14 @@
 // local folder paths, raw URLs, commands, args, env vars, secrets, session IDs, or logs.
 // Tool diff acceptance uses a Node-only one-shot handle + host-atomic SHA-256 diff digest check.
 import { randomBytes } from 'node:crypto'
+import { isAbsolute } from 'node:path'
 import type { McpStatus } from '@shared/agent-host'
-import type { MarketConnections, MarketKeyState } from '@shared/marketplace'
+import type {
+  ConnectStart,
+  MarketConnection,
+  MarketConnections,
+  MarketKeyState,
+} from '@shared/marketplace'
 import type { McpCheck } from '@shared/mcp-discovery'
 import {
   changedCount,
@@ -21,11 +27,17 @@ import {
   canonicalJsonString,
   toolDiffDigest,
 } from '../../../src/agent-host/mcp-router/tool-diff-digest'
+import { sanitizeDeviceVerificationLocation } from './live-market-calls'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
 
 const DIFF_HANDLE_RE = /^mcpdiff_[0-9a-f]{32}$/
 const REVIEW_TTL_MS = 10 * 60_000
+const BROWSER_OAUTH_TTL_MS = 10 * 60_000
+const OPEN_OAUTH_TTL_MS = 30_000
+const MAX_DEVICE_OAUTH_TTL_MS = 30 * 60_000
+const DEVICE_USER_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
+const MAX_LOGIN_ID_CHARS = 128
 const MAX_STAGED_REVIEWS = 32
 const MAX_INSTANCES = 32
 const MAX_DIFF_ITEMS = 40
@@ -67,6 +79,23 @@ export interface WireMcpToolDiff {
   truncated: boolean
 }
 
+export type WireMcpOAuthErrorCode =
+  | 'oauth_failed'
+  | 'oauth_expired'
+  | 'oauth_denied'
+  | 'browser_unavailable'
+  | 'oauth_invalid_response'
+
+export interface WireMcpOAuthState {
+  phase: 'starting' | 'waiting' | 'failed' | 'expired'
+  kind: 'browser' | 'device' | 'open' | null
+  openedOnHost: boolean
+  userCode: string | null
+  verificationLocation: string | null
+  expiresAt: number | null
+  errorCode: WireMcpOAuthErrorCode | null
+}
+
 export interface WireMcpDetail<TStatus, TTool> {
   kind: 'mcp'
   status: TStatus
@@ -81,6 +110,21 @@ export interface WireMcpDetail<TStatus, TTool> {
   instances: WireMcpInstance[]
   instancesError: boolean
   sessionState: WireMcpSessionState | null
+  oauth: WireMcpOAuthState | null
+}
+
+interface ActiveMcpOAuth {
+  // Host loginId stays strictly inside Node memory; never serialized to UI or logs.
+  loginId: string
+  serverId: string
+  phase: 'starting' | 'waiting'
+  kind: 'browser' | 'device' | 'open'
+  openedOnHost: boolean
+  userCode: string | null
+  verificationLocation: string | null
+  expiresAt: number
+  errorCode: WireMcpOAuthErrorCode | null
+  timer: ReturnType<typeof setTimeout> | null
 }
 
 interface StagedDiffReview {
@@ -104,6 +148,11 @@ export interface McpLifecycleHelpers<TStatus, TTool, TBuiltin> {
   ): TStatus | null
   projectMcpTool(tool: McpToolInfo): TTool | null
   projectBuiltinMcp(status: McpStatus | null): TBuiltin | null
+  emitOAuth?(
+    serverId: string,
+    connectionState: 'connected' | 'disconnected' | 'needs-reconnect' | 'error' | null,
+    oauth: WireMcpOAuthState | null,
+  ): void
 }
 
 export function isDiffReviewHandle(value: unknown): value is string {
@@ -176,9 +225,53 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function safeLoginId(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_LOGIN_ID_CHARS) {
+    return null
+  }
+  if (/[\p{Cc}\ud800-\udfff\s]/u.test(value)) return null
+  return value
+}
+
+function projectRawConnectionState(
+  conn: MarketConnection | undefined,
+): 'connected' | 'disconnected' | 'needs-reconnect' | 'error' | null {
+  if (!conn || typeof conn !== 'object') return null
+  if (
+    conn.state === 'connected' ||
+    conn.state === 'disconnected' ||
+    conn.state === 'needs-reconnect' ||
+    conn.state === 'error'
+  ) {
+    return conn.state
+  }
+  return null
+}
+
+function classifyOAuthError(
+  rawError?: string,
+  connection?: MarketConnection,
+): WireMcpOAuthErrorCode {
+  const hint =
+    typeof rawError === 'string' && rawError
+      ? rawError
+      : connection?.state === 'error'
+        ? connection.message
+        : connection?.state === 'needs-reconnect'
+          ? connection.reason
+          : ''
+  if (/expir|timed?\s*out/i.test(hint)) return 'oauth_expired'
+  if (/denied|cancel|declin|reject/i.test(hint)) return 'oauth_denied'
+  return 'oauth_failed'
+}
+
 export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
   private readonly knownServers = new Set<string>()
   private readonly stagedReviews = new Map<string, StagedDiffReview>()
+  private readonly activeOAuth = new Map<string, ActiveMcpOAuth>()
+  private readonly oauthOutcomes = new Map<string, WireMcpOAuthState>()
+  private readonly cancelledLogins = new Set<string>()
+  private closing = false
 
   constructor(
     private readonly ctx: ServiceContext,
@@ -214,6 +307,182 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
     } catch {
       return null
     }
+  }
+
+  private requireLocalProfile(): void {
+    let profile: unknown
+    try {
+      profile = this.ctx.profile
+    } catch {
+      throw new PreviewError('operation_restricted')
+    }
+    if (typeof profile !== 'string' || !isAbsolute(profile)) {
+      throw new PreviewError('operation_restricted')
+    }
+  }
+
+  private async ensureInstalledOAuthServer(serverId: string): Promise<{
+    insight: McpServerInsight
+    connections: MarketConnections
+    connection: MarketConnection
+  }> {
+    this.requireLocalProfile()
+    if (!this.helpers.isSafeMcpId(serverId)) {
+      throw new PreviewError('invalid_request')
+    }
+    const [insightRes, connectionsRes] = await Promise.allSettled([
+      this.ctx.port.request('market.mcpInsight', { serverId }),
+      this.ctx.port.request('market.connections', undefined),
+    ])
+    const insightS = settled(insightRes)
+    const connectionsS = settled(connectionsRes)
+    if (!insightS.ok || !connectionsS.ok) {
+      throw new PreviewError('request_failed')
+    }
+    const list = Array.isArray(insightS.value) ? insightS.value : []
+    const matched = list.find((entry) => entry.serverId === serverId)
+    if (!matched) {
+      this.knownServers.delete(serverId)
+      this.invalidateServerReviews(serverId)
+      this.clearOAuthMemory(serverId, true)
+      throw new PreviewError('not_found')
+    }
+    this.knownServers.add(serverId)
+
+    const connections = isRecord(connectionsS.value)
+      ? (connectionsS.value as MarketConnections)
+      : {}
+    const connection = Object.hasOwn(connections, serverId) ? connections[serverId] : undefined
+    if (!projectRawConnectionState(connection)) {
+      this.clearOAuthMemory(serverId, true)
+      throw new PreviewError('operation_restricted')
+    }
+    return { insight: matched, connections, connection: connection! }
+  }
+
+  private async refreshProjectedStatus(serverId: string): Promise<{
+    status: TStatus
+    connectionState: 'connected' | 'disconnected' | 'needs-reconnect' | 'error' | null
+  } | null> {
+    const [insightRes, connectionsRes, checksRes, toolChangesRes, keysRes] =
+      await Promise.allSettled([
+        this.ctx.port.request('market.mcpInsight', { serverId }),
+        this.ctx.port.request('market.connections', undefined),
+        this.ctx.port.request('market.mcpChecks', undefined),
+        this.ctx.port.request('market.mcpToolChanges', undefined),
+        this.ctx.port.request('market.keys', undefined),
+      ])
+    const insightS = settled(insightRes)
+    const matched = (Array.isArray(insightS.value) ? insightS.value : []).find(
+      (entry) => entry.serverId === serverId,
+    )
+    if (!matched) return null
+    const connections = isRecord(settled(connectionsRes).value)
+      ? (settled(connectionsRes).value as MarketConnections)
+      : {}
+    const checks = isRecord(settled(checksRes).value)
+      ? (settled(checksRes).value as Record<string, McpCheck>)
+      : {}
+    const toolChanges = Array.isArray(settled(toolChangesRes).value)
+      ? (settled(toolChangesRes).value as McpToolChanges[])
+      : []
+    const keys = isRecord(settled(keysRes).value) ? (settled(keysRes).value as MarketKeyState) : {}
+    const status = this.helpers.projectMcpStatus(matched, connections, checks, toolChanges, keys)
+    if (!status) return null
+    const connection = Object.hasOwn(connections, serverId) ? connections[serverId] : undefined
+    return {
+      status,
+      connectionState: projectRawConnectionState(connection),
+    }
+  }
+
+  private toWireOAuth(entry: ActiveMcpOAuth): WireMcpOAuthState {
+    return {
+      phase: entry.phase,
+      kind: entry.kind,
+      openedOnHost: entry.kind === 'browser' ? entry.openedOnHost : false,
+      userCode: entry.kind === 'device' ? entry.userCode : null,
+      verificationLocation: entry.kind === 'device' ? entry.verificationLocation : null,
+      expiresAt: entry.expiresAt,
+      errorCode: entry.errorCode,
+    }
+  }
+
+  private clearActiveTimer(entry: ActiveMcpOAuth): void {
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer)
+      entry.timer = null
+    }
+  }
+
+  private clearOAuthMemory(serverId: string, clearOutcome: boolean): ActiveMcpOAuth | null {
+    const active = this.activeOAuth.get(serverId) ?? null
+    if (active) {
+      this.clearActiveTimer(active)
+      active.userCode = null
+      this.activeOAuth.delete(serverId)
+    }
+    if (clearOutcome) {
+      this.oauthOutcomes.delete(serverId)
+    }
+    return active
+  }
+
+  private trackCancelledLogin(loginId: string): void {
+    if (this.cancelledLogins.size >= 64) {
+      const oldest = this.cancelledLogins.values().next().value
+      if (oldest) this.cancelledLogins.delete(oldest)
+    }
+    this.cancelledLogins.add(loginId)
+  }
+
+  private expireActiveOAuth(serverId: string): void {
+    const active = this.clearOAuthMemory(serverId, false)
+    if (!active) return
+    this.trackCancelledLogin(active.loginId)
+    void this.ctx.port.request('market.cancelConnect', { loginId: active.loginId }).catch(() => {})
+    const expired: WireMcpOAuthState = {
+      phase: 'expired',
+      kind: active.kind,
+      openedOnHost: false,
+      userCode: null,
+      verificationLocation: null,
+      expiresAt: null,
+      errorCode: 'oauth_expired',
+    }
+    this.oauthOutcomes.set(serverId, expired)
+    if (!this.closing) {
+      this.helpers.emitOAuth?.(serverId, null, expired)
+    }
+  }
+
+  private scheduleExpiry(
+    serverId: string,
+    loginId: string,
+    delayMs: number,
+  ): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(
+      () => {
+        const current = this.activeOAuth.get(serverId)
+        if (!current || current.loginId !== loginId) return
+        this.expireActiveOAuth(serverId)
+      },
+      Math.max(1, delayMs),
+    )
+    timer.unref?.()
+    return timer
+  }
+
+  oauthStateFor(serverId: string): WireMcpOAuthState | null {
+    const active = this.activeOAuth.get(serverId)
+    if (active) {
+      if (Date.now() >= active.expiresAt) {
+        this.expireActiveOAuth(serverId)
+        return this.oauthOutcomes.get(serverId) ?? null
+      }
+      return this.toWireOAuth(active)
+    }
+    return this.oauthOutcomes.get(serverId) ?? null
   }
 
   private async ensureKnownServer(serverId: string): Promise<McpServerInsight> {
@@ -440,6 +709,9 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
 
     const status = this.helpers.projectMcpStatus(matched, connections, checks, toolChanges, keys)
     if (!status) return null
+    if (!Object.hasOwn(connections, serverId)) {
+      this.clearOAuthMemory(serverId, true)
+    }
 
     const tools = Array.isArray(matched.tools)
       ? matched.tools
@@ -522,6 +794,7 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
       instances,
       instancesError: !instancesS.ok,
       sessionState,
+      oauth: this.oauthStateFor(serverId),
     }
   }
 
@@ -734,6 +1007,341 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
     }
   }
 
+  async connectMcpOAuth(serverId: string): Promise<{
+    action: 'connectMcpOAuth'
+    serverId: string
+    status: TStatus
+    oauth: WireMcpOAuthState | null
+  }> {
+    await this.ensureInstalledOAuthServer(serverId)
+    const previous = this.clearOAuthMemory(serverId, true)
+    if (previous) {
+      this.trackCancelledLogin(previous.loginId)
+    }
+
+    let start: ConnectStart
+    try {
+      start = await this.ctx.port.request('market.connect', {
+        serverId,
+        openOnHost: true,
+      })
+    } catch (error) {
+      if (isRecord(error) && error.code === 'not_found') {
+        this.knownServers.delete(serverId)
+        throw new PreviewError('not_found')
+      }
+      const failed: WireMcpOAuthState = {
+        phase: 'failed',
+        kind: null,
+        openedOnHost: false,
+        userCode: null,
+        verificationLocation: null,
+        expiresAt: null,
+        errorCode: classifyOAuthError(
+          isRecord(error) && typeof error.message === 'string' ? error.message : undefined,
+        ),
+      }
+      this.oauthOutcomes.set(serverId, failed)
+      const refreshed = await this.refreshProjectedStatus(serverId)
+      if (!refreshed) throw new PreviewError('request_failed')
+      return {
+        action: 'connectMcpOAuth',
+        serverId,
+        status: refreshed.status,
+        oauth: failed,
+      }
+    }
+
+    const now = Date.now()
+    const loginId = isRecord(start) ? safeLoginId(start.loginId) : null
+    if (!loginId) {
+      const failed: WireMcpOAuthState = {
+        phase: 'failed',
+        kind: null,
+        openedOnHost: false,
+        userCode: null,
+        verificationLocation: null,
+        expiresAt: null,
+        errorCode: 'oauth_invalid_response',
+      }
+      this.oauthOutcomes.set(serverId, failed)
+    } else if (start.kind === 'browser') {
+      // Discard start.url immediately: never store, log, or send OAuth authorization URLs to UI.
+      const expiresAt = now + BROWSER_OAUTH_TTL_MS
+      const openedOnHost = start.openedOnHost === true
+      const entry: ActiveMcpOAuth = {
+        loginId,
+        serverId,
+        phase: 'waiting',
+        kind: 'browser',
+        openedOnHost,
+        userCode: null,
+        verificationLocation: null,
+        expiresAt,
+        errorCode: openedOnHost ? null : 'browser_unavailable',
+        timer: this.scheduleExpiry(serverId, loginId, BROWSER_OAUTH_TTL_MS),
+      }
+      this.activeOAuth.set(serverId, entry)
+    } else if (start.kind === 'device') {
+      const userCode =
+        typeof start.userCode === 'string' && DEVICE_USER_CODE_RE.test(start.userCode)
+          ? start.userCode
+          : null
+      const verificationLocation = sanitizeDeviceVerificationLocation(start.verificationUri)
+      const rawExpiresAt =
+        typeof start.expiresAt === 'number' && Number.isFinite(start.expiresAt)
+          ? Math.floor(start.expiresAt)
+          : null
+      const expiresAt =
+        rawExpiresAt !== null && rawExpiresAt > now
+          ? Math.min(rawExpiresAt, now + MAX_DEVICE_OAUTH_TTL_MS)
+          : null
+
+      if (!userCode || !verificationLocation || expiresAt === null) {
+        this.trackCancelledLogin(loginId)
+        void this.ctx.port.request('market.cancelConnect', { loginId }).catch(() => {})
+        this.oauthOutcomes.set(serverId, {
+          phase: 'failed',
+          kind: 'device',
+          openedOnHost: false,
+          userCode: null,
+          verificationLocation: null,
+          expiresAt: null,
+          errorCode: 'oauth_invalid_response',
+        })
+      } else {
+        const entry: ActiveMcpOAuth = {
+          loginId,
+          serverId,
+          phase: 'waiting',
+          kind: 'device',
+          openedOnHost: false,
+          userCode,
+          verificationLocation,
+          expiresAt,
+          errorCode: null,
+          timer: this.scheduleExpiry(serverId, loginId, expiresAt - now),
+        }
+        this.activeOAuth.set(serverId, entry)
+      }
+    } else if (start.kind === 'open') {
+      const expiresAt = now + OPEN_OAUTH_TTL_MS
+      const entry: ActiveMcpOAuth = {
+        loginId,
+        serverId,
+        phase: 'starting',
+        kind: 'open',
+        openedOnHost: false,
+        userCode: null,
+        verificationLocation: null,
+        expiresAt,
+        errorCode: null,
+        timer: this.scheduleExpiry(serverId, loginId, OPEN_OAUTH_TTL_MS),
+      }
+      this.activeOAuth.set(serverId, entry)
+    } else {
+      this.trackCancelledLogin(loginId)
+      void this.ctx.port.request('market.cancelConnect', { loginId }).catch(() => {})
+      this.oauthOutcomes.set(serverId, {
+        phase: 'failed',
+        kind: null,
+        openedOnHost: false,
+        userCode: null,
+        verificationLocation: null,
+        expiresAt: null,
+        errorCode: 'oauth_invalid_response',
+      })
+    }
+
+    const refreshed = await this.refreshProjectedStatus(serverId)
+    if (!refreshed) throw new PreviewError('not_found')
+
+    // If an open server already completed connection while refreshing, clear transient state.
+    const current = this.activeOAuth.get(serverId)
+    if (current && current.kind === 'open' && refreshed.connectionState === 'connected') {
+      this.clearOAuthMemory(serverId, true)
+    }
+
+    return {
+      action: 'connectMcpOAuth',
+      serverId,
+      status: refreshed.status,
+      oauth: this.oauthStateFor(serverId),
+    }
+  }
+
+  async reopenMcpOAuth(serverId: string): Promise<{
+    action: 'reopenMcpOAuth'
+    serverId: string
+    opened: boolean
+    oauth: WireMcpOAuthState | null
+  }> {
+    await this.ensureInstalledOAuthServer(serverId)
+    const active = this.activeOAuth.get(serverId)
+    if (!active || active.kind !== 'browser') {
+      throw new PreviewError('not_found')
+    }
+    if (Date.now() >= active.expiresAt) {
+      this.expireActiveOAuth(serverId)
+      return {
+        action: 'reopenMcpOAuth',
+        serverId,
+        opened: false,
+        oauth: this.oauthStateFor(serverId),
+      }
+    }
+    const { loginId } = active
+    try {
+      const res = await this.ctx.port.request('market.openConnect', { loginId })
+      const opened = Boolean(isRecord(res) && res.opened === true)
+      const latest = this.activeOAuth.get(serverId)
+      if (latest && latest.loginId === loginId) {
+        latest.openedOnHost = opened
+        latest.errorCode = opened ? null : 'browser_unavailable'
+      }
+      return {
+        action: 'reopenMcpOAuth',
+        serverId,
+        opened,
+        oauth: this.oauthStateFor(serverId),
+      }
+    } catch (error) {
+      const latest = this.activeOAuth.get(serverId)
+      if (latest && latest.loginId === loginId) {
+        if (isRecord(error) && error.code === 'not_found') {
+          this.clearOAuthMemory(serverId, false)
+          const expired: WireMcpOAuthState = {
+            phase: 'expired',
+            kind: 'browser',
+            openedOnHost: false,
+            userCode: null,
+            verificationLocation: null,
+            expiresAt: null,
+            errorCode: 'oauth_expired',
+          }
+          this.oauthOutcomes.set(serverId, expired)
+        } else {
+          latest.openedOnHost = false
+          latest.errorCode = 'browser_unavailable'
+        }
+      }
+      return {
+        action: 'reopenMcpOAuth',
+        serverId,
+        opened: false,
+        oauth: this.oauthStateFor(serverId),
+      }
+    }
+  }
+
+  async cancelMcpOAuth(serverId: string): Promise<{
+    action: 'cancelMcpOAuth'
+    serverId: string
+    cancelled: boolean
+    status: TStatus | null
+    oauth: null
+  }> {
+    this.requireLocalProfile()
+    if (!this.helpers.isSafeMcpId(serverId)) {
+      throw new PreviewError('invalid_request')
+    }
+    const active = this.clearOAuthMemory(serverId, true)
+    if (active) {
+      this.trackCancelledLogin(active.loginId)
+      await this.ctx.port
+        .request('market.cancelConnect', { loginId: active.loginId })
+        .catch(() => {})
+    }
+    const refreshed = await this.refreshProjectedStatus(serverId).catch(() => null)
+    return {
+      action: 'cancelMcpOAuth',
+      serverId,
+      cancelled: active !== null,
+      status: refreshed?.status ?? null,
+      oauth: null,
+    }
+  }
+
+  async disconnectMcpOAuth(serverId: string): Promise<{
+    action: 'disconnectMcpOAuth'
+    serverId: string
+    status: TStatus
+    oauth: null
+  }> {
+    await this.ensureInstalledOAuthServer(serverId)
+    const active = this.clearOAuthMemory(serverId, true)
+    if (active) {
+      this.trackCancelledLogin(active.loginId)
+      await this.ctx.port
+        .request('market.cancelConnect', { loginId: active.loginId })
+        .catch(() => {})
+    }
+    await this.ctx.port.request('market.disconnect', { serverId })
+    const refreshed = await this.refreshProjectedStatus(serverId)
+    if (!refreshed) throw new PreviewError('not_found')
+    return {
+      action: 'disconnectMcpOAuth',
+      serverId,
+      status: refreshed.status,
+      oauth: null,
+    }
+  }
+
+  onConnectionChanged(event: {
+    serverId: string
+    connection: MarketConnection
+    loginId?: string
+    error?: string
+  }): void {
+    if (this.closing || !this.helpers.isSafeMcpId(event.serverId)) return
+    const serverId = event.serverId
+    const connectionState = projectRawConnectionState(event.connection)
+    const active = this.activeOAuth.get(serverId)
+    const hasTrackedOutcome = this.oauthOutcomes.has(serverId)
+    const eventLoginId = event.loginId ? safeLoginId(event.loginId) : null
+
+    if (eventLoginId && this.cancelledLogins.delete(eventLoginId)) {
+      if (!active && !hasTrackedOutcome) return
+    }
+
+    if (eventLoginId && active && active.loginId !== eventLoginId) {
+      // Stale event from a superseded login: never overwrite the newer active flow.
+      return
+    }
+
+    if (connectionState === 'connected') {
+      if (active || hasTrackedOutcome) {
+        this.clearOAuthMemory(serverId, true)
+        this.helpers.emitOAuth?.(serverId, 'connected', null)
+        void this.ctx.port.request('market.checkMcp', { serverId }).catch(() => {})
+      }
+      return
+    }
+
+    if (active && (!eventLoginId || eventLoginId === active.loginId)) {
+      const kind = active.kind
+      this.clearOAuthMemory(serverId, false)
+      const errorCode = classifyOAuthError(event.error, event.connection)
+      const outcome: WireMcpOAuthState = {
+        phase: errorCode === 'oauth_expired' ? 'expired' : 'failed',
+        kind,
+        openedOnHost: false,
+        userCode: null,
+        verificationLocation: null,
+        expiresAt: null,
+        errorCode,
+      }
+      this.oauthOutcomes.set(serverId, outcome)
+      this.helpers.emitOAuth?.(serverId, connectionState, outcome)
+      return
+    }
+
+    if (hasTrackedOutcome && connectionState === 'disconnected') {
+      this.oauthOutcomes.delete(serverId)
+      this.helpers.emitOAuth?.(serverId, connectionState, null)
+    }
+  }
+
   async retryBuiltinMcp(): Promise<{
     action: 'retryBuiltinMcp'
     builtin: TBuiltin
@@ -750,6 +1358,17 @@ export class MarketMcpLifecycle<TStatus, TTool, TBuiltin> {
   }
 
   close(): void {
+    this.closing = true
+    for (const active of this.activeOAuth.values()) {
+      this.clearActiveTimer(active)
+      active.userCode = null
+      void this.ctx.port
+        .request('market.cancelConnect', { loginId: active.loginId })
+        .catch(() => {})
+    }
+    this.activeOAuth.clear()
+    this.oauthOutcomes.clear()
+    this.cancelledLogins.clear()
     this.knownServers.clear()
     this.stagedReviews.clear()
   }

@@ -20,9 +20,9 @@ use crate::catalog::widgets::{
 use crate::host::live as host_live;
 use crate::market_live::{
     LiveBuiltinMcp, LiveCatalogServer, LiveCatalogSkill, LiveCommunityItem, LiveDetailPayload,
-    LiveDetailTarget, LiveInstalledPlugin, LiveMcpDetail, LiveMcpInstance, LiveMcpServerStatus,
-    LiveMcpSessionState, LiveMcpToolDiff, LivePluginInstallPreview, LiveToolAgents,
-    market_error_label, plugin_refusal_label,
+    LiveDetailTarget, LiveInstalledPlugin, LiveMcpDetail, LiveMcpInstance, LiveMcpOAuthState,
+    LiveMcpServerStatus, LiveMcpSessionState, LiveMcpToolDiff, LivePluginInstallPreview,
+    LiveToolAgents, market_error_label, mcp_oauth_error_label, now_unix_ms, plugin_refusal_label,
 };
 use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
 
@@ -72,6 +72,19 @@ fn format_utc_hm(ms: u64) -> String {
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
     format!("{h:02}:{m:02} UTC")
+}
+
+fn format_remaining_expiry(expires_at: u64, now_ms: u64, t: Theme) -> String {
+    let rem_secs = expires_at.saturating_sub(now_ms) / 1000;
+    if rem_secs < 60 {
+        return t.tr("Expires in <1m", "不足 1 分钟后过期").to_owned();
+    }
+    let mins = rem_secs.div_ceil(60);
+    if t.zh {
+        format!("约 {mins} 分钟后过期")
+    } else {
+        format!("Expires in ~{mins}m")
+    }
 }
 
 fn controlled_install_notice(t: Theme) -> Div {
@@ -1245,8 +1258,24 @@ impl Workbench {
         let can_reconnect_session = detail_mcp
             .and_then(|m| m.session_state.as_ref())
             .is_some_and(|s| s.routed);
+        let now_ms = now_unix_ms();
+        let oauth_flow = self
+            .live_market
+            .mcp_oauth_for(server_id)
+            .or_else(|| detail_mcp.and_then(|m| m.oauth.as_ref()));
+        let can_manage_oauth = self.live.is_some()
+            && self.services_ready()
+            && !self.is_remote_workspace()
+            && status.connection_state.is_some();
+        let oauth_connected = status.connection_state.as_deref() == Some("connected");
+        let oauth_connecting = self.live_market.is_mcp_oauth_connecting(server_id);
+        let oauth_busy = self.live_market.is_mcp_oauth_busy(server_id);
+        let oauth_waiting = oauth_flow.is_some_and(|f| f.is_active_waiting(now_ms));
         let sid_check = server_id.to_owned();
         let sid_reconnect = server_id.to_owned();
+        let sid_oauth_connect = server_id.to_owned();
+        let sid_oauth_reconnect = server_id.to_owned();
+        let sid_oauth_disconnect = server_id.to_owned();
 
         let hero = row()
             .w_full()
@@ -1320,6 +1349,84 @@ impl Workbench {
                     .flex_none()
                     .flex_wrap()
                     .gap(px(8.))
+                    .when(
+                        can_manage_oauth && !oauth_connected && !oauth_waiting,
+                        |el| {
+                            let connect_lbl = if oauth_connecting {
+                                t.tr("Connecting…", "授权中…")
+                            } else if status.connection_state.as_deref() == Some("disconnected") {
+                                t.tr("Connect", "授权连接")
+                            } else {
+                                t.tr("Reconnect", "重新授权")
+                            };
+                            el.child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-connect",
+                                    connect_lbl,
+                                    Some("Shield01Icon"),
+                                    BtnVariant::Primary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(oauth_busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_mcp_oauth_connect(
+                                            sid_oauth_connect.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        },
+                    )
+                    .when(
+                        can_manage_oauth && oauth_connected && !oauth_waiting,
+                        |el| {
+                            el.child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-reconnect",
+                                    if oauth_connecting {
+                                        t.tr("Connecting…", "授权中…")
+                                    } else {
+                                        t.tr("Reconnect OAuth", "重新授权")
+                                    },
+                                    Some("RefreshIcon"),
+                                    BtnVariant::Secondary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(oauth_busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_mcp_oauth_connect(
+                                            sid_oauth_reconnect.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-disconnect",
+                                    t.tr("Disconnect", "解除连接"),
+                                    None,
+                                    BtnVariant::Ghost,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(oauth_busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.open_live_mcp_oauth_disconnect_confirm(
+                                            sid_oauth_disconnect.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        },
+                    )
                     .child(
                         button_base(
                             "live-mkt-mcp-check",
@@ -1431,6 +1538,12 @@ impl Workbench {
                     .text_color(t.c("tone-red"))
                     .child(market_error_label(code, t)),
             );
+        }
+        if can_manage_oauth
+            && let Some(oauth_card) =
+                self.render_live_market_mcp_oauth_card(server_id, oauth_flow, now_ms, cx)
+        {
+            main_col = main_col.child(oauth_card);
         }
 
         if let Some(mcp) = detail_mcp {
@@ -1654,6 +1767,505 @@ impl Workbench {
             .child(hero)
             .child(facts)
             .child(two_col_layout(two_cols, main_col, side_col))
+    }
+
+    fn render_live_market_mcp_oauth_card(
+        &self,
+        server_id: &str,
+        oauth: Option<&LiveMcpOAuthState>,
+        now_ms: u64,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<Div> {
+        let t = self.theme;
+        let disconnecting = self.live_market.is_mcp_oauth_disconnecting(server_id);
+        let connecting = self.live_market.is_mcp_oauth_connecting(server_id);
+        let reopening = self.live_market.is_mcp_oauth_reopening(server_id);
+        let cancelling = self.live_market.is_mcp_oauth_cancelling(server_id);
+        let busy = connecting || reopening || cancelling || disconnecting;
+
+        if self.live_market.mcp_oauth_disconnect_confirm.as_deref() == Some(server_id) {
+            let sid_confirm = server_id.to_owned();
+            return Some(
+                card_surface(t)
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .border_color(t.c("tone-red-edge"))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(icon("Shield01Icon", 15., t.c("tone-red")))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(text_medium(
+                                        t.tr("Confirm disconnect", "确认解除 OAuth 连接"),
+                                    ))
+                                    .text_color(t.c("shell-ink"))
+                                    .child(t.tr("Confirm disconnect", "确认解除 OAuth 连接")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.5))
+                            .text_color(t.c("shell-muted"))
+                            .child(t.tr(
+                                "Disconnecting removes this server's stored OAuth sign-in. Local agents will lose access until you authorize it again.",
+                                "解除连接会清除该服务器保存的 OAuth 授权凭据，本机智能体将无法访问它，直到你重新授权。",
+                            )),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-disconnect-confirm",
+                                    if disconnecting {
+                                        t.tr("Disconnecting…", "解除中…")
+                                    } else {
+                                        t.tr("Confirm disconnect", "确认解除")
+                                    },
+                                    None,
+                                    BtnVariant::Danger,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm_live_mcp_oauth_disconnect(
+                                            sid_confirm.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-disconnect-cancel",
+                                    t.tr("Cancel", "取消"),
+                                    None,
+                                    BtnVariant::Ghost,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(disconnecting, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.cancel_live_mcp_oauth_disconnect(cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        if connecting && oauth.is_none() {
+            return Some(
+                card_surface(t).p(px(14.)).gap(px(8.)).child(
+                    row()
+                        .gap(px(8.))
+                        .child(icon("RefreshIcon", 14., t.c("shell-muted")))
+                        .child(div().text_size(px(13.)).text_color(t.c("shell-ink")).child(
+                            t.tr("Starting local OAuth sign-in…", "正在发起本机 OAuth 授权…"),
+                        )),
+                ),
+            );
+        }
+
+        let flow = oauth?;
+        let sid_retry = server_id.to_owned();
+        let sid_cancel = server_id.to_owned();
+
+        if flow.is_expired_at(now_ms) {
+            return Some(
+                card_surface(t)
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(status_pill(
+                                t,
+                                t.tr("Authorization expired", "授权已过期"),
+                                PillTone::Warn,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(text_medium(
+                                        t.tr("Sign-in timed out", "授权会话已失效"),
+                                    ))
+                                    .text_color(t.c("shell-ink"))
+                                    .child(t.tr("Sign-in timed out", "授权会话已失效")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.5))
+                            .text_color(t.c("shell-muted"))
+                            .child(mcp_oauth_error_label("oauth_expired", t)),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-retry",
+                                    t.tr("Try again", "重新授权"),
+                                    Some("RefreshIcon"),
+                                    BtnVariant::Primary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_mcp_oauth_connect(sid_retry.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-dismiss",
+                                    t.tr("Dismiss", "关闭"),
+                                    None,
+                                    BtnVariant::Ghost,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_mcp_oauth_cancel(sid_cancel.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        if flow.phase == "failed" {
+            let reason =
+                mcp_oauth_error_label(flow.error_code.as_deref().unwrap_or("oauth_failed"), t);
+            return Some(
+                card_surface(t)
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .border_color(t.c("tone-red-edge"))
+                    .child(row().flex_wrap().gap(px(8.)).child(status_pill(
+                        t,
+                        t.tr("Authorization failed", "授权失败"),
+                        PillTone::Bad,
+                    )))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.5))
+                            .text_color(t.c("tone-red"))
+                            .child(reason),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-retry",
+                                    t.tr("Retry", "重试"),
+                                    Some("RefreshIcon"),
+                                    BtnVariant::Primary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_mcp_oauth_connect(sid_retry.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-dismiss",
+                                    t.tr("Dismiss", "关闭"),
+                                    None,
+                                    BtnVariant::Ghost,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_mcp_oauth_cancel(sid_cancel.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        if flow.phase == "waiting" && flow.kind.as_deref() == Some("browser") {
+            let sid_reopen = server_id.to_owned();
+            let hint = if flow.opened_on_host {
+                t.tr(
+                    "Finish sign-in in your system browser. This page updates automatically once connected.",
+                    "请在系统默认浏览器中完成登录授权，完成后本页将自动更新连接状态。",
+                )
+            } else {
+                mcp_oauth_error_label("browser_unavailable", t)
+            };
+            return Some(
+                card_surface(t)
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(status_pill(
+                                t,
+                                if flow.opened_on_host {
+                                    t.tr("Waiting for browser", "等待浏览器授权")
+                                } else {
+                                    t.tr("Browser not opened", "浏览器未打开")
+                                },
+                                if flow.opened_on_host {
+                                    PillTone::Info
+                                } else {
+                                    PillTone::Warn
+                                },
+                            ))
+                            .when_some(flow.expires_at, |el, exp| {
+                                el.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(t.c("shell-faint"))
+                                        .child(format_remaining_expiry(exp, now_ms, t)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.5))
+                            .text_color(if flow.opened_on_host {
+                                t.c("shell-muted")
+                            } else {
+                                t.c("settings-warn-ink")
+                            })
+                            .child(hint),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-reopen",
+                                    if reopening {
+                                        t.tr("Opening…", "打开中…")
+                                    } else if flow.opened_on_host {
+                                        t.tr("Open browser again", "重新打开浏览器")
+                                    } else {
+                                        t.tr("Try opening browser", "重试打开浏览器")
+                                    },
+                                    Some("RefreshIcon"),
+                                    BtnVariant::Secondary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_mcp_oauth_reopen(sid_reopen.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .when(!flow.opened_on_host, |el| {
+                                el.child(
+                                    button_base(
+                                        "live-mkt-mcp-oauth-retry",
+                                        t.tr("Retry sign-in", "重新发起授权"),
+                                        None,
+                                        BtnVariant::Secondary,
+                                        BtnSize::Sm,
+                                        t,
+                                    )
+                                    .when(busy, |b| b.opacity(0.5))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.request_live_mcp_oauth_connect(
+                                                sid_retry.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-cancel",
+                                    if cancelling {
+                                        t.tr("Cancelling…", "取消中…")
+                                    } else {
+                                        t.tr("Cancel", "取消")
+                                    },
+                                    None,
+                                    BtnVariant::Ghost,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .when(busy, |b| b.opacity(0.5))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.request_live_mcp_oauth_cancel(sid_cancel.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some(code) = flow.active_user_code(now_ms) {
+            let sid_copy = server_id.to_owned();
+            let copied = self.live_market.mcp_oauth_code_copied.as_deref() == Some(server_id);
+            return Some(
+                card_surface(t)
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(status_pill(
+                                t,
+                                t.tr("Device sign-in", "设备码授权"),
+                                PillTone::Info,
+                            ))
+                            .when_some(flow.expires_at, |el, exp| {
+                                el.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(t.c("shell-faint"))
+                                        .child(format_remaining_expiry(exp, now_ms, t)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.5))
+                            .text_color(t.c("shell-muted"))
+                            .child(t.tr(
+                                "Enter this one-time code at the verified sign-in page below. The code clears automatically when finished or expired.",
+                                "请在下方经校验的验证页面输入此一次性短码；授权完成、取消或过期后短码将自动清除。",
+                            )),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(7.))
+                                    .bg(t.c("bg-subtle"))
+                                    .border_1()
+                                    .border_color(t.c("border-subtle"))
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.c("shell-strong"))
+                                    .child(code.to_owned()),
+                            )
+                            .child(
+                                button_base(
+                                    "live-mkt-mcp-oauth-copy-code",
+                                    if copied {
+                                        t.tr("Copied", "已复制")
+                                    } else {
+                                        t.tr("Copy code", "复制验证码")
+                                    },
+                                    Some(if copied { "Tick02Icon" } else { "Copy01Icon" }),
+                                    BtnVariant::Secondary,
+                                    BtnSize::Sm,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.copy_live_mcp_oauth_user_code(sid_copy.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .when_some(flow.verification_location.as_ref(), |el, loc| {
+                        el.child(
+                            col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.c("shell-faint"))
+                                        .child(t.tr("Verified sign-in page", "经校验验证位置")),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(12.5))
+                                        .text_color(t.c("shell-ink"))
+                                        .child(loc.clone()),
+                                ),
+                        )
+                    })
+                    .child(
+                        row().flex_wrap().gap(px(8.)).child(
+                            button_base(
+                                "live-mkt-mcp-oauth-cancel",
+                                if cancelling {
+                                    t.tr("Cancelling…", "取消中…")
+                                } else {
+                                    t.tr("Cancel", "取消")
+                                },
+                                None,
+                                BtnVariant::Ghost,
+                                BtnSize::Sm,
+                                t,
+                            )
+                            .when(busy, |b| b.opacity(0.5))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.request_live_mcp_oauth_cancel(sid_cancel.clone(), cx);
+                                },
+                            )),
+                        ),
+                    ),
+            );
+        }
+
+        if flow.phase == "starting" {
+            return Some(
+                card_surface(t).p(px(14.)).gap(px(8.)).child(
+                    row()
+                        .gap(px(8.))
+                        .child(icon("RefreshIcon", 14., t.c("shell-muted")))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(t.c("shell-ink"))
+                                .child(t.tr("Completing MCP connection…", "正在完成 MCP 连接…")),
+                        ),
+                ),
+            );
+        }
+
+        None
     }
 
     fn render_live_market_mcp_diff_card(

@@ -3,8 +3,9 @@
 //! network errors or slow registries never block local plugin/MCP management.
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{Context, Window};
+use gpui::{ClipboardItem, Context, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -593,6 +594,51 @@ pub(crate) struct LiveMcpToolDiff {
     pub(crate) truncated: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveMcpOAuthState {
+    pub(crate) phase: String,
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    #[serde(default)]
+    pub(crate) opened_on_host: bool,
+    #[serde(default)]
+    pub(crate) user_code: Option<String>,
+    #[serde(default)]
+    pub(crate) verification_location: Option<String>,
+    #[serde(default)]
+    pub(crate) expires_at: Option<u64>,
+    #[serde(default)]
+    pub(crate) error_code: Option<String>,
+}
+
+impl LiveMcpOAuthState {
+    pub(crate) fn is_expired_at(&self, now_ms: u64) -> bool {
+        self.phase == "expired" || self.expires_at.is_some_and(|exp| now_ms >= exp)
+    }
+
+    pub(crate) fn active_user_code(&self, now_ms: u64) -> Option<&str> {
+        if self.phase != "waiting"
+            || self.kind.as_deref() != Some("device")
+            || self.is_expired_at(now_ms)
+        {
+            return None;
+        }
+        self.user_code.as_deref().filter(|code| !code.is_empty())
+    }
+
+    pub(crate) fn is_active_waiting(&self, now_ms: u64) -> bool {
+        (self.phase == "waiting" || self.phase == "starting") && !self.is_expired_at(now_ms)
+    }
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveMcpDetail {
@@ -619,6 +665,8 @@ pub(crate) struct LiveMcpDetail {
     pub(crate) instances_error: bool,
     #[serde(default)]
     pub(crate) session_state: Option<LiveMcpSessionState>,
+    #[serde(default)]
+    pub(crate) oauth: Option<LiveMcpOAuthState>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -823,6 +871,42 @@ struct RetryBuiltinMcpResponse {
     builtin: LiveBuiltinMcp,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectMcpOAuthResponse {
+    server_id: String,
+    status: LiveMcpServerStatus,
+    #[serde(default)]
+    oauth: Option<LiveMcpOAuthState>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReopenMcpOAuthResponse {
+    server_id: String,
+    #[serde(default)]
+    opened: bool,
+    #[serde(default)]
+    oauth: Option<LiveMcpOAuthState>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelMcpOAuthResponse {
+    server_id: String,
+    #[serde(default)]
+    cancelled: bool,
+    #[serde(default)]
+    status: Option<LiveMcpServerStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DisconnectMcpOAuthResponse {
+    server_id: String,
+    status: LiveMcpServerStatus,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 enum PushEvent {
@@ -842,6 +926,14 @@ enum PushEvent {
     },
     Changed {
         scope: String,
+    },
+    #[serde(rename = "mcpOAuth", rename_all = "camelCase")]
+    McpOAuth {
+        server_id: String,
+        #[serde(default)]
+        connection_state: Option<String>,
+        #[serde(default)]
+        oauth: Option<LiveMcpOAuthState>,
     },
 }
 
@@ -961,6 +1053,14 @@ pub(crate) struct State {
     mcp_accept_pending: Option<PendingMcpAccept>,
     builtin_retry_pending: Option<PendingSlot>,
 
+    pub(crate) mcp_oauth_states: HashMap<String, LiveMcpOAuthState>,
+    pub(crate) mcp_oauth_disconnect_confirm: Option<String>,
+    pub(crate) mcp_oauth_code_copied: Option<String>,
+    mcp_oauth_connect_pending: HashMap<String, PendingSlot>,
+    mcp_oauth_reopen_pending: HashMap<String, PendingSlot>,
+    mcp_oauth_cancel_pending: HashMap<String, PendingSlot>,
+    mcp_oauth_disconnect_pending: HashMap<String, PendingSlot>,
+
     toggle_pending: HashMap<String, PendingSlot>,
 }
 
@@ -980,6 +1080,10 @@ enum ReceiveOutcome {
     McpToolsAccepted { count: usize },
     McpAcceptFailed { server_id: String, code: String },
     McpActionFailed { code: String },
+    McpOAuthConnected { server_id: String },
+    McpOAuthReopened { opened: bool },
+    McpOAuthCancelled { cancelled: bool },
+    McpOAuthDisconnected { server_id: String },
     BuiltinRetried,
 }
 
@@ -1060,6 +1164,110 @@ impl State {
         self.builtin_retry_pending.is_some()
     }
 
+    pub(crate) fn mcp_oauth_for(&self, server_id: &str) -> Option<&LiveMcpOAuthState> {
+        self.mcp_oauth_states.get(server_id)
+    }
+
+    pub(crate) fn is_mcp_oauth_connecting(&self, server_id: &str) -> bool {
+        self.mcp_oauth_connect_pending.contains_key(server_id)
+    }
+
+    pub(crate) fn is_mcp_oauth_reopening(&self, server_id: &str) -> bool {
+        self.mcp_oauth_reopen_pending.contains_key(server_id)
+    }
+
+    pub(crate) fn is_mcp_oauth_cancelling(&self, server_id: &str) -> bool {
+        self.mcp_oauth_cancel_pending.contains_key(server_id)
+    }
+
+    pub(crate) fn is_mcp_oauth_disconnecting(&self, server_id: &str) -> bool {
+        self.mcp_oauth_disconnect_pending.contains_key(server_id)
+    }
+
+    pub(crate) fn is_mcp_oauth_busy(&self, server_id: &str) -> bool {
+        self.is_mcp_oauth_connecting(server_id)
+            || self.is_mcp_oauth_reopening(server_id)
+            || self.is_mcp_oauth_cancelling(server_id)
+            || self.is_mcp_oauth_disconnecting(server_id)
+    }
+
+    fn is_installed_oauth_server(&self, server_id: &str) -> bool {
+        if let Some(detail) = self.detail_data.as_ref()
+            && detail.kind == "mcp"
+            && detail.id == server_id
+            && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_ref()
+        {
+            return mcp.status.connection_state.is_some();
+        }
+        self.overview.as_ref().is_some_and(|ov| {
+            ov.mcp
+                .servers
+                .iter()
+                .any(|s| s.server_id == server_id && s.connection_state.is_some())
+        })
+    }
+
+    fn clear_mcp_oauth_transient_ui(&mut self) {
+        self.mcp_oauth_disconnect_confirm = None;
+        self.mcp_oauth_code_copied = None;
+        let now = now_unix_ms();
+        self.mcp_oauth_states.retain(|_, flow| {
+            flow.is_active_waiting(now) && flow.kind.as_deref() != Some("device")
+        });
+    }
+
+    fn update_mcp_connection_state(
+        &mut self,
+        server_id: &str,
+        connection_state: Option<String>,
+        oauth: Option<LiveMcpOAuthState>,
+    ) {
+        if let Some(conn) = connection_state.as_ref() {
+            if let Some(ov) = self.overview.as_mut()
+                && let Some(slot) = ov.mcp.servers.iter_mut().find(|s| s.server_id == server_id)
+            {
+                slot.connection_state = Some(conn.clone());
+            }
+            if let Some(detail) = self.detail_data.as_mut()
+                && detail.kind == "mcp"
+                && detail.id == server_id
+                && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+            {
+                mcp.status.connection_state = Some(conn.clone());
+            }
+        }
+        if let Some(next) = oauth {
+            if next.active_user_code(now_unix_ms()).is_none()
+                && self.mcp_oauth_code_copied.as_deref() == Some(server_id)
+            {
+                self.mcp_oauth_code_copied = None;
+            }
+            if let Some(detail) = self.detail_data.as_mut()
+                && detail.kind == "mcp"
+                && detail.id == server_id
+                && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+            {
+                mcp.oauth = Some(next.clone());
+            }
+            self.mcp_oauth_states.insert(server_id.to_owned(), next);
+        } else {
+            self.mcp_oauth_states.remove(server_id);
+            if self.mcp_oauth_code_copied.as_deref() == Some(server_id) {
+                self.mcp_oauth_code_copied = None;
+            }
+            if self.mcp_oauth_disconnect_confirm.as_deref() == Some(server_id) {
+                self.mcp_oauth_disconnect_confirm = None;
+            }
+            if let Some(detail) = self.detail_data.as_mut()
+                && detail.kind == "mcp"
+                && detail.id == server_id
+                && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+            {
+                mcp.oauth = None;
+            }
+        }
+    }
+
     fn take_preview_handle(&mut self) -> Option<String> {
         self.install_preview
             .as_mut()
@@ -1121,6 +1329,13 @@ impl State {
         self.clear_mcp_review_state();
         self.mcp_check_pending.clear();
         self.mcp_reconnect_pending.clear();
+        self.mcp_oauth_states.clear();
+        self.mcp_oauth_disconnect_confirm = None;
+        self.mcp_oauth_code_copied = None;
+        self.mcp_oauth_connect_pending.clear();
+        self.mcp_oauth_reopen_pending.clear();
+        self.mcp_oauth_cancel_pending.clear();
+        self.mcp_oauth_disconnect_pending.clear();
         self.builtin_retry_pending = None;
         self.toggle_pending.clear();
     }
@@ -1135,7 +1350,9 @@ impl State {
                 && self.toggle_pending.is_empty()
                 && self.install_pending.is_none()
                 && self.uninstall_pending.is_none()
-                && self.mcp_accept_pending.is_none())
+                && self.mcp_accept_pending.is_none()
+                && self.mcp_oauth_connect_pending.is_empty()
+                && self.mcp_oauth_disconnect_pending.is_empty())
     }
 
     fn apply_response(
@@ -1207,6 +1424,20 @@ impl State {
                         return ReceiveOutcome::LocalDirty;
                     }
                     return ReceiveOutcome::Ignored;
+                }
+                PushEvent::McpOAuth {
+                    server_id,
+                    connection_state,
+                    oauth,
+                } => {
+                    let connected =
+                        connection_state.as_deref() == Some("connected") && oauth.is_none();
+                    self.update_mcp_connection_state(&server_id, connection_state, oauth);
+                    return if connected {
+                        ReceiveOutcome::McpOAuthConnected { server_id }
+                    } else {
+                        ReceiveOutcome::Updated
+                    };
                 }
             }
         }
@@ -1303,12 +1534,29 @@ impl State {
                         if res.kind == "mcp" {
                             self.mcp_diff_selected.clear();
                             self.mcp_action_error = None;
-                            if let Some(LiveDetailPayload::Mcp(mcp)) = &res.detail
-                                && mcp.added_tools.is_empty()
-                                && mcp.changed_tools.is_empty()
-                                && mcp.removed_tools.is_empty()
-                            {
-                                self.mcp_diff_review_open = false;
+                            if let Some(LiveDetailPayload::Mcp(mcp)) = &res.detail {
+                                if mcp.added_tools.is_empty()
+                                    && mcp.changed_tools.is_empty()
+                                    && mcp.removed_tools.is_empty()
+                                {
+                                    self.mcp_diff_review_open = false;
+                                }
+                                if mcp.status.connection_state.as_deref() != Some("connected")
+                                    && self.mcp_oauth_disconnect_confirm.as_deref()
+                                        == Some(res.id.as_str())
+                                {
+                                    self.mcp_oauth_disconnect_confirm = None;
+                                }
+                                if let Some(flow) = mcp.oauth.clone() {
+                                    self.mcp_oauth_states.insert(res.id.clone(), flow);
+                                } else {
+                                    self.mcp_oauth_states.remove(&res.id);
+                                    if self.mcp_oauth_code_copied.as_deref()
+                                        == Some(res.id.as_str())
+                                    {
+                                        self.mcp_oauth_code_copied = None;
+                                    }
+                                }
                             }
                         }
                         self.detail_data = Some(res);
@@ -1618,6 +1866,195 @@ impl State {
             };
         }
 
+        let matched_oauth_connect = self
+            .mcp_oauth_connect_pending
+            .iter()
+            .find(|(_, p)| p.id == id && p.token == token)
+            .map(|(k, _)| k.clone());
+        if let Some(server_id) = matched_oauth_connect {
+            self.mcp_oauth_connect_pending.remove(&server_id);
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<ConnectMcpOAuthResponse>(val) {
+                    Ok(resp) if resp.server_id == server_id => {
+                        let connected = resp.status.connection_state.as_deref()
+                            == Some("connected")
+                            && resp.oauth.is_none();
+                        if let Some(ov) = self.overview.as_mut()
+                            && let Some(slot) = ov
+                                .mcp
+                                .servers
+                                .iter_mut()
+                                .find(|s| s.server_id == resp.server_id)
+                        {
+                            *slot = resp.status.clone();
+                        }
+                        if let Some(detail) = self.detail_data.as_mut()
+                            && detail.kind == "mcp"
+                            && detail.id == resp.server_id
+                            && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+                        {
+                            mcp.status = resp.status.clone();
+                        }
+                        self.update_mcp_connection_state(
+                            &resp.server_id,
+                            resp.status.connection_state,
+                            resp.oauth,
+                        );
+                        self.mcp_action_error = None;
+                        if connected {
+                            ReceiveOutcome::McpOAuthConnected { server_id }
+                        } else {
+                            ReceiveOutcome::Updated
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        let code = "request_failed".to_owned();
+                        self.mcp_action_error = Some(code.clone());
+                        ReceiveOutcome::McpActionFailed { code }
+                    }
+                },
+                Err(code) => {
+                    self.mcp_action_error = Some(code.clone());
+                    ReceiveOutcome::McpActionFailed { code }
+                }
+            };
+        }
+
+        let matched_oauth_reopen = self
+            .mcp_oauth_reopen_pending
+            .iter()
+            .find(|(_, p)| p.id == id && p.token == token)
+            .map(|(k, _)| k.clone());
+        if let Some(server_id) = matched_oauth_reopen {
+            self.mcp_oauth_reopen_pending.remove(&server_id);
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<ReopenMcpOAuthResponse>(val) {
+                    Ok(resp) if resp.server_id == server_id => {
+                        self.update_mcp_connection_state(&resp.server_id, None, resp.oauth);
+                        self.mcp_action_error = None;
+                        ReceiveOutcome::McpOAuthReopened {
+                            opened: resp.opened,
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        let code = "request_failed".to_owned();
+                        self.mcp_action_error = Some(code.clone());
+                        ReceiveOutcome::McpActionFailed { code }
+                    }
+                },
+                Err(code) => {
+                    self.mcp_action_error = Some(code.clone());
+                    ReceiveOutcome::McpActionFailed { code }
+                }
+            };
+        }
+
+        let matched_oauth_cancel = self
+            .mcp_oauth_cancel_pending
+            .iter()
+            .find(|(_, p)| p.id == id && p.token == token)
+            .map(|(k, _)| k.clone());
+        if let Some(server_id) = matched_oauth_cancel {
+            self.mcp_oauth_cancel_pending.remove(&server_id);
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<CancelMcpOAuthResponse>(val) {
+                    Ok(resp) if resp.server_id == server_id => {
+                        if let Some(status) = resp.status {
+                            if let Some(ov) = self.overview.as_mut()
+                                && let Some(slot) = ov
+                                    .mcp
+                                    .servers
+                                    .iter_mut()
+                                    .find(|s| s.server_id == resp.server_id)
+                            {
+                                *slot = status.clone();
+                            }
+                            if let Some(detail) = self.detail_data.as_mut()
+                                && detail.kind == "mcp"
+                                && detail.id == resp.server_id
+                                && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+                            {
+                                mcp.status = status;
+                            }
+                        }
+                        self.update_mcp_connection_state(&resp.server_id, None, None);
+                        self.mcp_action_error = None;
+                        ReceiveOutcome::McpOAuthCancelled {
+                            cancelled: resp.cancelled,
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        let code = "request_failed".to_owned();
+                        self.mcp_action_error = Some(code.clone());
+                        ReceiveOutcome::McpActionFailed { code }
+                    }
+                },
+                Err(code) => {
+                    self.mcp_action_error = Some(code.clone());
+                    ReceiveOutcome::McpActionFailed { code }
+                }
+            };
+        }
+
+        let matched_oauth_disconnect = self
+            .mcp_oauth_disconnect_pending
+            .iter()
+            .find(|(_, p)| p.id == id && p.token == token)
+            .map(|(k, _)| k.clone());
+        if let Some(server_id) = matched_oauth_disconnect {
+            self.mcp_oauth_disconnect_pending.remove(&server_id);
+            if !row_matches_active {
+                return ReceiveOutcome::Ignored;
+            }
+            return match result {
+                Ok(val) => match serde_json::from_value::<DisconnectMcpOAuthResponse>(val) {
+                    Ok(resp) if resp.server_id == server_id => {
+                        if let Some(ov) = self.overview.as_mut()
+                            && let Some(slot) = ov
+                                .mcp
+                                .servers
+                                .iter_mut()
+                                .find(|s| s.server_id == resp.server_id)
+                        {
+                            *slot = resp.status.clone();
+                        }
+                        if let Some(detail) = self.detail_data.as_mut()
+                            && detail.kind == "mcp"
+                            && detail.id == resp.server_id
+                            && let Some(LiveDetailPayload::Mcp(mcp)) = detail.detail.as_mut()
+                        {
+                            mcp.status = resp.status.clone();
+                        }
+                        self.update_mcp_connection_state(
+                            &resp.server_id,
+                            resp.status.connection_state,
+                            None,
+                        );
+                        self.mcp_action_error = None;
+                        ReceiveOutcome::McpOAuthDisconnected { server_id }
+                    }
+                    Ok(_) | Err(_) => {
+                        let code = "request_failed".to_owned();
+                        self.mcp_action_error = Some(code.clone());
+                        ReceiveOutcome::McpActionFailed { code }
+                    }
+                },
+                Err(code) => {
+                    self.mcp_action_error = Some(code.clone());
+                    ReceiveOutcome::McpActionFailed { code }
+                }
+            };
+        }
+
         if self
             .builtin_retry_pending
             .take_if(|p| p.id == id && p.token == token)
@@ -1728,6 +2165,31 @@ pub(crate) fn market_error_label(code: &str, t: Theme) -> &'static str {
         _ => t.tr(
             "Could not reach local Marketplace services. Retry to try again.",
             "无法获取本机市场服务数据，请点击重试。",
+        ),
+    }
+}
+
+pub(crate) fn mcp_oauth_error_label(code: &str, t: Theme) -> &'static str {
+    match code {
+        "oauth_expired" => t.tr(
+            "Sign-in expired before completing. Start authorization again.",
+            "授权已超时失效，请重新发起授权。",
+        ),
+        "oauth_denied" => t.tr(
+            "Authorization was declined or cancelled.",
+            "授权已取消或被拒绝。",
+        ),
+        "browser_unavailable" => t.tr(
+            "Could not open the system browser automatically. Try opening again or retry sign-in.",
+            "未能自动打开系统默认浏览器，请重试打开或重新发起授权。",
+        ),
+        "oauth_invalid_response" => t.tr(
+            "The MCP server returned an invalid OAuth response.",
+            "该 MCP 服务器返回了无效的 OAuth 授权响应。",
+        ),
+        _ => t.tr(
+            "OAuth sign-in failed. Retry to try again.",
+            "OAuth 授权失败，请重试。",
         ),
     }
 }
@@ -1937,6 +2399,7 @@ impl Workbench {
         self.discard_live_plugin_preview_quiet(cx);
         self.live_market.clear_uninstall_state();
         self.live_market.clear_mcp_review_state();
+        self.live_market.clear_mcp_oauth_transient_ui();
         self.live_market.active_detail = Some(target.clone());
         self.live_market.detail_data = None;
         self.live_market.detail_error = None;
@@ -1949,6 +2412,7 @@ impl Workbench {
         self.discard_live_plugin_preview_quiet(cx);
         self.live_market.clear_uninstall_state();
         self.live_market.clear_mcp_review_state();
+        self.live_market.clear_mcp_oauth_transient_ui();
         self.live_market.active_detail = None;
         self.live_market.detail_data = None;
         self.live_market.detail_error = None;
@@ -2306,6 +2770,197 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn request_live_mcp_oauth_connect(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+            return;
+        }
+        if self.live_market.is_mcp_oauth_busy(&server_id)
+            || !self.live_market.is_installed_oauth_server(&server_id)
+        {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        self.live_market.mcp_oauth_disconnect_confirm = None;
+        self.live_market.mcp_oauth_code_copied = None;
+        let payload = json!({
+            "action": "connectMcpOAuth",
+            "serverId": server_id,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market
+                .mcp_oauth_connect_pending
+                .insert(server_id, PendingSlot { id, token });
+            self.live_market.mcp_action_error = None;
+            cx.notify();
+        } else {
+            self.live_market.mcp_action_error = Some("request_failed".to_owned());
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_live_mcp_oauth_reopen(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+            return;
+        }
+        if self.live_market.is_mcp_oauth_busy(&server_id)
+            || !self.live_market.is_installed_oauth_server(&server_id)
+        {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        let payload = json!({
+            "action": "reopenMcpOAuth",
+            "serverId": server_id,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market
+                .mcp_oauth_reopen_pending
+                .insert(server_id, PendingSlot { id, token });
+            self.live_market.mcp_action_error = None;
+            cx.notify();
+        } else {
+            self.live_market.mcp_action_error = Some("request_failed".to_owned());
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_live_mcp_oauth_cancel(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+            return;
+        }
+        if self.live_market.is_mcp_oauth_cancelling(&server_id) {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        self.live_market.mcp_oauth_code_copied = None;
+        let payload = json!({
+            "action": "cancelMcpOAuth",
+            "serverId": server_id,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market
+                .mcp_oauth_cancel_pending
+                .insert(server_id, PendingSlot { id, token });
+            self.live_market.mcp_action_error = None;
+            cx.notify();
+        } else {
+            self.live_market.mcp_action_error = Some("request_failed".to_owned());
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_live_mcp_oauth_disconnect_confirm(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+            return;
+        }
+        if self.live_market.is_mcp_oauth_busy(&server_id)
+            || !self.live_market.is_installed_oauth_server(&server_id)
+        {
+            return;
+        }
+        self.live_market.mcp_oauth_disconnect_confirm = Some(server_id);
+        self.live_market.mcp_action_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_live_mcp_oauth_disconnect(&mut self, cx: &mut Context<Self>) {
+        self.live_market.mcp_oauth_disconnect_confirm = None;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_live_mcp_oauth_disconnect(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.is_remote_workspace() {
+            return;
+        }
+        if self.live_market.mcp_oauth_disconnect_confirm.as_deref() != Some(server_id.as_str())
+            || self.live_market.is_mcp_oauth_busy(&server_id)
+            || !self.live_market.is_installed_oauth_server(&server_id)
+        {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        let payload = json!({
+            "action": "disconnectMcpOAuth",
+            "serverId": server_id,
+            "confirm": true,
+        });
+        if let Some(token) = self.send_service("market", id, payload, cx) {
+            self.live_market
+                .mcp_oauth_disconnect_pending
+                .insert(server_id, PendingSlot { id, token });
+            self.live_market.mcp_action_error = None;
+            cx.notify();
+        } else {
+            self.live_market.mcp_action_error = Some("request_failed".to_owned());
+            self.notice(market_error_label("request_failed", self.theme), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn copy_live_mcp_oauth_user_code(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || self.is_remote_workspace() {
+            return;
+        }
+        let now = now_unix_ms();
+        let Some(code) = self
+            .live_market
+            .mcp_oauth_for(&server_id)
+            .and_then(|flow| flow.active_user_code(now))
+            .map(str::to_owned)
+        else {
+            self.live_market.mcp_oauth_code_copied = None;
+            cx.notify();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.live_market.mcp_oauth_code_copied = Some(server_id);
+        self.notice(
+            self.theme
+                .tr("Copied verification code.", "已复制一次性验证码。"),
+            cx,
+        );
+        cx.notify();
+    }
+
     pub(crate) fn request_live_builtin_mcp_retry(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
             return;
@@ -2354,8 +3009,19 @@ impl Workbench {
                     && self.live_market.install_pending.is_none()
                     && self.live_market.uninstall_pending.is_none()
                     && self.live_market.mcp_accept_pending.is_none()
+                    && self.live_market.mcp_oauth_connect_pending.is_empty()
+                    && self.live_market.mcp_oauth_disconnect_pending.is_empty()
                 {
                     self.request_live_market_overview(cx);
+                    if let Some(LiveDetailTarget::InstalledMcp(server_id)) =
+                        self.live_market.active_detail.clone()
+                        && self.live_market.detail_pending.is_none()
+                    {
+                        self.request_live_market_detail(
+                            LiveDetailTarget::InstalledMcp(server_id),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             }
@@ -2452,6 +3118,57 @@ impl Workbench {
             }
             ReceiveOutcome::McpActionFailed { code } => {
                 self.notice(market_error_label(&code, self.theme), cx);
+                cx.notify();
+            }
+            ReceiveOutcome::McpOAuthConnected { server_id } => {
+                if self.live_market.active_detail
+                    == Some(LiveDetailTarget::InstalledMcp(server_id.clone()))
+                {
+                    self.request_live_market_detail(LiveDetailTarget::InstalledMcp(server_id), cx);
+                }
+                self.notice(
+                    self.theme
+                        .tr("Connected to MCP server.", "已完成 MCP 服务器授权连接。"),
+                    cx,
+                );
+                cx.notify();
+            }
+            ReceiveOutcome::McpOAuthReopened { opened } => {
+                self.notice(
+                    if opened {
+                        self.theme.tr(
+                            "Opened sign-in page in your system browser.",
+                            "已在系统默认浏览器中重新打开授权页。",
+                        )
+                    } else {
+                        mcp_oauth_error_label("browser_unavailable", self.theme)
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            ReceiveOutcome::McpOAuthCancelled { cancelled } => {
+                if cancelled {
+                    self.notice(
+                        self.theme.tr("Sign-in cancelled.", "已取消 MCP 授权登录。"),
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            ReceiveOutcome::McpOAuthDisconnected { server_id } => {
+                if self.live_market.active_detail
+                    == Some(LiveDetailTarget::InstalledMcp(server_id.clone()))
+                {
+                    self.request_live_market_detail(LiveDetailTarget::InstalledMcp(server_id), cx);
+                }
+                self.notice(
+                    self.theme.tr(
+                        "Disconnected MCP server OAuth sign-in.",
+                        "已解除该 MCP 服务器的 OAuth 授权连接。",
+                    ),
+                    cx,
+                );
                 cx.notify();
             }
             ReceiveOutcome::BuiltinRetried => {
@@ -3116,5 +3833,157 @@ mod tests {
         assert!(!state.mcp_diff_review_open);
         assert!(state.mcp_diff_selected.is_empty());
         assert!(state.mcp_check_pending.is_empty());
+    }
+
+    #[test]
+    fn mcp_oauth_state_transitions_expiry_and_rebind_clearing() {
+        let mut state = State::default();
+        state.rebind_row(0);
+        let sid = "io.github.github/github-mcp-server";
+
+        // Seed installed OAuth MCP detail.
+        state.active_detail = Some(LiveDetailTarget::InstalledMcp(sid.to_owned()));
+        state.detail_pending = Some(PendingDetail {
+            id: 0,
+            token: 1,
+            target: LiveDetailTarget::InstalledMcp(sid.to_owned()),
+        });
+        let detail = parse_fixture(
+            r#"{
+                "kind": "mcp",
+                "id": "io.github.github/github-mcp-server",
+                "detail": {
+                    "kind": "mcp",
+                    "status": {
+                        "serverId": "io.github.github/github-mcp-server",
+                        "runState": "needs-sign-in",
+                        "instances": 0,
+                        "toolsCount": null,
+                        "activeToolsCount": null,
+                        "connectionState": "disconnected",
+                        "checkState": "needs-sign-in",
+                        "checkReason": null,
+                        "pendingToolChanges": 0,
+                        "keysSetCount": 0,
+                        "agents": []
+                    },
+                    "tools": null,
+                    "oauth": null
+                }
+            }"#,
+        );
+        assert!(matches!(
+            state.apply_response(0, 1, 0, Ok(detail)),
+            ReceiveOutcome::Updated
+        ));
+        assert!(state.is_installed_oauth_server(sid));
+
+        // Connect starts device flow with short userCode + validated verificationLocation.
+        let future_ms = now_unix_ms() + 300_000;
+        state
+            .mcp_oauth_connect_pending
+            .insert(sid.to_owned(), PendingSlot { id: 0, token: 2 });
+        let connect_resp = json!({
+            "action": "connectMcpOAuth",
+            "serverId": sid,
+            "status": {
+                "serverId": sid,
+                "runState": "needs-sign-in",
+                "instances": 0,
+                "toolsCount": null,
+                "activeToolsCount": null,
+                "connectionState": "disconnected",
+                "checkState": "needs-sign-in",
+                "checkReason": null,
+                "pendingToolChanges": 0,
+                "keysSetCount": 0,
+                "agents": []
+            },
+            "oauth": {
+                "phase": "waiting",
+                "kind": "device",
+                "openedOnHost": false,
+                "userCode": "ABCD-1234",
+                "verificationLocation": "https://github.com/login/device",
+                "expiresAt": future_ms,
+                "errorCode": null
+            }
+        });
+        assert!(matches!(
+            state.apply_response(0, 2, 0, Ok(connect_resp)),
+            ReceiveOutcome::Updated
+        ));
+        let flow = state.mcp_oauth_for(sid).expect("device flow stored");
+        assert_eq!(flow.active_user_code(future_ms - 1_000), Some("ABCD-1234"));
+        assert_eq!(flow.active_user_code(future_ms), None);
+        assert!(flow.is_expired_at(future_ms));
+
+        // Push event mcpOAuth connected wipes short code and updates connectionState.
+        state.mcp_oauth_code_copied = Some(sid.to_owned());
+        let push_connected = json!({
+            "event": "mcpOAuth",
+            "serverId": sid,
+            "connectionState": "connected",
+            "oauth": null
+        });
+        assert!(matches!(
+            state.apply_response(0, 0, 0, Ok(push_connected)),
+            ReceiveOutcome::McpOAuthConnected { .. }
+        ));
+        assert!(state.mcp_oauth_for(sid).is_none());
+        assert!(state.mcp_oauth_code_copied.is_none());
+        let Some(LiveDetailPayload::Mcp(mcp)) =
+            state.detail_data.as_ref().and_then(|d| d.detail.as_ref())
+        else {
+            panic!("expected boxed mcp detail");
+        };
+        assert_eq!(mcp.status.connection_state.as_deref(), Some("connected"));
+
+        // Disconnect clears confirmed state and updates status to disconnected.
+        state.mcp_oauth_disconnect_confirm = Some(sid.to_owned());
+        state
+            .mcp_oauth_disconnect_pending
+            .insert(sid.to_owned(), PendingSlot { id: 0, token: 3 });
+        let disc_resp = json!({
+            "action": "disconnectMcpOAuth",
+            "serverId": sid,
+            "status": {
+                "serverId": sid,
+                "runState": "needs-sign-in",
+                "instances": 0,
+                "toolsCount": null,
+                "activeToolsCount": null,
+                "connectionState": "disconnected",
+                "checkState": "needs-sign-in",
+                "checkReason": null,
+                "pendingToolChanges": 0,
+                "keysSetCount": 0,
+                "agents": []
+            },
+            "oauth": null
+        });
+        assert!(matches!(
+            state.apply_response(0, 3, 0, Ok(disc_resp)),
+            ReceiveOutcome::McpOAuthDisconnected { .. }
+        ));
+        assert!(state.mcp_oauth_disconnect_confirm.is_none());
+
+        // Rebind wipes all OAuth state.
+        state.mcp_oauth_states.insert(
+            sid.to_owned(),
+            LiveMcpOAuthState {
+                phase: "waiting".to_owned(),
+                kind: Some("browser".to_owned()),
+                opened_on_host: true,
+                user_code: None,
+                verification_location: None,
+                expires_at: Some(future_ms),
+                error_code: None,
+            },
+        );
+        state.rebind_row(1);
+        assert!(state.mcp_oauth_states.is_empty());
+        assert!(state.mcp_oauth_connect_pending.is_empty());
+        assert!(state.mcp_oauth_disconnect_pending.is_empty());
     }
 }

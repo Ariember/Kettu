@@ -58,6 +58,8 @@ import {
   strictToolName,
   type WireMcpDetail,
   type WireMcpInstance,
+  type WireMcpOAuthErrorCode,
+  type WireMcpOAuthState,
   type WireMcpSessionState,
   type WireMcpToolDiff,
 } from './live-market-mcp'
@@ -70,7 +72,14 @@ import {
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
-export type { WireMcpInstance, WireMcpSessionState, WireMcpToolDiff, WirePluginInstallPreview }
+export type {
+  WireMcpInstance,
+  WireMcpOAuthErrorCode,
+  WireMcpOAuthState,
+  WireMcpSessionState,
+  WireMcpToolDiff,
+  WirePluginInstallPreview,
+}
 
 const MAX_QUERY_CHARS = 120
 const MAX_ID_CHARS = 160
@@ -116,6 +125,10 @@ const CHECK_MCP_KEYS = new Set(['action', 'serverId'])
 const RECONNECT_SESSION_MCP_KEYS = new Set(['action', 'serverId'])
 const ACCEPT_MCP_TOOLS_KEYS = new Set(['action', 'serverId', 'handle', 'names', 'confirm'])
 const RETRY_BUILTIN_MCP_KEYS = new Set(['action'])
+const CONNECT_MCP_OAUTH_KEYS = new Set(['action', 'serverId'])
+const REOPEN_MCP_OAUTH_KEYS = new Set(['action', 'serverId'])
+const CANCEL_MCP_OAUTH_KEYS = new Set(['action', 'serverId'])
+const DISCONNECT_MCP_OAUTH_KEYS = new Set(['action', 'serverId', 'confirm'])
 
 const SAFE_KETTU_ORIGIN = /^@[a-z0-9][a-z0-9-]{0,31}\/[a-z0-9][a-z0-9._-]{0,63}$/
 const SAFE_MCP_ID = /^[A-Za-z0-9._:/@-]{1,160}$/
@@ -134,6 +147,10 @@ type ParsedRequest =
   | { action: 'reconnectSessionMcp'; serverId: string }
   | { action: 'acceptMcpTools'; serverId: string; handle: string; names: string[] }
   | { action: 'retryBuiltinMcp' }
+  | { action: 'connectMcpOAuth'; serverId: string }
+  | { action: 'reopenMcpOAuth'; serverId: string }
+  | { action: 'cancelMcpOAuth'; serverId: string }
+  | { action: 'disconnectMcpOAuth'; serverId: string }
 
 export interface WireCatalogServer {
   id: string
@@ -1116,6 +1133,11 @@ export class MarketService {
       projectMcpStatus,
       projectMcpTool,
       projectBuiltinMcp,
+      emitOAuth: (serverId, connectionState, oauth) => {
+        if (!this.closing) {
+          this.ctx.emit(0, { event: 'mcpOAuth', serverId, connectionState, oauth })
+        }
+      },
     })
   }
 
@@ -1338,6 +1360,50 @@ export class MarketService {
         if (!RETRY_BUILTIN_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
       }
       return { action: 'retryBuiltinMcp' }
+    }
+
+    if (action === 'connectMcpOAuth') {
+      for (const key of Object.keys(data)) {
+        if (!CONNECT_MCP_OAUTH_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (typeof data.serverId !== 'string' || !SAFE_MCP_ID.test(data.serverId)) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'connectMcpOAuth', serverId: data.serverId }
+    }
+
+    if (action === 'reopenMcpOAuth') {
+      for (const key of Object.keys(data)) {
+        if (!REOPEN_MCP_OAUTH_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (typeof data.serverId !== 'string' || !SAFE_MCP_ID.test(data.serverId)) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'reopenMcpOAuth', serverId: data.serverId }
+    }
+
+    if (action === 'cancelMcpOAuth') {
+      for (const key of Object.keys(data)) {
+        if (!CANCEL_MCP_OAUTH_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (typeof data.serverId !== 'string' || !SAFE_MCP_ID.test(data.serverId)) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'cancelMcpOAuth', serverId: data.serverId }
+    }
+
+    if (action === 'disconnectMcpOAuth') {
+      for (const key of Object.keys(data)) {
+        if (!DISCONNECT_MCP_OAUTH_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (
+        data.confirm !== true ||
+        typeof data.serverId !== 'string' ||
+        !SAFE_MCP_ID.test(data.serverId)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'disconnectMcpOAuth', serverId: data.serverId }
     }
 
     throw new PreviewError('unsupported_op')
@@ -1936,6 +2002,14 @@ export class MarketService {
           )
         case 'retryBuiltinMcp':
           return await this.mcpLifecycle.retryBuiltinMcp()
+        case 'connectMcpOAuth':
+          return await this.mcpLifecycle.connectMcpOAuth(req.serverId)
+        case 'reopenMcpOAuth':
+          return await this.mcpLifecycle.reopenMcpOAuth(req.serverId)
+        case 'cancelMcpOAuth':
+          return await this.mcpLifecycle.cancelMcpOAuth(req.serverId)
+        case 'disconnectMcpOAuth':
+          return await this.mcpLifecycle.disconnectMcpOAuth(req.serverId)
       }
     } catch (error) {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
@@ -1960,8 +2034,11 @@ export class MarketService {
         this.mcpLifecycle.invalidateServerReviews(event.serverId)
         this.emitChanged('mcp')
         break
-      case 'market.mcpCheckChanged':
       case 'market.connectionChanged':
+        this.mcpLifecycle.onConnectionChanged(event)
+        this.emitChanged('mcp')
+        break
+      case 'market.mcpCheckChanged':
       case 'market.discoveryChanged':
       case 'market.keysChanged':
         this.emitChanged('mcp')
