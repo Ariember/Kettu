@@ -17,6 +17,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { build } from 'vite'
+import { copyDevices } from './preview/package-devices.mjs'
 import { copyPeers } from './preview/package-peers.mjs'
 
 const desktop = import.meta.dirname
@@ -143,6 +144,7 @@ async function assemble(dir) {
   await writeFile(join(runtime, 'LICENSE-node'), await nodeLicense())
   await copyPty(runtime)
   await copyPeers(runtime, { root })
+  await copyDevices(runtime, { root })
   for (const name of [
     'desktop.cjs',
     'thread-worker.cjs',
@@ -150,6 +152,7 @@ async function assemble(dir) {
     'session-router.cjs',
     'agy-worker.cjs',
     'cline-host.cjs',
+    'device-worker.cjs',
     'third-party-notices.txt',
   ]) {
     await access(join(runtime, name))

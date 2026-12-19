@@ -8,6 +8,7 @@ import {
   agentMarkNotice,
   standaloneThirdPartyNotices,
 } from '../../../tools/build/third-party-notices.ts'
+import { deviceHelperNotices, resolveDevicePackages } from './package-devices.mjs'
 import { resolvePeerPackages } from './package-peers.mjs'
 
 const root = fileURLToPath(new URL('../../..', import.meta.url))
@@ -48,6 +49,7 @@ export default defineConfig(({ mode }) => {
           [
             'node-pty',
             ...(resolvePeerPackages({ root }).available ? ['node-datachannel'] : []),
+            ...resolveDevicePackages({ root }).noticePackages,
             '@fontsource-variable/inter',
             '@fontsource-variable/manrope',
             '@fontsource-variable/jetbrains-mono',
@@ -55,7 +57,7 @@ export default defineConfig(({ mode }) => {
             '@hugeicons/core-free-icons',
             'country-flag-icons',
           ],
-          [agentMarkNotice(root)],
+          [agentMarkNotice(root), ...deviceHelperNotices({ root })],
         ),
     ],
     build: {
@@ -71,6 +73,7 @@ export default defineConfig(({ mode }) => {
           'agy-worker': source('acp/agy-worker.ts'),
           'session-router': source('session-router/router.ts'),
           'cline-host': source('cline/cline-host.ts'),
+          'device-worker': resolve(root, 'native/desktop/preview', 'device-worker.ts'),
         },
         external: [/^node:/, 'node-pty', /^node-datachannel(\/|$)/],
         output: {
