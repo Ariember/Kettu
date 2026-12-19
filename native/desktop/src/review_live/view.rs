@@ -14,7 +14,11 @@ use crate::{
 use super::{
     NoteMode, Review, ReviewAction, ReviewActionStyle, ReviewDecision, ReviewDecisionRequest,
     ReviewKind, ReviewOption, ReviewRisk, ReviewStatus, ReviewUnsupported, State,
-    genui::{self, GenUiButtonVariant, GenUiSubmitAction},
+    genui::{
+        self, GenUiButtonVariant, GenUiCard, GenUiDraft, GenUiSubmitAction, GenUiTabScope,
+        active_tab_for, is_submit_action_disabled,
+    },
+    genui_chart, genui_table,
 };
 
 pub(crate) struct RenderOpts<'a> {
@@ -200,6 +204,7 @@ fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static
 
 fn confirm_prompt(
     review: &Review,
+    active_genui: Option<&GenUiCard>,
     decision: ReviewDecision,
     option_id: Option<&str>,
     t: Theme,
@@ -248,9 +253,7 @@ fn confirm_prompt(
             )
             .to_owned(),
         ReviewDecision::Submit => {
-            let label = review
-                .genui
-                .as_ref()
+            let label = active_genui
                 .and_then(|g| {
                     option_id.and_then(|id| g.submit_actions.iter().find(|a| a.action_id == id))
                 })
@@ -693,7 +696,7 @@ fn render_genui_submit_button(
     cx: &mut Context<Workbench>,
 ) -> gpui::Stateful<Div> {
     let t = opts.t;
-    let effective_disabled = disabled || action.disabled;
+    let effective_disabled = disabled;
     let (bg, fg, border) = match action.variant {
         GenUiButtonVariant::Primary => (
             t.c("control-on"),
@@ -757,6 +760,216 @@ fn render_genui_submit_button(
         .child(action.label.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_genui_scope(
+    genui: &GenUiCard,
+    review: &Review,
+    state: &State,
+    draft: Option<&GenUiDraft>,
+    scope: &[GenUiTabScope],
+    depth: usize,
+    pending: bool,
+    narrow: bool,
+    controls_interactive: bool,
+    show_in_tab_actions: bool,
+    action_disabled_base: bool,
+    opts: &RenderOpts<'_>,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
+    if depth > 8 {
+        return None;
+    }
+    let t = opts.t;
+    let view_anchor = opts
+        .anchor
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("msg:{}", opts.msg_ix));
+    let mut section = col().w_full().min_w_0().gap(px(8.0));
+    let mut has_any = false;
+
+    if let Some(info_box) = genui::render_info_rows(genui, scope, pending, narrow, opts) {
+        section = section.child(info_box);
+        has_any = true;
+    }
+    if let Some(fields_box) = genui::render_fields(
+        genui,
+        &review.digest,
+        draft,
+        controls_interactive,
+        scope,
+        opts,
+        cx,
+    ) {
+        section = section.child(fields_box);
+        has_any = true;
+    }
+    if let Some(tables_box) = genui_table::render_tables(
+        genui,
+        &review.digest,
+        state,
+        draft,
+        controls_interactive,
+        scope,
+        opts,
+        cx,
+    ) {
+        section = section.child(tables_box);
+        has_any = true;
+    }
+    if let Some(charts_box) = genui_chart::render_charts(
+        genui,
+        &review.digest,
+        state,
+        draft,
+        controls_interactive,
+        scope,
+        opts,
+        cx,
+    ) {
+        section = section.child(charts_box);
+        has_any = true;
+    }
+
+    for (g_idx, group) in genui.tab_groups.iter().enumerate() {
+        if group.tab_scope.as_slice() != scope || group.tabs.is_empty() {
+            continue;
+        }
+        let active_id = active_tab_for(group, state, opts.session_ix, &view_anchor);
+        let tab_base_key =
+            ((opts.session_ix as u64) << 36) | ((opts.msg_ix as u64) << 18) | ((g_idx as u64) << 8);
+        let session_ix = opts.session_ix;
+        let anchor_live = opts.anchor.map(str::to_owned);
+
+        let mut tab_bar = row()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .rounded(px(7.0))
+            .bg(t.c("bg-subtle"))
+            .border_1()
+            .border_color(t.c("border-subtle"));
+
+        for (t_idx, tab) in group.tabs.iter().enumerate() {
+            let is_active = active_id == Some(tab.id.as_str());
+            let click_view_anchor = view_anchor.clone();
+            let click_live_anchor = anchor_live.clone();
+            let click_group = group.id.clone();
+            let click_tab = tab.id.clone();
+            tab_bar = tab_bar.child(
+                row()
+                    .id(("rv-g-tab", tab_base_key + t_idx as u64))
+                    .role(Role::Button)
+                    .aria_label(tab.label.clone())
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded(px(5.0))
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        t.c("bg-raised")
+                    } else {
+                        t.c("bg-subtle")
+                    })
+                    .when(is_active, |d| {
+                        d.border_1().border_color(t.c("border-default"))
+                    })
+                    .text_size(px(t.ui - 1.0))
+                    .font_weight(if is_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_active {
+                        t.c("text-primary")
+                    } else {
+                        t.c("text-secondary")
+                    })
+                    .when(!is_active, |d| {
+                        d.hover(|s| s.text_color(t.c("text-primary")))
+                    })
+                    .when(opts.focused, |b| {
+                        b.focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_genui_tab(
+                            session_ix,
+                            click_view_anchor.clone(),
+                            click_live_anchor.clone(),
+                            click_group.clone(),
+                            click_tab.clone(),
+                            cx,
+                        );
+                    }))
+                    .child(tab.label.clone()),
+            );
+        }
+
+        let mut group_col = col().w_full().min_w_0().gap(px(8.0)).child(tab_bar);
+        if let Some(active_tab_id) = active_id {
+            let mut next_scope = scope.to_vec();
+            next_scope.push(GenUiTabScope {
+                group_id: group.id.clone(),
+                tab_id: active_tab_id.to_owned(),
+            });
+            if let Some(panel) = render_genui_scope(
+                genui,
+                review,
+                state,
+                draft,
+                &next_scope,
+                depth + 1,
+                pending,
+                narrow,
+                controls_interactive,
+                show_in_tab_actions,
+                action_disabled_base,
+                opts,
+                cx,
+            ) {
+                group_col = group_col.child(panel);
+            }
+        }
+        section = section.child(group_col);
+        has_any = true;
+    }
+
+    if !scope.is_empty() && show_in_tab_actions {
+        let mut tab_bar_actions = row().w_full().flex_wrap().justify_end().gap(px(8.0));
+        let mut any_btn = false;
+        for (idx, sub_action) in genui.submit_actions.iter().enumerate() {
+            if sub_action.tab_scope.as_slice() != scope {
+                continue;
+            }
+            let action_disabled =
+                action_disabled_base || is_submit_action_disabled(sub_action, genui, draft, cx);
+            tab_bar_actions = tab_bar_actions.child(render_genui_submit_button(
+                sub_action,
+                review.digest.clone(),
+                opts,
+                action_disabled,
+                idx,
+                cx,
+            ));
+            any_btn = true;
+        }
+        if any_btn {
+            section = section.child(tab_bar_actions);
+            has_any = true;
+        }
+    }
+
+    has_any.then_some(section)
+}
+
 pub(crate) fn render_card(
     title: &str,
     review: &Review,
@@ -781,6 +994,9 @@ pub(crate) fn render_card(
     let note_draft = anchor_str.and_then(|a| state.note_for(opts.session_ix, a, &review.digest));
     let genui_draft =
         anchor_str.and_then(|a| state.genui_draft_for(opts.session_ix, a, &review.digest));
+    let active_genui = anchor_str
+        .and_then(|a| state.genui_preview_for(opts.session_ix, a, &review.digest))
+        .or(review.genui.as_ref());
     let preview_expanded = anchor_str.is_some_and(|a| state.preview_expanded(opts.session_ix, a));
     let options_expanded = anchor_str.map_or(pending, |a| {
         state.options_expanded(opts.session_ix, a, pending)
@@ -1064,40 +1280,92 @@ pub(crate) fn render_card(
     }
 
     // Native interactive GenUI controls (spec mode only; HTML never executed)
-    if let Some(genui) = review.genui.as_ref() {
-        if matches!(review.status, ReviewStatus::Pending | ReviewStatus::Info)
-            && let Some(hint) = genui::interaction_hint(genui, t)
-        {
+    if let Some(genui) = active_genui {
+        if let Some(sub) = genui.subtitle.as_ref().filter(|s| !s.is_empty()) {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(t.ui - 0.5))
+                    .text_color(t.c("text-secondary"))
+                    .child(sub.clone()),
+            );
+        }
+        let controls_interactive =
+            matches!(review.status, ReviewStatus::Pending | ReviewStatus::Info)
+                && (genui.can_save || !genui.submit_actions.is_empty())
+                && genui.blocked_reasons.is_empty()
+                && opts.live_ready
+                && anchor_str.is_some()
+                && opts.focused
+                && !in_flight
+                && awaiting.is_none();
+        let dirty_badge = controls_interactive && genui_draft.is_some_and(|d| d.dirty);
+        let hint_text = matches!(review.status, ReviewStatus::Pending | ReviewStatus::Info)
+            .then(|| genui::interaction_hint(genui, t))
+            .flatten();
+        if hint_text.is_some() || dirty_badge {
             card = card.child(
                 row()
                     .w_full()
                     .min_w_0()
-                    .gap(px(6.0))
+                    .justify_between()
+                    .gap(px(8.0))
                     .items_center()
-                    .text_size(px(t.ui - 1.5))
-                    .text_color(t.c("thread-muted"))
-                    .child(icon("InformationCircleIcon", 12.5, t.c("thread-muted")))
-                    .child(div().flex_1().min_w_0().child(hint)),
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.0))
+                            .items_center()
+                            .when_some(hint_text, |d, hint| {
+                                d.text_size(px(t.ui - 1.5))
+                                    .text_color(t.c("thread-muted"))
+                                    .child(icon("InformationCircleIcon", 12.5, t.c("thread-muted")))
+                                    .child(div().flex_1().min_w_0().child(hint))
+                            }),
+                    )
+                    .when(dirty_badge, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(t.c("control-on-tint"))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.c("control-on"))
+                                .child(t.tr("Unsaved edits", "有未保存修改")),
+                        )
+                    }),
             );
         }
-        if !genui.fields.is_empty() {
-            let fields_interactive =
-                matches!(review.status, ReviewStatus::Pending | ReviewStatus::Info)
-                    && (genui.can_save || !genui.submit_actions.is_empty())
-                    && genui.blocked_reasons.is_empty()
-                    && opts.live_ready
-                    && anchor_str.is_some()
-                    && opts.focused
-                    && !in_flight
-                    && awaiting.is_none();
-            card = card.child(genui::render_fields(
-                genui,
-                &review.digest,
-                genui_draft,
-                fields_interactive,
-                &opts,
-                cx,
-            ));
+        let show_in_tab_actions = genui.blocked_reasons.is_empty()
+            && review
+                .actions
+                .iter()
+                .any(|a| a.id == ReviewDecision::Submit)
+            && !in_flight
+            && awaiting.is_none()
+            && armed.is_none();
+        let action_disabled_base = !opts.live_ready || anchor_str.is_none() || !opts.focused;
+        if let Some(body) = render_genui_scope(
+            genui,
+            review,
+            state,
+            genui_draft,
+            &[],
+            0,
+            pending,
+            narrow,
+            controls_interactive,
+            show_in_tab_actions,
+            action_disabled_base,
+            &opts,
+            cx,
+        ) {
+            card = card.child(body);
         }
     }
 
@@ -1563,7 +1831,7 @@ pub(crate) fn render_card(
             .find(|a| a.id == armed_decision)
             .is_some_and(|a| a.style == ReviewActionStyle::Danger)
             || (armed_decision == ReviewDecision::Submit
-                && review.genui.as_ref().is_some_and(|g| {
+                && active_genui.is_some_and(|g| {
                     armed_option.as_deref().is_some_and(|id| {
                         g.submit_actions
                             .iter()
@@ -1573,9 +1841,7 @@ pub(crate) fn render_card(
             || review.risk == ReviewRisk::High;
         let cancel_label = t.tr("Cancel", "取消");
         let ok_label: String = if armed_decision == ReviewDecision::Submit {
-            review
-                .genui
-                .as_ref()
+            active_genui
                 .and_then(|g| {
                     armed_option
                         .as_deref()
@@ -1609,6 +1875,7 @@ pub(crate) fn render_card(
                     .text_color(t.c("text-primary"))
                     .child(confirm_prompt(
                         review,
+                        active_genui,
                         armed_decision,
                         armed_option.as_deref(),
                         t,
@@ -1788,7 +2055,7 @@ pub(crate) fn render_card(
         let mut bar = row().w_full().flex_wrap().justify_end().gap(px(8.0));
 
         if review.kind == ReviewKind::Genui
-            && let Some(genui) = review.genui.as_ref()
+            && let Some(genui) = active_genui
         {
             if genui.can_save
                 && genui.blocked_reasons.is_empty()
@@ -1852,11 +2119,16 @@ pub(crate) fn render_card(
                     .any(|a| a.id == ReviewDecision::Submit)
             {
                 for (idx, sub_action) in genui.submit_actions.iter().enumerate() {
+                    if !sub_action.tab_scope.is_empty() {
+                        continue;
+                    }
+                    let action_disabled =
+                        disabled || is_submit_action_disabled(sub_action, genui, genui_draft, cx);
                     bar = bar.child(render_genui_submit_button(
                         sub_action,
                         review.digest.clone(),
                         &opts,
-                        disabled,
+                        action_disabled,
                         idx,
                         cx,
                     ));

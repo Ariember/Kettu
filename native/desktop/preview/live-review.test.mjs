@@ -1326,36 +1326,157 @@ export async function verifyLiveReview(ReviewService, projectReviewEntry, PortRe
   })
   assert.deepEqual(calls.at(-1), ['genui.dismiss', { sessionId, entryId: 'entry-genui-html' }])
 
-  // Spec with unsupported interactive table blocks submit/save while allowing dismiss.
-  const genuiUnsupported = register({
+  // Spec with interactive multi-select table & chart supports save/submit, re-validates bounds,
+  // preserves hidden state, and evaluates disabledWhen + summaryTemplate.
+  const genuiTableChart = register({
     kind: 'genui',
     id: 'entry-genui-tbl',
     format: 1,
     mode: 'spec',
-    title: 'Pick rows',
+    title: 'Pick services & peak day',
     interaction: 'blocking',
     status: 'waiting',
-    state: { picked: [] },
+    state: { hidden_ctx: 'untouched', picked: [], day: '' },
     spec: {
       format: 1,
       body: [
         {
           type: 'table',
-          columns: [{ key: 'name', label: 'Name' }],
-          rows: [{ id: 'r1', name: 'Row 1' }],
+          columns: [
+            { key: 'name', label: 'Service', sortable: true },
+            { key: 'ms', label: 'Latency', numeric: true, sortable: true },
+          ],
+          rows: [
+            { id: 'svc-a', name: 'Relay', ms: 14.8, region: 'us' },
+            { id: 'svc-b', name: 'Worker', ms: 32.1, region: 'eu' },
+          ],
+          searchable: true,
+          filters: [{ label: 'EU', key: 'region', value: 'eu' }],
           selectable: 'multi',
           bindSelection: 'picked',
+          defaultSort: { key: 'ms', desc: true },
+        },
+        {
+          type: 'chart',
+          chartType: 'bar',
+          unit: 'ms',
+          data: [
+            { label: 'Mon', value: -5, tone: 'ok', note: 'Improved baseline' },
+            { label: 'Tue', value: 18, tone: 'fox', note: 'Peak traffic' },
+          ],
+          bindSelected: 'day',
         },
       ],
-      footer: { actions: [{ type: 'button', actionId: 'go', label: 'Go' }] },
+      footer: {
+        summaryTemplate: 'Picked {{picked}} on {{day}}',
+        actions: [
+          {
+            type: 'button',
+            actionId: 'go',
+            label: 'Apply selection',
+            disabledWhen: { key: 'picked', truthy: false },
+          },
+        ],
+      },
     },
     after: null,
   })
-  assert.equal(genuiUnsupported.projected.review.unsupported, 'incomplete_scope')
+  assert.equal(genuiTableChart.projected.review.unsupported, undefined)
+  assert.equal(genuiTableChart.projected.review.genui.canSave, true)
+  assert.equal(genuiTableChart.projected.review.genui.tables.length, 1)
+  assert.equal(genuiTableChart.projected.review.genui.tables[0].rows[0].cells.region, 'us')
+  assert.equal(genuiTableChart.projected.review.genui.charts.length, 1)
+  assert.equal(genuiTableChart.projected.review.genui.submitActions[0].disabled, true)
+  assert.deepEqual(genuiTableChart.projected.review.genui.submitActions[0].disabledWhen, {
+    key: 'picked',
+    truthy: false,
+  })
   assert.deepEqual(
-    genuiUnsupported.projected.review.actions.map((a) => a.id),
-    ['dismiss'],
+    genuiTableChart.projected.review.actions.map((a) => [a.id, Boolean(a.confirm)]),
+    [
+      ['save', false],
+      ['submit', true],
+      ['dismiss', false],
+    ],
   )
+
+  // Reject unknown table row ID and unknown chart point label.
+  await assert.rejects(
+    () =>
+      service.handle(0, 49, {
+        action: 'decide',
+        anchor: genuiTableChart.anchor,
+        decision: 'save',
+        state: { picked: ['svc-unknown'] },
+        digest: genuiTableChart.projected.review.digest,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 50, {
+        action: 'decide',
+        anchor: genuiTableChart.anchor,
+        decision: 'save',
+        state: { day: 'Sun' },
+        digest: genuiTableChart.projected.review.digest,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+
+  // Submit still blocked by disabledWhen when picked remains empty.
+  await assert.rejects(
+    () =>
+      service.handle(0, 51, {
+        action: 'decide',
+        anchor: genuiTableChart.anchor,
+        decision: 'submit',
+        actionId: 'go',
+        state: { picked: [], day: 'Tue' },
+        digest: genuiTableChart.projected.review.digest,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // Save valid multi-row table & chart point selection while preserving hidden_ctx.
+  await service.handle(0, 52, {
+    action: 'decide',
+    anchor: genuiTableChart.anchor,
+    decision: 'save',
+    state: { picked: ['svc-b', 'svc-a'], day: 'Mon' },
+    digest: genuiTableChart.projected.review.digest,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'genui.saveState',
+    {
+      sessionId,
+      entryId: 'entry-genui-tbl',
+      state: { hidden_ctx: 'untouched', picked: ['svc-b', 'svc-a'], day: 'Mon' },
+    },
+  ])
+
+  // Submit succeeds once picked is non-empty and interpolates summaryTemplate.
+  await service.handle(0, 53, {
+    action: 'decide',
+    anchor: genuiTableChart.anchor,
+    decision: 'submit',
+    actionId: 'go',
+    state: { picked: ['svc-a'], day: 'Tue' },
+    digest: genuiTableChart.projected.review.digest,
+    confirmed: true,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'genui.submit',
+    {
+      sessionId,
+      entryId: 'entry-genui-tbl',
+      action: 'go',
+      label: 'Apply selection',
+      summary: 'Picked svc-a on Tue',
+      state: { hidden_ctx: 'untouched', picked: ['svc-a'], day: 'Tue' },
+    },
+  ])
 
   // Spec asking for password/token blocks collection & submission while allowing dismiss.
   const genuiSecret = register({
@@ -1379,6 +1500,174 @@ export async function verifyLiveReview(ReviewService, projectReviewEntry, PortRe
   assert.deepEqual(
     genuiSecret.projected.review.actions.map((a) => a.id),
     ['dismiss'],
+  )
+
+  // Bound table/chart using sensitive key is still blocked.
+  const genuiSecretTable = register({
+    kind: 'genui',
+    id: 'entry-genui-sec-tbl',
+    format: 1,
+    mode: 'spec',
+    title: 'Pick credential',
+    interaction: 'blocking',
+    status: 'waiting',
+    state: { api_token: '' },
+    spec: {
+      format: 1,
+      body: [
+        {
+          type: 'table',
+          columns: [{ key: 'name', label: 'Name' }],
+          rows: [{ id: 'r1', name: 'Key A' }],
+          selectable: 'single',
+          bindSelection: 'api_token',
+        },
+      ],
+      footer: { actions: [{ type: 'button', actionId: 'go', label: 'Use' }] },
+    },
+    after: null,
+  })
+  assert.equal(genuiSecretTable.projected.review.unsupported, 'incomplete_scope')
+  assert.ok(genuiSecretTable.projected.review.genui.blockedReasons.includes('sensitive_field'))
+  assert.deepEqual(
+    genuiSecretTable.projected.review.actions.map((a) => a.id),
+    ['dismiss'],
+  )
+
+  // Read-only `preview` recomputes visibleWhen & dynamic metrics without calling any host RPC,
+  // and enforces digest, status, HTML non-execution, and unexpected field restrictions.
+  const genuiDynamic = register({
+    kind: 'genui',
+    id: 'entry-genui-dyn',
+    format: 1,
+    mode: 'spec',
+    title: 'Dynamic rollout',
+    interaction: 'blocking',
+    status: 'waiting',
+    state: { ha: false, backupRegion: 'jp-2', replicas: 2, secret_ctx: 'stay' },
+    spec: {
+      format: 1,
+      subtitle: 'Replicas: {{replicas * (ha ? 2 : 1)}}',
+      body: [
+        { type: 'metric', label: 'Effective', expr: 'replicas * (ha ? 2 : 1)', suffix: ' pods' },
+        { type: 'switch', bind: 'ha', label: 'Failover' },
+        {
+          type: 'segmented',
+          bind: 'backupRegion',
+          label: 'Backup region',
+          visibleWhen: { key: 'ha', eq: true },
+          options: [
+            { value: 'jp-2', label: 'Tokyo' },
+            { value: 'hk-1', label: 'Hong Kong' },
+          ],
+        },
+        {
+          type: 'button',
+          actionId: 'apply_ha',
+          label: 'Apply failover',
+          visibleWhen: { key: 'ha', eq: true },
+        },
+      ],
+    },
+    after: null,
+  })
+  const callsBeforePreview = calls.length
+  const prevRes = await service.handle(0, 54, {
+    action: 'preview',
+    anchor: genuiDynamic.anchor,
+    digest: genuiDynamic.projected.review.digest,
+    state: { ha: true, backupRegion: 'hk-1' },
+  })
+  assert.equal(calls.length, callsBeforePreview, 'preview must never invoke any host RPC')
+  assert.equal(prevRes.ok, true)
+  assert.equal(prevRes.preview, true)
+  assert.equal(prevRes.genui.subtitle, 'Replicas: 4')
+  assert.equal(prevRes.genui.infoRows[0].value, '4 pods')
+  assert.deepEqual(
+    prevRes.genui.fields.map((f) => f.key),
+    ['ha', 'backupRegion'],
+  )
+  assert.deepEqual(
+    prevRes.genui.submitActions.map((a) => a.actionId),
+    ['apply_ha'],
+  )
+
+  // Preview rejects hidden field injection, extra keys, HTML card, stale digest, and settled card.
+  await assert.rejects(
+    () =>
+      service.handle(0, 55, {
+        action: 'preview',
+        anchor: genuiDynamic.anchor,
+        digest: genuiDynamic.projected.review.digest,
+        state: { secret_ctx: 'tampered' },
+      }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 56, {
+        action: 'preview',
+        anchor: genuiDynamic.anchor,
+        digest: genuiDynamic.projected.review.digest,
+        state: { ha: true },
+        decision: 'save',
+      }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 57, {
+        action: 'preview',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        state: {},
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 58, {
+        action: 'preview',
+        anchor: genuiDynamic.anchor,
+        digest: 'f'.repeat(64),
+        state: { ha: true },
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Conditional submit button revealed by ha=true can be submitted explicitly with confirmed=true.
+  await service.handle(0, 59, {
+    action: 'decide',
+    anchor: genuiDynamic.anchor,
+    decision: 'submit',
+    actionId: 'apply_ha',
+    state: { ha: true, backupRegion: 'hk-1' },
+    digest: genuiDynamic.projected.review.digest,
+    confirmed: true,
+  })
+  assert.deepEqual(calls.at(-1), [
+    'genui.submit',
+    {
+      sessionId,
+      entryId: 'entry-genui-dyn',
+      action: 'apply_ha',
+      label: 'Apply failover',
+      state: { ha: true, backupRegion: 'hk-1', replicas: 2, secret_ctx: 'stay' },
+    },
+  ])
+
+  // Settled card rejects preview with operation_restricted once re-projected.
+  entries.set(genuiDynamic.anchor, { ...entries.get(genuiDynamic.anchor), status: 'submitted' })
+  const settledDynProj = projectReviewEntry(entries.get(genuiDynamic.anchor))
+  await assert.rejects(
+    () =>
+      service.handle(0, 60, {
+        action: 'preview',
+        anchor: genuiDynamic.anchor,
+        digest: settledDynProj.review.digest,
+        state: { ha: true },
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
   )
 
   // Closed service rejects further actions.

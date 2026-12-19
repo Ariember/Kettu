@@ -14,7 +14,7 @@ import {
   type WireReview,
   type WireReviewDecision,
 } from './review-entries'
-import { validateAndMergeGenUiState } from './review-genui'
+import { previewGenUiDraft, validateAndMergeGenUiState, type WireGenUi } from './review-genui'
 
 type ReviewServiceContext = ServiceContext & {
   reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
@@ -31,7 +31,9 @@ const DECIDE_KEYS = new Set([
   'actionId',
   'state',
 ])
+const PREVIEW_KEYS = new Set(['action', 'anchor', 'digest', 'state'])
 const HEX_64_RE = /^[a-f0-9]{64}$/
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 const VALID_DECISIONS = new Set<WireReviewDecision>([
   'pick',
@@ -61,6 +63,14 @@ export interface WireReviewResult {
   openArtifactId?: string
 }
 
+export interface WireGenUiPreviewResult {
+  ok: true
+  preview: true
+  anchor: string
+  digest: string
+  genui: WireGenUi
+}
+
 interface ParsedDecideRequest {
   action: 'decide'
   anchor: string
@@ -72,6 +82,15 @@ interface ParsedDecideRequest {
   actionId?: string
   state?: unknown
 }
+
+interface ParsedPreviewRequest {
+  action: 'preview'
+  anchor: string
+  digest: string
+  state: Record<string, unknown>
+}
+
+type ParsedReviewRequest = ParsedDecideRequest | ParsedPreviewRequest
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -91,8 +110,17 @@ function parseDecision(value: unknown): WireReviewDecision {
   return value as WireReviewDecision
 }
 
-function parseRequest(data: unknown): ParsedDecideRequest {
+function parseRequest(data: unknown): ParsedReviewRequest {
   if (!isRecord(data)) throw new PreviewError('invalid_request')
+  if (data.action === 'preview') {
+    for (const key of Object.keys(data)) {
+      if (!PREVIEW_KEYS.has(key)) throw new PreviewError('unexpected_field')
+    }
+    const anchor = parseHex64(data.anchor)
+    const digest = parseHex64(data.digest)
+    if (!isRecord(data.state)) throw new PreviewError('invalid_request')
+    return { action: 'preview', anchor, digest, state: data.state }
+  }
   for (const key of Object.keys(data)) {
     if (!DECIDE_KEYS.has(key)) throw new PreviewError('unexpected_field')
   }
@@ -129,7 +157,11 @@ function parseRequest(data: unknown): ParsedDecideRequest {
   let actionId: string | undefined
   if (data.actionId !== undefined) {
     if (decision !== 'submit') throw new PreviewError('unexpected_field')
-    if (typeof data.actionId !== 'string' || !GENUI_KEY_PATTERN.test(data.actionId)) {
+    if (
+      typeof data.actionId !== 'string' ||
+      !GENUI_KEY_PATTERN.test(data.actionId) ||
+      FORBIDDEN_KEYS.has(data.actionId)
+    ) {
       throw new PreviewError('invalid_request')
     }
     actionId = data.actionId
@@ -206,7 +238,11 @@ export class ReviewService {
     this.closed = true
   }
 
-  async handle(id: number, _token: number, data: unknown): Promise<WireReviewResult> {
+  async handle(
+    id: number,
+    _token: number,
+    data: unknown,
+  ): Promise<WireReviewResult | WireGenUiPreviewResult> {
     if (this.closed) throw new PreviewError('request_failed')
     const req = parseRequest(data)
 
@@ -226,6 +262,28 @@ export class ReviewService {
 
     if (projected.review.digest !== req.digest) {
       throw new PreviewError('conflict')
+    }
+
+    if (req.action === 'preview') {
+      if (entry.kind !== 'genui' || entry.mode !== 'spec' || !projected.review.genui) {
+        throw new PreviewError('operation_restricted')
+      }
+      const reprojected = previewGenUiDraft(
+        entry,
+        projected.review.genui,
+        req.state,
+        reviewProjectHelpers,
+      )
+      if (!reprojected.ok) {
+        throw new PreviewError(reprojected.code)
+      }
+      return {
+        ok: true,
+        preview: true,
+        anchor: req.anchor,
+        digest: req.digest,
+        genui: reprojected.genui,
+      }
     }
 
     const allowedAction = projected.review.actions.find((action) => action.id === req.decision)

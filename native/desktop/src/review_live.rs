@@ -2,17 +2,22 @@
 //! for GPUI `--live` mode (`review` service).
 use std::collections::{HashMap, HashSet};
 
-use gpui::{AppContext as _, Context, Entity, Window};
-use gpui_component::input::InputState;
+use gpui::{AppContext as _, Context, Entity, Subscription, Window};
+use gpui_component::input::{InputEvent, InputState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Workbench;
 
 mod genui;
+mod genui_chart;
+mod genui_table;
 mod view;
 pub(crate) use genui::GenUiCard;
-use genui::{GenUiDraft, GenUiValue, collect_answer_summary, collect_state_map};
+use genui::{
+    GenUiDraft, GenUiValue, collect_answer_summary, collect_preview_state_map, collect_state_map,
+    is_scope_active, is_submit_action_disabled,
+};
 pub(crate) use view::{RenderOpts, render_card};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -288,15 +293,51 @@ pub(crate) struct GenUiTextEdit {
     pub placeholder: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreviewInFlight {
+    row_id: usize,
+    anchor: String,
+    digest: String,
+    fallback_retry: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GenUiPreviewOverlay {
+    digest: String,
+    genui: GenUiCard,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreviewOutcome {
+    Handled,
+    RetryBase { anchor: String, digest: String },
+}
+
+#[derive(Default)]
+pub(super) struct GenUiTableUiState {
+    pub active_filter: Option<usize>,
+    pub sort_key: Option<String>,
+    pub sort_desc: bool,
+    pub sort_initialized: bool,
+    pub search_input: Option<Entity<InputState>>,
+    pub _search_sub: Option<Subscription>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     in_flight: HashMap<u32, InFlight>,
+    preview_in_flight: HashMap<u32, PreviewInFlight>,
+    latest_preview_token: HashMap<(usize, String), u32>,
     armed: HashMap<(usize, String), ArmedConfirm>,
     errors: HashMap<(usize, String), CardError>,
     awaiting_sync: HashMap<(usize, String), AwaitingSync>,
     selected_options: HashMap<(usize, String), SelectedOption>,
     note_inputs: HashMap<(usize, String), NoteDraft>,
     genui_drafts: HashMap<(usize, String), GenUiDraft>,
+    genui_previews: HashMap<(usize, String), GenUiPreviewOverlay>,
+    active_tabs: HashMap<(usize, String, String), String>,
+    table_views: HashMap<(usize, String, String), GenUiTableUiState>,
+    chart_local_selected: HashMap<(usize, String, String), String>,
     expanded_previews: HashSet<(usize, String)>,
     collapsed_options: HashSet<(usize, String)>,
 }
@@ -310,6 +351,17 @@ struct ReviewResponse {
     digest: String,
     #[serde(default)]
     open_artifact_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenUiPreviewResponse {
+    ok: bool,
+    #[serde(default)]
+    preview: bool,
+    anchor: String,
+    digest: String,
+    genui: GenUiCard,
 }
 
 fn is_valid_hex64(value: &str) -> bool {
@@ -389,6 +441,122 @@ impl State {
             .filter(|item| item.digest == digest)
     }
 
+    pub(super) fn genui_preview_for(
+        &self,
+        row_id: usize,
+        anchor: &str,
+        digest: &str,
+    ) -> Option<&GenUiCard> {
+        self.genui_previews
+            .get(&(row_id, anchor.to_owned()))
+            .filter(|item| item.digest == digest)
+            .map(|item| &item.genui)
+    }
+
+    pub(super) fn genui_active_tab_for(
+        &self,
+        row_id: usize,
+        anchor: &str,
+        group_id: &str,
+    ) -> Option<&str> {
+        self.active_tabs
+            .get(&(row_id, anchor.to_owned(), group_id.to_owned()))
+            .map(String::as_str)
+    }
+
+    fn is_preview_token(&self, token: u32) -> bool {
+        token != 0 && self.preview_in_flight.contains_key(&token)
+    }
+
+    fn apply_preview_response(
+        &mut self,
+        id: usize,
+        token: u32,
+        result: Result<Value, String>,
+    ) -> PreviewOutcome {
+        let Some(pending) = self.preview_in_flight.remove(&token) else {
+            return PreviewOutcome::Handled;
+        };
+        if pending.row_id != id {
+            return PreviewOutcome::Handled;
+        }
+        let key = (id, pending.anchor.clone());
+        if self.latest_preview_token.get(&key).copied() != Some(token) {
+            return PreviewOutcome::Handled;
+        }
+        self.latest_preview_token.remove(&key);
+
+        match result {
+            Ok(value) => {
+                let Ok(resp) = serde_json::from_value::<GenUiPreviewResponse>(value) else {
+                    return PreviewOutcome::Handled;
+                };
+                if !resp.ok
+                    || !resp.preview
+                    || resp.anchor != pending.anchor
+                    || resp.digest != pending.digest
+                {
+                    return PreviewOutcome::Handled;
+                }
+                self.errors.remove(&key);
+                self.genui_previews.insert(
+                    key,
+                    GenUiPreviewOverlay {
+                        digest: pending.digest,
+                        genui: resp.genui,
+                    },
+                );
+                PreviewOutcome::Handled
+            }
+            Err(code) => {
+                if code == "unexpected_field" && !pending.fallback_retry {
+                    return PreviewOutcome::RetryBase {
+                        anchor: pending.anchor,
+                        digest: pending.digest,
+                    };
+                }
+                if matches!(
+                    code.as_str(),
+                    "conflict" | "operation_restricted" | "not_found"
+                ) {
+                    self.genui_previews.remove(&key);
+                    self.armed.remove(&key);
+                    self.errors.insert(
+                        key,
+                        CardError {
+                            digest: pending.digest,
+                            code,
+                            decision: ReviewDecision::Save,
+                        },
+                    );
+                }
+                PreviewOutcome::Handled
+            }
+        }
+    }
+
+    pub(super) fn genui_table_view_for(
+        &self,
+        row_id: usize,
+        anchor: &str,
+        table_id: &str,
+    ) -> Option<&GenUiTableUiState> {
+        self.table_views
+            .get(&(row_id, anchor.to_owned(), table_id.to_owned()))
+    }
+
+    pub(super) fn genui_chart_local_for(
+        &self,
+        row_id: usize,
+        anchor: &str,
+        chart_id: &str,
+    ) -> Option<&str> {
+        self.chart_local_selected
+            .get(&(row_id, anchor.to_owned(), chart_id.to_owned()))
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
     pub(super) fn preview_expanded(&self, row_id: usize, anchor: &str) -> bool {
         self.expanded_previews
             .contains(&(row_id, anchor.to_owned()))
@@ -449,6 +617,8 @@ impl State {
                 self.selected_options.remove(&key);
                 self.note_inputs.remove(&key);
                 self.genui_drafts.remove(&key);
+                self.genui_previews.remove(&key);
+                self.latest_preview_token.remove(&key);
                 if resp.decision == ReviewDecision::Open {
                     return resp.open_artifact_id.filter(|s| !s.trim().is_empty());
                 }
@@ -656,7 +826,7 @@ impl Workbench {
         if self.live_review.is_in_flight(session_ix, &anchor, &digest) {
             return;
         }
-        let map_key = (session_ix, anchor);
+        let map_key = (session_ix, anchor.clone());
         self.live_review.armed.remove(&map_key);
         self.live_review.errors.remove(&map_key);
         let entry = self
@@ -667,15 +837,18 @@ impl Workbench {
                 digest: digest.clone(),
                 values: HashMap::new(),
                 inputs: HashMap::new(),
+                input_subs: HashMap::new(),
                 dirty: false,
             });
         if entry.digest != digest {
-            entry.digest = digest;
+            entry.digest = digest.clone();
             entry.values.clear();
             entry.inputs.clear();
+            entry.input_subs.clear();
         }
         entry.values.insert(key, value);
         entry.dirty = true;
+        self.request_genui_preview(session_ix, anchor, digest, false, cx);
         cx.notify();
     }
 
@@ -700,26 +873,20 @@ impl Workbench {
         {
             return;
         }
-        let map_key = (edit.session_ix, edit.anchor);
+        let session_ix = edit.session_ix;
+        let anchor_owned = edit.anchor;
+        let digest_owned = edit.digest;
+        let map_key = (session_ix, anchor_owned.clone());
         self.live_review.armed.remove(&map_key);
         self.live_review.errors.remove(&map_key);
-        let draft = self
+        let existing_input = self
             .live_review
             .genui_drafts
-            .entry(map_key)
-            .or_insert_with(|| GenUiDraft {
-                digest: edit.digest.clone(),
-                values: HashMap::new(),
-                inputs: HashMap::new(),
-                dirty: false,
-            });
-        if draft.digest != edit.digest {
-            draft.digest = edit.digest;
-            draft.values.clear();
-            draft.inputs.clear();
-        }
-        if let Some(existing) = draft.inputs.get(&edit.key) {
-            let input = existing.clone();
+            .get(&map_key)
+            .filter(|d| d.digest == digest_owned)
+            .and_then(|d| d.inputs.get(&edit.key))
+            .cloned();
+        if let Some(input) = existing_input {
             input.update(cx, |s, cx| s.focus(window, cx));
         } else {
             let placeholder = edit.placeholder;
@@ -729,10 +896,291 @@ impl Workbench {
                     .placeholder(placeholder)
                     .default_value(initial)
             });
+            let sub_anchor = anchor_owned.clone();
+            let sub_digest = digest_owned.clone();
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                move |this, state, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Change) && !state.read(cx).is_composing() {
+                        this.live_review
+                            .armed
+                            .remove(&(session_ix, sub_anchor.clone()));
+                        this.request_genui_preview(
+                            session_ix,
+                            sub_anchor.clone(),
+                            sub_digest.clone(),
+                            false,
+                            cx,
+                        );
+                    }
+                },
+            );
             input.update(cx, |s, cx| s.focus(window, cx));
-            draft.inputs.insert(edit.key, input);
+            let draft = self
+                .live_review
+                .genui_drafts
+                .entry(map_key)
+                .or_insert_with(|| GenUiDraft {
+                    digest: digest_owned.clone(),
+                    values: HashMap::new(),
+                    inputs: HashMap::new(),
+                    input_subs: HashMap::new(),
+                    dirty: false,
+                });
+            if draft.digest != digest_owned {
+                draft.digest = digest_owned;
+                draft.values.clear();
+                draft.inputs.clear();
+                draft.input_subs.clear();
+            }
+            draft.inputs.insert(edit.key.clone(), input);
+            draft.input_subs.insert(edit.key, sub);
+            draft.dirty = true;
         }
-        draft.dirty = true;
+        cx.notify();
+    }
+
+    pub(super) fn select_genui_tab(
+        &mut self,
+        session_ix: usize,
+        view_anchor: String,
+        anchor_live: Option<String>,
+        group_id: String,
+        tab_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active || group_id.is_empty() || tab_id.is_empty() {
+            return;
+        }
+        self.live_review
+            .active_tabs
+            .insert((session_ix, view_anchor, group_id), tab_id);
+        if let Some(a) = anchor_live {
+            self.live_review.armed.remove(&(session_ix, a));
+        }
+        cx.notify();
+    }
+
+    fn request_genui_preview(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        base_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+            || self.live_review.is_in_flight(session_ix, &anchor, &digest)
+        {
+            return;
+        }
+        let state_map = {
+            let Some(base_genui) = self.sessions.get(session_ix).and_then(|s| {
+                s.messages.iter().enumerate().find_map(|(msg_ix, msg)| {
+                    if self
+                        .host
+                        .as_ref()
+                        .and_then(|h| h.message_anchor(session_ix, msg_ix))
+                        != Some(anchor.as_str())
+                    {
+                        return None;
+                    }
+                    match msg {
+                        crate::Message::Tool {
+                            info: Some(info), ..
+                        } => info
+                            .review
+                            .as_ref()
+                            .filter(|r| {
+                                r.kind == ReviewKind::Genui
+                                    && matches!(
+                                        r.status,
+                                        ReviewStatus::Pending | ReviewStatus::Info
+                                    )
+                                    && r.digest == digest
+                            })
+                            .and_then(|r| r.genui.as_ref()),
+                        _ => None,
+                    }
+                })
+            }) else {
+                return;
+            };
+            if base_genui.mode != genui::GenUiMode::Spec || !base_genui.blocked_reasons.is_empty() {
+                return;
+            }
+            let Some(draft) = self
+                .live_review
+                .genui_draft_for(session_ix, &anchor, &digest)
+            else {
+                return;
+            };
+            let source_card = if base_only {
+                base_genui
+            } else {
+                self.live_review
+                    .genui_preview_for(session_ix, &anchor, &digest)
+                    .unwrap_or(base_genui)
+            };
+            collect_preview_state_map(source_card, draft, cx)
+        };
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("preview"));
+        payload.insert("anchor".into(), json!(anchor));
+        payload.insert("digest".into(), json!(digest));
+        payload.insert("state".into(), Value::Object(state_map));
+
+        if let Some(token) = self.send_service("review", session_ix, Value::Object(payload), cx) {
+            self.live_review
+                .latest_preview_token
+                .insert((session_ix, anchor.clone()), token);
+            self.live_review.preview_in_flight.insert(
+                token,
+                PreviewInFlight {
+                    row_id: session_ix,
+                    anchor,
+                    digest,
+                    fallback_retry: base_only,
+                },
+            );
+        }
+    }
+
+    pub(super) fn set_genui_table_filter(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        table_id: String,
+        filter_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active {
+            return;
+        }
+        let view = self
+            .live_review
+            .table_views
+            .entry((session_ix, anchor, table_id))
+            .or_default();
+        view.active_filter = filter_idx;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_genui_table_sort(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        table_id: String,
+        col_key: String,
+        default_sort: Option<(String, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active {
+            return;
+        }
+        let view = self
+            .live_review
+            .table_views
+            .entry((session_ix, anchor, table_id))
+            .or_default();
+        if !view.sort_initialized {
+            if let Some((def_key, def_desc)) = default_sort {
+                view.sort_key = Some(def_key);
+                view.sort_desc = def_desc;
+            }
+            view.sort_initialized = true;
+        }
+        if view.sort_key.as_deref() == Some(col_key.as_str()) {
+            view.sort_desc = !view.sort_desc;
+        } else {
+            view.sort_key = Some(col_key);
+            view.sort_desc = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_genui_table_search(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        table_id: String,
+        placeholder: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active {
+            return;
+        }
+        let key = (session_ix, anchor, table_id);
+        let view = self.live_review.table_views.entry(key).or_default();
+        if let Some(existing) = view.search_input.as_ref() {
+            let input = existing.clone();
+            input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let sub = cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            input.update(cx, |s, cx| s.focus(window, cx));
+            view.search_input = Some(input);
+            view._search_sub = Some(sub);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_genui_table_search(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        table_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active {
+            return;
+        }
+        let key = (session_ix, anchor, table_id);
+        if let Some(input) = self
+            .live_review
+            .table_views
+            .get(&key)
+            .and_then(|v| v.search_input.clone())
+        {
+            input.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_genui_chart_local(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        chart_id: String,
+        next_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ix != self.active {
+            return;
+        }
+        let key = (session_ix, anchor, chart_id);
+        if next_label.is_empty() {
+            self.live_review.chart_local_selected.remove(&key);
+        } else {
+            self.live_review
+                .chart_local_selected
+                .insert(key, next_label);
+        }
         cx.notify();
     }
 
@@ -767,7 +1215,7 @@ impl Workbench {
             return;
         }
         let state_res = {
-            let Some(genui) = self
+            let Some(base_genui) = self
                 .sessions
                 .get(session_ix)
                 .and_then(|s| s.messages.get(msg_ix))
@@ -784,13 +1232,17 @@ impl Workbench {
             else {
                 return;
             };
+            let genui = self
+                .live_review
+                .genui_preview_for(session_ix, &anchor, &digest)
+                .unwrap_or(base_genui);
             if !genui.can_save || !genui.blocked_reasons.is_empty() {
                 return;
             }
             let draft = self
                 .live_review
                 .genui_draft_for(session_ix, &anchor, &digest);
-            collect_state_map(&genui.fields, draft, cx)
+            collect_state_map(genui, draft, cx)
         };
         let state_map = match state_res {
             Ok(map) => map,
@@ -843,7 +1295,7 @@ impl Workbench {
             return;
         }
         let answers_res = {
-            let Some(genui) = self
+            let Some(base_genui) = self
                 .sessions
                 .get(session_ix)
                 .and_then(|s| s.messages.get(msg_ix))
@@ -860,18 +1312,29 @@ impl Workbench {
             else {
                 return;
             };
-            if !genui.blocked_reasons.is_empty()
-                || !genui
-                    .submit_actions
-                    .iter()
-                    .any(|a| a.action_id == action_id && !a.disabled)
-            {
-                return;
-            }
+            let genui = self
+                .live_review
+                .genui_preview_for(session_ix, &anchor, &digest)
+                .unwrap_or(base_genui);
             let draft = self
                 .live_review
                 .genui_draft_for(session_ix, &anchor, &digest);
-            collect_answer_summary(&genui.fields, draft, self.theme.zh, cx)
+            if !genui.blocked_reasons.is_empty()
+                || !genui.submit_actions.iter().any(|a| {
+                    a.action_id == action_id
+                        && is_scope_active(
+                            genui,
+                            &a.tab_scope,
+                            &self.live_review,
+                            session_ix,
+                            &anchor,
+                        )
+                        && !is_submit_action_disabled(a, genui, draft, cx)
+                })
+            {
+                return;
+            }
+            collect_answer_summary(genui, draft, self.theme.zh, cx)
         };
         let answers = match answers_res {
             Ok(list) => list,
@@ -914,7 +1377,7 @@ impl Workbench {
             return;
         }
         let state_res = {
-            let Some(genui) = self
+            let Some(base_genui) = self
                 .sessions
                 .get(session_ix)
                 .and_then(|s| s.messages.get(msg_ix))
@@ -931,18 +1394,29 @@ impl Workbench {
             else {
                 return;
             };
-            if !genui.blocked_reasons.is_empty()
-                || !genui
-                    .submit_actions
-                    .iter()
-                    .any(|a| a.action_id == action_id && !a.disabled)
-            {
-                return;
-            }
+            let genui = self
+                .live_review
+                .genui_preview_for(session_ix, &anchor, &digest)
+                .unwrap_or(base_genui);
             let draft = self
                 .live_review
                 .genui_draft_for(session_ix, &anchor, &digest);
-            collect_state_map(&genui.fields, draft, cx)
+            if !genui.blocked_reasons.is_empty()
+                || !genui.submit_actions.iter().any(|a| {
+                    a.action_id == action_id
+                        && is_scope_active(
+                            genui,
+                            &a.tab_scope,
+                            &self.live_review,
+                            session_ix,
+                            &anchor,
+                        )
+                        && !is_submit_action_disabled(a, genui, draft, cx)
+                })
+            {
+                return;
+            }
+            collect_state_map(genui, draft, cx)
         };
         let state_map = match state_res {
             Ok(map) => map,
@@ -1116,21 +1590,37 @@ impl Workbench {
                         || note.as_deref().is_some_and(|n| !n.trim().is_empty());
                     let genui_ok = match decision {
                         ReviewDecision::Save => {
-                            review
-                                .genui
-                                .as_ref()
-                                .is_some_and(|g| g.can_save && g.blocked_reasons.is_empty())
+                            let active_genui = self
+                                .live_review
+                                .genui_preview_for(session_ix, &anchor, &digest)
+                                .or(review.genui.as_ref());
+                            active_genui.is_some_and(|g| g.can_save && g.blocked_reasons.is_empty())
                                 && state.is_some()
                         }
                         ReviewDecision::Submit => {
+                            let draft = self
+                                .live_review
+                                .genui_draft_for(session_ix, &anchor, &digest);
+                            let active_genui = self
+                                .live_review
+                                .genui_preview_for(session_ix, &anchor, &digest)
+                                .or(review.genui.as_ref());
                             confirmed
                                 && state.is_some()
-                                && review.genui.as_ref().is_some_and(|g| {
+                                && active_genui.is_some_and(|g| {
                                     g.blocked_reasons.is_empty()
                                         && action_id.as_deref().is_some_and(|id| {
-                                            g.submit_actions
-                                                .iter()
-                                                .any(|a| a.action_id == id && !a.disabled)
+                                            g.submit_actions.iter().any(|a| {
+                                                a.action_id == id
+                                                    && is_scope_active(
+                                                        g,
+                                                        &a.tab_scope,
+                                                        &self.live_review,
+                                                        session_ix,
+                                                        &anchor,
+                                                    )
+                                                    && !is_submit_action_disabled(a, g, draft, cx)
+                                            })
                                         })
                                 })
                         }
@@ -1209,6 +1699,15 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if id >= self.sessions.len() {
+            return;
+        }
+        if self.live_review.is_preview_token(token) {
+            if let PreviewOutcome::RetryBase { anchor, digest } =
+                self.live_review.apply_preview_response(id, token, result)
+            {
+                self.request_genui_preview(id, anchor, digest, true, cx);
+            }
+            cx.notify();
             return;
         }
         let open_artifact_id = self.live_review.apply_response(id, token, result);
@@ -1519,6 +2018,7 @@ mod tests {
                 digest: digest.clone(),
                 values: HashMap::from([("env".into(), GenUiValue::String("prod".into()))]),
                 inputs: HashMap::new(),
+                input_subs: HashMap::new(),
                 dirty: true,
             },
         );
@@ -1568,6 +2068,372 @@ mod tests {
         assert_eq!(
             state.awaiting_for(0, &anchor, &digest),
             Some(ReviewDecision::Submit)
+        );
+    }
+
+    #[test]
+    fn genui_table_and_chart_deserialize_filter_sort_select_and_scale() {
+        let raw = json!({
+            "kind": "genui",
+            "status": "pending",
+            "digest": hex('d'),
+            "risk": "caution",
+            "op": "spec",
+            "actions": [
+                { "id": "save", "style": "secondary" },
+                { "id": "submit", "style": "primary", "confirm": true },
+                { "id": "dismiss", "style": "secondary" }
+            ],
+            "genui": {
+                "mode": "spec",
+                "interaction": "blocking",
+                "canSave": true,
+                "fields": [],
+                "tables": [
+                    {
+                        "id": "svc_tbl",
+                        "title": "Services",
+                        "columns": [
+                            { "key": "name", "label": "Service", "sortable": true },
+                            { "key": "ms", "label": "Latency", "numeric": true, "sortable": true }
+                        ],
+                        "rows": [
+                            { "id": "r1", "cells": { "name": "Node 10", "ms": 42.5, "env": "eu" } },
+                            { "id": "r2", "cells": { "name": "Node 2", "ms": 12.0, "env": "us" } },
+                            { "id": "r3", "cells": { "name": "Node 1", "ms": 99.0, "env": "eu" } }
+                        ],
+                        "searchable": true,
+                        "filters": [
+                            { "label": "EU", "key": "env", "value": "eu" }
+                        ],
+                        "selectable": "multi",
+                        "bindSelection": "picked",
+                        "defaultSort": { "key": "ms", "desc": true },
+                        "value": []
+                    }
+                ],
+                "charts": [
+                    {
+                        "id": "lat_chart",
+                        "title": "Delta",
+                        "chartType": "bar",
+                        "unit": "ms",
+                        "data": [
+                            { "label": "Mon", "value": -5, "tone": "ok", "note": "Faster" },
+                            { "label": "Tue", "value": 18, "tone": "fox", "note": "Spike" }
+                        ],
+                        "bindSelected": "day",
+                        "value": ""
+                    }
+                ],
+                "submitActions": [
+                    {
+                        "actionId": "apply",
+                        "label": "Apply",
+                        "variant": "primary",
+                        "disabled": true,
+                        "disabledWhen": { "key": "picked", "truthy": false }
+                    }
+                ]
+            }
+        });
+
+        let parsed: Review = serde_json::from_value(raw).expect("valid table+chart genui");
+        let card = parsed.genui.as_ref().expect("genui payload");
+        assert_eq!(card.tables.len(), 1);
+        assert_eq!(card.charts.len(), 1);
+        let table = &card.tables[0];
+        let chart = &card.charts[0];
+        let submit = &card.submit_actions[0];
+
+        // Initial submit is disabled because picked is empty.
+        assert!(genui::is_submit_action_disabled_opt(
+            submit, card, None, None
+        ));
+
+        // Filter + numeric sort + natural string sort.
+        let eu_desc = genui_table::filter_and_sort_rows(table, Some(0), "", Some("ms"), true);
+        let eu_ids: Vec<&str> = eu_desc.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(eu_ids, vec!["r3", "r1"]);
+
+        let natural_asc = genui_table::filter_and_sort_rows(table, None, "", Some("name"), false);
+        let nat_ids: Vec<&str> = natural_asc.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(nat_ids, vec!["r3", "r2", "r1"]);
+
+        let searched = genui_table::filter_and_sort_rows(table, None, "node 2", None, false);
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].id, "r2");
+
+        // Single & multi selection + select-all visible preserving hidden selections.
+        assert_eq!(
+            genui_table::toggle_table_row_value(genui::GenUiTableSelectable::Single, &[], "r1"),
+            GenUiValue::String("r1".into())
+        );
+        assert_eq!(
+            genui_table::toggle_table_row_value(
+                genui::GenUiTableSelectable::Single,
+                &["r1".into()],
+                "r1"
+            ),
+            GenUiValue::String(String::new())
+        );
+        let added =
+            genui_table::toggle_all_visible_rows(&["r2".into()], &["r3".into(), "r1".into()]);
+        assert_eq!(added, vec!["r2", "r3", "r1"]);
+        let removed_visible =
+            genui_table::toggle_all_visible_rows(&added, &["r3".into(), "r1".into()]);
+        assert_eq!(removed_visible, vec!["r2"]);
+
+        // Chart scale (mixed negative + positive, all-zero) and selection toggle.
+        let scale = genui_chart::compute_chart_scale(&[-5.0, 18.0]);
+        assert!(scale.has_negative && scale.has_positive);
+        assert_eq!(scale.domain_min, -5.0);
+        assert_eq!(scale.domain_max, 18.0);
+        assert_eq!(scale.span, 23.0);
+
+        let zero_scale = genui_chart::compute_chart_scale(&[0.0, 0.0]);
+        assert!(!zero_scale.has_negative && !zero_scale.has_positive);
+        assert_eq!(zero_scale.domain_max, 1.0);
+
+        assert_eq!(genui_chart::toggle_chart_label(None, "Tue"), "Tue");
+        assert_eq!(genui_chart::toggle_chart_label(Some("Tue"), "Tue"), "");
+
+        // Draft updates enable submit button and populate human-readable answer summaries.
+        let draft = GenUiDraft {
+            digest: hex('d'),
+            values: HashMap::from([
+                ("picked".into(), GenUiValue::List(vec!["r2".into()])),
+                ("day".into(), GenUiValue::String("Tue".into())),
+            ]),
+            inputs: HashMap::new(),
+            input_subs: HashMap::new(),
+            dirty: true,
+        };
+        assert!(!genui::is_submit_action_disabled_opt(
+            submit,
+            card,
+            Some(&draft),
+            None
+        ));
+        assert_eq!(
+            genui_table::format_table_answer(table, Some(&draft), false),
+            "Node 2"
+        );
+        assert_eq!(
+            genui_chart::format_chart_answer(chart, Some(&draft), false),
+            "Tue (18ms)"
+        );
+    }
+
+    #[test]
+    fn genui_tabs_scope_and_preview_overlay_preserve_drafts_and_enforce_stale_guards() {
+        let anchor = hex('b');
+        let digest = hex('c');
+        let raw = json!({
+            "kind": "genui",
+            "status": "pending",
+            "digest": digest,
+            "risk": "caution",
+            "op": "spec",
+            "actions": [
+                { "id": "save", "style": "secondary" },
+                { "id": "submit", "style": "primary", "confirm": true },
+                { "id": "dismiss", "style": "secondary" }
+            ],
+            "genui": {
+                "mode": "spec",
+                "interaction": "blocking",
+                "subtitle": "Total 2 pods",
+                "canSave": true,
+                "tabGroups": [
+                    {
+                        "id": "main_tabs",
+                        "defaultTab": "targets",
+                        "tabs": [
+                            { "id": "general", "label": "General" },
+                            { "id": "targets", "label": "Targets" }
+                        ]
+                    }
+                ],
+                "infoRows": [
+                    {
+                        "label": "Effective pods",
+                        "value": "2 pods",
+                        "tabScope": [{ "groupId": "main_tabs", "tabId": "general" }]
+                    }
+                ],
+                "fields": [
+                    {
+                        "key": "ha",
+                        "kind": "switch",
+                        "label": "Failover",
+                        "value": false,
+                        "tabScope": [{ "groupId": "main_tabs", "tabId": "general" }]
+                    }
+                ],
+                "submitActions": [
+                    {
+                        "actionId": "apply_general",
+                        "label": "Apply general",
+                        "variant": "primary",
+                        "tabScope": [{ "groupId": "main_tabs", "tabId": "general" }]
+                    },
+                    {
+                        "actionId": "submit_all",
+                        "label": "Submit all",
+                        "variant": "primary"
+                    }
+                ]
+            }
+        });
+
+        let parsed: Review = serde_json::from_value(raw).expect("valid tabbed genui");
+        let card = parsed.genui.as_ref().expect("genui");
+        let mut state = State::default();
+
+        // Default tab follows spec defaultTab ("targets"), so general-scoped button is inactive
+        // while footer button (empty tab_scope) remains active.
+        assert_eq!(
+            genui::active_tab_for(&card.tab_groups[0], &state, 0, &anchor),
+            Some("targets")
+        );
+        assert!(!genui::is_scope_active(
+            card,
+            &card.submit_actions[0].tab_scope,
+            &state,
+            0,
+            &anchor
+        ));
+        assert!(genui::is_scope_active(
+            card,
+            &card.submit_actions[1].tab_scope,
+            &state,
+            0,
+            &anchor
+        ));
+
+        // Switching tab activates general scope while leaving local draft intact.
+        state.genui_drafts.insert(
+            (0, anchor.clone()),
+            GenUiDraft {
+                digest: digest.clone(),
+                values: HashMap::from([("ha".into(), GenUiValue::Bool(true))]),
+                inputs: HashMap::new(),
+                input_subs: HashMap::new(),
+                dirty: true,
+            },
+        );
+        state
+            .active_tabs
+            .insert((0, anchor.clone(), "main_tabs".into()), "general".into());
+        assert!(genui::is_scope_active(
+            card,
+            &card.submit_actions[0].tab_scope,
+            &state,
+            0,
+            &anchor
+        ));
+        assert!(state.genui_draft_for(0, &anchor, &digest).is_some());
+
+        // Preview response updates overlay when latest token + digest match, ignores stale token.
+        state.latest_preview_token.insert((0, anchor.clone()), 21);
+        state.preview_in_flight.insert(
+            20,
+            PreviewInFlight {
+                row_id: 0,
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+                fallback_retry: false,
+            },
+        );
+        state.preview_in_flight.insert(
+            21,
+            PreviewInFlight {
+                row_id: 0,
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+                fallback_retry: false,
+            },
+        );
+        let stale = state.apply_preview_response(
+            0,
+            20,
+            Ok(json!({
+                "ok": true,
+                "preview": true,
+                "anchor": anchor,
+                "digest": digest,
+                "genui": { "mode": "spec", "interaction": "blocking", "subtitle": "Stale" }
+            })),
+        );
+        assert_eq!(stale, PreviewOutcome::Handled);
+        assert!(state.genui_preview_for(0, &anchor, &digest).is_none());
+
+        let fresh = state.apply_preview_response(
+            0,
+            21,
+            Ok(json!({
+                "ok": true,
+                "preview": true,
+                "anchor": anchor,
+                "digest": digest,
+                "genui": {
+                    "mode": "spec",
+                    "interaction": "blocking",
+                    "subtitle": "Total 4 pods",
+                    "canSave": true,
+                    "infoRows": [{ "label": "Effective pods", "value": "4 pods" }]
+                }
+            })),
+        );
+        assert_eq!(fresh, PreviewOutcome::Handled);
+        let overlay = state
+            .genui_preview_for(0, &anchor, &digest)
+            .expect("preview overlay installed");
+        assert_eq!(overlay.subtitle.as_deref(), Some("Total 4 pods"));
+        assert_eq!(overlay.info_rows[0].value, "4 pods");
+        assert!(state.genui_preview_for(0, &anchor, &hex('9')).is_none());
+
+        // unexpected_field on first preview requests a single base-only retry.
+        state.latest_preview_token.insert((0, anchor.clone()), 22);
+        state.preview_in_flight.insert(
+            22,
+            PreviewInFlight {
+                row_id: 0,
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+                fallback_retry: false,
+            },
+        );
+        assert_eq!(
+            state.apply_preview_response(0, 22, Err("unexpected_field".into())),
+            PreviewOutcome::RetryBase {
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+            }
+        );
+
+        // Conflict error clears stale preview overlay and records visible error.
+        state.latest_preview_token.insert((0, anchor.clone()), 23);
+        state.preview_in_flight.insert(
+            23,
+            PreviewInFlight {
+                row_id: 0,
+                anchor: anchor.clone(),
+                digest: digest.clone(),
+                fallback_retry: true,
+            },
+        );
+        assert_eq!(
+            state.apply_preview_response(0, 23, Err("conflict".into())),
+            PreviewOutcome::Handled
+        );
+        assert!(state.genui_preview_for(0, &anchor, &digest).is_none());
+        assert_eq!(
+            state
+                .error_for(0, &anchor, &digest)
+                .map(|e| e.code.as_str()),
+            Some("conflict")
         );
     }
 }
