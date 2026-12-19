@@ -405,7 +405,7 @@ function inspectWebp(bytes: Buffer): InspectedImage {
     : { kind: 'too-large', width, height }
 }
 
-function inspectImageBytes(mimeType: string, bytes: Buffer): InspectedImage {
+export function inspectImageBytes(mimeType: string, bytes: Buffer): InspectedImage {
   switch (mimeType) {
     case 'image/png':
       return inspectPng(bytes)
