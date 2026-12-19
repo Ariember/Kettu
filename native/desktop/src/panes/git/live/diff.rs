@@ -71,7 +71,6 @@ fn header_meta(
 }
 
 impl Workbench {
-    #[allow(dead_code)]
     pub(crate) fn render_live_diff_pane(
         &mut self,
         width: f32,

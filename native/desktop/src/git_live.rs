@@ -2123,7 +2123,6 @@ impl Workbench {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn live_diff_title(&self) -> Option<&str> {
         self.live.as_ref()?;
         let workspace = self
@@ -2137,7 +2136,6 @@ impl Workbench {
             .filter(|name| !name.is_empty())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn clear_live_diff(&mut self) {
         if let Some(workspace) = self
             .sessions
