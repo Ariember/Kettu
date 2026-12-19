@@ -744,6 +744,10 @@ impl State {
         self.prefix_dirty = false;
         self.focus_search = false;
         self.focus_slug = false;
+        if self.status_failed || matches!(self.status, Some(WorkspaceSnapshot::Stale)) {
+            self.status_failed = false;
+            self.status_dirty = true;
+        }
     }
 
     fn bind_project(&mut self, project: &str) {
@@ -852,6 +856,10 @@ impl State {
     pub(crate) fn current_named_branch(&self, project: &str) -> Option<String> {
         named_branch(self.branch_template(project), &self.slug)
     }
+
+    pub(crate) fn active_branch_label(&self, project: &str) -> Option<String> {
+        self.repo(project).and_then(RepoWorkspace::local_label)
+    }
 }
 
 #[derive(Deserialize)]
@@ -914,18 +922,23 @@ impl Workbench {
         if in_workflow {
             return false;
         }
-        if !self.project_is_git(&session.project) {
-            return false;
-        }
         if self.live.is_some() {
-            // Keep the pill visible while loading a known git project; hide only
-            // when the host explicitly confirms it is empty (non-repo / unborn).
-            !matches!(
-                self.composer.worktree.status,
-                Some(WorkspaceSnapshot::Empty)
-            ) || self.composer.worktree.project != session.project
+            // Trust the authoritative git.status probe over the startup project scan,
+            // which may time out before detecting repositories on large Windows trees.
+            if self.composer.worktree.repo(&session.project).is_some() {
+                return true;
+            }
+            if self.composer.worktree.project == session.project
+                && matches!(
+                    self.composer.worktree.status,
+                    Some(WorkspaceSnapshot::Empty)
+                )
+            {
+                return false;
+            }
+            self.project_is_git(&session.project)
         } else {
-            true
+            self.project_is_git(&session.project)
         }
     }
 
@@ -965,11 +978,11 @@ impl Workbench {
         let Some(session) = self.sessions.get(self.active) else {
             return;
         };
-        if !session.is_draft() || session.project.is_empty() {
+        if session.project.is_empty() || (!session.is_draft() && session.worktree.is_some()) {
             return;
         }
         let project = session.project.clone();
-        if !self.project_is_git(&project) {
+        if self.live.is_none() && !self.project_is_git(&project) {
             return;
         }
         self.composer.worktree.bind_project(&project);
@@ -1088,6 +1101,7 @@ impl Workbench {
                     default_workspace,
                     template_failed,
                 }) => {
+                    let repo_project = wt.project.clone();
                     wt.status = Some(WorkspaceSnapshot::Repo(RepoWorkspace {
                         branch,
                         oid,
@@ -1103,6 +1117,9 @@ impl Workbench {
                         template_failed,
                     }));
                     wt.status_failed = false;
+                    if let Some(live) = &mut self.live {
+                        live.mark_project_git(&repo_project, true);
+                    }
                 }
                 Err(_) => {
                     wt.status_failed = true;

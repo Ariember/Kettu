@@ -3438,6 +3438,7 @@ impl Workbench {
                                         .h(px(26.))
                                         .px(px(8.))
                                         .gap(px(6.))
+                                        .max_w(px(220.))
                                         .min_w_0()
                                         .rounded_full()
                                         .cursor_pointer()
@@ -3603,13 +3604,17 @@ impl Workbench {
                             if let Some(wt) = &session.worktree {
                                 d.child(self.render_active_worktree_tag(wt))
                             } else {
+                                let live_branch =
+                                    self.composer.worktree.active_branch_label(project);
+                                let mono = self.settings.code_family();
                                 d.child(
                                     row()
                                         .id("composer-tray-branch")
                                         .h(px(26.))
                                         .px(px(7.))
-                                        .gap(px(4.))
-                                        .flex_shrink_0()
+                                        .gap(px(5.))
+                                        .max_w(px(190.))
+                                        .min_w_0()
                                         .rounded_full()
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(wash))
@@ -3619,15 +3624,33 @@ impl Workbench {
                                             }))
                                         })
                                         .child(icon("GitBranchIcon", 13.5, t.c("composer-muted")))
-                                        .when(fold.show_branch_counts && session.branch, |b| {
+                                        .when_some(live_branch, |b, branch_name| {
                                             b.child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(mono)
                                                     .text_size(px(12.))
                                                     .line_height(px(16.))
                                                     .text_color(t.c("composer-muted"))
-                                                    .child("↑1"),
+                                                    .child(branch_name),
                                             )
-                                        }),
+                                        })
+                                        .when(
+                                            self.live.is_none()
+                                                && fold.show_branch_counts
+                                                && session.branch,
+                                            |b| {
+                                                b.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(12.))
+                                                        .line_height(px(16.))
+                                                        .text_color(t.c("composer-muted"))
+                                                        .child("↑1"),
+                                                )
+                                            },
+                                        ),
                                 )
                             }
                         }),

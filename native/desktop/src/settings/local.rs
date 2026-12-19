@@ -63,7 +63,12 @@ pub(super) fn section(
             Some(this.render_live_account(cx))
         }
         Usage => Some(usage(this, cx)),
-        Agents => Some(super::agents_page::render_live_agents_page(this, title_input, window, cx)),
+        Agents => Some(super::agents_page::render_live_agents_page(
+            this,
+            title_input,
+            window,
+            cx,
+        )),
         _ => None,
     }
 }
