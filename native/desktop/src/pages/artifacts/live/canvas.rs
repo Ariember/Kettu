@@ -1,13 +1,18 @@
 //! Native read-only Canvas overview, static Web summary, and version changes strip.
 //! Renders bounded proportional page frames and annotations without executing HTML/scripts.
-use gpui::{Div, FontWeight, Hsla, SharedString, div, prelude::*, px};
+use gpui::{
+    Div, FocusHandle, Focusable as _, FontWeight, Hsla, KeyDownEvent, SharedString, div,
+    prelude::*, px,
+};
 use gpui_component::input::{Input, InputEvent, InputState};
 
 use crate::{
-    Workbench,
+    Page, Workbench,
     artifacts_live::{
-        CanvasNote, CanvasOverview, CanvasPage, CommentTarget, DetailTab, VersionChanges,
-        WebOverview, artifact_error_label, format_bytes_short,
+        CanvasNote, CanvasNoteFilter, CanvasOverview, CanvasPage, CommentTarget, CommentThread,
+        DetailTab, VersionChanges, WebOverview,
+        annotations::{match_canvas_page_index, thread_numbers},
+        artifact_error_label, format_bytes_short,
     },
     pages::kit::{action_btn, chip_btn, empty_card, pill_badge, seg_btn, seg_track, surface_card},
     ui::{Theme, col, icon, row},
@@ -132,7 +137,11 @@ fn note_matches(note: &CanvasNote, query: &str) -> bool {
         || note.color.to_lowercase().contains(query)
 }
 
-pub(super) fn render_version_changes_strip(changes: &VersionChanges, t: Theme) -> Div {
+pub(super) fn render_version_changes_strip(
+    changes: &VersionChanges,
+    t: Theme,
+    cx: &mut gpui::Context<Workbench>,
+) -> Div {
     let range_label = if t.zh {
         format!("变更摘要 v{} → v{}", changes.from, changes.to)
     } else {
@@ -140,12 +149,42 @@ pub(super) fn render_version_changes_strip(changes: &VersionChanges, t: Theme) -
     };
     let count_label = changes_kind_label(&changes.kind, changes.count, t);
     let mut chips = row().flex_wrap().gap(px(6.0));
-    for item in &changes.items {
-        chips = chips.child(pill_badge(
-            item.clone(),
-            t.c("bg-subtle"),
-            t.c("text-secondary"),
-        ));
+    if !changes.targets.is_empty() {
+        for (idx, target) in changes.targets.iter().enumerate() {
+            let navigable = target.slide_number.is_some()
+                || target.frame_file.is_some()
+                || target.frame_name.is_some()
+                || target.heading.is_some()
+                || target.sheet_name.is_some();
+            if navigable {
+                let target_owned = target.clone();
+                chips = chips.child(
+                    chip_btn(
+                        ("live-art-change-jump", idx),
+                        target.label.clone(),
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.jump_to_change_target(&target_owned, cx);
+                    })),
+                );
+            } else {
+                chips = chips.child(pill_badge(
+                    target.label.clone(),
+                    t.c("bg-subtle"),
+                    t.c("text-secondary"),
+                ));
+            }
+        }
+    } else {
+        for item in &changes.items {
+            chips = chips.child(pill_badge(
+                item.clone(),
+                t.c("bg-subtle"),
+                t.c("text-secondary"),
+            ));
+        }
     }
     if changes.truncated && changes.count > changes.items.len() {
         let more = changes.count - changes.items.len();
@@ -187,7 +226,10 @@ pub(super) fn render_version_changes_strip(changes: &VersionChanges, t: Theme) -
                     t.c("kind-document"),
                 )),
         )
-        .when(!changes.items.is_empty(), |el| el.child(chips))
+        .when(
+            !changes.items.is_empty() || !changes.targets.is_empty(),
+            |el| el.child(chips),
+        )
 }
 
 pub(super) fn render_version_changes_error_strip(code: &str, t: Theme) -> Div {
@@ -397,9 +439,124 @@ impl Workbench {
         card.child(actions)
     }
 
+    fn ensure_live_canvas_focus(&mut self, cx: &mut gpui::Context<Self>) -> FocusHandle {
+        self.live_artifacts
+            .canvas_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    fn canvas_text_input_focused(&self, window: &gpui::Window, cx: &gpui::Context<Self>) -> bool {
+        let is_focused = |inp: &gpui::Entity<InputState>| {
+            let st = inp.read(cx);
+            st.focus_handle(cx).is_focused(window) || st.is_composing()
+        };
+        self.live_artifacts
+            .canvas_filter_input
+            .as_ref()
+            .is_some_and(is_focused)
+            || self
+                .live_artifacts
+                .renaming
+                .as_ref()
+                .is_some_and(|d| is_focused(&d.input))
+            || self
+                .live_artifacts
+                .new_comment
+                .as_ref()
+                .is_some_and(|d| is_focused(&d.input))
+            || self
+                .live_artifacts
+                .reply_input
+                .as_ref()
+                .is_some_and(is_focused)
+    }
+
+    fn handle_live_canvas_key(
+        &mut self,
+        event: &KeyDownEvent,
+        page_ids: &[String],
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        let m = key.modifiers;
+        let stage_focused = self
+            .live_artifacts
+            .canvas_focus
+            .as_ref()
+            .is_some_and(|f| f.is_focused(window) || f.contains_focused(window, cx));
+        if self.page != Page::Artifacts
+            || !stage_focused
+            || key.is_ime_in_progress()
+            || m.control
+            || m.alt
+            || m.platform
+            || self.canvas_text_input_focused(window, cx)
+        {
+            return;
+        }
+        let zoom = self.live_artifacts.canvas_zoom();
+        let handled = match key.key.as_str() {
+            "left" | "up" if !page_ids.is_empty() => {
+                let cur = self
+                    .live_artifacts
+                    .selected_canvas_page_id
+                    .as_deref()
+                    .and_then(|id| page_ids.iter().position(|p| p == id))
+                    .unwrap_or(0);
+                let next = cur.saturating_sub(1);
+                self.live_artifacts.selected_canvas_page_id = page_ids.get(next).cloned();
+                self.live_artifacts.selected_canvas_note_id = None;
+                true
+            }
+            "right" | "down" if !page_ids.is_empty() => {
+                let cur = self
+                    .live_artifacts
+                    .selected_canvas_page_id
+                    .as_deref()
+                    .and_then(|id| page_ids.iter().position(|p| p == id))
+                    .unwrap_or(0);
+                let next = (cur + 1).min(page_ids.len().saturating_sub(1));
+                self.live_artifacts.selected_canvas_page_id = page_ids.get(next).cloned();
+                self.live_artifacts.selected_canvas_note_id = None;
+                true
+            }
+            "+" | "=" => {
+                self.live_artifacts.canvas_zoom_pct = (zoom + 25).min(200);
+                true
+            }
+            "-" => {
+                self.live_artifacts.canvas_zoom_pct = zoom.saturating_sub(25).max(50);
+                true
+            }
+            "0" => {
+                self.live_artifacts.canvas_zoom_pct = 100;
+                self.live_artifacts.canvas_focus_selected = false;
+                true
+            }
+            "f" => {
+                self.live_artifacts.canvas_focus_selected =
+                    !self.live_artifacts.canvas_focus_selected;
+                true
+            }
+            "escape" if self.live_artifacts.selected_canvas_note_id.is_some() => {
+                self.live_artifacts.selected_canvas_note_id = None;
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_live_canvas_overview(
-        &self,
+        &mut self,
         ov: &CanvasOverview,
+        comments: Option<&[CommentThread]>,
         stage_width: f32,
         can_comment: bool,
         cx: &mut gpui::Context<Self>,
@@ -591,7 +748,58 @@ impl Workbench {
             .as_ref()
             .map(|inp| inp.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
+        let focus = self.ensure_live_canvas_focus(cx);
         let zoom = self.live_artifacts.canvas_zoom();
+        let focus_selected = self.live_artifacts.canvas_focus_selected;
+        let note_filter = self.live_artifacts.canvas_note_filter;
+
+        let mut pins_by_page: Vec<Vec<(String, usize)>> = vec![Vec::new(); ov.pages.len()];
+        if let Some(threads) = comments {
+            let nums = thread_numbers(threads);
+            for thread in threads.iter().filter(|th| !th.resolved) {
+                if let Some(pidx) = match_canvas_page_index(&ov.pages, thread)
+                    && let Some(&n) = nums.get(&thread.id)
+                {
+                    pins_by_page[pidx].push((thread.id.clone(), n));
+                }
+            }
+        }
+
+        let visible_pages: Vec<(usize, &CanvasPage)> = ov
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                active_canvas_id
+                    .as_deref()
+                    .is_none_or(|cid| p.canvas_id == cid)
+                    && page_matches(p, &query)
+            })
+            .collect();
+        let visible_notes: Vec<&CanvasNote> = ov
+            .notes
+            .iter()
+            .filter(|n| {
+                active_canvas_id
+                    .as_deref()
+                    .is_none_or(|cid| n.canvas_id == cid)
+                    && note_matches(n, &query)
+                    && note_filter.matches(n)
+            })
+            .collect();
+
+        let selected_page: Option<(usize, &CanvasPage)> = self
+            .live_artifacts
+            .selected_canvas_page_id
+            .as_deref()
+            .and_then(|pid| visible_pages.iter().copied().find(|(_, p)| p.id == pid))
+            .or_else(|| visible_pages.first().copied());
+        let selected_page_id = selected_page.map(|(_, p)| p.id.as_str());
+        let visible_page_ids: Vec<String> =
+            visible_pages.iter().map(|(_, p)| p.id.clone()).collect();
+        let selected_visible_pos = selected_page_id
+            .and_then(|id| visible_page_ids.iter().position(|p| p == id))
+            .unwrap_or(0);
 
         let mut toolbar = row()
             .w_full()
@@ -603,7 +811,7 @@ impl Workbench {
             let mut search_box = row()
                 .flex_1()
                 .min_w(px(160.0))
-                .max_w(px(300.0))
+                .max_w(px(280.0))
                 .h(px(30.0))
                 .px(px(8.0))
                 .gap(px(6.0))
@@ -642,11 +850,72 @@ impl Workbench {
             toolbar = toolbar.child(search_box);
         }
 
+        let mut right_tools = row().flex_wrap().gap(px(6.0));
+        if visible_page_ids.len() > 1 {
+            let prev_id = selected_visible_pos
+                .checked_sub(1)
+                .and_then(|i| visible_page_ids.get(i))
+                .cloned();
+            let next_id = visible_page_ids.get(selected_visible_pos + 1).cloned();
+            right_tools = right_tools.child(
+                seg_track(t)
+                    .child(
+                        seg_btn("live-canvas-prev", "‹", None, false, t)
+                            .when(prev_id.is_none(), |el| el.opacity(0.45))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(pid) = prev_id.clone() {
+                                    this.live_artifacts.selected_canvas_page_id = Some(pid);
+                                    this.live_artifacts.selected_canvas_note_id = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(seg_btn(
+                        "live-canvas-pos",
+                        format!("{} / {}", selected_visible_pos + 1, visible_page_ids.len()),
+                        None,
+                        false,
+                        t,
+                    ))
+                    .child(
+                        seg_btn("live-canvas-next", "›", None, false, t)
+                            .when(next_id.is_none(), |el| el.opacity(0.45))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(pid) = next_id.clone() {
+                                    this.live_artifacts.selected_canvas_page_id = Some(pid);
+                                    this.live_artifacts.selected_canvas_note_id = None;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+
+        if selected_page.is_some() {
+            right_tools = right_tools.child(
+                chip_btn(
+                    "live-canvas-focus-mode",
+                    if focus_selected {
+                        t.tr("Focus frame", "聚焦画框")
+                    } else {
+                        t.tr("Fit all", "全览")
+                    },
+                    focus_selected,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.live_artifacts.canvas_focus_selected =
+                        !this.live_artifacts.canvas_focus_selected;
+                    cx.notify();
+                })),
+            );
+        }
+
         let zoom_controls = seg_track(t)
             .child(
                 seg_btn("live-canvas-zoom-out", "-", None, false, t).on_click(cx.listener(
                     move |this, _, _, cx| {
-                        this.live_artifacts.canvas_zoom_pct = zoom.saturating_sub(25).max(75);
+                        this.live_artifacts.canvas_zoom_pct = zoom.saturating_sub(25).max(50);
                         cx.notify();
                     },
                 )),
@@ -656,56 +925,36 @@ impl Workbench {
                     "live-canvas-zoom-fit",
                     format!("{zoom}%"),
                     None,
-                    zoom == 100,
+                    zoom == 100 && !focus_selected,
                     t,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.live_artifacts.canvas_zoom_pct = 100;
+                    this.live_artifacts.canvas_focus_selected = false;
                     cx.notify();
                 })),
             )
             .child(
                 seg_btn("live-canvas-zoom-in", "+", None, false, t).on_click(cx.listener(
                     move |this, _, _, cx| {
-                        this.live_artifacts.canvas_zoom_pct = (zoom + 25).min(150);
+                        this.live_artifacts.canvas_zoom_pct = (zoom + 25).min(200);
                         cx.notify();
                     },
                 )),
             );
-        toolbar = toolbar.child(zoom_controls);
+        right_tools = right_tools.child(zoom_controls);
+        toolbar = toolbar.child(right_tools);
         out = out.child(toolbar);
-
-        let visible_pages: Vec<(usize, &CanvasPage)> = ov
-            .pages
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                active_canvas_id
-                    .as_deref()
-                    .is_none_or(|cid| p.canvas_id == cid)
-                    && page_matches(p, &query)
-            })
-            .collect();
-        let visible_notes: Vec<&CanvasNote> = ov
-            .notes
-            .iter()
-            .filter(|n| {
-                active_canvas_id
-                    .as_deref()
-                    .is_none_or(|cid| n.canvas_id == cid)
-                    && note_matches(n, &query)
-            })
-            .collect();
 
         if visible_pages.is_empty() && visible_notes.is_empty() {
             return out.child(empty_card(
                 "PaintBoardIcon",
-                if query.is_empty() {
+                if query.is_empty() && note_filter == CanvasNoteFilter::All {
                     t.tr("Empty canvas", "空画布")
                 } else {
                     t.tr("No matching pages or notes", "未找到匹配的页面或标注")
                 },
-                if query.is_empty() {
+                if query.is_empty() && note_filter == CanvasNoteFilter::All {
                     t.tr(
                         "This canvas sheet has no recorded frames or annotations yet.",
                         "当前画布下暂无页面框或标注。",
@@ -720,90 +969,139 @@ impl Workbench {
             ));
         }
 
-        let selected_page: Option<(usize, &CanvasPage)> = self
-            .live_artifacts
-            .selected_canvas_page_id
-            .as_deref()
-            .and_then(|pid| visible_pages.iter().copied().find(|(_, p)| p.id == pid))
-            .or_else(|| visible_pages.first().copied());
-        let selected_page_id = selected_page.map(|(_, p)| p.id.as_str());
-
-        out = out.child(self.render_canvas_stage(
-            &visible_pages,
-            &visible_notes,
-            selected_page_id,
-            stage_width,
-            cx,
-        ));
+        let selected_note_id = self.live_artifacts.selected_canvas_note_id.as_deref();
+        let key_page_ids = visible_page_ids.clone();
+        let stage_focus = focus.clone();
+        out = out.child(
+            div()
+                .id("live-canvas-stage-wrap")
+                .track_focus(&focus)
+                .w_full()
+                .min_w_0()
+                .on_click(cx.listener(move |_this, _, window, cx| {
+                    window.focus(&stage_focus, cx);
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    this.handle_live_canvas_key(event, &key_page_ids, window, cx);
+                }))
+                .child(self.render_canvas_stage(
+                    &visible_pages,
+                    &visible_notes,
+                    &pins_by_page,
+                    selected_page_id,
+                    selected_note_id,
+                    stage_width,
+                    cx,
+                )),
+        );
 
         if visible_pages.len() > 1 {
             let mut chips = row().w_full().min_w_0().flex_wrap().gap(px(6.0));
             for (idx, page) in &visible_pages {
                 let active = selected_page_id == Some(page.id.as_str());
                 let pid = page.id.clone();
+                let pin_count = pins_by_page.get(*idx).map_or(0, Vec::len);
+                let label = if pin_count > 0 {
+                    format!("{} ({pin_count})", page.name)
+                } else {
+                    page.name.clone()
+                };
                 chips = chips.child(
-                    chip_btn(
-                        ("live-canvas-page-chip", *idx),
-                        page.name.clone(),
-                        active,
-                        t,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.live_artifacts.selected_canvas_page_id = Some(pid.clone());
-                        cx.notify();
-                    })),
+                    chip_btn(("live-canvas-page-chip", *idx), label, active, t).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.live_artifacts.selected_canvas_page_id = Some(pid.clone());
+                            this.live_artifacts.selected_canvas_note_id = None;
+                            cx.notify();
+                        }),
+                    ),
                 );
             }
             out = out.child(chips);
         }
 
+        if let Some(note) =
+            selected_note_id.and_then(|nid| visible_notes.iter().copied().find(|n| n.id == nid))
+        {
+            out = out.child(self.render_selected_canvas_note(note, &visible_pages, cx));
+        }
+
         if let Some((global_idx, page)) = selected_page {
+            let page_pins = pins_by_page
+                .get(global_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             out = out.child(self.render_selected_canvas_page(
                 global_idx + 1,
                 page,
                 &ov.notes,
+                page_pins,
                 can_comment,
                 cx,
             ));
         }
 
-        if !visible_notes.is_empty() {
-            out = out.child(render_canvas_notes_list(&visible_notes, t));
+        let any_notes_in_canvas = ov.notes.iter().any(|n| {
+            active_canvas_id
+                .as_deref()
+                .is_none_or(|cid| n.canvas_id == cid)
+        });
+        if any_notes_in_canvas {
+            out = out.child(self.render_canvas_notes_list(
+                &visible_notes,
+                selected_note_id,
+                note_filter,
+                cx,
+            ));
         }
 
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_canvas_stage(
         &self,
         pages: &[(usize, &CanvasPage)],
         notes: &[&CanvasNote],
+        pins_by_page: &[Vec<(String, usize)>],
         selected_page_id: Option<&str>,
+        selected_note_id: Option<&str>,
         stage_width: f32,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
         let zoom = self.live_artifacts.canvas_zoom();
+        let focus_selected = self.live_artifacts.canvas_focus_selected;
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
 
-        for (_, p) in pages {
-            let x = p.x as f32;
-            let y = p.y as f32;
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x + (p.width as f32));
-            max_y = max_y.max(y + (p.height as f32));
-        }
-        for n in notes {
-            let x = n.x as f32;
-            let y = n.y as f32;
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x + (n.width as f32));
-            max_y = max_y.max(y + (n.height as f32));
+        if focus_selected
+            && let Some((_, sel_page)) =
+                selected_page_id.and_then(|pid| pages.iter().copied().find(|(_, p)| p.id == pid))
+        {
+            let margin = 180.0_f32;
+            min_x = (sel_page.x as f32) - margin;
+            min_y = (sel_page.y as f32) - margin;
+            max_x = (sel_page.x as f32) + (sel_page.width as f32) + margin;
+            max_y = (sel_page.y as f32) + (sel_page.height as f32) + margin;
+        } else {
+            for (_, p) in pages {
+                let x = p.x as f32;
+                let y = p.y as f32;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + (p.width as f32));
+                max_y = max_y.max(y + (p.height as f32));
+            }
+            for n in notes {
+                let x = n.x as f32;
+                let y = n.y as f32;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + (n.width as f32));
+                max_y = max_y.max(y + (n.height as f32));
+            }
         }
         if !min_x.is_finite() || !min_y.is_finite() {
             min_x = 0.0;
@@ -847,6 +1145,7 @@ impl Workbench {
                 .clamp(pad, (stage_h - pad - box_h).max(pad));
             let selected = selected_page_id == Some(page.id.as_str());
             let pid = page.id.clone();
+            let page_pins = pins_by_page.get(*idx).map(Vec::as_slice).unwrap_or(&[]);
 
             let mut frame = div()
                 .id(("live-canvas-frame", *idx))
@@ -872,20 +1171,41 @@ impl Workbench {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.live_artifacts.selected_canvas_page_id = Some(pid.clone());
+                    this.live_artifacts.selected_canvas_note_id = None;
                     cx.notify();
                 }))
                 .child(
-                    div()
+                    row()
                         .w_full()
-                        .truncate()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if selected {
-                            t.c("kind-canvas")
-                        } else {
-                            t.c("text-primary")
-                        })
-                        .child(page.name.clone()),
+                        .min_w_0()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if selected {
+                                    t.c("kind-canvas")
+                                } else {
+                                    t.c("text-primary")
+                                })
+                                .child(page.name.clone()),
+                        )
+                        .when(!page_pins.is_empty(), |el| {
+                            let label = if page_pins.len() == 1 {
+                                format!("#{}", page_pins[0].1)
+                            } else {
+                                format!("#{} +{}", page_pins[0].1, page_pins.len() - 1)
+                            };
+                            el.child(pill_badge(
+                                label,
+                                t.c("kind-document-tint"),
+                                t.c("kind-document"),
+                            ))
+                        }),
                 );
             if box_h >= 44.0 {
                 let meta = if page.locked {
@@ -910,16 +1230,18 @@ impl Workbench {
             stage = stage.child(frame);
         }
 
-        for note in notes {
+        for (note_idx, note) in notes.iter().enumerate() {
             let (bg, fg) = note_colors(&note.color, t);
             let raw_w = (note.width as f32) * scale;
             let raw_h = (note.height as f32) * scale;
-            let box_w = raw_w.clamp(28.0, 120.0_f32.min(draw_w));
+            let box_w = raw_w.clamp(28.0, 128.0_f32.min(draw_w));
             let box_h = raw_h.clamp(20.0, 44.0_f32.min(draw_h));
             let left = (offset_x + ((note.x as f32) - min_x) * scale)
                 .clamp(pad, (avail_w - pad - box_w).max(pad));
             let top = (offset_y + ((note.y as f32) - min_y) * scale)
                 .clamp(pad, (stage_h - pad - box_h).max(pad));
+            let selected = !note.id.is_empty() && selected_note_id == Some(note.id.as_str());
+            let nid = note.id.clone();
             let label = if !note.text.is_empty() {
                 note.text.clone()
             } else {
@@ -927,6 +1249,7 @@ impl Workbench {
             };
             stage = stage.child(
                 div()
+                    .id(("live-canvas-note-stage", note_idx))
                     .absolute()
                     .left(px(left))
                     .top(px(top))
@@ -935,15 +1258,28 @@ impl Workbench {
                     .px(px(4.0))
                     .py(px(2.0))
                     .rounded(px(5.0))
-                    .border_1()
-                    .border_color(fg)
+                    .when(selected, |el| el.border_2().border_color(t.c("control-on")))
+                    .when(!selected, |el| el.border_1().border_color(fg))
                     .bg(bg)
                     .overflow_hidden()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if !nid.is_empty() {
+                            this.live_artifacts.selected_canvas_note_id = Some(nid.clone());
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .w_full()
                             .truncate()
                             .text_size(px(9.5))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .text_color(fg)
                             .child(label),
                     ),
@@ -953,11 +1289,130 @@ impl Workbench {
         stage
     }
 
+    fn render_selected_canvas_note(
+        &self,
+        note: &CanvasNote,
+        visible_pages: &[(usize, &CanvasPage)],
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let (bg, fg) = note_colors(&note.color, t);
+        let nearby_page = visible_pages
+            .iter()
+            .copied()
+            .find(|(_, p)| note_near_page(note, p));
+        let body = if note.text.is_empty() {
+            format!(
+                "{} · {} × {} px",
+                note_kind_label(&note.kind, t),
+                note.width,
+                note.height
+            )
+        } else {
+            note.text.clone()
+        };
+        surface_card(t)
+            .w_full()
+            .min_w_0()
+            .p(px(12.0))
+            .gap(px(8.0))
+            .border_color(t.c("control-on"))
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(pill_badge(note_kind_label(&note.kind, t), bg, fg))
+                            .child(pill_badge(
+                                if note.done {
+                                    t.tr("Done", "已完成")
+                                } else {
+                                    t.tr("Open", "未完成")
+                                },
+                                if note.done {
+                                    t.c("success-tint")
+                                } else {
+                                    t.c("settings-warn-bg")
+                                },
+                                if note.done {
+                                    t.c("success")
+                                } else {
+                                    t.c("settings-warn-ink")
+                                },
+                            ))
+                            .when(note.by_agent, |el| {
+                                el.child(pill_badge(
+                                    t.tr("Agent", "智能体"),
+                                    t.c("bg-subtle"),
+                                    t.c("text-tertiary"),
+                                ))
+                            })
+                            .child(pill_badge(
+                                format!("({}, {})", note.x, note.y),
+                                t.c("bg-subtle"),
+                                t.c("text-tertiary"),
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.0))
+                            .when_some(nearby_page, |el, (_, page)| {
+                                let pid = page.id.clone();
+                                let label = if t.zh {
+                                    format!("定位页面：{}", page.name)
+                                } else {
+                                    format!("Select frame: {}", page.name)
+                                };
+                                el.child(
+                                    chip_btn("live-canvas-note-jump-page", label, false, t)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.live_artifacts.selected_canvas_page_id =
+                                                Some(pid.clone());
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                action_btn(
+                                    "live-canvas-note-close",
+                                    Some("Cancel01Icon"),
+                                    t.tr("Close", "关闭"),
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.live_artifacts.selected_canvas_note_id = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(12.5))
+                    .line_height(px(18.0))
+                    .text_color(t.c("text-primary"))
+                    .child(body),
+            )
+    }
+
     fn render_selected_canvas_page(
         &self,
         page_number: usize,
         page: &CanvasPage,
         all_notes: &[CanvasNote],
+        page_pins: &[(String, usize)],
         can_comment: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
@@ -971,6 +1426,7 @@ impl Workbench {
             number: page_number,
             name: Some(page.name.clone()),
             text: page.name.clone(),
+            page_file: (!page.file.is_empty()).then(|| page.file.clone()),
         };
 
         let mut card = surface_card(t)
@@ -1056,6 +1512,33 @@ impl Workbench {
                     }),
             );
 
+        if !page_pins.is_empty() {
+            let mut pin_row = row().w_full().flex_wrap().gap(px(6.0)).child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("Open comments on this frame:", "当前页面框的未解决评论：")),
+            );
+            for (pin_idx, (tid, num)) in page_pins.iter().take(6).enumerate() {
+                let target_tid = tid.clone();
+                let focused =
+                    self.live_artifacts.focused_thread_id.as_deref() == Some(tid.as_str());
+                pin_row = pin_row.child(
+                    chip_btn(
+                        ("live-canvas-page-pin", page_number * 16 + pin_idx),
+                        format!("#{num}"),
+                        focused,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.locate_live_artifact_thread(&target_tid, cx);
+                    })),
+                );
+            }
+            card = card.child(pin_row);
+        }
+
         if !related.is_empty() {
             let mut rel_col = col()
                 .w_full()
@@ -1106,94 +1589,160 @@ impl Workbench {
 
         card
     }
-}
 
-fn render_canvas_notes_list(notes: &[&CanvasNote], t: Theme) -> Div {
-    let header = if t.zh {
-        format!("画布标注（{}）", notes.len())
-    } else {
-        format!("Canvas annotations ({})", notes.len())
-    };
-    let mut card = surface_card(t)
-        .w_full()
-        .min_w_0()
-        .p(px(14.0))
-        .gap(px(8.0))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("text-primary"))
-                .child(header),
-        );
-
-    for note in notes {
-        let (bg, fg) = note_colors(&note.color, t);
-        let body = if note.text.is_empty() {
-            format!(
-                "{} · ({}, {}) · {}×{}",
-                note_kind_label(&note.kind, t),
-                note.x,
-                note.y,
-                note.width,
-                note.height
-            )
+    fn render_canvas_notes_list(
+        &self,
+        notes: &[&CanvasNote],
+        selected_note_id: Option<&str>,
+        filter: CanvasNoteFilter,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let header = if t.zh {
+            format!("画布标注（{}）", notes.len())
         } else {
-            note.text.clone()
+            format!("Canvas annotations ({})", notes.len())
         };
-        card = card.child(
-            col()
-                .w_full()
-                .min_w_0()
-                .pt(px(8.0))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .gap(px(4.0))
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            row()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .child(pill_badge(note_kind_label(&note.kind, t), bg, fg))
-                                .when(note.done, |el| {
-                                    el.child(pill_badge(
-                                        t.tr("Done", "已完成"),
-                                        t.c("success-tint"),
-                                        t.c("success"),
-                                    ))
-                                })
-                                .when(note.by_agent, |el| {
-                                    el.child(pill_badge(
-                                        t.tr("Agent", "智能体"),
-                                        t.c("bg-subtle"),
-                                        t.c("text-tertiary"),
-                                    ))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(t.c("text-tertiary"))
-                                .child(format!("({}, {})", note.x, note.y)),
-                        ),
+        let mut filter_tabs = seg_track(t).flex_wrap();
+        for (idx, opt) in CanvasNoteFilter::ALL.into_iter().enumerate() {
+            filter_tabs = filter_tabs.child(
+                seg_btn(
+                    ("live-canvas-note-filter", idx),
+                    opt.label(t),
+                    None,
+                    opt == filter,
+                    t,
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(px(12.5))
-                        .line_height(px(18.0))
-                        .text_color(t.c("text-primary"))
-                        .child(body),
-                ),
-        );
-    }
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.live_artifacts.canvas_note_filter = opt;
+                    cx.notify();
+                })),
+            );
+        }
+        let mut card = surface_card(t)
+            .w_full()
+            .min_w_0()
+            .p(px(14.0))
+            .gap(px(8.0))
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-primary"))
+                            .child(header),
+                    )
+                    .child(filter_tabs),
+            );
 
-    card
+        if notes.is_empty() {
+            return card.child(
+                div()
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr(
+                        "No annotations match this filter.",
+                        "当前筛选条件下没有标注。",
+                    )),
+            );
+        }
+
+        for (i, note) in notes.iter().enumerate() {
+            let (bg, fg) = note_colors(&note.color, t);
+            let selected = !note.id.is_empty() && selected_note_id == Some(note.id.as_str());
+            let nid = note.id.clone();
+            let body = if note.text.is_empty() {
+                format!(
+                    "{} · ({}, {}) · {}×{}",
+                    note_kind_label(&note.kind, t),
+                    note.x,
+                    note.y,
+                    note.width,
+                    note.height
+                )
+            } else {
+                note.text.clone()
+            };
+            card = card.child(
+                col()
+                    .id(("live-canvas-note-row", i))
+                    .w_full()
+                    .min_w_0()
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if selected {
+                        t.c("control-on")
+                    } else {
+                        t.c("border-subtle")
+                    })
+                    .bg(if selected {
+                        t.c("bg-selected")
+                    } else {
+                        t.c("bg-app")
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("bg-hover")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !nid.is_empty() {
+                            this.live_artifacts.selected_canvas_note_id = Some(nid.clone());
+                            cx.notify();
+                        }
+                    }))
+                    .gap(px(4.0))
+                    .child(
+                        row()
+                            .w_full()
+                            .flex_wrap()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(pill_badge(note_kind_label(&note.kind, t), bg, fg))
+                                    .when(note.done, |el| {
+                                        el.child(pill_badge(
+                                            t.tr("Done", "已完成"),
+                                            t.c("success-tint"),
+                                            t.c("success"),
+                                        ))
+                                    })
+                                    .when(note.by_agent, |el| {
+                                        el.child(pill_badge(
+                                            t.tr("Agent", "智能体"),
+                                            t.c("bg-subtle"),
+                                            t.c("text-tertiary"),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(format!("({}, {})", note.x, note.y)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(t.c("text-primary"))
+                            .child(body),
+                    ),
+            );
+        }
+
+        card
+    }
 }

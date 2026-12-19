@@ -12,9 +12,14 @@ use crate::{
     Workbench,
     artifacts_live::{
         ARTIFACT_TITLE_MAX_CHARS, ArtifactContent, ArtifactDetail, ArtifactSummary, CachedMarkdown,
-        CommentTarget, DetailTab, DocumentAnchor, LiveArrange, LiveKind, MARKDOWN_BATCH_SIZE,
-        MarkdownBlock, Sheet, artifact_error_label, days_left_in_trash, format_bytes_short,
-        format_relative_time,
+        CommentTarget, CommentThread, DetailTab, DocumentAnchor, LiveArrange, LiveKind,
+        MARKDOWN_BATCH_SIZE, MarkdownBlock, Sheet,
+        annotations::{
+            CommentsTab, can_locate_thread, match_doc_block_index, open_order, resolved_order,
+            thread_matches_current_page, thread_numbers, thread_state,
+        },
+        artifact_error_label, days_left_in_trash, format_bytes_short, format_relative_time,
+        images::{ImageEntry, is_artifact_image_path},
     },
     host::live as host_live,
     pages::kit::{
@@ -25,7 +30,9 @@ use crate::{
 };
 
 mod canvas;
+mod deck_pane;
 mod export;
+mod images;
 mod slides;
 mod sync;
 
@@ -44,135 +51,282 @@ fn now_ms() -> i64 {
     (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 
-fn render_cached_markdown(
-    cache: &CachedMarkdown,
-    t: Theme,
-    cx: &mut gpui::Context<Workbench>,
-) -> Div {
-    if cache.blocks.is_empty() {
-        return col().child(
-            div()
-                .text_size(px(12.5))
-                .text_color(t.c("text-tertiary"))
-                .child(t.tr("Empty document.", "空文档。")),
-        );
+fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.chars().count() <= max_chars {
+        return trimmed;
     }
-    let shown = cache.visible_limit.min(cache.blocks.len());
-    let remaining = cache.blocks.len().saturating_sub(shown);
-    let mut out = col().w_full().min_w_0().gap(px(8.0));
+    trimmed.chars().take(max_chars).collect()
+}
 
-    for block in &cache.blocks[..shown] {
-        let el: AnyElement = match block {
-            MarkdownBlock::Heading { level, text } => {
-                let size = match level {
-                    1 => t.prose + 6.0,
-                    2 => t.prose + 3.5,
-                    3 => t.prose + 1.5,
-                    _ => t.prose,
-                };
+impl Workbench {
+    fn render_cached_markdown(
+        &self,
+        cache: &CachedMarkdown,
+        comments: Option<&[CommentThread]>,
+        can_comment: bool,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        if cache.blocks.is_empty() {
+            return col().child(
                 div()
+                    .text_size(px(12.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("Empty document.", "空文档。")),
+            );
+        }
+
+        let mut pins_by_block: Vec<Vec<(String, usize)>> = vec![Vec::new(); cache.blocks.len()];
+        if let Some(threads) = comments {
+            let nums = thread_numbers(threads);
+            for thread in threads.iter().filter(|th| !th.resolved) {
+                if let Some(bidx) = match_doc_block_index(&cache.blocks, thread)
+                    && let Some(&n) = nums.get(&thread.id)
+                {
+                    pins_by_block[bidx].push((thread.id.clone(), n));
+                }
+            }
+        }
+
+        let shown = cache.visible_limit.min(cache.blocks.len());
+        let remaining = cache.blocks.len().saturating_sub(shown);
+        let focused_block = self.live_artifacts.focused_doc_block;
+        let focused_thread = self.live_artifacts.focused_thread_id.as_deref();
+
+        let mut blocks_col = col()
+            .id("live-doc-blocks")
+            .max_h(px(640.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.live_artifacts.doc_scroll)
+            .w_full()
+            .min_w_0()
+            .gap(px(8.0));
+
+        for (bidx, block) in cache.blocks[..shown].iter().enumerate() {
+            let block_pins = &pins_by_block[bidx];
+            let is_focused = focused_block == Some(bidx)
+                || focused_thread.is_some_and(|ft| block_pins.iter().any(|(tid, _)| tid == ft));
+
+            let inner: AnyElement = match block {
+                MarkdownBlock::Heading { level, text, .. } => {
+                    let size = match level {
+                        1 => t.prose + 6.0,
+                        2 => t.prose + 3.5,
+                        3 => t.prose + 1.5,
+                        _ => t.prose,
+                    };
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .mt(px(4.0))
+                        .whitespace_normal()
+                        .text_size(px(size))
+                        .line_height(px(size + 8.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("text-primary"))
+                        .child(text.clone())
+                        .into_any_element()
+                }
+                MarkdownBlock::Paragraph { text, .. } => div()
                     .w_full()
                     .min_w_0()
-                    .mt(px(4.0))
                     .whitespace_normal()
-                    .text_size(px(size))
-                    .line_height(px(size + 8.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(t.prose))
+                    .line_height(px(22.0))
                     .text_color(t.c("text-primary"))
                     .child(text.clone())
-                    .into_any_element()
-            }
-            MarkdownBlock::Paragraph { text } => div()
+                    .into_any_element(),
+                MarkdownBlock::Quote { text, .. } => div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(12.0))
+                    .py(px(2.0))
+                    .border_l_2()
+                    .border_color(t.c("border-strong"))
+                    .whitespace_normal()
+                    .text_size(px(t.prose))
+                    .line_height(px(22.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(text.clone())
+                    .into_any_element(),
+                MarkdownBlock::Code { text, .. } => div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(t.c("bg-subtle"))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .font_family("JetBrains Mono")
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(t.c("text-primary"))
+                    .whitespace_normal()
+                    .child(text.clone())
+                    .into_any_element(),
+                MarkdownBlock::ListItem { depth, text, .. } => div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px((*depth as f32) * 14.0))
+                    .whitespace_normal()
+                    .text_size(px(t.prose))
+                    .line_height(px(21.0))
+                    .text_color(t.c("text-primary"))
+                    .child(format!("• {text}"))
+                    .into_any_element(),
+                MarkdownBlock::Image { alt, path, .. } => self
+                    .render_live_image_box(
+                        "live-doc-inline-img",
+                        bidx,
+                        path,
+                        Some(alt.as_str()),
+                        300.0,
+                        cx,
+                    )
+                    .into_any_element(),
+                MarkdownBlock::Rule { .. } => div()
+                    .w_full()
+                    .h(px(1.0))
+                    .my(px(4.0))
+                    .bg(t.c("border-subtle"))
+                    .into_any_element(),
+            };
+
+            let commentable = can_comment && !matches!(block, MarkdownBlock::Rule { .. });
+            let has_header = !block_pins.is_empty() || is_focused;
+            let comment_target = commentable.then(|| CommentTarget::DocumentSection {
+                offset: block.offset() as u64,
+                tag: block.tag().to_owned(),
+                text: truncate_snippet(block.plain_text(), 120),
+            });
+
+            let mut wrap = col()
+                .id(("live-doc-block", bidx))
                 .w_full()
                 .min_w_0()
-                .whitespace_normal()
-                .text_size(px(t.prose))
-                .line_height(px(22.0))
-                .text_color(t.c("text-primary"))
-                .child(text.clone())
-                .into_any_element(),
-            MarkdownBlock::Quote { text } => div()
-                .w_full()
-                .min_w_0()
-                .pl(px(12.0))
-                .py(px(2.0))
-                .border_l_2()
-                .border_color(t.c("border-strong"))
-                .whitespace_normal()
-                .text_size(px(t.prose))
-                .line_height(px(22.0))
-                .text_color(t.c("text-secondary"))
-                .child(text.clone())
-                .into_any_element(),
-            MarkdownBlock::Code { text } => div()
-                .w_full()
-                .min_w_0()
-                .p(px(12.0))
+                .gap(px(4.0))
                 .rounded(px(8.0))
-                .bg(t.c("bg-subtle"))
-                .border_1()
-                .border_color(t.c("border-subtle"))
-                .font_family("JetBrains Mono")
-                .text_size(px(12.0))
-                .line_height(px(18.0))
-                .text_color(t.c("text-primary"))
-                .whitespace_normal()
-                .child(text.clone())
-                .into_any_element(),
-            MarkdownBlock::ListItem { depth, text } => div()
-                .w_full()
-                .min_w_0()
-                .pl(px((*depth as f32) * 14.0))
-                .whitespace_normal()
-                .text_size(px(t.prose))
-                .line_height(px(21.0))
-                .text_color(t.c("text-primary"))
-                .child(format!("• {text}"))
-                .into_any_element(),
-            MarkdownBlock::Rule => div()
-                .w_full()
-                .h(px(1.0))
-                .my(px(4.0))
-                .bg(t.c("border-subtle"))
-                .into_any_element(),
-        };
-        out = out.child(el);
-    }
+                .when(is_focused, |el| {
+                    el.p(px(8.0))
+                        .border_1()
+                        .border_color(t.c("control-on"))
+                        .bg(t.c("bg-selected"))
+                })
+                .when(!is_focused && !block_pins.is_empty(), |el| {
+                    el.pl(px(8.0))
+                        .border_l_2()
+                        .border_color(t.c("kind-document"))
+                });
 
-    if remaining > 0 {
-        let next_step = remaining.min(MARKDOWN_BATCH_SIZE);
-        let label = if t.zh {
-            format!("继续加载 {next_step} 段（剩余 {remaining} 段）")
-        } else {
-            format!("Show {next_step} more blocks ({remaining} remaining)")
-        };
-        out = out.child(row().pt(px(8.0)).child(
-            action_btn("live-art-md-more", Some("ArrowDown01Icon"), label, false, t).on_click(
-                cx.listener(|this, _, _, cx| {
-                    if let Some(cache) = &mut this.live_artifacts.markdown_cache {
-                        cache.show_more();
-                        cx.notify();
-                    }
-                }),
-            ),
-        ));
-    }
+            if has_header {
+                let mut meta = row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(6.0));
+                let mut left_pins = row().flex_wrap().gap(px(4.0));
+                for (pidx, (tid, num)) in block_pins.iter().take(6).enumerate() {
+                    let target_tid = tid.clone();
+                    let active_pin = focused_thread == Some(tid.as_str());
+                    left_pins = left_pins.child(
+                        chip_btn(
+                            ("live-doc-pin", bidx * 16 + pidx),
+                            format!("#{num}"),
+                            active_pin,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.locate_live_artifact_thread(&target_tid, cx);
+                        })),
+                    );
+                }
+                meta = meta.child(left_pins);
+                if let Some(target) = comment_target.clone() {
+                    meta = meta.child(
+                        chip_btn(
+                            ("live-doc-block-comment", bidx),
+                            t.tr("Comment", "评论"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.start_live_artifact_comment(target.clone(), window, cx);
+                            },
+                        )),
+                    );
+                }
+                wrap = wrap.child(meta).child(inner);
+            } else if let Some(target) = comment_target {
+                wrap = wrap.child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(inner))
+                        .child(
+                            div()
+                                .id(("live-doc-block-cite", bidx))
+                                .flex_none()
+                                .mt(px(2.0))
+                                .p(px(4.0))
+                                .rounded(px(6.0))
+                                .opacity(0.55)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(1.0).bg(t.c("bg-hover")))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_live_artifact_comment(target.clone(), window, cx);
+                                }))
+                                .child(icon("Comment01Icon", 12.0, t.c("text-tertiary"))),
+                        ),
+                );
+            } else {
+                wrap = wrap.child(inner);
+            }
 
-    if cache.truncated_blocks || cache.truncated_bytes {
-        out = out.child(
-            div()
-                .pt(px(6.0))
-                .w_full()
-                .whitespace_normal()
-                .text_size(px(11.5))
-                .text_color(t.c("settings-warn-ink"))
-                .child(t.tr(
-                    "Long document capped for smooth native rendering.",
-                    "文档较长，已按原生流畅上限截断展示。",
-                )),
-        );
+            blocks_col = blocks_col.child(wrap);
+        }
+
+        let mut out = col().w_full().min_w_0().gap(px(8.0)).child(blocks_col);
+
+        if remaining > 0 {
+            let next_step = remaining.min(MARKDOWN_BATCH_SIZE);
+            let label = if t.zh {
+                format!("继续加载 {next_step} 段（剩余 {remaining} 段）")
+            } else {
+                format!("Show {next_step} more blocks ({remaining} remaining)")
+            };
+            out = out.child(row().pt(px(8.0)).child(
+                action_btn("live-art-md-more", Some("ArrowDown01Icon"), label, false, t).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(cache) = &mut this.live_artifacts.markdown_cache {
+                            cache.show_more();
+                            cx.notify();
+                        }
+                    }),
+                ),
+            ));
+        }
+
+        if cache.truncated_blocks || cache.truncated_bytes {
+            out = out.child(
+                div()
+                    .pt(px(6.0))
+                    .w_full()
+                    .whitespace_normal()
+                    .text_size(px(11.5))
+                    .text_color(t.c("settings-warn-ink"))
+                    .child(t.tr(
+                        "Long document capped for smooth native rendering.",
+                        "文档较长，已按原生流畅上限截断展示。",
+                    )),
+            );
+        }
+        out
     }
-    out
 }
 
 fn notice_banner(
@@ -1776,30 +1930,7 @@ impl Workbench {
                         )
                         .flex_none()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.live_artifacts.selected_id = None;
-                            this.live_artifacts.detail = None;
-                            this.live_artifacts.markdown_cache = None;
-                            this.live_artifacts.detail_error = None;
-                            this.live_artifacts.requested_version = None;
-                            this.live_artifacts.read_in_flight = None;
-                            this.live_artifacts.comments_in_flight = None;
-                            this.live_artifacts.renaming = None;
-                            this.live_artifacts.confirm_trash = None;
-                            this.live_artifacts.confirm_restore_version = None;
-                            this.live_artifacts.saving_to_project = None;
-                            this.live_artifacts.saved_notice = None;
-                            this.live_artifacts.invalidate_export();
-                            this.live_artifacts.invalidate_stop_sync();
-                            this.live_artifacts.slides_presenting = false;
-                            this.live_artifacts.slides_grid = false;
-                            this.live_artifacts.new_comment = None;
-                            this.live_artifacts.selected_canvas_id = None;
-                            this.live_artifacts.selected_canvas_page_id = None;
-                            this.live_artifacts.canvas_zoom_pct = 100;
-                            this.live_artifacts.canvas_filter_input = None;
-                            this.live_artifacts.reply_thread_id = None;
-                            this.live_artifacts.reply_input = None;
-                            cx.notify();
+                            this.close_live_artifact_detail(cx);
                         })),
                     )
                     .child(
@@ -1846,6 +1977,25 @@ impl Workbench {
         if let Some(d) = &detail {
             let art_id = d.summary.id.clone();
             let art_title = d.title.clone();
+            if self.resolve_live_artifact_session_idx(d).is_some() {
+                let from_panel = self.live_artifacts.opened_from_session_idx.is_some();
+                actions = actions.child(
+                    action_btn(
+                        "live-art-detail-open-session",
+                        Some("Message01Icon"),
+                        if from_panel {
+                            t.tr("Back to session", "返回会话")
+                        } else {
+                            t.tr("Open session", "打开会话")
+                        },
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_live_artifact_session(window, cx);
+                    })),
+                );
+            }
             if is_deleted {
                 actions = actions.child(
                     action_btn(
@@ -2141,7 +2291,7 @@ impl Workbench {
             }
 
             if let Some(changes) = &d.changes {
-                page_col = page_col.child(canvas::render_version_changes_strip(changes, t));
+                page_col = page_col.child(canvas::render_version_changes_strip(changes, t, cx));
             } else if let Some(code) = d.changes_error.as_deref() {
                 page_col = page_col.child(canvas::render_version_changes_error_strip(code, t));
             }
@@ -2248,58 +2398,132 @@ impl Workbench {
             ArtifactContent::Document {
                 truncated,
                 image_count,
+                images,
                 anchors,
                 ..
             } => {
+                for path in images.iter().take(3) {
+                    if self.live_artifacts.images.entry(path).is_none() {
+                        self.request_live_artifact_image(path.clone(), cx);
+                    }
+                }
                 let mut box_col = col().w_full().min_w_0().gap(px(10.0));
-                if *truncated || *image_count > 0 {
-                    let note = if t.zh {
-                        format!(
-                            "{}{}",
-                            if *truncated {
-                                "内容超过预览上限已截断。"
-                            } else {
-                                ""
-                            },
-                            if *image_count > 0 {
-                                format!(
-                                    "包含 {image_count} 张内嵌图片（原生文本阅读器暂不加载二进制图片）。"
-                                )
-                            } else {
-                                String::new()
-                            }
-                        )
-                    } else {
-                        format!(
-                            "{}{}",
-                            if *truncated {
-                                "Content truncated at native preview limit. "
-                            } else {
-                                ""
-                            },
-                            if *image_count > 0 {
-                                format!(
-                                    "{image_count} embedded image(s) omitted in native text reader."
-                                )
-                            } else {
-                                String::new()
-                            }
-                        )
-                    };
+                if *truncated {
                     box_col = box_col.child(notice_banner(
                         "InformationCircleIcon",
                         t.tr("Native document preview", "原生文档阅读视图"),
-                        note,
+                        t.tr(
+                            "Content truncated at native preview limit. Export .md or Word for full text.",
+                            "内容超过原生预览上限已截断，完整内容请使用导出。",
+                        ),
                         false,
                         t,
                         None,
                     ));
                 }
+                if let Some(cache) = &self.live_artifacts.markdown_cache {
+                    let headings: Vec<(usize, u8, String)> = cache
+                        .headings()
+                        .into_iter()
+                        .map(|(idx, lvl, txt)| (idx, lvl, txt.to_owned()))
+                        .collect();
+                    if headings.len() >= 2 {
+                        let outline_open = self.live_artifacts.doc_outline_open;
+                        let mut outline_card = col()
+                            .w_full()
+                            .p(px(10.0))
+                            .gap(px(6.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(t.c("border-subtle"))
+                            .bg(t.c("bg-surface"))
+                            .child(
+                                row()
+                                    .id("live-doc-outline-toggle")
+                                    .w_full()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.live_artifacts.doc_outline_open =
+                                            !this.live_artifacts.doc_outline_open;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        row()
+                                            .gap(px(6.0))
+                                            .child(icon(
+                                                if outline_open {
+                                                    "ArrowDown01Icon"
+                                                } else {
+                                                    "ArrowRight01Icon"
+                                                },
+                                                12.5,
+                                                t.c("text-tertiary"),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.c("text-secondary"))
+                                                    .child(if t.zh {
+                                                        format!("文档目录（{}）", headings.len())
+                                                    } else {
+                                                        format!("Outline ({})", headings.len())
+                                                    }),
+                                            ),
+                                    ),
+                            );
+                        if outline_open {
+                            let mut chips = row().flex_wrap().gap(px(6.0));
+                            for (h_idx, (block_idx, _lvl, text)) in
+                                headings.iter().take(24).enumerate()
+                            {
+                                let active =
+                                    self.live_artifacts.focused_doc_block == Some(*block_idx);
+                                let target_idx = *block_idx;
+                                let label = if text.chars().count() > 30 {
+                                    let short: String = text.chars().take(30).collect();
+                                    format!("{short}…")
+                                } else {
+                                    text.clone()
+                                };
+                                chips = chips.child(
+                                    chip_btn(("live-doc-outline-h", h_idx), label, active, t)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_to_doc_block(target_idx, cx);
+                                        })),
+                                );
+                            }
+                            outline_card = outline_card.child(chips);
+                        }
+                        box_col = box_col.child(outline_card);
+                    }
+                }
                 if let Some(anchor_bar) = self.render_doc_anchor_bar(anchors, can_comment, cx) {
                     box_col = box_col.child(anchor_bar);
                 }
-                let rendered = match &self.live_artifacts.markdown_cache {
-                    Some(cache) => render_cached_markdown(cache, t, cx),
+                let inline_paths: std::collections::HashSet<String> = self
+                    .live_artifacts
+                    .markdown_cache
+                    .as_ref()
+                    .map(|c| {
+                        c.blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                MarkdownBlock::Image { path, .. } => Some(path.clone()),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rendered = match self.live_artifacts.markdown_cache.clone() {
+                    Some(cache) => self.render_cached_markdown(
+                        &cache,
+                        detail.comments.as_deref(),
+                        can_comment,
+                        cx,
+                    ),
                     None => col().child(
                         div()
                             .text_size(px(12.5))
@@ -2307,14 +2531,60 @@ impl Workbench {
                             .child(t.tr("Empty document.", "空文档。")),
                     ),
                 };
-                box_col.child(
+                box_col = box_col.child(
                     surface_card(t)
                         .w_full()
                         .min_w_0()
                         .p(px(20.0))
                         .bg(t.c("bg-surface"))
                         .child(rendered),
-                )
+                );
+                let extra_images: Vec<&String> = images
+                    .iter()
+                    .filter(|p| !inline_paths.contains(*p))
+                    .collect();
+                if !extra_images.is_empty() {
+                    let mut gallery = surface_card(t)
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.0))
+                        .gap(px(10.0))
+                        .child(
+                            row()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-primary"))
+                                        .child(if t.zh {
+                                            format!("文档图片（{}）", extra_images.len())
+                                        } else {
+                                            format!("Document images ({})", extra_images.len())
+                                        }),
+                                )
+                                .when(*image_count > images.len(), |el| {
+                                    el.child(pill_badge(
+                                        format!("{} / {image_count}", images.len()),
+                                        t.c("bg-subtle"),
+                                        t.c("text-tertiary"),
+                                    ))
+                                }),
+                        );
+                    for (img_idx, path) in extra_images.iter().enumerate() {
+                        gallery = gallery.child(self.render_live_image_box(
+                            "live-doc-gallery-img",
+                            img_idx,
+                            path,
+                            None,
+                            240.0,
+                            cx,
+                        ));
+                    }
+                    box_col = box_col.child(gallery);
+                }
+                box_col
             }
             ArtifactContent::Slides { .. } => {
                 self.render_live_slides_reader(detail, reader_w, can_comment, cx)
@@ -2342,6 +2612,7 @@ impl Workbench {
                     number: active + 1,
                     name: Some(active_sheet.name.clone()),
                     text: active_sheet.name.clone(),
+                    page_file: None,
                 };
                 let mut tabs = seg_track(t).flex_wrap();
                 for (i, sheet) in sheets.iter().enumerate() {
@@ -2398,9 +2669,13 @@ impl Workbench {
                 }
                 out.child(top).child(render_sheet_table(active_sheet, t))
             }
-            ArtifactContent::Canvas(ov) => {
-                self.render_live_canvas_overview(ov, reader_w, can_comment, cx)
-            }
+            ArtifactContent::Canvas(ov) => self.render_live_canvas_overview(
+                ov,
+                detail.comments.as_deref(),
+                reader_w,
+                can_comment,
+                cx,
+            ),
             ArtifactContent::Web(web) => self.render_live_web_overview(web, can_comment, cx),
             ArtifactContent::TooLarge { size, max_bytes } => notice_banner(
                 "Alert02Icon",
@@ -2518,7 +2793,7 @@ impl Workbench {
         let body = match tab {
             DetailTab::Versions => self.render_live_versions_tab(detail, now, cx),
             DetailTab::Comments => self.render_live_comments_tab(detail, now, cx),
-            DetailTab::Files => self.render_live_files_tab(detail),
+            DetailTab::Files => self.render_live_files_tab(detail, cx),
         };
 
         surface_card(t)
@@ -2872,12 +3147,124 @@ impl Workbench {
             );
         }
 
-        for (i, thread) in threads.iter().enumerate() {
+        let numbers = thread_numbers(threads);
+        let open_threads = open_order(threads);
+        let resolved_threads = resolved_order(threads);
+        let active_tab = self.live_artifacts.comments_tab;
+        let only_page = self.live_artifacts.comments_only_current_page;
+        let supports_page_filter = matches!(
+            &detail.content,
+            ArtifactContent::Slides { .. }
+                | ArtifactContent::Canvas(_)
+                | ArtifactContent::Sheet { .. }
+        );
+
+        out = out.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    seg_track(t)
+                        .child(
+                            seg_btn(
+                                "live-art-comments-open-tab",
+                                t.tr("Open", "未解决"),
+                                Some(open_threads.len()),
+                                active_tab == CommentsTab::Open,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.live_artifacts.comments_tab = CommentsTab::Open;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            seg_btn(
+                                "live-art-comments-resolved-tab",
+                                t.tr("Resolved", "已解决"),
+                                Some(resolved_threads.len()),
+                                active_tab == CommentsTab::Resolved,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.live_artifacts.comments_tab = CommentsTab::Resolved;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .when(supports_page_filter, |el| {
+                    el.child(
+                        chip_btn(
+                            "live-art-comments-this-page",
+                            t.tr("This page", "当前页"),
+                            only_page,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_artifacts.comments_only_current_page =
+                                !this.live_artifacts.comments_only_current_page;
+                            cx.notify();
+                        })),
+                    )
+                }),
+        );
+
+        let base_list = match active_tab {
+            CommentsTab::Open => open_threads,
+            CommentsTab::Resolved => resolved_threads,
+        };
+        let visible_threads: Vec<&CommentThread> = base_list
+            .into_iter()
+            .filter(|th| {
+                !only_page
+                    || thread_matches_current_page(
+                        detail,
+                        self.live_artifacts.selected_slide,
+                        self.live_artifacts.selected_sheet,
+                        self.live_artifacts.selected_canvas_page_id.as_deref(),
+                        th,
+                    )
+            })
+            .collect();
+
+        if visible_threads.is_empty() {
+            let empty_msg = if only_page {
+                t.tr("No comments on this page/slide.", "当前页/画框暂无评论。")
+            } else if active_tab == CommentsTab::Open {
+                t.tr("No open comments.", "暂无未解决的评论。")
+            } else {
+                t.tr("No resolved comments.", "暂无已解决的评论。")
+            };
+            return out.child(
+                div()
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(empty_msg),
+            );
+        }
+
+        let md_blocks = self
+            .live_artifacts
+            .markdown_cache
+            .as_ref()
+            .map(|c| c.blocks.as_slice());
+
+        for (i, thread) in visible_threads.iter().enumerate() {
             let tid = thread.id.clone();
             let reply_tid = thread.id.clone();
+            let locate_tid = thread.id.clone();
             let next_resolved = !thread.resolved;
             let replying_here =
                 self.live_artifacts.reply_thread_id.as_deref() == Some(thread.id.as_str());
+            let focused_here =
+                self.live_artifacts.focused_thread_id.as_deref() == Some(thread.id.as_str());
+            let pin_num = numbers.get(&thread.id).copied().unwrap_or(i + 1);
+            let state = thread_state(thread, &detail.versions);
+            let (state_bg, state_fg) = state.colors(t);
+            let locatable = can_locate_thread(detail, md_blocks, thread);
             let anchor_header = match (&thread.anchor_page, thread.anchor_text.is_empty()) {
                 (Some(page), false) => format!("{page} · “{}”", thread.anchor_text),
                 (Some(page), true) => format!("v{} · {page}", thread.anchor_version),
@@ -2889,29 +3276,42 @@ impl Workbench {
                 .gap(px(6.0))
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(t.c("border-subtle"))
-                .bg(t.c("bg-app"))
+                .border_color(if focused_here {
+                    t.c("control-on")
+                } else {
+                    t.c("border-subtle")
+                })
+                .bg(if focused_here {
+                    t.c("bg-selected")
+                } else {
+                    t.c("bg-app")
+                })
                 .child(
                     row()
                         .justify_between()
                         .gap(px(6.0))
                         .child(
-                            div()
+                            row()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("text-secondary"))
-                                .child(anchor_header),
+                                .gap(px(6.0))
+                                .child(pill_badge(
+                                    format!("#{pin_num}"),
+                                    t.c("kind-document-tint"),
+                                    t.c("kind-document"),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.c("text-secondary"))
+                                        .child(anchor_header),
+                                ),
                         )
-                        .when(thread.resolved, |el| {
-                            el.child(pill_badge(
-                                t.tr("Resolved", "已解决"),
-                                t.c("success-tint"),
-                                t.c("success"),
-                            ))
-                        }),
+                        .child(pill_badge(state.label(t), state_bg, state_fg)),
                 );
 
             for msg in &thread.comments {
@@ -3014,8 +3414,24 @@ impl Workbench {
                 } else {
                     card = card.child(
                         row()
+                            .flex_wrap()
                             .gap(px(6.0))
                             .pt(px(4.0))
+                            .when(locatable, |el| {
+                                el.child(
+                                    chip_btn(
+                                        ("live-art-locate", i),
+                                        t.tr("Locate", "定位"),
+                                        focused_here,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.locate_live_artifact_thread(&locate_tid, cx);
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 chip_btn(
                                     ("live-art-reply-open", i),
@@ -3056,13 +3472,27 @@ impl Workbench {
                             ),
                     );
                 }
+            } else if locatable {
+                card = card.child(
+                    row().pt(px(4.0)).child(
+                        chip_btn(
+                            ("live-art-locate-del", i),
+                            t.tr("Locate", "定位"),
+                            focused_here,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.locate_live_artifact_thread(&locate_tid, cx);
+                        })),
+                    ),
+                );
             }
             out = out.child(card);
         }
         out
     }
 
-    fn render_live_files_tab(&self, detail: &ArtifactDetail) -> Div {
+    fn render_live_files_tab(&self, detail: &ArtifactDetail, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
         let mut out = col().gap(px(6.0));
         if detail.files_truncated {
@@ -3082,41 +3512,137 @@ impl Workbench {
                     .child(t.tr("No files listed.", "暂无文件清单。")),
             );
         }
-        for file in &detail.files {
-            out = out.child(
-                row()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .py(px(5.0))
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(t.c("text-primary"))
-                                    .child(file.path.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(file.mime_type.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.0))
-                            .text_color(t.c("text-tertiary"))
-                            .child(format_bytes_short(file.size)),
-                    ),
-            );
+        for (idx, file) in detail.files.iter().enumerate() {
+            let is_img = is_artifact_image_path(&file.path);
+            let img_entry = is_img
+                .then(|| self.live_artifacts.images.entry(&file.path))
+                .flatten();
+            let path_for_click = file.path.clone();
+
+            let mut file_col = col()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
+                .py(px(6.0))
+                .border_t_1()
+                .border_color(t.c("border-subtle"))
+                .child(
+                    row()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(t.c("text-primary"))
+                                        .child(file.path.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(file.mime_type.clone()),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_none()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.c("text-tertiary"))
+                                        .child(format_bytes_short(file.size)),
+                                )
+                                .when(is_img, |el| match img_entry {
+                                    Some(ImageEntry::Ready(_)) => el.child(
+                                        chip_btn(
+                                            ("live-art-file-img-open", idx),
+                                            t.tr("View", "查看"),
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_live_artifact_image_lightbox(
+                                                    &path_for_click,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                                    Some(ImageEntry::Loading) => el.child(pill_badge(
+                                        t.tr("Loading…", "加载中…"),
+                                        t.c("bg-subtle"),
+                                        t.c("text-tertiary"),
+                                    )),
+                                    Some(ImageEntry::TooLarge { .. }) => el.child(pill_badge(
+                                        t.tr("Too large", "超限"),
+                                        t.c("settings-warn-bg"),
+                                        t.c("settings-warn-ink"),
+                                    )),
+                                    Some(ImageEntry::Animated { .. }) => el.child(pill_badge(
+                                        t.tr("Animated", "动图"),
+                                        t.c("bg-subtle"),
+                                        t.c("text-tertiary"),
+                                    )),
+                                    Some(ImageEntry::Unsupported { .. }) => el.child(pill_badge(
+                                        t.tr("Unsupported", "不支持"),
+                                        t.c("danger-tint"),
+                                        t.c("danger"),
+                                    )),
+                                    Some(ImageEntry::Error(_)) => el.child(
+                                        chip_btn(
+                                            ("live-art-file-img-retry", idx),
+                                            t.tr("Retry", "重试"),
+                                            false,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.retry_live_artifact_image(
+                                                    path_for_click.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                                    None => el.child(
+                                        chip_btn(
+                                            ("live-art-file-img-load", idx),
+                                            t.tr("Preview", "预览"),
+                                            false,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.request_live_artifact_image(
+                                                    path_for_click.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                                }),
+                        ),
+                );
+            if is_img && matches!(img_entry, Some(ImageEntry::Ready(_))) {
+                file_col = file_col.child(self.render_live_image_box(
+                    "live-art-file-img-box",
+                    idx,
+                    &file.path,
+                    None,
+                    160.0,
+                    cx,
+                ));
+            }
+            out = out.child(file_col);
         }
         out
     }

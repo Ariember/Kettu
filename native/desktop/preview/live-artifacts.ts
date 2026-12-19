@@ -1,5 +1,6 @@
 // Live artifacts service for GPUI --live mode. Reads and manages real host artifacts
 // with strict parameter validation, ownership checks, bounded payloads and no untrusted HTML execution.
+import { Buffer } from 'node:buffer'
 import type { HostEvent } from '@shared/agent-host'
 import { harnessOf, isAgentId } from '@shared/agents'
 import {
@@ -20,7 +21,7 @@ import {
   type CommentAnchor,
   type CommentThread,
 } from '@shared/artifact-comments'
-import { isImagePath } from '@shared/artifact-document'
+import { imagePathOf, isImagePath, markdownImages } from '@shared/artifact-document'
 import {
   anchorBlocks,
   blockTag,
@@ -47,6 +48,7 @@ import {
   type WireCanvasOverview,
   type WireCanvasPage,
   type WireCanvasSheet,
+  type WireChangeTarget,
   type WireVersionChanges,
   type WireWebOverview,
 } from './live-artifact-canvas'
@@ -57,6 +59,7 @@ import {
   type HostExportFormat,
   type WireExportResult,
 } from './live-artifacts-export'
+import { inspectImageBytes } from './live-files'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
@@ -66,6 +69,7 @@ export type {
   WireCanvasOverview,
   WireCanvasPage,
   WireCanvasSheet,
+  WireChangeTarget,
   WireExportResult,
   WireVersionChanges,
   WireWebOverview,
@@ -78,9 +82,12 @@ const MAX_THREADS = 200
 const MAX_COMMENTS_PER_THREAD = 50
 const MAX_DOCUMENT_BYTES = 256 * 1024
 const MAX_STRUCTURED_BYTES = 512 * 1024
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024
 const MAX_PREVIEW_CHARS = 64_000
 const MAX_DOC_ANCHORS = 80
+const MAX_DOC_IMAGES = 24
 const MAX_SLIDES = 100
+const MAX_SLIDE_IMAGES = 8
 const MAX_SLIDE_BULLETS = 20
 const MAX_SLIDE_STATS = 8
 const MAX_SLIDE_TABLE_ROWS = 20
@@ -103,9 +110,10 @@ const RESTORE_KEYS = new Set(['action', 'id'])
 const RESTORE_VERSION_KEYS = new Set(['action', 'id', 'version', 'baseVersion', 'confirm'])
 const COMMENTS_KEYS = new Set(['action', 'id'])
 const COMMENT_KEYS = new Set(['action', 'id', 'body', 'anchor'])
-const ANCHOR_KEYS = new Set(['offset', 'tag', 'text', 'pageNumber', 'pageName'])
+const ANCHOR_KEYS = new Set(['offset', 'tag', 'text', 'pageNumber', 'pageName', 'pageFile'])
 const REPLY_KEYS = new Set(['action', 'id', 'threadId', 'body'])
 const RESOLVE_KEYS = new Set(['action', 'id', 'threadId', 'resolved'])
+const IMAGE_KEYS = new Set(['action', 'id', 'version', 'path'])
 const SAVE_TO_PROJECT_KEYS = new Set([
   'action',
   'id',
@@ -169,6 +177,17 @@ export interface WireSlideStat {
   label: string | null
 }
 
+export interface WireSlideImage {
+  path: string
+  alt: string | null
+}
+
+export interface WireSlideColumn {
+  heading: string | null
+  text: string | null
+  bullets: string[]
+}
+
 export interface WireSlide {
   index: number
   layout: string
@@ -180,8 +199,56 @@ export interface WireSlide {
   stats: WireSlideStat[]
   columns: string[]
   rows: string[][]
+  image: string | null
+  imageAlt: string | null
+  images: WireSlideImage[]
+  leftColumn: WireSlideColumn | null
+  rightColumn: WireSlideColumn | null
   notes: string | null
 }
+
+export type WireImageResult =
+  | {
+      action: 'image'
+      status: 'ready'
+      id: string
+      version: number
+      path: string
+      mimeType: 'image/png' | 'image/jpeg' | 'image/gif'
+      size: number
+      width: number
+      height: number
+      base64: string
+    }
+  | {
+      action: 'image'
+      status: 'too_large'
+      id: string
+      version: number
+      path: string
+      size: number
+      maxBytes: number
+      width?: number
+      height?: number
+    }
+  | {
+      action: 'image'
+      status: 'animated'
+      id: string
+      version: number
+      path: string
+      size: number
+      width?: number
+      height?: number
+    }
+  | {
+      action: 'image'
+      status: 'unsupported'
+      id: string
+      version: number
+      path: string
+      size: number
+    }
 
 export interface WireSheet {
   name: string
@@ -198,6 +265,7 @@ export type WireArtifactContent =
       markdown: string
       truncated: boolean
       imageCount: number
+      images: string[]
       anchors: WireDocumentAnchor[]
       suggestedSavePath: string | null
     }
@@ -245,10 +313,16 @@ export interface WireCommentThread {
   id: string
   resolved: boolean
   resolvedAt: number | null
+  sentAt: number | null
+  sentTo: string | null
   anchorText: string
   anchorPath: string
   anchorVersion: number
+  anchorOffset: number | null
+  anchorTag: string | null
   anchorPage: string | null
+  anchorPageNumber: number | null
+  anchorPageName: string | null
   anchorMissing: boolean
   comments: WireCommentMessage[]
 }
@@ -276,6 +350,7 @@ interface ParsedCommentAnchorInput {
   text: string
   pageNumber: number | null
   pageName: string | null
+  pageFile: string | null
 }
 
 type ParsedRequest =
@@ -309,6 +384,12 @@ type ParsedRequest =
       version: number
       format: HostExportFormat
       sheet?: number
+    }
+  | {
+      action: 'image'
+      id: string
+      version: number
+      path: string
     }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -472,7 +553,80 @@ function parseCommentAnchorInput(value: unknown): ParsedCommentAnchorInput | nul
     throw new PreviewError('invalid_request')
   }
 
-  return { offset, tag, text, pageNumber, pageName }
+  let pageFile: string | null = null
+  const rawPageFile = ownField(value, 'pageFile')
+  if (rawPageFile !== undefined && rawPageFile !== null) {
+    if (
+      typeof rawPageFile !== 'string' ||
+      hasControlChars(rawPageFile) ||
+      rawPageFile.length === 0 ||
+      rawPageFile.length > 200 ||
+      rawPageFile.startsWith('/') ||
+      rawPageFile.includes('\\') ||
+      rawPageFile.split('/').some((seg) => seg === '' || seg === '.' || seg === '..') ||
+      !/\.html?$/i.test(rawPageFile)
+    ) {
+      throw new PreviewError('invalid_path')
+    }
+    pageFile = rawPageFile
+  }
+
+  return { offset, tag, text, pageNumber, pageName, pageFile }
+}
+
+function parseSafeImagePath(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > 260 ||
+    hasControlChars(value) ||
+    value.includes('\\') ||
+    value.startsWith('/') ||
+    value.split('/').some((seg) => seg === '' || seg === '.' || seg === '..') ||
+    !isImagePath(value)
+  ) {
+    throw new PreviewError('invalid_path')
+  }
+  return value
+}
+
+function toUint8Array(value: unknown): Uint8Array | null {
+  if (value instanceof ArrayBuffer) return new Uint8Array(value)
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+  }
+  return null
+}
+
+function detectSafeImageMime(bytes: Uint8Array): 'image/png' | 'image/jpeg' | 'image/gif' | null {
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png'
+  }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (
+    bytes.byteLength >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return 'image/gif'
+  }
+  return null
 }
 
 function classifyHostError(
@@ -533,11 +687,37 @@ function sanitizeComment(comment: ArtifactComment): WireCommentMessage {
 function sanitizeThread(thread: CommentThread): WireCommentThread | null {
   if (typeof thread.id !== 'string' || !THREAD_ID.test(thread.id)) return null
   const page = thread.anchor?.page
+  const anchorPageNumber =
+    page && typeof page.number === 'number' && Number.isSafeInteger(page.number) && page.number >= 1
+      ? page.number
+      : null
+  const anchorPageName =
+    anchorPageNumber !== null && typeof page?.name === 'string'
+      ? sanitizeLine(page.name, 80) || null
+      : null
   const anchorPage =
-    page && typeof page.number === 'number' && Number.isSafeInteger(page.number)
-      ? page.name
-        ? `${page.number}. ${sanitizeLine(page.name, 80)}`
-        : `#${page.number}`
+    anchorPageNumber !== null
+      ? anchorPageName
+        ? `${anchorPageNumber}. ${anchorPageName}`
+        : `#${anchorPageNumber}`
+      : null
+  const anchorOffset =
+    typeof thread.anchor?.offset === 'number' &&
+    Number.isSafeInteger(thread.anchor.offset) &&
+    thread.anchor.offset >= 0 &&
+    thread.anchor.offset <= MAX_OFFSET
+      ? thread.anchor.offset
+      : null
+  const anchorTag =
+    typeof thread.anchor?.tag === 'string' && ELEMENT_TAG.test(thread.anchor.tag)
+      ? thread.anchor.tag
+      : null
+  const sentTo =
+    typeof thread.sentTo === 'string' &&
+    thread.sentTo.length > 0 &&
+    thread.sentTo.length <= 256 &&
+    !hasControlChars(thread.sentTo)
+      ? thread.sentTo
       : null
   const comments = (Array.isArray(thread.comments) ? thread.comments : [])
     .slice(0, MAX_COMMENTS_PER_THREAD)
@@ -546,13 +726,51 @@ function sanitizeThread(thread: CommentThread): WireCommentThread | null {
     id: thread.id,
     resolved: thread.resolvedAt !== null && thread.resolvedAt !== undefined,
     resolvedAt: optTimestamp(thread.resolvedAt),
+    sentAt: optTimestamp(thread.sentAt),
+    sentTo,
     anchorText: sanitizeLine(thread.anchor?.text, 240),
     anchorPath: sanitizeLine(thread.anchor?.path, 200),
     anchorVersion: posInt(thread.anchor?.version),
+    anchorOffset,
+    anchorTag,
     anchorPage,
+    anchorPageNumber,
+    anchorPageName,
     anchorMissing: thread.anchor?.missing === true,
     comments,
   }
+}
+
+function extractDocumentImages(markdown: string, files: readonly ArtifactFileInfo[]): string[] {
+  const available = new Set<string>()
+  for (const file of files) {
+    if (typeof file?.path === 'string' && isImagePath(file.path)) {
+      available.add(file.path)
+    }
+  }
+  if (available.size === 0) return []
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  try {
+    for (const ref of markdownImages(markdown)) {
+      if (ordered.length >= MAX_DOC_IMAGES) break
+      const resolved = imagePathOf(ref.target)
+      if (resolved && available.has(resolved) && !seen.has(resolved)) {
+        seen.add(resolved)
+        ordered.push(resolved)
+      }
+    }
+  } catch {
+    // Fall back to file order if markdown image extraction fails.
+  }
+  for (const path of available) {
+    if (ordered.length >= MAX_DOC_IMAGES) break
+    if (!seen.has(path)) {
+      seen.add(path)
+      ordered.push(path)
+    }
+  }
+  return ordered
 }
 
 function extractDocumentAnchors(markdown: string): WireDocumentAnchor[] {
@@ -594,7 +812,20 @@ function flattenBullets(raw: unknown, into: string[]): void {
   }
 }
 
-function extractSlidesContent(text: string): WireArtifactContent {
+function extractSlideColumn(raw: unknown): WireSlideColumn | null {
+  if (!isRecord(raw)) return null
+  const heading = sanitizeLine(raw.heading, 160) || null
+  const text = sanitizeLine(raw.text, 400) || null
+  const bullets: string[] = []
+  flattenBullets(raw.bullets, bullets)
+  if (!heading && !text && bullets.length === 0) return null
+  return { heading, text, bullets }
+}
+
+function extractSlidesContent(
+  text: string,
+  files: readonly ArtifactFileInfo[] = [],
+): WireArtifactContent {
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
@@ -603,6 +834,12 @@ function extractSlidesContent(text: string): WireArtifactContent {
   }
   if (!isRecord(parsed) || !Array.isArray(parsed.slides)) {
     return { kind: 'empty', reason: 'invalid_content' }
+  }
+  const availableImages = new Set<string>()
+  for (const f of files) {
+    if (typeof f?.path === 'string' && isImagePath(f.path)) {
+      availableImages.add(f.path)
+    }
   }
   const deck = parsed as unknown as Deck
   const rawSlides = deck.slides
@@ -619,6 +856,27 @@ function extractSlidesContent(text: string): WireArtifactContent {
     const stats: WireSlideStat[] = []
     const columns: string[] = []
     const rows: string[][] = []
+    let image: string | null = null
+    let imageAlt: string | null = null
+    const images: WireSlideImage[] = []
+    const seenImages = new Set<string>()
+    let leftColumn: WireSlideColumn | null = null
+    let rightColumn: WireSlideColumn | null = null
+
+    const pushImage = (rawPath: unknown, rawAlt: unknown): void => {
+      if (typeof rawPath !== 'string' || !isImagePath(rawPath) || !availableImages.has(rawPath)) {
+        return
+      }
+      const alt = sanitizeLine(rawAlt, 240) || null
+      if (image === null) {
+        image = rawPath
+        imageAlt = alt
+      }
+      if (!seenImages.has(rawPath) && images.length < MAX_SLIDE_IMAGES) {
+        seenImages.add(rawPath)
+        images.push({ path: rawPath, alt })
+      }
+    }
 
     if ('title' in s && typeof s.title === 'string') {
       title = sanitizeLine(s.title, 200) || null
@@ -628,7 +886,10 @@ function extractSlidesContent(text: string): WireArtifactContent {
     }
     if (s.layout === 'bullets') {
       flattenBullets(s.bullets, bullets)
+      pushImage(s.image, s.alt)
     } else if (s.layout === 'two-column') {
+      leftColumn = extractSlideColumn(s.left)
+      rightColumn = extractSlideColumn(s.right)
       for (const col of [s.left, s.right]) {
         if (!isRecord(col)) continue
         const heading = sanitizeLine(col.heading, 160)
@@ -640,6 +901,7 @@ function extractSlidesContent(text: string): WireArtifactContent {
     } else if (s.layout === 'image') {
       const cap = sanitizeLine(s.caption ?? s.alt, 300)
       if (cap) subtitle = cap
+      pushImage(s.image, s.alt ?? s.caption)
     } else if (s.layout === 'quote') {
       quote = sanitizeLine(s.quote, 800) || null
       attribution = sanitizeLine(s.attribution, 200) || null
@@ -675,6 +937,8 @@ function extractSlidesContent(text: string): WireArtifactContent {
           } else if (bullets.length < MAX_SLIDE_BULLETS) {
             bullets.push(line)
           }
+        } else if (el.type === 'image') {
+          pushImage(el.image, el.alt)
         }
       }
     }
@@ -691,6 +955,11 @@ function extractSlidesContent(text: string): WireArtifactContent {
       stats,
       columns,
       rows,
+      image,
+      imageAlt,
+      images,
+      leftColumn,
+      rightColumn,
       notes: notes || null,
     })
   }
@@ -980,6 +1249,13 @@ export class ArtifactsService {
         const sheet = parseExportSheet(ownField(data, 'sheet'), format)
         return { action: 'export', id, version, format, sheet }
       }
+      case 'image': {
+        checkAllowedKeys(data, IMAGE_KEYS)
+        const id = parseArtifactId(ownField(data, 'id'))
+        const version = parseVersionParam(ownField(data, 'version'))
+        const path = parseSafeImagePath(ownField(data, 'path'))
+        return { action: 'image', id, version, path }
+      }
       default:
         throw new PreviewError('unsupported_op')
     }
@@ -1169,6 +1445,7 @@ export class ArtifactsService {
       }
       const { text, truncated } = sanitizeMultiline(decodeUtf8(file.bytes), MAX_PREVIEW_CHARS)
       const anchors = extractDocumentAnchors(text)
+      const images = extractDocumentImages(text, files)
       const canSave = !summary.scratch && this.isAuthorizedProject(summary.project)
       const suggestedSavePath = canSave
         ? (summary.projectFile ??
@@ -1179,6 +1456,7 @@ export class ArtifactsService {
         markdown: text,
         truncated,
         imageCount,
+        images,
         anchors,
         suggestedSavePath,
       }
@@ -1199,7 +1477,7 @@ export class ArtifactsService {
       if (file.bytes.byteLength > MAX_STRUCTURED_BYTES) {
         return { kind: 'tooLarge', size: file.bytes.byteLength, maxBytes: MAX_STRUCTURED_BYTES }
       }
-      return extractSlidesContent(decodeUtf8(file.bytes))
+      return extractSlidesContent(decodeUtf8(file.bytes), files)
     }
 
     if (typeName === 'sheet') {
@@ -1413,9 +1691,15 @@ export class ArtifactsService {
     input: ParsedCommentAnchorInput | null,
   ): Promise<{ action: 'comment'; id: string; thread: WireCommentThread }> {
     const summary = await this.resolveOwned(id, 'active')
+    const anchorPath =
+      summary.kind === 'document'
+        ? DOCUMENT_ENTRY
+        : summary.kind === 'canvas' && input?.pageFile
+          ? input.pageFile
+          : ARTIFACT_ENTRY
     const anchor: CommentAnchor = {
       version: summary.version,
-      path: summary.kind === 'document' ? DOCUMENT_ENTRY : ARTIFACT_ENTRY,
+      path: anchorPath,
       page: input?.pageNumber != null ? { number: input.pageNumber, name: input.pageName } : null,
       offset: summary.kind === 'document' ? (input?.offset ?? null) : null,
       tag: summary.kind === 'document' ? (input?.tag ?? null) : null,
@@ -1429,6 +1713,122 @@ export class ArtifactsService {
       return { action: 'comment', id, thread }
     } catch (error) {
       throw classifyHostError(error)
+    }
+  }
+
+  private async readSafeImage(
+    id: string,
+    version: number,
+    filePath: string,
+  ): Promise<WireImageResult> {
+    await this.resolveOwned(id, 'any')
+    let read: unknown
+    try {
+      read = await this.ctx.port.request('artifacts.read', { id, version })
+    } catch (error) {
+      throw classifyHostError(error)
+    }
+    if (!isRecord(read) || read.version !== version || !Array.isArray(read.files)) {
+      throw new PreviewError('conflict')
+    }
+    const entry = read.files.find((f) => isRecord(f) && f.path === filePath) as
+      Record<string, unknown> | undefined
+    if (!entry) {
+      throw new PreviewError('not_found')
+    }
+    const declaredSize = nonNegInt(entry.size)
+    if (declaredSize > MAX_IMAGE_BYTES) {
+      return {
+        action: 'image',
+        status: 'too_large',
+        id,
+        version,
+        path: filePath,
+        size: declaredSize,
+        maxBytes: MAX_IMAGE_BYTES,
+      }
+    }
+    let rawFile: unknown
+    try {
+      rawFile = await this.ctx.port.request('artifacts.file', { id, version, path: filePath })
+    } catch (error) {
+      throw classifyHostError(error)
+    }
+    const bytes = isRecord(rawFile) ? toUint8Array(rawFile.bytes) : null
+    if (!bytes) {
+      throw new PreviewError('request_failed')
+    }
+    if (bytes.byteLength > MAX_IMAGE_BYTES) {
+      return {
+        action: 'image',
+        status: 'too_large',
+        id,
+        version,
+        path: filePath,
+        size: bytes.byteLength,
+        maxBytes: MAX_IMAGE_BYTES,
+      }
+    }
+    const mimeType = detectSafeImageMime(bytes)
+    if (!mimeType) {
+      return {
+        action: 'image',
+        status: 'unsupported',
+        id,
+        version,
+        path: filePath,
+        size: bytes.byteLength,
+      }
+    }
+    const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const inspected = inspectImageBytes(mimeType, buf)
+    if (inspected.kind === 'too-large') {
+      return {
+        action: 'image',
+        status: 'too_large',
+        id,
+        version,
+        path: filePath,
+        size: buf.length,
+        maxBytes: MAX_IMAGE_BYTES,
+        width: inspected.width,
+        height: inspected.height,
+      }
+    }
+    if (inspected.kind === 'animated') {
+      return {
+        action: 'image',
+        status: 'animated',
+        id,
+        version,
+        path: filePath,
+        size: buf.length,
+        ...(inspected.width !== undefined && inspected.height !== undefined
+          ? { width: inspected.width, height: inspected.height }
+          : {}),
+      }
+    }
+    if (inspected.kind !== 'ok') {
+      return {
+        action: 'image',
+        status: 'unsupported',
+        id,
+        version,
+        path: filePath,
+        size: buf.length,
+      }
+    }
+    return {
+      action: 'image',
+      status: 'ready',
+      id,
+      version,
+      path: filePath,
+      mimeType,
+      size: buf.length,
+      width: inspected.width,
+      height: inspected.height,
+      base64: buf.toString('base64'),
     }
   }
 
@@ -1679,6 +2079,8 @@ export class ArtifactsService {
           throw classifyHostError(error)
         }
       }
+      case 'image':
+        return this.readSafeImage(req.id, req.version, req.path)
     }
   }
 

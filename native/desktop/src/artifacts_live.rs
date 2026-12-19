@@ -1,7 +1,9 @@
 //! Live artifacts state, cached Markdown blocks, host responses, and strict token+row coordination.
 use std::collections::HashMap;
 
-use gpui::{App, AppContext as _, Context, Entity, FocusHandle, Hsla, Subscription, Window};
+use gpui::{
+    App, AppContext as _, Context, Entity, FocusHandle, Hsla, ScrollHandle, Subscription, Window,
+};
 use gpui_component::input::{InputEvent, InputState};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
@@ -9,7 +11,10 @@ use serde_json::{Value, json};
 
 use crate::{Page, Pane, Workbench, ui::Theme};
 
+pub(crate) mod annotations;
+pub(crate) mod deck;
 pub(crate) mod export;
+pub(crate) mod images;
 pub(crate) mod sync;
 
 pub(crate) const ARTIFACT_TITLE_MAX_CHARS: usize = 120;
@@ -178,6 +183,25 @@ pub(crate) struct SlideStat {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct SlideImage {
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) alt: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SlideColumn {
+    #[serde(default)]
+    pub(crate) heading: Option<String>,
+    #[serde(default)]
+    pub(crate) text: Option<String>,
+    #[serde(default)]
+    pub(crate) bullets: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Slide {
     pub(crate) index: usize,
     pub(crate) layout: String,
@@ -193,6 +217,16 @@ pub(crate) struct Slide {
     pub(crate) columns: Vec<String>,
     #[serde(default)]
     pub(crate) rows: Vec<Vec<String>>,
+    #[serde(default)]
+    pub(crate) image: Option<String>,
+    #[serde(default)]
+    pub(crate) image_alt: Option<String>,
+    #[serde(default)]
+    pub(crate) images: Vec<SlideImage>,
+    #[serde(default)]
+    pub(crate) left_column: Option<SlideColumn>,
+    #[serde(default)]
+    pub(crate) right_column: Option<SlideColumn>,
     pub(crate) notes: Option<String>,
 }
 
@@ -234,6 +268,8 @@ pub(crate) struct CanvasPage {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CanvasNote {
+    #[serde(default)]
+    pub(crate) id: String,
     pub(crate) canvas_id: String,
     pub(crate) kind: String,
     pub(crate) color: String,
@@ -276,6 +312,22 @@ pub(crate) struct WebOverview {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct ChangeTarget {
+    pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) slide_number: Option<usize>,
+    #[serde(default)]
+    pub(crate) frame_file: Option<String>,
+    #[serde(default)]
+    pub(crate) frame_name: Option<String>,
+    #[serde(default)]
+    pub(crate) heading: Option<String>,
+    #[serde(default)]
+    pub(crate) sheet_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct VersionChanges {
     pub(crate) from: u64,
     pub(crate) to: u64,
@@ -283,6 +335,8 @@ pub(crate) struct VersionChanges {
     pub(crate) count: usize,
     #[serde(default)]
     pub(crate) items: Vec<String>,
+    #[serde(default)]
+    pub(crate) targets: Vec<ChangeTarget>,
     pub(crate) truncated: bool,
 }
 
@@ -294,6 +348,8 @@ pub(crate) enum ArtifactContent {
         truncated: bool,
         #[serde(rename = "imageCount")]
         image_count: usize,
+        #[serde(default)]
+        images: Vec<String>,
         #[serde(default)]
         anchors: Vec<DocumentAnchor>,
         #[serde(default, rename = "suggestedSavePath")]
@@ -339,11 +395,27 @@ pub(crate) struct CommentMessage {
 pub(crate) struct CommentThread {
     pub(crate) id: String,
     pub(crate) resolved: bool,
+    #[serde(default)]
+    pub(crate) resolved_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) sent_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) sent_to: Option<String>,
     pub(crate) anchor_text: String,
     pub(crate) anchor_path: String,
     pub(crate) anchor_version: u64,
     #[serde(default)]
+    pub(crate) anchor_offset: Option<u64>,
+    #[serde(default)]
+    pub(crate) anchor_tag: Option<String>,
+    #[serde(default)]
     pub(crate) anchor_page: Option<String>,
+    #[serde(default)]
+    pub(crate) anchor_page_number: Option<usize>,
+    #[serde(default)]
+    pub(crate) anchor_page_name: Option<String>,
+    #[serde(default)]
+    pub(crate) anchor_missing: bool,
     #[serde(default)]
     pub(crate) comments: Vec<CommentMessage>,
 }
@@ -377,12 +449,101 @@ pub(crate) struct ArtifactDetail {
 /// Pre-parsed Markdown block cached off the render path so GPUI never re-parses per frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MarkdownBlock {
-    Heading { level: u8, text: String },
-    Paragraph { text: String },
-    Quote { text: String },
-    Code { text: String },
-    ListItem { depth: usize, text: String },
-    Rule,
+    Heading {
+        offset: usize,
+        end_offset: usize,
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        offset: usize,
+        end_offset: usize,
+        text: String,
+    },
+    Quote {
+        offset: usize,
+        end_offset: usize,
+        text: String,
+    },
+    Code {
+        offset: usize,
+        end_offset: usize,
+        text: String,
+    },
+    ListItem {
+        offset: usize,
+        end_offset: usize,
+        depth: usize,
+        text: String,
+    },
+    Image {
+        offset: usize,
+        end_offset: usize,
+        alt: String,
+        path: String,
+    },
+    Rule {
+        offset: usize,
+        end_offset: usize,
+    },
+}
+
+impl MarkdownBlock {
+    pub(crate) fn offset(&self) -> usize {
+        match self {
+            Self::Heading { offset, .. }
+            | Self::Paragraph { offset, .. }
+            | Self::Quote { offset, .. }
+            | Self::Code { offset, .. }
+            | Self::ListItem { offset, .. }
+            | Self::Image { offset, .. }
+            | Self::Rule { offset, .. } => *offset,
+        }
+    }
+
+    pub(crate) fn end_offset(&self) -> usize {
+        match self {
+            Self::Heading { end_offset, .. }
+            | Self::Paragraph { end_offset, .. }
+            | Self::Quote { end_offset, .. }
+            | Self::Code { end_offset, .. }
+            | Self::ListItem { end_offset, .. }
+            | Self::Image { end_offset, .. }
+            | Self::Rule { end_offset, .. } => *end_offset,
+        }
+    }
+
+    pub(crate) fn tag(&self) -> &'static str {
+        match self {
+            Self::Heading { level: 1, .. } => "h1",
+            Self::Heading { level: 2, .. } => "h2",
+            Self::Heading { level: 3, .. } => "h3",
+            Self::Heading { .. } => "h4",
+            Self::Paragraph { .. } | Self::Image { .. } => "p",
+            Self::Quote { .. } => "blockquote",
+            Self::Code { .. } => "pre",
+            Self::ListItem { .. } => "ul",
+            Self::Rule { .. } => "hr",
+        }
+    }
+
+    pub(crate) fn plain_text(&self) -> &str {
+        match self {
+            Self::Heading { text, .. }
+            | Self::Paragraph { text, .. }
+            | Self::Quote { text, .. }
+            | Self::Code { text, .. }
+            | Self::ListItem { text, .. } => text.as_str(),
+            Self::Image { alt, path, .. } => {
+                if alt.is_empty() {
+                    path.as_str()
+                } else {
+                    alt.as_str()
+                }
+            }
+            Self::Rule { .. } => "",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -411,6 +572,31 @@ impl CachedMarkdown {
             .saturating_add(MARKDOWN_BATCH_SIZE)
             .min(self.blocks.len());
     }
+
+    pub(crate) fn ensure_visible(&mut self, block_idx: usize) {
+        if block_idx >= self.visible_limit {
+            let needed = block_idx + 1;
+            let rounded = needed.div_ceil(MARKDOWN_BATCH_SIZE) * MARKDOWN_BATCH_SIZE;
+            self.visible_limit = rounded.min(self.blocks.len());
+        }
+    }
+
+    pub(crate) fn headings(&self) -> Vec<(usize, u8, &str)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| match b {
+                MarkdownBlock::Heading { level, text, .. } => Some((i, *level, text.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn normalize_inline_image_path(dest: &str) -> Option<String> {
+    let trimmed = dest.trim().split(['?', '#']).next().unwrap_or("");
+    let cleaned = trimmed.trim_start_matches("./");
+    images::is_artifact_image_path(cleaned).then(|| cleaned.to_owned())
 }
 
 fn cap_utf8_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
@@ -440,10 +626,14 @@ pub(crate) fn parse_markdown_blocks(
     let mut blocks: Vec<MarkdownBlock> = Vec::new();
     let mut truncated = false;
     let mut buf = String::new();
-    let mut heading: Option<HeadingLevel> = None;
-    let mut in_code = false;
+    let mut buf_start: Option<usize> = None;
+    let mut buf_end: usize = 0;
+    let mut heading: Option<(HeadingLevel, usize)> = None;
+    let mut in_code: Option<usize> = None;
     let mut in_quote = false;
     let mut list_depth: usize = 0;
+    let mut item_start: Option<usize> = None;
+    let mut active_image: Option<(usize, String, String)> = None;
 
     let push_block =
         |blocks: &mut Vec<MarkdownBlock>, truncated: &mut bool, block: MarkdownBlock| {
@@ -454,54 +644,120 @@ pub(crate) fn parse_markdown_blocks(
             }
         };
 
-    let flush_text =
-        |buf: &mut String, quote: bool, blocks: &mut Vec<MarkdownBlock>, truncated: &mut bool| {
-            let text = buf.trim();
-            if !text.is_empty() {
-                let block = if quote {
-                    MarkdownBlock::Quote {
-                        text: text.to_owned(),
-                    }
-                } else {
-                    MarkdownBlock::Paragraph {
-                        text: text.to_owned(),
-                    }
-                };
-                push_block(blocks, truncated, block);
-            }
-            buf.clear();
-        };
+    let flush_text = |buf: &mut String,
+                      buf_start: &mut Option<usize>,
+                      buf_end: usize,
+                      quote: bool,
+                      blocks: &mut Vec<MarkdownBlock>,
+                      truncated: &mut bool| {
+        let text = buf.trim();
+        if !text.is_empty() {
+            let offset = buf_start.unwrap_or(0);
+            let end_offset = buf_end.max(offset);
+            let block = if quote {
+                MarkdownBlock::Quote {
+                    offset,
+                    end_offset,
+                    text: text.to_owned(),
+                }
+            } else {
+                MarkdownBlock::Paragraph {
+                    offset,
+                    end_offset,
+                    text: text.to_owned(),
+                }
+            };
+            push_block(blocks, truncated, block);
+        }
+        buf.clear();
+        *buf_start = None;
+    };
 
-    for event in Parser::new_ext(markdown, opts) {
+    for (event, range) in Parser::new_ext(markdown, opts).into_offset_iter() {
         if truncated {
             break;
         }
         match event {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
-                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
-                    heading = Some(level);
+                    flush_text(
+                        &mut buf,
+                        &mut buf_start,
+                        buf_end,
+                        in_quote,
+                        &mut blocks,
+                        &mut truncated,
+                    );
+                    heading = Some((level, range.start));
                 }
                 Tag::CodeBlock(_) => {
-                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
-                    in_code = true;
+                    flush_text(
+                        &mut buf,
+                        &mut buf_start,
+                        buf_end,
+                        in_quote,
+                        &mut blocks,
+                        &mut truncated,
+                    );
+                    in_code = Some(range.start);
                 }
                 Tag::BlockQuote(_) => {
-                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                    flush_text(
+                        &mut buf,
+                        &mut buf_start,
+                        buf_end,
+                        in_quote,
+                        &mut blocks,
+                        &mut truncated,
+                    );
                     in_quote = true;
                 }
                 Tag::List(_) => {
-                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                    flush_text(
+                        &mut buf,
+                        &mut buf_start,
+                        buf_end,
+                        in_quote,
+                        &mut blocks,
+                        &mut truncated,
+                    );
                     list_depth += 1;
                 }
                 Tag::Item => {
-                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                    flush_text(
+                        &mut buf,
+                        &mut buf_start,
+                        buf_end,
+                        in_quote,
+                        &mut blocks,
+                        &mut truncated,
+                    );
+                    item_start = Some(range.start);
+                }
+                Tag::Paragraph | Tag::TableRow => {
+                    if buf_start.is_none() {
+                        buf_start = Some(range.start);
+                    }
+                }
+                Tag::Image { dest_url, .. } => {
+                    if let Some(path) = normalize_inline_image_path(&dest_url) {
+                        flush_text(
+                            &mut buf,
+                            &mut buf_start,
+                            buf_end,
+                            in_quote,
+                            &mut blocks,
+                            &mut truncated,
+                        );
+                        active_image = Some((range.start, path, String::new()));
+                    }
                 }
                 _ => {}
             },
             Event::End(tag) => match tag {
                 TagEnd::Heading(_) => {
-                    let level = match heading.take().unwrap_or(HeadingLevel::H2) {
+                    let (lvl, start) = heading.take().unwrap_or((HeadingLevel::H2, range.start));
+                    let level = match lvl {
                         HeadingLevel::H1 => 1,
                         HeadingLevel::H2 => 2,
                         HeadingLevel::H3 => 3,
@@ -509,62 +765,161 @@ pub(crate) fn parse_markdown_blocks(
                     };
                     let text = buf.trim().to_owned();
                     buf.clear();
+                    buf_start = None;
                     if !text.is_empty() {
                         push_block(
                             &mut blocks,
                             &mut truncated,
-                            MarkdownBlock::Heading { level, text },
+                            MarkdownBlock::Heading {
+                                offset: start,
+                                end_offset: range.end,
+                                level,
+                                text,
+                            },
                         );
                     }
                 }
                 TagEnd::CodeBlock => {
-                    in_code = false;
+                    let start = in_code.take().unwrap_or(range.start);
                     let text = buf.trim_end().to_owned();
                     buf.clear();
-                    push_block(&mut blocks, &mut truncated, MarkdownBlock::Code { text });
+                    buf_start = None;
+                    push_block(
+                        &mut blocks,
+                        &mut truncated,
+                        MarkdownBlock::Code {
+                            offset: start,
+                            end_offset: range.end,
+                            text,
+                        },
+                    );
                 }
                 TagEnd::BlockQuote(_) => {
-                    flush_text(&mut buf, true, &mut blocks, &mut truncated);
+                    flush_text(
+                        &mut buf,
+                        &mut buf_start,
+                        range.end,
+                        true,
+                        &mut blocks,
+                        &mut truncated,
+                    );
                     in_quote = false;
                 }
                 TagEnd::List(_) => {
                     list_depth = list_depth.saturating_sub(1);
                 }
                 TagEnd::Item => {
+                    let start = item_start
+                        .take()
+                        .unwrap_or_else(|| buf_start.unwrap_or(range.start));
                     let text = buf.trim().to_owned();
                     buf.clear();
+                    buf_start = None;
                     if !text.is_empty() {
                         push_block(
                             &mut blocks,
                             &mut truncated,
                             MarkdownBlock::ListItem {
+                                offset: start,
+                                end_offset: range.end,
                                 depth: list_depth.saturating_sub(1),
                                 text,
                             },
                         );
                     }
                 }
+                TagEnd::Image => {
+                    if let Some((start, path, alt)) = active_image.take() {
+                        push_block(
+                            &mut blocks,
+                            &mut truncated,
+                            MarkdownBlock::Image {
+                                offset: start,
+                                end_offset: range.end,
+                                alt: alt.trim().to_owned(),
+                                path,
+                            },
+                        );
+                    }
+                }
                 TagEnd::Paragraph | TagEnd::TableRow => {
-                    flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+                    flush_text(
+                        &mut buf,
+                        &mut buf_start,
+                        range.end,
+                        in_quote,
+                        &mut blocks,
+                        &mut truncated,
+                    );
                 }
                 TagEnd::TableCell | TagEnd::TableHead if !buf.is_empty() => {
                     buf.push_str("  |  ");
+                    buf_end = range.end;
                 }
                 _ => {}
             },
-            Event::Text(text) | Event::Code(text) => buf.push_str(&text),
-            Event::SoftBreak => buf.push(if in_code { '\n' } else { ' ' }),
-            Event::HardBreak => buf.push('\n'),
-            Event::TaskListMarker(done) => buf.push_str(if done { "[x] " } else { "[ ] " }),
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, _, alt)) = &mut active_image {
+                    alt.push_str(&text);
+                } else {
+                    if buf_start.is_none() {
+                        buf_start = Some(range.start);
+                    }
+                    buf.push_str(&text);
+                    buf_end = range.end;
+                }
+            }
+            Event::SoftBreak => {
+                if let Some((_, _, alt)) = &mut active_image {
+                    alt.push(' ');
+                } else {
+                    buf.push(if in_code.is_some() { '\n' } else { ' ' });
+                    buf_end = range.end;
+                }
+            }
+            Event::HardBreak => {
+                if active_image.is_none() {
+                    buf.push('\n');
+                    buf_end = range.end;
+                }
+            }
+            Event::TaskListMarker(done) => {
+                if buf_start.is_none() {
+                    buf_start = Some(range.start);
+                }
+                buf.push_str(if done { "[x] " } else { "[ ] " });
+                buf_end = range.end;
+            }
             Event::Rule => {
-                flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
-                push_block(&mut blocks, &mut truncated, MarkdownBlock::Rule);
+                flush_text(
+                    &mut buf,
+                    &mut buf_start,
+                    buf_end,
+                    in_quote,
+                    &mut blocks,
+                    &mut truncated,
+                );
+                push_block(
+                    &mut blocks,
+                    &mut truncated,
+                    MarkdownBlock::Rule {
+                        offset: range.start,
+                        end_offset: range.end,
+                    },
+                );
             }
             _ => {}
         }
     }
     if !truncated {
-        flush_text(&mut buf, in_quote, &mut blocks, &mut truncated);
+        flush_text(
+            &mut buf,
+            &mut buf_start,
+            buf_end,
+            in_quote,
+            &mut blocks,
+            &mut truncated,
+        );
     }
     (blocks, truncated)
 }
@@ -681,6 +1036,37 @@ pub(crate) struct ConfirmRestoreVersion {
     pub(crate) base_version: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CanvasNoteFilter {
+    #[default]
+    All,
+    Open,
+    Done,
+    Agent,
+}
+
+impl CanvasNoteFilter {
+    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Open, Self::Done, Self::Agent];
+
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::All => t.tr("All", "全部"),
+            Self::Open => t.tr("Open", "未完成"),
+            Self::Done => t.tr("Done", "已完成"),
+            Self::Agent => t.tr("Agent", "智能体"),
+        }
+    }
+
+    pub(crate) fn matches(self, note: &CanvasNote) -> bool {
+        match self {
+            Self::All => true,
+            Self::Open => !note.done,
+            Self::Done => note.done,
+            Self::Agent => note.by_agent,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CommentTarget {
     Whole,
@@ -693,6 +1079,7 @@ pub(crate) enum CommentTarget {
         number: usize,
         name: Option<String>,
         text: String,
+        page_file: Option<String>,
     },
 }
 
@@ -722,11 +1109,23 @@ impl CommentTarget {
                 "tag": tag,
                 "text": text,
             })),
-            Self::Page { number, name, text } => Some(json!({
-                "pageNumber": number,
-                "pageName": name,
-                "text": text,
-            })),
+            Self::Page {
+                number,
+                name,
+                text,
+                page_file,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("pageNumber".into(), json!(number));
+                map.insert("pageName".into(), json!(name));
+                map.insert("text".into(), json!(text));
+                if let Some(file) = page_file
+                    && !file.is_empty()
+                {
+                    map.insert("pageFile".into(), json!(file));
+                }
+                Some(Value::Object(map))
+            }
         }
     }
 }
@@ -767,6 +1166,12 @@ pub(crate) struct State {
     pub(crate) selected_id: Option<String>,
     pub(crate) detail: Option<ArtifactDetail>,
     pub(crate) markdown_cache: Option<CachedMarkdown>,
+    pub(crate) doc_scroll: ScrollHandle,
+    pub(crate) doc_outline_open: bool,
+    pub(crate) focused_doc_block: Option<usize>,
+    pub(crate) focused_thread_id: Option<String>,
+    pub(crate) comments_tab: annotations::CommentsTab,
+    pub(crate) comments_only_current_page: bool,
     pub(crate) detail_error: Option<String>,
     pub(crate) requested_version: Option<u64>,
     pub(crate) read_in_flight: Option<PendingRead>,
@@ -774,13 +1179,22 @@ pub(crate) struct State {
     pub(crate) selected_slide: usize,
     pub(crate) slides_presenting: bool,
     pub(crate) slides_grid: bool,
+    pub(crate) slides_notes_hidden: bool,
     pub(crate) slides_focus: Option<FocusHandle>,
     pub(crate) selected_sheet: usize,
     pub(crate) selected_canvas_id: Option<String>,
     pub(crate) selected_canvas_page_id: Option<String>,
+    pub(crate) selected_canvas_note_id: Option<String>,
+    pub(crate) canvas_focus_selected: bool,
+    pub(crate) canvas_note_filter: CanvasNoteFilter,
     pub(crate) canvas_zoom_pct: u16,
+    pub(crate) canvas_focus: Option<FocusHandle>,
     pub(crate) canvas_filter_input: Option<Entity<InputState>>,
     pub(crate) side_tab: DetailTab,
+    pub(crate) images: images::ImageCache,
+    pub(crate) deck: deck::DeckState,
+    pub(crate) opened_from_session_idx: Option<usize>,
+    pub(crate) mark_seen_on_restore: bool,
 
     pub(crate) renaming: Option<RenameDraft>,
     pub(crate) confirm_trash: Option<ConfirmTrash>,
@@ -824,7 +1238,7 @@ impl State {
         if self.canvas_zoom_pct == 0 {
             100
         } else {
-            self.canvas_zoom_pct.clamp(75, 150)
+            self.canvas_zoom_pct.clamp(50, 200)
         }
     }
 
@@ -880,8 +1294,14 @@ impl State {
         if target_changed {
             self.invalidate_export();
             self.invalidate_stop_sync();
+            self.images.reset_for(&detail.summary.id, detail.version);
             self.slides_presenting = false;
             self.slides_grid = false;
+            self.focused_doc_block = None;
+            self.focused_thread_id = None;
+            self.selected_canvas_note_id = None;
+            self.canvas_focus_selected = false;
+            self.comments_only_current_page = false;
         }
         if !matches!(&detail.content, ArtifactContent::Slides { .. }) {
             self.slides_presenting = false;
@@ -914,9 +1334,19 @@ impl State {
                     .or_else(|| ov.pages.first())
                     .map(|p| p.id.clone());
             }
+            if !self
+                .selected_canvas_note_id
+                .as_ref()
+                .is_some_and(|id| ov.notes.iter().any(|n| &n.id == id))
+            {
+                self.selected_canvas_note_id = None;
+            }
         } else {
             self.selected_canvas_id = None;
             self.selected_canvas_page_id = None;
+            self.selected_canvas_note_id = None;
+            self.canvas_focus_selected = false;
+            self.canvas_note_filter = CanvasNoteFilter::All;
             self.canvas_zoom_pct = 100;
         }
         if let Some(item) = self
@@ -959,6 +1389,7 @@ impl State {
             detail.title = updated.title.clone();
             detail.latest_version = detail.latest_version.max(updated.version);
         }
+        self.deck.note_list_updated(&self.items);
     }
 
     pub(crate) fn apply_response(
@@ -1229,6 +1660,7 @@ impl State {
                     detail.latest_version = detail.latest_version.max(version);
                     detail.summary.version = detail.summary.version.max(version);
                 }
+                self.deck.note_push_version(&id, version);
                 true
             }
             PushEvent::Seen { id, version } => {
@@ -1416,6 +1848,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.ensure_live_artifacts_loaded(cx);
+        let mark_seen = std::mem::take(&mut self.live_artifacts.mark_seen_on_restore);
         match target_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(artifact_id) => {
                 if self.live_artifacts.selected_id.as_deref() == Some(artifact_id) {
@@ -1424,8 +1857,13 @@ impl Workbench {
                         .detail
                         .as_ref()
                         .is_none_or(|d| d.summary.id != artifact_id);
-                    if needs_read && self.services_ready() {
-                        self.request_live_artifact_read(artifact_id.to_owned(), None, false, cx);
+                    if (needs_read || mark_seen) && self.services_ready() {
+                        self.request_live_artifact_read(
+                            artifact_id.to_owned(),
+                            None,
+                            mark_seen,
+                            cx,
+                        );
                     }
                     return;
                 }
@@ -1439,13 +1877,16 @@ impl Workbench {
                 {
                     self.live_artifacts.detail = None;
                     self.live_artifacts.markdown_cache = None;
+                    self.live_artifacts.images.clear();
                     self.live_artifacts.selected_canvas_id = None;
                     self.live_artifacts.selected_canvas_page_id = None;
+                    self.live_artifacts.selected_canvas_note_id = None;
+                    self.live_artifacts.canvas_focus_selected = false;
                     self.live_artifacts.canvas_zoom_pct = 100;
                     self.live_artifacts.canvas_filter_input = None;
                 }
                 if self.services_ready() {
-                    self.request_live_artifact_read(artifact_id.to_owned(), None, false, cx);
+                    self.request_live_artifact_read(artifact_id.to_owned(), None, mark_seen, cx);
                 } else if self
                     .live_artifacts
                     .detail
@@ -1466,15 +1907,159 @@ impl Workbench {
                     self.live_artifacts.selected_id = None;
                     self.live_artifacts.detail = None;
                     self.live_artifacts.markdown_cache = None;
+                    self.live_artifacts.images.clear();
                     self.live_artifacts.requested_version = None;
                     self.live_artifacts.read_in_flight = None;
                     self.live_artifacts.comments_in_flight = None;
                     self.live_artifacts.selected_canvas_id = None;
                     self.live_artifacts.selected_canvas_page_id = None;
+                    self.live_artifacts.selected_canvas_note_id = None;
+                    self.live_artifacts.canvas_focus_selected = false;
                     self.live_artifacts.canvas_zoom_pct = 100;
                     self.live_artifacts.canvas_filter_input = None;
+                    self.live_artifacts.opened_from_session_idx = None;
                 }
             }
+        }
+    }
+
+    pub(crate) fn open_live_artifact_from_panel(
+        &mut self,
+        artifact_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let artifact_id = artifact_id.trim().to_owned();
+        if artifact_id.is_empty() || self.live.is_none() {
+            return;
+        }
+        self.live_artifacts.opened_from_session_idx = Some(self.active);
+        self.live_artifacts.mark_seen_on_restore = true;
+        self.navigate_subpage_detail(
+            Page::Artifacts,
+            crate::actions::SubPage::Root,
+            Some(crate::actions::DetailTarget::Artifact(artifact_id)),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn close_live_artifact_detail(&mut self, cx: &mut Context<Self>) {
+        self.record_live_detail_transition(Page::Artifacts, crate::actions::SubPage::Root, None);
+        self.reset_live_artifact_detail_transient();
+        self.live_artifacts.selected_id = None;
+        self.live_artifacts.detail = None;
+        self.live_artifacts.markdown_cache = None;
+        self.live_artifacts.images.clear();
+        self.live_artifacts.requested_version = None;
+        self.live_artifacts.read_in_flight = None;
+        self.live_artifacts.comments_in_flight = None;
+        self.live_artifacts.selected_canvas_id = None;
+        self.live_artifacts.selected_canvas_page_id = None;
+        self.live_artifacts.selected_canvas_note_id = None;
+        self.live_artifacts.canvas_focus_selected = false;
+        self.live_artifacts.canvas_zoom_pct = 100;
+        self.live_artifacts.canvas_filter_input = None;
+        self.live_artifacts.opened_from_session_idx = None;
+        cx.notify();
+    }
+
+    pub(crate) fn resolve_live_artifact_session_idx(
+        &self,
+        detail: &ArtifactDetail,
+    ) -> Option<usize> {
+        if let Some(sid) = detail.summary.session_id.as_deref()
+            && let Some(idx) = self.sessions.iter().position(|s| {
+                !s.archived && s.session_available() && s.live.session_key() == Some(sid)
+            })
+        {
+            return Some(idx);
+        }
+        self.live_artifacts.opened_from_session_idx.filter(|&idx| {
+            self.sessions
+                .get(idx)
+                .is_some_and(|s| !s.archived && s.session_available())
+        })
+    }
+
+    pub(crate) fn open_live_artifact_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = self.live_artifacts.detail.as_ref() else {
+            return;
+        };
+        let Some(idx) = self.resolve_live_artifact_session_idx(detail) else {
+            return;
+        };
+        self.open_session(idx, window, cx);
+    }
+
+    pub(crate) fn jump_to_change_target(&mut self, target: &ChangeTarget, cx: &mut Context<Self>) {
+        let Some(detail) = self.live_artifacts.detail.clone() else {
+            return;
+        };
+        match &detail.content {
+            ArtifactContent::Document { .. } => {
+                if let Some(heading) = target.heading.as_deref()
+                    && let Some(cache) = &mut self.live_artifacts.markdown_cache
+                {
+                    let needle = heading.trim().to_lowercase();
+                    if let Some((idx, _, _)) = cache
+                        .headings()
+                        .into_iter()
+                        .find(|(_, _, text)| text.trim().to_lowercase() == needle)
+                        .or_else(|| {
+                            cache
+                                .headings()
+                                .into_iter()
+                                .find(|(_, _, text)| text.to_lowercase().contains(&needle))
+                        })
+                    {
+                        cache.ensure_visible(idx);
+                        self.live_artifacts.focused_doc_block = Some(idx);
+                        self.live_artifacts.doc_scroll.scroll_to_item(idx);
+                        cx.notify();
+                    }
+                }
+            }
+            ArtifactContent::Slides { slides, .. } => {
+                if let Some(num) = target.slide_number
+                    && let Some(idx) = slides.iter().position(|s| s.index == num)
+                {
+                    self.live_artifacts.selected_slide = idx;
+                    self.live_artifacts.slides_grid = false;
+                    cx.notify();
+                }
+            }
+            ArtifactContent::Canvas(ov) => {
+                let found = target
+                    .frame_file
+                    .as_deref()
+                    .and_then(|f| ov.pages.iter().find(|p| p.file == f))
+                    .or_else(|| {
+                        target
+                            .frame_name
+                            .as_deref()
+                            .and_then(|n| ov.pages.iter().find(|p| p.name == n))
+                    });
+                if let Some(page) = found {
+                    self.live_artifacts.selected_canvas_id = Some(page.canvas_id.clone());
+                    self.live_artifacts.selected_canvas_page_id = Some(page.id.clone());
+                    self.live_artifacts.selected_canvas_note_id = None;
+                    cx.notify();
+                }
+            }
+            ArtifactContent::Sheet { sheets, .. } => {
+                if let Some(name) = target.sheet_name.as_deref()
+                    && let Some(idx) = sheets.iter().position(|s| s.name == name)
+                {
+                    self.live_artifacts.selected_sheet = idx;
+                    cx.notify();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1486,6 +2071,8 @@ impl Workbench {
         self.live_artifacts.confirm_restore_version = None;
         self.live_artifacts.saving_to_project = None;
         self.live_artifacts.saved_notice = None;
+        self.live_artifacts.focused_doc_block = None;
+        self.live_artifacts.focused_thread_id = None;
         self.live_artifacts.invalidate_export();
         self.live_artifacts.invalidate_stop_sync();
         self.live_artifacts.slides_presenting = false;
@@ -1535,8 +2122,11 @@ impl Workbench {
         {
             self.live_artifacts.detail = None;
             self.live_artifacts.markdown_cache = None;
+            self.live_artifacts.images.clear();
             self.live_artifacts.selected_canvas_id = None;
             self.live_artifacts.selected_canvas_page_id = None;
+            self.live_artifacts.selected_canvas_note_id = None;
+            self.live_artifacts.canvas_focus_selected = false;
             self.live_artifacts.canvas_zoom_pct = 100;
             self.live_artifacts.canvas_filter_input = None;
         }
@@ -2099,6 +2689,29 @@ impl Workbench {
             self.handle_live_stop_sync_outcome(outcome, cx);
             return;
         }
+        if self.live_artifacts.images.matches_token(token) {
+            self.handle_live_image_response(id, token, result, cx);
+            return;
+        }
+        if self.live_artifacts.deck.images.matches_token(token) {
+            self.handle_live_deck_image_response(id, token, result, cx);
+            return;
+        }
+        if self.live_artifacts.deck.matches_read_token(token) {
+            let current_session_key = self.current_local_live_session_key().map(str::to_owned);
+            let remote = self.is_remote_workspace();
+            if self.live_artifacts.deck.apply_read_response(
+                id,
+                token,
+                self.active,
+                current_session_key.as_deref(),
+                remote,
+                result,
+            ) {
+                cx.notify();
+            }
+            return;
+        }
         let is_comments_push = token == 0
             && result
                 .as_ref()
@@ -2115,7 +2728,8 @@ impl Workbench {
         if is_comments_push && self.page == Page::Artifacts {
             self.retry_live_artifact_comments(cx);
         } else if self.live_artifacts.dirty
-            && (self.page == Page::Artifacts || self.pane == Some(Pane::Artifacts))
+            && (self.page == Page::Artifacts
+                || matches!(self.pane, Some(Pane::Artifacts | Pane::Deck)))
         {
             self.ensure_live_artifacts_loaded(cx);
         }
@@ -2593,5 +3207,35 @@ mod tests {
             state.finish_export_response(1, 42, 1, true, Ok(ready_json)),
             export::ExportOutcome::Ready(_)
         ));
+    }
+
+    #[test]
+    fn markdown_blocks_preserve_offsets_headings_and_inline_images() {
+        let md = "# Intro\n\nSome body.\n\n![System diagram](images/diagram.png)\n\n## Details\n";
+        let mut cache = CachedMarkdown::from_markdown(md);
+        assert_eq!(cache.blocks.len(), 4);
+        assert_eq!(cache.blocks[0].offset(), 0);
+        assert_eq!(cache.blocks[0].tag(), "h1");
+        assert!(matches!(
+            &cache.blocks[2],
+            MarkdownBlock::Image { alt, path, .. }
+                if alt == "System diagram" && path == "images/diagram.png"
+        ));
+        let headings = cache.headings();
+        assert_eq!(headings, vec![(0, 1, "Intro"), (3, 2, "Details")]);
+
+        // Unsafe or external image URLs are not turned into artifact image blocks.
+        let ext = CachedMarkdown::from_markdown(
+            "![ext](https://example.com/a.png)\n![svg](images/a.svg)",
+        );
+        assert!(
+            !ext.blocks
+                .iter()
+                .any(|b| matches!(b, MarkdownBlock::Image { .. }))
+        );
+
+        cache.visible_limit = 1;
+        cache.ensure_visible(3);
+        assert!(cache.visible_limit >= 4);
     }
 }

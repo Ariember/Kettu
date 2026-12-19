@@ -69,12 +69,22 @@ export interface WireWebOverview {
   totalBytes: number
 }
 
+export interface WireChangeTarget {
+  label: string
+  slideNumber?: number
+  frameFile?: string
+  frameName?: string
+  heading?: string
+  sheetName?: string
+}
+
 export interface WireVersionChanges {
   from: number
   to: number
   kind: 'frames' | 'files' | 'sections' | 'slides' | 'ranges'
   count: number
   items: string[]
+  targets: WireChangeTarget[]
   truncated: boolean
 }
 
@@ -418,10 +428,16 @@ export async function readVersionChanges(
         return { changes: null, error: 'request_failed' }
       }
       const list = changes.frames
-      const items = list
-        .slice(0, MAX_CHANGE_ITEMS)
-        .map((f) => sanitizeLine(f.name ?? f.file, 100))
-        .filter(Boolean)
+      const items: string[] = []
+      const targets: WireChangeTarget[] = []
+      for (const f of list.slice(0, MAX_CHANGE_ITEMS)) {
+        const frameName = sanitizeLine(f.name, 100) || undefined
+        const frameFile = sanitizeLine(f.file, 200) || undefined
+        const label = frameName ?? frameFile ?? ''
+        if (!label) continue
+        items.push(label)
+        targets.push({ label, frameFile, frameName })
+      }
       return {
         changes: {
           from,
@@ -429,6 +445,7 @@ export async function readVersionChanges(
           kind: 'frames',
           count: list.length,
           items,
+          targets,
           truncated: list.length > MAX_CHANGE_ITEMS,
         },
         error: null,
@@ -439,11 +456,16 @@ export async function readVersionChanges(
         return { changes: null, error: 'request_failed' }
       }
       const list = changes.sections
-      const items = list.slice(0, MAX_CHANGE_ITEMS).map((s) => {
-        const heading = sanitizeLine(s.heading, 80) || 'Intro'
+      const items: string[] = []
+      const targets: WireChangeTarget[] = []
+      for (const s of list.slice(0, MAX_CHANGE_ITEMS)) {
+        const rawHeading = sanitizeLine(s.heading, 80)
+        const heading = rawHeading || 'Intro'
         const passages = nonNegInt(s.passages)
-        return passages > 0 ? `${heading} (${passages})` : heading
-      })
+        const label = passages > 0 ? `${heading} (${passages})` : heading
+        items.push(label)
+        targets.push({ label, heading: rawHeading || undefined })
+      }
       return {
         changes: {
           from,
@@ -451,6 +473,7 @@ export async function readVersionChanges(
           kind: 'sections',
           count: list.length,
           items,
+          targets,
           truncated: list.length > MAX_CHANGE_ITEMS,
         },
         error: null,
@@ -461,11 +484,15 @@ export async function readVersionChanges(
         return { changes: null, error: 'request_failed' }
       }
       const list = changes.slides
-      const items = list.slice(0, MAX_CHANGE_ITEMS).map((s) => {
+      const items: string[] = []
+      const targets: WireChangeTarget[] = []
+      for (const s of list.slice(0, MAX_CHANGE_ITEMS)) {
         const title = sanitizeLine(s.title, 80)
         const num = nonNegInt(s.number)
-        return title ? `#${num} ${title}` : `#${num}`
-      })
+        const label = title ? `#${num} ${title}` : `#${num}`
+        items.push(label)
+        targets.push({ label, slideNumber: num >= 1 ? num : undefined })
+      }
       return {
         changes: {
           from,
@@ -473,6 +500,7 @@ export async function readVersionChanges(
           kind: 'slides',
           count: list.length,
           items,
+          targets,
           truncated: list.length > MAX_CHANGE_ITEMS,
         },
         error: null,
@@ -483,14 +511,16 @@ export async function readVersionChanges(
         return { changes: null, error: 'request_failed' }
       }
       const list = changes.ranges
-      const items = list
-        .slice(0, MAX_CHANGE_ITEMS)
-        .map((r) => {
-          const sheet = sanitizeLine(r.sheet, 48)
-          const range = sanitizeLine(r.range, 32)
-          return sheet && range ? `${sheet}!${range}` : sheet || range
-        })
-        .filter(Boolean)
+      const items: string[] = []
+      const targets: WireChangeTarget[] = []
+      for (const r of list.slice(0, MAX_CHANGE_ITEMS)) {
+        const sheet = sanitizeLine(r.sheet, 48)
+        const range = sanitizeLine(r.range, 32)
+        const label = sheet && range ? `${sheet}!${range}` : sheet || range
+        if (!label) continue
+        items.push(label)
+        targets.push({ label, sheetName: sheet || undefined })
+      }
       return {
         changes: {
           from,
@@ -498,6 +528,7 @@ export async function readVersionChanges(
           kind: 'ranges',
           count: list.length,
           items,
+          targets,
           truncated: list.length > MAX_CHANGE_ITEMS,
         },
         error: null,
@@ -508,10 +539,14 @@ export async function readVersionChanges(
         return { changes: null, error: 'request_failed' }
       }
       const list = changes.paths
-      const items = list
-        .slice(0, MAX_CHANGE_ITEMS)
-        .map((p) => sanitizeLine(p, 120))
-        .filter(Boolean)
+      const items: string[] = []
+      const targets: WireChangeTarget[] = []
+      for (const p of list.slice(0, MAX_CHANGE_ITEMS)) {
+        const label = sanitizeLine(p, 120)
+        if (!label) continue
+        items.push(label)
+        targets.push({ label })
+      }
       return {
         changes: {
           from,
@@ -519,6 +554,7 @@ export async function readVersionChanges(
           kind: 'files',
           count: list.length,
           items,
+          targets,
           truncated: list.length > MAX_CHANGE_ITEMS,
         },
         error: null,

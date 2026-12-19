@@ -1,3 +1,4 @@
+mod diff;
 mod pr;
 mod repositories;
 mod sections;
@@ -33,7 +34,8 @@ pub(super) fn render(
     let session = this.sessions.get(this.active);
     let workspace_folder = session.and_then(|s| s.workspace_folder());
     let worktree = session.and_then(|s| s.worktree.as_ref());
-    let has_worktree = this.services_ready()
+    let has_worktree = !this.is_remote_workspace()
+        && this.services_ready()
         && worktree.is_some_and(|wt| !wt.path.is_empty() && !wt.branch.is_empty());
     let root = col()
         .w(px(width))
@@ -145,7 +147,12 @@ pub(super) fn render(
     }
 }
 
-fn worktree_unavailable(state: &str, inspectable: bool, t: Theme, cx: &Context<Workbench>) -> Div {
+pub(super) fn worktree_unavailable(
+    state: &str,
+    inspectable: bool,
+    t: Theme,
+    cx: &Context<Workbench>,
+) -> Div {
     let (failed, primary_action, title, detail, action_label) = match state {
         "creating" => (
             false,
@@ -242,7 +249,7 @@ fn worktree_unavailable(state: &str, inspectable: bool, t: Theme, cx: &Context<W
         })
 }
 
-fn worktree_info_btn(t: Theme, cx: &Context<Workbench>) -> gpui::Stateful<Div> {
+pub(super) fn worktree_info_btn(t: Theme, cx: &Context<Workbench>) -> gpui::Stateful<Div> {
     pane_btn(
         "git-empty-worktree-info",
         Some("GitForkIcon"),
@@ -256,7 +263,7 @@ fn worktree_info_btn(t: Theme, cx: &Context<Workbench>) -> gpui::Stateful<Div> {
     }))
 }
 
-fn empty(
+pub(super) fn empty(
     message: &'static str,
     failed: bool,
     refresh: bool,
@@ -321,7 +328,7 @@ fn branch_label(repo: &Repo, t: Theme) -> String {
     }
 }
 
-fn hint(text: impl Into<gpui::SharedString>, t: Theme) -> Div {
+pub(super) fn hint(text: impl Into<gpui::SharedString>, t: Theme) -> Div {
     div()
         .min_w_0()
         .truncate()
@@ -915,7 +922,7 @@ fn changes(
     body
 }
 
-fn badge(status: Change, t: Theme) -> Div {
+pub(super) fn badge(status: Change, t: Theme) -> Div {
     let (letter, color) = match status {
         Change::Added => ("A", "pane-added"),
         Change::Deleted => ("D", "danger"),
@@ -1038,6 +1045,37 @@ fn file_row(
         .when(open, |d| d.child(inline_diff(state, height, t, cx)))
 }
 
+pub(super) fn render_diff_row(a: Option<usize>, b: Option<usize>, line: &str, t: Theme) -> Div {
+    let (sign, ink, tint) = match (a, b) {
+        (None, Some(_)) => ("+", "code-success", "diff-add"),
+        (Some(_), None) => ("−", "code-danger", "diff-del"),
+        _ => (" ", "text-tertiary", "bg-code-block"),
+    };
+    let content = if a.is_none() && b.is_none() {
+        t.tr("No newline at end of file", "文件末尾没有换行符")
+            .to_owned()
+    } else {
+        line.replace('\t', "    ")
+    };
+    let number = |n: Option<usize>| {
+        div()
+            .flex_none()
+            .w(px(36.))
+            .text_right()
+            .text_color(t.c(ink))
+            .child(n.map_or_else(String::new, |n| n.to_string()))
+    };
+    row()
+        .h(px(21.))
+        .w_full()
+        .gap(px(6.))
+        .bg(t.c(tint))
+        .child(number(a))
+        .child(number(b))
+        .child(div().flex_none().text_color(t.c(ink)).child(sign))
+        .child(div().flex_none().pr(px(8.)).child(content))
+}
+
 fn inline_diff(state: &State, height: f32, t: Theme, cx: &Context<Workbench>) -> Div {
     let frame = col()
         .w_full()
@@ -1111,36 +1149,7 @@ fn inline_diff(state: &State, height: f32, t: Theme, cx: &Context<Workbench>) ->
                     };
                     range
                         .filter_map(|i| rows.get(i))
-                        .map(|(a, b, line)| {
-                            let (sign, ink, tint) = match (a, b) {
-                                (None, Some(_)) => ("+", "code-success", "diff-add"),
-                                (Some(_), None) => ("−", "code-danger", "diff-del"),
-                                _ => (" ", "text-tertiary", "bg-code-block"),
-                            };
-                            let content = if a.is_none() && b.is_none() {
-                                t.tr("No newline at end of file", "文件末尾没有换行符")
-                                    .to_owned()
-                            } else {
-                                line.replace('\t', "    ")
-                            };
-                            let number = |n: Option<usize>| {
-                                div()
-                                    .flex_none()
-                                    .w(px(36.))
-                                    .text_right()
-                                    .text_color(t.c(ink))
-                                    .child(n.map_or_else(String::new, |n| n.to_string()))
-                            };
-                            row()
-                                .h(px(21.))
-                                .w_full()
-                                .gap(px(6.))
-                                .bg(t.c(tint))
-                                .child(number(*a))
-                                .child(number(*b))
-                                .child(div().flex_none().text_color(t.c(ink)).child(sign))
-                                .child(div().flex_none().pr(px(8.)).child(content))
-                        })
+                        .map(|(a, b, line)| render_diff_row(*a, *b, line, t))
                         .collect::<Vec<_>>()
                 }),
             )

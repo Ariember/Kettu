@@ -9,7 +9,7 @@ mod widgets;
 pub(crate) use widgets::render_markdown_document as side_markdown;
 
 use crate::{Page, Pane, Workbench};
-use gpui::{AnyElement, Context, Window, prelude::*};
+use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px};
 
 /// Isolated synthetic and read-only local state for the right-hand Files, Git, and Terminal panes.
 #[derive(Default)]
@@ -111,7 +111,7 @@ impl Panes {
 }
 
 fn pane_project_key(session: &crate::session::Session, pane: Pane, live: bool) -> &str {
-    if live && matches!(pane, Pane::Files | Pane::Git | Pane::Terminal) {
+    if live && matches!(pane, Pane::Files | Pane::Git | Pane::Diff | Pane::Terminal) {
         session.workspace_folder().unwrap_or("")
     } else {
         session.project.trim()
@@ -135,6 +135,43 @@ impl Workbench {
         cx.notify();
     }
 
+    fn render_remote_unavailable_pane(&self, pane: Pane, width: f32, height: f32) -> AnyElement {
+        let t = self.theme;
+        crate::ui::col()
+            .w(px(width.max(1.0)))
+            .h(px(height.max(1.0)))
+            .bg(t.c("bg-surface"))
+            .items_center()
+            .justify_center()
+            .text_center()
+            .gap(px(6.0))
+            .p(px(24.0))
+            .child(
+                crate::ui::row()
+                    .h(px(24.0))
+                    .mb(px(6.0))
+                    .child(crate::ui::icon(pane.icon(), 20.0, t.c("text-disabled"))),
+            )
+            .child(
+                div()
+                    .text_size(px(t.ui))
+                    .line_height(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-primary"))
+                    .child(t.tr("Unavailable in remote window", "远端主机窗口暂不支持")),
+            )
+            .child(
+                div()
+                    .max_w(px(280.0))
+                    .whitespace_normal()
+                    .text_size(px(t.ui - 0.5))
+                    .line_height(px(19.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(crate::layout::remote_pane_unavailable_notice(pane, t)),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn render_pane_content(
         &mut self,
         pane: Pane,
@@ -143,6 +180,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.live.is_some() {
+            match pane {
+                Pane::Diff => return self.render_live_diff_pane(width, height, window, cx),
+                Pane::Deck => return self.render_live_deck_pane(width, height, window, cx),
+                other if self.is_remote_workspace() && !other.available_in_remote() => {
+                    return self.render_remote_unavailable_pane(other, width, height);
+                }
+                _ => {}
+            }
+        }
         if pane == Pane::Diff {
             return self.render_working_diff(cx);
         }
@@ -267,13 +314,13 @@ mod tests {
         let mut session =
             crate::session::Session::new("/repo/main".into(), "Work", "CodexMark", Vec::new());
 
-        // Plain live session uses its non-empty project for Files/Git/Terminal.
-        for pane in [Pane::Files, Pane::Git, Pane::Terminal] {
+        // Plain live session uses its non-empty project for Files/Git/Diff/Terminal.
+        for pane in [Pane::Files, Pane::Git, Pane::Diff, Pane::Terminal] {
             assert_eq!(pane_project_key(&session, pane, true), "/repo/main");
         }
 
         // Ready worktree with distinct `cwd` indexes workspace panes by `cwd`,
-        // while keeping `Session.project` for Board / Artifacts and demo mode.
+        // while keeping `Session.project` for Board / Artifacts / Deck and demo mode.
         session.worktree = Some(crate::composer::worktree::SessionWorktree {
             branch: "kettu/task".into(),
             path: "/wt/task".into(),
@@ -281,15 +328,13 @@ mod tests {
             base: "main".into(),
             state: "ready".into(),
         });
-        for pane in [Pane::Files, Pane::Git, Pane::Terminal] {
+        for pane in [Pane::Files, Pane::Git, Pane::Diff, Pane::Terminal] {
             assert_eq!(pane_project_key(&session, pane, true), "/wt/task/sub");
             assert_eq!(pane_project_key(&session, pane, false), "/repo/main");
         }
-        assert_eq!(pane_project_key(&session, Pane::Board, true), "/repo/main");
-        assert_eq!(
-            pane_project_key(&session, Pane::Artifacts, true),
-            "/repo/main"
-        );
+        for pane in [Pane::Board, Pane::Artifacts, Pane::Deck] {
+            assert_eq!(pane_project_key(&session, pane, true), "/repo/main");
+        }
 
         // Switching between main project and ready worktree isolates pane indices.
         let mut panes = Panes::new(false);
@@ -299,9 +344,10 @@ mod tests {
 
         // Unready or corrupted worktree maps workspace panes to empty key "", never "/repo/main".
         session.worktree.as_mut().unwrap().state = "setup-failed".into();
-        for pane in [Pane::Files, Pane::Git, Pane::Terminal] {
+        for pane in [Pane::Files, Pane::Git, Pane::Diff, Pane::Terminal] {
             assert_eq!(pane_project_key(&session, pane, true), "");
         }
         assert_eq!(pane_project_key(&session, Pane::Board, true), "/repo/main");
+        assert_eq!(pane_project_key(&session, Pane::Deck, true), "/repo/main");
     }
 }

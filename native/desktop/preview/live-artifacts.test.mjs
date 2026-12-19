@@ -52,7 +52,37 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   let failStopSync = false
   let ignoreStopSyncMutation = false
   let docOmitImages = false
+  let docImageBytesOverride
   const savedProjectFiles = new Set(['docs/existing.md'])
+  function makePng(width, height, animated = false) {
+    const parts = [
+      globalThis.Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      (() => {
+        const ihdr = globalThis.Buffer.alloc(25)
+        ihdr.writeUInt32BE(13, 0)
+        ihdr.write('IHDR', 4, 'ascii')
+        ihdr.writeUInt32BE(width, 8)
+        ihdr.writeUInt32BE(height, 12)
+        ihdr[16] = 8
+        ihdr[17] = 6
+        return ihdr
+      })(),
+    ]
+    if (animated) {
+      const actl = globalThis.Buffer.alloc(20)
+      actl.writeUInt32BE(8, 0)
+      actl.write('acTL', 4, 'ascii')
+      actl.writeUInt32BE(2, 8)
+      parts.push(actl)
+    }
+    const iend = globalThis.Buffer.alloc(12)
+    iend.writeUInt32BE(0, 0)
+    iend.write('IEND', 4, 'ascii')
+    parts.push(iend)
+    const buf = globalThis.Buffer.concat(parts)
+    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+  }
+  const VALID_PNG_BUFFER = makePng(16, 12)
   const docVersions = [
     {
       version: 2,
@@ -321,6 +351,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                   : [
                       { path: 'document.md', size: 120, type: 'text/markdown' },
                       { path: 'images/diagram.png', size: 4200, type: 'image/png' },
+                      { path: 'images/huge.png', size: 5 * 1024 * 1024, type: 'image/png' },
                     ],
               }
             }
@@ -330,7 +361,10 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                 version: ver,
                 html: '',
                 type: { name: 'slides', format: 1 },
-                files: [{ path: 'slides.json', size: 512, type: 'application/json' }],
+                files: [
+                  { path: 'slides.json', size: 512, type: 'application/json' },
+                  { path: 'images/chart.png', size: 1024, type: 'image/png' },
+                ],
               }
             }
             if (params.id === SHEET_ID) {
@@ -393,8 +427,22 @@ export async function verifyLiveArtifacts(ArtifactsService) {
               const md =
                 params.version === 1
                   ? '# Architecture Spec v1\n\nInitial outline.'
-                  : '# Architecture Spec v2\n\nUpdated with native reader.'
+                  : '# Architecture Spec v2\n\nUpdated with native reader.\n\n![System diagram](images/diagram.png)'
               return { type: 'text/markdown', bytes: toBuffer(md) }
+            }
+            if (
+              (params.id === DOC_ID && params.path === 'images/diagram.png') ||
+              (params.id === SLIDES_ID && params.path === 'images/chart.png')
+            ) {
+              if (docImageBytesOverride !== undefined) {
+                const override = docImageBytesOverride
+                docImageBytesOverride = undefined
+                return { type: 'image/png', bytes: override }
+              }
+              return {
+                type: 'image/png',
+                bytes: VALID_PNG_BUFFER.slice(0),
+              }
             }
             if (params.id === SLIDES_ID && params.path === 'slides.json') {
               const deck = {
@@ -406,7 +454,15 @@ export async function verifyLiveArtifacts(ArtifactsService) {
                     layout: 'bullets',
                     title: 'Highlights',
                     bullets: ['Retention +12%', { text: 'Desktop', bullets: ['Native GPUI'] }],
+                    image: 'images/chart.png',
+                    alt: 'Growth chart',
                     notes: 'Keep pacing crisp.',
+                  },
+                  {
+                    layout: 'two-column',
+                    title: 'Compare',
+                    left: { heading: 'Before', bullets: ['Static count'] },
+                    right: { heading: 'After', text: 'Native preview' },
                   },
                 ],
               }
@@ -809,6 +865,22 @@ export async function verifyLiveArtifacts(ArtifactsService) {
       },
       'unexpected_field',
     ],
+    [{ action: 'image', id: DOC_ID, version: 2, path: 'document.md' }, 'invalid_path'],
+    [{ action: 'image', id: DOC_ID, version: 2, path: 'images/vector.svg' }, 'invalid_path'],
+    [{ action: 'image', id: DOC_ID, version: 2, path: 'images/../secret.png' }, 'invalid_path'],
+    [{ action: 'image', id: DOC_ID, version: 0, path: 'images/diagram.png' }, 'invalid_request'],
+    [
+      { action: 'image', id: DOC_ID, version: 2, path: 'images/diagram.png', extra: true },
+      'unexpected_field',
+    ],
+    [
+      { action: 'comment', id: CANVAS_ID, body: 'ok', anchor: { pageFile: '../evil.html' } },
+      'invalid_path',
+    ],
+    [
+      { action: 'comment', id: CANVAS_ID, body: 'ok', anchor: { pageFile: 'app.js' } },
+      'invalid_path',
+    ],
   ]) {
     const before = calls.length
     await assert.rejects(() => service.handle(0, 1, bad), { name: 'PreviewError', code })
@@ -862,7 +934,8 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   assert.equal(docRead.detail.version, 2)
   assert.equal(docRead.detail.content.kind, 'document')
   assert.ok(docRead.detail.content.markdown.includes('Updated with native reader'))
-  assert.equal(docRead.detail.content.imageCount, 1)
+  assert.equal(docRead.detail.content.imageCount, 2)
+  assert.deepEqual(docRead.detail.content.images, ['images/diagram.png', 'images/huge.png'])
   assert.ok(docRead.detail.content.anchors.length >= 2)
   assert.equal(docRead.detail.content.anchors[0].tag, 'h1')
   assert.equal(docRead.detail.content.suggestedSavePath, 'Architecture Spec.md')
@@ -870,9 +943,14 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   assert.equal(docRead.detail.versions.length, 2)
   assert.equal(docRead.detail.changes?.kind, 'sections')
   assert.deepEqual(docRead.detail.changes?.items, ['Overview (2)'])
+  assert.equal(docRead.detail.changes?.targets?.[0]?.heading, 'Overview')
   assert.equal(docRead.detail.changesError, null)
   assert.equal(docRead.detail.comments.length, 1)
   assert.equal(docRead.detail.comments[0].comments.length, 2)
+  assert.equal(docRead.detail.comments[0].anchorOffset, 12)
+  assert.equal(docRead.detail.comments[0].anchorTag, 'h1')
+  assert.equal(docRead.detail.comments[0].sentAt, 1_700_000_115_000)
+  assert.equal(docRead.detail.comments[0].sentTo, 'sess-1')
   assert.equal(docRead.detail.commentsError, null)
 
   const docV1 = assertClean(await service.handle(0, 7, { action: 'read', id: DOC_ID, version: 1 }))
@@ -884,9 +962,114 @@ export async function verifyLiveArtifacts(ArtifactsService) {
     await service.handle(0, 8, { action: 'read', id: SLIDES_ID, version: 1 }),
   )
   assert.equal(slidesRead.detail.content.kind, 'slides')
-  assert.equal(slidesRead.detail.content.slides.length, 2)
+  assert.equal(slidesRead.detail.content.slides.length, 3)
   assert.equal(slidesRead.detail.content.slides[0].title, 'Q4 Review v1')
   assert.equal(slidesRead.detail.content.slides[1].notes, 'Keep pacing crisp.')
+  assert.equal(slidesRead.detail.content.slides[1].image, 'images/chart.png')
+  assert.equal(slidesRead.detail.content.slides[1].imageAlt, 'Growth chart')
+  assert.equal(slidesRead.detail.content.slides[2].leftColumn?.heading, 'Before')
+  assert.equal(slidesRead.detail.content.slides[2].rightColumn?.text, 'Native preview')
+
+  // 5b. Safe bounded image reading: validates magic bytes, size cap, and version ownership.
+  calls.length = 0
+  const okImg = assertClean(
+    await service.handle(0, 81, {
+      action: 'image',
+      id: DOC_ID,
+      version: 2,
+      path: 'images/diagram.png',
+    }),
+  )
+  assert.equal(okImg.action, 'image')
+  assert.equal(okImg.status, 'ready')
+  assert.equal(okImg.mimeType, 'image/png')
+  assert.equal(okImg.width, 16)
+  assert.equal(okImg.height, 12)
+  assert.equal(okImg.size, VALID_PNG_BUFFER.byteLength)
+  assert.equal(
+    globalThis.Buffer.from(okImg.base64, 'base64').byteLength,
+    VALID_PNG_BUFFER.byteLength,
+  )
+
+  // Oversized pixel count or dimension PNG (even with tiny byte size) must be rejected without base64.
+  docImageBytesOverride = makePng(5000, 5000)
+  const hugePixelsImg = assertClean(
+    await service.handle(0, 811, {
+      action: 'image',
+      id: DOC_ID,
+      version: 2,
+      path: 'images/diagram.png',
+    }),
+  )
+  assert.equal(hugePixelsImg.status, 'too_large')
+  assert.equal(hugePixelsImg.width, 5000)
+  assert.equal(hugePixelsImg.height, 5000)
+  assert.equal(hugePixelsImg.base64, undefined)
+
+  docImageBytesOverride = makePng(9000, 10)
+  const hugeDimImg = assertClean(
+    await service.handle(0, 812, {
+      action: 'image',
+      id: DOC_ID,
+      version: 2,
+      path: 'images/diagram.png',
+    }),
+  )
+  assert.equal(hugeDimImg.status, 'too_large')
+  assert.equal(hugeDimImg.base64, undefined)
+
+  // Animated PNG (acTL) must be rejected without transferring base64 to GPUI.
+  docImageBytesOverride = makePng(16, 12, true)
+  const animImg = assertClean(
+    await service.handle(0, 813, {
+      action: 'image',
+      id: DOC_ID,
+      version: 2,
+      path: 'images/diagram.png',
+    }),
+  )
+  assert.equal(animImg.status, 'animated')
+  assert.equal(animImg.base64, undefined)
+
+  calls.length = 0
+  const bigImg = assertClean(
+    await service.handle(0, 82, {
+      action: 'image',
+      id: DOC_ID,
+      version: 2,
+      path: 'images/huge.png',
+    }),
+  )
+  assert.equal(bigImg.status, 'too_large')
+  assert.equal(bigImg.maxBytes, 4 * 1024 * 1024)
+  assert.equal(
+    calls.some(([m]) => m === 'artifacts.file'),
+    false,
+    'Oversized image must not transfer bytes',
+  )
+
+  docImageBytesOverride = toBuffer(XSS_CANARY)
+  const badImg = assertClean(
+    await service.handle(0, 83, {
+      action: 'image',
+      id: DOC_ID,
+      version: 2,
+      path: 'images/diagram.png',
+    }),
+  )
+  assert.equal(badImg.status, 'unsupported')
+  assert.equal(badImg.base64, undefined)
+
+  await assert.rejects(
+    () =>
+      service.handle(0, 84, {
+        action: 'image',
+        id: DOC_ID,
+        version: 2,
+        path: 'images/missing.png',
+      }),
+    { name: 'PreviewError', code: 'not_found' },
+  )
 
   const sheetRead = assertClean(await service.handle(0, 9, { action: 'read', id: SHEET_ID }))
   assert.equal(sheetRead.detail.content.kind, 'sheet')
@@ -1185,6 +1368,20 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   )
   assert.equal(createdSlideThread.thread.anchorPath, 'index.html')
   assert.equal(createdSlideThread.thread.anchorPage, '2. Highlights')
+  assert.equal(createdSlideThread.thread.anchorPageNumber, 2)
+  assert.equal(createdSlideThread.thread.anchorPageName, 'Highlights')
+
+  const createdCanvasThread = assertClean(
+    await service.handle(0, 1821, {
+      action: 'comment',
+      id: CANVAS_ID,
+      body: 'Align checkout spacing.',
+      anchor: { pageNumber: 2, pageName: 'Checkout', pageFile: 'checkout.html', text: 'Checkout' },
+    }),
+  )
+  assert.equal(createdCanvasThread.thread.anchorPath, 'checkout.html')
+  assert.equal(createdCanvasThread.thread.anchorPageNumber, 2)
+  assert.equal(createdCanvasThread.thread.anchorPageName, 'Checkout')
 
   // 9c. Save document to authorized project: blocks non-docs, unauthorized projects, and silent overwrite.
   await assert.rejects(
@@ -1317,7 +1514,7 @@ export async function verifyLiveArtifacts(ArtifactsService) {
   )
   assert.equal(multiMd.action, 'export')
   assert.equal(multiMd.status, 'multi_file')
-  assert.equal(multiMd.fileCount, 2)
+  assert.equal(multiMd.fileCount, 3)
 
   // Clean document without images exports single .md and .docx cleanly.
   docOmitImages = true

@@ -7,10 +7,11 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
+use time::OffsetDateTime;
 
 use crate::{
     Page, Pane, Workbench,
-    artifacts_live::{ArtifactSummary, artifact_error_label},
+    artifacts_live::{ArtifactSummary, LiveKind, artifact_error_label, format_relative_time},
     host::live as host_live,
     pages::kit::{action_btn, status_dot},
     session::ExampleArtifact,
@@ -448,26 +449,105 @@ fn empty_state(
     empty
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveDateBucket {
+    Today,
+    Yesterday,
+    EarlierWeek,
+    Earlier,
+}
+
+impl LiveDateBucket {
+    fn from_ms(updated_at: i64, now_ms: i64) -> Self {
+        let age_ms = (now_ms - updated_at).max(0);
+        let day_ms = 86_400_000_i64;
+        if age_ms < day_ms {
+            Self::Today
+        } else if age_ms < 2 * day_ms {
+            Self::Yesterday
+        } else if age_ms < 7 * day_ms {
+            Self::EarlierWeek
+        } else {
+            Self::Earlier
+        }
+    }
+
+    fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Today => t.tr("Today", "今天"),
+            Self::Yesterday => t.tr("Yesterday", "昨天"),
+            Self::EarlierWeek => t.tr("Earlier this week", "本周早些时候"),
+            Self::Earlier => t.tr("Earlier", "更早"),
+        }
+    }
+}
+
+fn live_now_ms() -> i64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+fn same_project_path(left: &str, right: &str) -> bool {
+    let a = left.trim().trim_end_matches(['/', '\\']);
+    let b = right.trim().trim_end_matches(['/', '\\']);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+struct LiveRowMeta<'a> {
+    synced_file: Option<&'a str>,
+    selected: bool,
+    can_deck_preview: bool,
+    now_ms: i64,
+    index: usize,
+}
+
+fn is_live_deck_row_previewable(item: &ArtifactSummary, local_session_key: Option<&str>) -> bool {
+    let Some(key) = local_session_key else {
+        return false;
+    };
+    item.deleted_at.is_none()
+        && item.kind == LiveKind::Slides
+        && item.supported
+        && item.session_id.as_deref() == Some(key)
+}
+
 fn live_entry_row(
     item: &ArtifactSummary,
-    synced_file: Option<&str>,
-    index: usize,
+    meta: LiveRowMeta<'_>,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Stateful<Div> {
+    let LiveRowMeta {
+        synced_file,
+        selected,
+        can_deck_preview,
+        now_ms,
+        index,
+    } = meta;
     let (fg, bg) = item.kind.colors(t);
     let title: gpui::SharedString = item.title.clone().into();
+    let ago = format_relative_time(item.updated_at, now_ms, t);
+    let version_meta = format!("v{} · {ago}", item.version);
     let tip: gpui::SharedString = match synced_file {
         Some(pf) => {
             if t.zh {
-                format!("{} · 已同步到 {pf}", item.title).into()
+                format!("{} · {version_meta} · 已同步到 {pf}", item.title).into()
             } else {
-                format!("{} · Synced to {pf}", item.title).into()
+                format!("{} · {version_meta} · Synced to {pf}", item.title).into()
             }
         }
-        None => title.clone(),
+        None => format!("{} · {version_meta}", item.title).into(),
     };
     let art_id = item.id.clone();
+    let key_art_id = item.id.clone();
+    let deck_art_id = item.id.clone();
+    let deck_tip: gpui::SharedString = t.tr("Preview slides in Deck", "在侧栏预览幻灯片").into();
     let synced_owned = synced_file.map(str::to_owned);
     row()
         .id(("panel-live-artifacts-row", index))
@@ -475,6 +555,7 @@ fn live_entry_row(
         .aria_label(title.clone())
         .focusable()
         .tab_stop(true)
+        .when(selected, |el| el.bg(t.c("bg-selected")))
         .focus_visible(|s| {
             s.bg(t.c("bg-hover")).shadow(vec![
                 BoxShadow::new(px(0.), px(0.), t.c("control-on"))
@@ -538,6 +619,33 @@ fn live_entry_row(
                     )
                 }),
         )
+        .when(can_deck_preview, |el| {
+            let deck_tip = deck_tip.clone();
+            el.child(
+                row()
+                    .id(("panel-live-artifacts-deck", index))
+                    .role(Role::Button)
+                    .aria_label(deck_tip.clone())
+                    .flex_none()
+                    .size(px(22.))
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(t.c("border-default"))
+                    .bg(t.c("bg-surface"))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("kind-slides-tint")))
+                    .tooltip(move |window, cx| Tooltip::new(deck_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.composer.is_composing(cx) {
+                            return;
+                        }
+                        this.open_live_deck_artifact(deck_art_id.clone(), cx);
+                    }))
+                    .child(icon("PlayIcon", 11., t.c("kind-slides"))),
+            )
+        })
         .child(if item.editing {
             row()
                 .flex_none()
@@ -557,19 +665,32 @@ fn live_entry_row(
         } else {
             row().flex_none().child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(11.5))
                     .text_color(t.c("text-tertiary"))
-                    .child(format!("v{}", item.version)),
+                    .child(version_meta),
             )
         })
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .on_click(cx.listener(move |this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
             if this.composer.is_composing(cx) {
                 return;
             }
-            this.page = Page::Artifacts;
-            this.open_live_artifact(art_id.clone(), cx);
-            cx.notify();
+            this.open_live_artifact_from_panel(art_id.clone(), window, cx);
+        }))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            let m = event.keystroke.modifiers;
+            if this.composer.is_composing(cx)
+                || m.control
+                || m.alt
+                || m.platform
+                || m.shift
+                || event.keystroke.key != "enter"
+            {
+                return;
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            this.open_live_artifact_from_panel(key_art_id.clone(), window, cx);
         }))
 }
 
@@ -582,7 +703,13 @@ fn live_scoped_items<'a>(
     let mut visible = Vec::new();
     let mut project_count = 0;
     for item in items {
-        let same_project = !project.trim().is_empty() && item.project.as_deref() == Some(project);
+        if item.deleted_at.is_some() {
+            continue;
+        }
+        let same_project = item
+            .project
+            .as_deref()
+            .is_some_and(|p| same_project_path(p, project));
         project_count += usize::from(same_project);
         let keep = match scope {
             Scope::Session => session_key.is_some() && item.session_id.as_deref() == session_key,
@@ -593,6 +720,11 @@ fn live_scoped_items<'a>(
             visible.push(item);
         }
     }
+    visible.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     (visible, project_count)
 }
 
@@ -686,6 +818,7 @@ fn live_search_bar(app: &Workbench, query: &str, t: Theme, cx: &mut Context<Work
                 }),
         );
     }
+    let open_lib_tip: gpui::SharedString = t.tr("Open Artifacts library", "打开产物库").into();
     bar.child(
         row()
             .id("panel-live-arts-refresh")
@@ -708,6 +841,26 @@ fn live_search_bar(app: &Workbench, query: &str, t: Theme, cx: &mut Context<Work
                 }
             }))
             .child(icon("RefreshIcon", 13., t.c("text-secondary"))),
+    )
+    .child(
+        row()
+            .id("panel-live-arts-open-library")
+            .role(Role::Button)
+            .aria_label(open_lib_tip.clone())
+            .flex_none()
+            .size(px(28.))
+            .justify_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(t.c("border-default"))
+            .bg(t.c("bg-surface"))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .tooltip(move |window, cx| Tooltip::new(open_lib_tip.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.navigate(Page::Artifacts, window, cx);
+            }))
+            .child(icon("SquareArrowExpand01Icon", 13., t.c("text-secondary"))),
     )
 }
 
@@ -876,6 +1029,9 @@ fn live_panel_list(
                 .child(t.tr("Showing first 1,000 artifacts.", "仅展示前 1,000 个产物。")),
         );
     }
+    let now_ms = live_now_ms();
+    let selected_id = app.live_artifacts.selected_id.as_deref();
+    let local_deck_session = app.current_local_live_session_key();
     if args.scope == Scope::All {
         list = list.child(
             row()
@@ -900,15 +1056,74 @@ fn live_panel_list(
                         .child(visible.len().to_string()),
                 ),
         );
+        let rows: Vec<Stateful<Div>> = visible
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                live_entry_row(
+                    item,
+                    LiveRowMeta {
+                        synced_file: app.live_artifacts.synced_project_file(&item.id),
+                        selected: selected_id == Some(item.id.as_str()),
+                        can_deck_preview: is_live_deck_row_previewable(item, local_deck_session),
+                        now_ms,
+                        index: i,
+                    },
+                    t,
+                    cx,
+                )
+            })
+            .collect();
+        return list.children(rows);
     }
+
+    if matches!(args.scope, Scope::Project | Scope::Computer) {
+        let mut last_bucket: Option<LiveDateBucket> = None;
+        for (i, item) in visible.iter().enumerate() {
+            let bucket = LiveDateBucket::from_ms(item.updated_at, now_ms);
+            if last_bucket != Some(bucket) {
+                last_bucket = Some(bucket);
+                list = list.child(
+                    div()
+                        .w_full()
+                        .pt(px(if i == 0 { 2. } else { 8. }))
+                        .pb(px(2.))
+                        .px(px(10.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("text-tertiary"))
+                        .child(bucket.label(t)),
+                );
+            }
+            list = list.child(live_entry_row(
+                item,
+                LiveRowMeta {
+                    synced_file: app.live_artifacts.synced_project_file(&item.id),
+                    selected: selected_id == Some(item.id.as_str()),
+                    can_deck_preview: is_live_deck_row_previewable(item, local_deck_session),
+                    now_ms,
+                    index: i,
+                },
+                t,
+                cx,
+            ));
+        }
+        return list;
+    }
+
     let rows: Vec<Stateful<Div>> = visible
         .iter()
         .enumerate()
         .map(|(i, item)| {
             live_entry_row(
                 item,
-                app.live_artifacts.synced_project_file(&item.id),
-                i,
+                LiveRowMeta {
+                    synced_file: app.live_artifacts.synced_project_file(&item.id),
+                    selected: selected_id == Some(item.id.as_str()),
+                    can_deck_preview: is_live_deck_row_previewable(item, local_deck_session),
+                    now_ms,
+                    index: i,
+                },
                 t,
                 cx,
             )
@@ -1309,5 +1524,111 @@ mod tests {
         assert_eq!(live_filter_items(&scoped, "arch.md", lookup).len(), 1);
         assert_eq!(live_filter_items(&scoped, "growth", lookup).len(), 1);
         assert!(live_filter_items(&scoped, "nonexistent", lookup).is_empty());
+
+        // Sorting places most recently updated first and normalizes trailing slashes.
+        assert_eq!(scoped[0].id, "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3");
+        let (proj_scoped, proj_count) =
+            live_scoped_items(&items, Scope::Project, None, "/repo/kettu/");
+        assert_eq!(proj_count, 1);
+        assert_eq!(proj_scoped.len(), 1);
+        assert_eq!(proj_scoped[0].id, "art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3");
+    }
+
+    #[test]
+    fn live_date_buckets_group_recency_consistently() {
+        let now = 10 * 86_400_000_i64;
+        assert_eq!(
+            LiveDateBucket::from_ms(now - 60_000, now),
+            LiveDateBucket::Today
+        );
+        assert_eq!(
+            LiveDateBucket::from_ms(now - 30 * 3_600_000, now),
+            LiveDateBucket::Yesterday
+        );
+        assert_eq!(
+            LiveDateBucket::from_ms(now - 4 * 86_400_000, now),
+            LiveDateBucket::EarlierWeek
+        );
+        assert_eq!(
+            LiveDateBucket::from_ms(now - 9 * 86_400_000, now),
+            LiveDateBucket::Earlier
+        );
+    }
+
+    #[test]
+    fn deck_row_preview_requires_local_active_supported_slides_in_same_session() {
+        let items: Vec<ArtifactSummary> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "art_slides_ok",
+                "title": "Q4 Deck",
+                "kind": "slides",
+                "project": "/repo/kettu",
+                "projectName": "kettu",
+                "sessionId": "sess-1",
+                "sessionTitle": "Core",
+                "version": 1,
+                "size": 800,
+                "updatedAt": 2000,
+                "deletedAt": null,
+                "unseen": false,
+                "editing": false,
+                "supported": true
+            },
+            {
+                "id": "art_doc",
+                "title": "Spec",
+                "kind": "document",
+                "project": "/repo/kettu",
+                "projectName": "kettu",
+                "sessionId": "sess-1",
+                "sessionTitle": "Core",
+                "version": 1,
+                "size": 500,
+                "updatedAt": 1900,
+                "deletedAt": null,
+                "unseen": false,
+                "editing": false,
+                "supported": true
+            },
+            {
+                "id": "art_other_session",
+                "title": "Other Deck",
+                "kind": "slides",
+                "project": "/repo/kettu",
+                "projectName": "kettu",
+                "sessionId": "sess-2",
+                "sessionTitle": "Other",
+                "version": 1,
+                "size": 800,
+                "updatedAt": 1800,
+                "deletedAt": null,
+                "unseen": false,
+                "editing": false,
+                "supported": true
+            },
+            {
+                "id": "art_unsupported",
+                "title": "Unsupported Deck",
+                "kind": "slides",
+                "project": "/repo/kettu",
+                "projectName": "kettu",
+                "sessionId": "sess-1",
+                "sessionTitle": "Core",
+                "version": 1,
+                "size": 800,
+                "updatedAt": 1700,
+                "deletedAt": null,
+                "unseen": false,
+                "editing": false,
+                "supported": false
+            }
+        ]))
+        .unwrap();
+
+        assert!(is_live_deck_row_previewable(&items[0], Some("sess-1")));
+        assert!(!is_live_deck_row_previewable(&items[0], None));
+        assert!(!is_live_deck_row_previewable(&items[1], Some("sess-1")));
+        assert!(!is_live_deck_row_previewable(&items[2], Some("sess-1")));
+        assert!(!is_live_deck_row_previewable(&items[3], Some("sess-1")));
     }
 }

@@ -294,6 +294,53 @@ pub(crate) fn should_auto_open_new_session_board(
     }
 }
 
+pub(crate) fn remote_pane_unavailable_notice(tab: Pane, t: crate::ui::Theme) -> &'static str {
+    match tab {
+        Pane::Board => t.tr(
+            "Board is unavailable in a remote host window.",
+            "远端主机窗口暂不支持看板。",
+        ),
+        Pane::Swarm => t.tr(
+            "Swarm is unavailable in a remote host window.",
+            "远端主机窗口暂不支持 Swarm。",
+        ),
+        Pane::Artifacts | Pane::Deck => t.tr(
+            "Local artifacts are unavailable in a remote host window.",
+            "远端主机窗口暂不支持本机产物。",
+        ),
+        _ => t.tr(
+            "This feature is unavailable in a remote host window.",
+            "远端主机窗口暂不支持此功能。",
+        ),
+    }
+}
+
+fn should_ensure_live_diff_git(live: bool, on_chat: bool, pane: Option<Pane>) -> bool {
+    live && on_chat && pane == Some(Pane::Diff)
+}
+
+fn panel_toggle_target(
+    panel: &Panel,
+    current: Option<Pane>,
+    terminal_in_bottom: bool,
+    remote: bool,
+) -> Option<Pane> {
+    let mut next = current.is_none().then_some(panel.last);
+    if (terminal_in_bottom && next == Some(Pane::Terminal))
+        || (remote && next.is_some_and(|p| !p.available_in_remote()))
+    {
+        next = panel
+            .tabs
+            .iter()
+            .copied()
+            .find(|&p| {
+                (!terminal_in_bottom || p != Pane::Terminal) && (!remote || p.available_in_remote())
+            })
+            .or(Some(Pane::Surfaces));
+    }
+    next
+}
+
 impl Layout {
     pub fn column(&self, available: f32, prose: f32, wide: bool) -> f32 {
         let preset = if wide { 72. } else { 48. };
@@ -465,7 +512,8 @@ impl Workbench {
     }
 
     pub(crate) fn board_uses_floating(&self, index: usize) -> bool {
-        self.settings.board_placement_floating
+        !(self.live.is_some() && self.is_remote_workspace())
+            && self.settings.board_placement_floating
             && self
                 .sessions
                 .get(index)
@@ -506,6 +554,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.page != crate::Page::Chat {
+            return;
+        }
+        if self.live.is_some() && self.is_remote_workspace() {
+            self.layout.tabs_menu = false;
+            if explicit != Some(false) {
+                self.notice(remote_pane_unavailable_notice(Pane::Board, self.theme), cx);
+            }
             return;
         }
         let id = self.active;
@@ -614,6 +669,9 @@ impl Workbench {
     /// when opening an already-existing historical session, and performs zero writes on
     /// steady-state frames.
     pub(crate) fn sync_new_session_board_default(&mut self, viewport_width: f32) {
+        if self.live.is_some() && self.is_remote_workspace() {
+            return;
+        }
         let id = self.active;
         let Some(session) = self.sessions.get(id) else {
             return;
@@ -658,9 +716,12 @@ impl Workbench {
     }
 
     pub(crate) fn show_pane(&mut self, pane: Option<Pane>, cx: &mut Context<Self>) {
-        if self.live.is_some() && pane.is_some_and(|tab| !tab.available_in_live()) {
+        if self.live.is_some()
+            && self.is_remote_workspace()
+            && let Some(tab) = pane.filter(|tab| !tab.available_in_remote())
+        {
             self.layout.tabs_menu = false;
-            self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
+            self.notice(remote_pane_unavailable_notice(tab, self.theme), cx);
             return;
         }
         if pane == Some(Pane::Terminal) && self.terminal_in_bottom() {
@@ -690,7 +751,11 @@ impl Workbench {
             );
         }
         self.sync_request_panel(cx);
-        self.sync_working_diff(cx);
+        if self.live.is_none() {
+            self.sync_working_diff(cx);
+        } else if !self.is_remote_workspace() && pane == Some(Pane::Deck) {
+            self.ensure_live_artifacts_loaded(cx);
+        }
         self.layout.tabs_menu = false;
         if pane.is_none() {
             self.layout.maximized = false;
@@ -726,12 +791,28 @@ impl Workbench {
     }
 
     pub(crate) fn focus_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if should_ensure_live_diff_git(
+            self.live.is_some(),
+            self.page == crate::Page::Chat,
+            self.pane,
+        ) {
+            self.ensure_git_pane(window, cx);
+        }
         match self.pane {
             Some(Pane::Surfaces) => self.focus_surfaces(window, cx),
             Some(Pane::SideChat) => self
                 .ensure_side_session(self.active, window, cx)
                 .update(cx, |state, cx| state.focus(window, cx)),
             Some(Pane::Terminal) => self.focus_terminal_pane(window, cx),
+            Some(Pane::Deck) if self.live.is_some() && !self.is_remote_workspace() => {
+                let focus = self
+                    .live_artifacts
+                    .deck
+                    .focus
+                    .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+                    .clone();
+                focus.focus(window, cx);
+            }
             None => self.composer.focus(window, cx),
             _ => self.focus.focus(window, cx),
         }
@@ -756,7 +837,14 @@ impl Workbench {
         panel.close(tab, self.settings.collapse_empty_panel);
         let next = panel.current;
         match tab {
-            Pane::Diff => self.clear_working_diff(),
+            Pane::Diff => {
+                if self.live.is_some() {
+                    self.clear_live_diff();
+                } else {
+                    self.clear_working_diff();
+                }
+            }
+            Pane::Deck if self.live.is_some() => self.live_artifacts.deck.clear_active(),
             Pane::Git => self.close_turn_review(cx),
             _ => {}
         }
@@ -773,19 +861,12 @@ impl Workbench {
     }
 
     pub(crate) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut next = self
-            .pane
-            .is_none()
-            .then_some(self.sessions[self.active].panel.last);
-        if self.terminal_in_bottom() && next == Some(Pane::Terminal) {
-            next = self.sessions[self.active]
-                .panel
-                .tabs
-                .iter()
-                .copied()
-                .find(|&p| p != Pane::Terminal)
-                .or(Some(Pane::Surfaces));
-        }
+        let next = panel_toggle_target(
+            &self.sessions[self.active].panel,
+            self.pane,
+            self.terminal_in_bottom(),
+            self.live.is_some() && self.is_remote_workspace(),
+        );
         self.show_pane(next, cx);
         self.focus_panel(window, cx);
     }
@@ -1112,5 +1193,72 @@ mod tests {
         assert_eq!(panel.current, Some(Pane::Files));
         assert_eq!(panel.tabs, vec![Pane::Files]);
         assert!(!panel.floating_board_open);
+    }
+
+    #[test]
+    fn live_diff_git_ensure_runs_for_live_chat_diff_only() {
+        assert!(should_ensure_live_diff_git(true, true, Some(Pane::Diff)));
+        assert!(!should_ensure_live_diff_git(false, true, Some(Pane::Diff)));
+        assert!(!should_ensure_live_diff_git(true, false, Some(Pane::Diff)));
+        assert!(!should_ensure_live_diff_git(true, true, Some(Pane::Git)));
+        assert!(!should_ensure_live_diff_git(true, true, None));
+    }
+
+    #[test]
+    fn panel_toggle_reopens_remote_terminal_and_diff_but_skips_local_only_panes_in_remote() {
+        // Fresh panel starts closed without auto-opening Terminal or any other pane.
+        let fresh = Panel::default();
+        assert_eq!(fresh.current, None);
+        assert!(!fresh.bottom_terminal_open);
+        assert!(fresh.tabs.is_empty());
+
+        let mut panel = Panel::default();
+        panel.select(Some(Pane::Files));
+        panel.select(Some(Pane::Diff));
+        panel.select(None);
+        assert_eq!(
+            panel_toggle_target(&panel, None, false, false),
+            Some(Pane::Diff)
+        );
+        assert_eq!(
+            panel_toggle_target(&panel, None, false, true),
+            Some(Pane::Diff)
+        );
+        assert_eq!(
+            panel_toggle_target(&panel, Some(Pane::Diff), false, true),
+            None
+        );
+
+        panel.select(Some(Pane::Terminal));
+        panel.select(None);
+        assert_eq!(
+            panel_toggle_target(&panel, None, false, true),
+            Some(Pane::Terminal)
+        );
+        assert_eq!(
+            panel_toggle_target(&panel, None, true, true),
+            Some(Pane::Files)
+        );
+
+        panel.select(Some(Pane::Deck));
+        panel.select(None);
+        assert_eq!(
+            panel_toggle_target(&panel, None, false, false),
+            Some(Pane::Deck)
+        );
+        assert_eq!(
+            panel_toggle_target(&panel, None, false, true),
+            Some(Pane::Files)
+        );
+
+        let mut local_only = Panel::default();
+        local_only.select(Some(Pane::Board));
+        local_only.select(Some(Pane::Swarm));
+        local_only.select(Some(Pane::Artifacts));
+        local_only.select(None);
+        assert_eq!(
+            panel_toggle_target(&local_only, None, false, true),
+            Some(Pane::Surfaces)
+        );
     }
 }

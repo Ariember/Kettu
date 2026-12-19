@@ -3,6 +3,9 @@
 use super::{button, icon_button};
 use crate::{
     Page, Pane, Workbench,
+    artifacts_live::{
+        ArtifactContent, ArtifactDetail, ArtifactSummary, LiveKind, deck::session_slides,
+    },
     layout::HEADER,
     ui::{Theme, col, icon, row, test_target},
 };
@@ -89,12 +92,105 @@ impl Render for DragView {
     }
 }
 
-impl Workbench {
-    fn label_for_tab(&self, tab: Pane) -> SharedString {
-        if tab == Pane::Diff
-            && let Some(file) = self.working_title()
+fn live_deck_title<'a>(
+    session_key: Option<&str>,
+    active_session_key: Option<&str>,
+    active_artifact_id: Option<&str>,
+    remembered_artifact_id: Option<&str>,
+    detail: Option<&'a ArtifactDetail>,
+    items: &'a [ArtifactSummary],
+) -> Option<&'a str> {
+    let session_key = session_key?;
+    if active_session_key == Some(session_key)
+        && let Some(detail) = detail
+        && detail.summary.deleted_at.is_none()
+        && detail.summary.kind == LiveKind::Slides
+        && detail.summary.supported
+        && detail.summary.session_id.as_deref() == Some(session_key)
+    {
+        let title = detail.title.trim();
+        if !title.is_empty() {
+            return Some(title);
+        }
+        let summary_title = detail.summary.title.trim();
+        if !summary_title.is_empty() {
+            return Some(summary_title);
+        }
+        if let ArtifactContent::Slides {
+            deck_title: Some(deck_title),
+            ..
+        } = &detail.content
         {
-            return file.to_owned().into();
+            let deck_title = deck_title.trim();
+            if !deck_title.is_empty() {
+                return Some(deck_title);
+            }
+        }
+    }
+    let slides = session_slides(items, session_key);
+    let preferred_id = if active_session_key == Some(session_key) {
+        active_artifact_id.or(remembered_artifact_id)
+    } else {
+        None
+    };
+    if let Some(id) = preferred_id
+        && let Some(item) = slides.iter().copied().find(|item| item.id == id)
+    {
+        let title = item.title.trim();
+        if !title.is_empty() {
+            return Some(title);
+        }
+    }
+    slides
+        .first()
+        .map(|item| item.title.trim())
+        .filter(|title| !title.is_empty())
+}
+
+fn filter_visible_side_tabs(tabs: &[Pane], hide_terminal: bool, remote: bool) -> Vec<Pane> {
+    tabs.iter()
+        .copied()
+        .filter(|&p| {
+            (!hide_terminal || p != Pane::Terminal) && (!remote || p.available_in_remote())
+        })
+        .collect()
+}
+
+impl Workbench {
+    pub(crate) fn live_deck_label(&self) -> SharedString {
+        let fallback = self.theme.tr("Slides", "幻灯片");
+        let Some(session_key) = self.current_local_live_session_key() else {
+            return fallback.into();
+        };
+        let deck = &self.live_artifacts.deck;
+        let remembered = (deck.active_session_key.as_deref() == Some(session_key))
+            .then(|| deck.current_selection().artifact_id)
+            .flatten();
+        live_deck_title(
+            Some(session_key),
+            deck.active_session_key.as_deref(),
+            deck.active_artifact_id.as_deref(),
+            remembered.as_deref(),
+            deck.detail.as_ref(),
+            &self.live_artifacts.items,
+        )
+        .map_or_else(|| fallback.into(), |title| title.to_owned().into())
+    }
+
+    fn label_for_tab(&self, tab: Pane) -> SharedString {
+        if tab == Pane::Diff {
+            let file = if self.live.is_some() {
+                self.live_diff_title()
+            } else {
+                self.working_title()
+            };
+            if let Some(file) = file {
+                return file.to_owned().into();
+            }
+            return tab.label(self.theme).into();
+        }
+        if tab == Pane::Deck && self.live.is_some() {
+            return self.live_deck_label();
         }
         if tab == Pane::Git && self.turn_review_title().is_some() {
             return self.theme.tr("Turn changes", "本轮改动").into();
@@ -167,14 +263,11 @@ impl Workbench {
     }
 
     fn visible_side_tabs(&self) -> Vec<Pane> {
-        let hide_terminal = self.terminal_in_bottom();
-        self.sessions[self.active]
-            .panel
-            .tabs
-            .iter()
-            .copied()
-            .filter(|&p| !hide_terminal || p != Pane::Terminal)
-            .collect()
+        filter_visible_side_tabs(
+            &self.sessions[self.active].panel.tabs,
+            self.terminal_in_bottom(),
+            self.live.is_some() && self.is_remote_workspace(),
+        )
     }
 
     fn tab_actions(&self, menu: Menu) -> Vec<(SharedString, Action)> {
@@ -726,5 +819,133 @@ mod tests {
         assert_eq!(fit(&[110., 48., 132.], 0, 232.), None);
         assert_eq!(fit(&[48., 110., 132.], 2, 256.), None);
         assert_eq!(fit(&[48., 110., 132.], 2, 258.), Some(72.));
+    }
+
+    fn summary(
+        id: &str,
+        title: &str,
+        kind: LiveKind,
+        session_id: Option<&str>,
+        updated_at: i64,
+    ) -> ArtifactSummary {
+        ArtifactSummary {
+            id: id.into(),
+            title: title.into(),
+            kind,
+            project: Some("/repo".into()),
+            project_name: Some("repo".into()),
+            session_id: session_id.map(str::to_owned),
+            session_title: None,
+            version: 1,
+            size: 128,
+            updated_at,
+            deleted_at: None,
+            unseen: false,
+            editing: false,
+            supported: true,
+        }
+    }
+
+    #[test]
+    fn live_deck_title_scopes_to_active_session_and_never_uses_demo_fallback() {
+        let mut deleted = summary("art-del", "Deleted Deck", LiveKind::Slides, Some("s1"), 900);
+        deleted.deleted_at = Some(950);
+        let mut unsupported = summary(
+            "art-unsup",
+            "Unsupported Deck",
+            LiveKind::Slides,
+            Some("s1"),
+            850,
+        );
+        unsupported.supported = false;
+        let items = vec![
+            deleted,
+            unsupported,
+            summary("art-doc", "Design Doc", LiveKind::Document, Some("s1"), 800),
+            summary("art-old", "Launch Plan", LiveKind::Slides, Some("s1"), 100),
+            summary("art-new", "Roadmap v2", LiveKind::Slides, Some("s1"), 200),
+            summary(
+                "art-other",
+                "Other Session",
+                LiveKind::Slides,
+                Some("s2"),
+                500,
+            ),
+        ];
+
+        assert_eq!(
+            live_deck_title(Some("s1"), None, None, None, None, &items),
+            Some("Roadmap v2")
+        );
+        assert_eq!(
+            live_deck_title(Some("s1"), Some("s1"), Some("art-old"), None, None, &items),
+            Some("Launch Plan")
+        );
+        assert_eq!(
+            live_deck_title(
+                Some("s1"),
+                Some("s2"),
+                Some("art-other"),
+                None,
+                None,
+                &items
+            ),
+            Some("Roadmap v2")
+        );
+        assert_eq!(
+            live_deck_title(Some("s3"), None, None, None, None, &items),
+            None
+        );
+        assert_eq!(live_deck_title(None, None, None, None, None, &items), None);
+
+        let blank_items = vec![summary(
+            "art-blank",
+            "   ",
+            LiveKind::Slides,
+            Some("s1"),
+            10,
+        )];
+        assert_eq!(
+            live_deck_title(Some("s1"), None, None, None, None, &blank_items),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_side_tabs_keep_remote_panes_and_hide_local_only_tools() {
+        let all = [
+            Pane::Terminal,
+            Pane::Files,
+            Pane::Git,
+            Pane::Diff,
+            Pane::Board,
+            Pane::Swarm,
+            Pane::Artifacts,
+            Pane::Deck,
+            Pane::SideChat,
+            Pane::Requests,
+        ];
+        assert_eq!(filter_visible_side_tabs(&all, false, false), all.to_vec());
+        assert_eq!(
+            filter_visible_side_tabs(&all, false, true),
+            vec![
+                Pane::Terminal,
+                Pane::Files,
+                Pane::Git,
+                Pane::Diff,
+                Pane::SideChat,
+                Pane::Requests
+            ]
+        );
+        assert_eq!(
+            filter_visible_side_tabs(&all, true, true),
+            vec![
+                Pane::Files,
+                Pane::Git,
+                Pane::Diff,
+                Pane::SideChat,
+                Pane::Requests
+            ]
+        );
     }
 }

@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 const GRAPH_PAGE_LIMIT: usize = 80;
 const MAX_STASH_MESSAGE_CHARS: usize = 500;
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Change {
     Added,
@@ -298,6 +298,7 @@ pub(crate) enum Operation {
     PullRequest,
     Details,
     Diff,
+    PreviewDiff,
     Commit,
     Switch,
     StashPush,
@@ -386,6 +387,83 @@ struct InFlightWrite {
     request: Request,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DiffPreviewResolution {
+    Pending,
+    Matched {
+        repo_path: String,
+        old_path: Option<String>,
+        status: Change,
+        insertions: Option<usize>,
+        deletions: Option<usize>,
+    },
+    NotInWorkingTree,
+    NotGitRepo,
+}
+
+pub(crate) struct DiffPreview {
+    pub workspace_path: String,
+    pub revision: u64,
+    pub resolved_version: u32,
+    pub resolution: DiffPreviewResolution,
+    pub diff: Option<Diff>,
+    pub diff_failed: bool,
+    notify_if_missing: bool,
+}
+
+impl DiffPreview {
+    fn new(workspace_path: String, revision: u64, notify_if_missing: bool) -> Self {
+        Self {
+            workspace_path,
+            revision,
+            resolved_version: 0,
+            resolution: DiffPreviewResolution::Pending,
+            diff: None,
+            diff_failed: false,
+            notify_if_missing,
+        }
+    }
+
+    fn reset_for_refresh(&mut self) {
+        self.resolved_version = 0;
+        self.resolution = DiffPreviewResolution::Pending;
+        self.diff = None;
+        self.diff_failed = false;
+    }
+
+    pub(crate) fn display_path(&self) -> &str {
+        match &self.resolution {
+            DiffPreviewResolution::Matched { repo_path, .. } => repo_path.as_str(),
+            _ => self.workspace_path.as_str(),
+        }
+    }
+
+    pub(crate) fn matched_repo_path(&self) -> Option<&str> {
+        match &self.resolution {
+            DiffPreviewResolution::Matched { repo_path, .. } => Some(repo_path.as_str()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        workspace_path: &str,
+        revision: u64,
+        resolved_version: u32,
+        resolution: DiffPreviewResolution,
+    ) -> Self {
+        Self {
+            workspace_path: workspace_path.to_owned(),
+            revision,
+            resolved_version,
+            resolution,
+            diff: None,
+            diff_failed: false,
+            notify_if_missing: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     id: usize,
@@ -410,6 +488,9 @@ pub(crate) struct State {
     reopen: Option<String>,
     diff_target: Option<String>,
     pub diff: Option<Diff>,
+    pub diff_preview: Option<DiffPreview>,
+    diff_preview_seq: u64,
+    saved_diff_previews: HashMap<(usize, String), String>,
     pub list: Option<ListState>,
     pub draft: Draft,
     saved: HashMap<(usize, String), Draft>,
@@ -423,11 +504,17 @@ impl State {
         }
         let active_write = self.active_write.take();
         let mut saved = std::mem::take(&mut self.saved);
+        let mut saved_diff_previews = std::mem::take(&mut self.saved_diff_previews);
+        let mut diff_preview_seq = self.diff_preview_seq;
+        let old_preview = self.diff_preview.take();
         if !self.workspace.is_empty() {
-            saved.insert(
-                (self.id, std::mem::take(&mut self.workspace)),
-                std::mem::take(&mut self.draft),
-            );
+            let old_key = (self.id, std::mem::take(&mut self.workspace));
+            saved.insert(old_key.clone(), std::mem::take(&mut self.draft));
+            if let Some(preview) = old_preview {
+                saved_diff_previews.insert(old_key, preview.workspace_path);
+            } else {
+                saved_diff_previews.remove(&old_key);
+            }
         }
         let workspace = workspace.to_owned();
         let draft = if workspace.is_empty() {
@@ -435,10 +522,23 @@ impl State {
         } else {
             saved.remove(&(id, workspace.clone())).unwrap_or_default()
         };
+        let diff_preview = if workspace.is_empty() {
+            None
+        } else {
+            saved_diff_previews
+                .remove(&(id, workspace.clone()))
+                .map(|path| {
+                    diff_preview_seq = diff_preview_seq.wrapping_add(1).max(1);
+                    DiffPreview::new(path, diff_preview_seq, false)
+                })
+        };
         *self = Self {
             id,
             draft,
             saved,
+            diff_preview,
+            diff_preview_seq,
+            saved_diff_previews,
             active_write,
             workspace,
             ..Default::default()
@@ -472,6 +572,7 @@ impl State {
             || self.expanded.is_some()
             || self.diff.is_some()
             || self.diff_target.is_some()
+            || self.diff_preview.is_some()
             || self.reopen.is_some()
             || self.branches.is_some()
             || self.graph.is_some()
@@ -792,6 +893,9 @@ impl State {
         self.confirmation = None;
         self.expanded = None;
         self.diff = None;
+        if let Some(preview) = &mut self.diff_preview {
+            preview.reset_for_refresh();
+        }
         if let Page::Commit { from_graph, .. } = self.page {
             self.page = if from_graph {
                 Page::Graph
@@ -1024,7 +1128,7 @@ impl State {
         self.reopen = None;
 
         if let Some(Snapshot::Repo(repo)) = &self.status
-            && let Some(index) = find_working_file(repo, target)
+            && let Some(index) = find_working_file(repo, &self.workspace, target)
         {
             let previous = self.expanded;
             self.diff_target = None;
@@ -1055,6 +1159,146 @@ impl State {
         self.diff_target = Some(target.to_owned());
         self.refresh();
         None
+    }
+
+    pub(crate) fn open_diff_preview(&mut self, target: &str) {
+        if self.writing() {
+            return;
+        }
+        let ci = is_windows_workspace(&self.workspace);
+        let revision = match &self.diff_preview {
+            Some(existing) if working_path_eq(&existing.workspace_path, target, ci) => {
+                existing.revision
+            }
+            _ => {
+                self.diff_preview_seq = self.diff_preview_seq.wrapping_add(1).max(1);
+                self.diff_preview_seq
+            }
+        };
+        if self.pending.is_some_and(|(_, r)| r != Request::Status) {
+            self.pending = None;
+        }
+        if let Some(Snapshot::Repo(repo)) = &self.status
+            && self.version != 0
+            && let Some(index) = find_working_file(repo, &self.workspace, target)
+        {
+            let file = &repo.files[index];
+            let mut preview = DiffPreview::new(target.to_owned(), revision, false);
+            preview.resolved_version = self.version;
+            preview.resolution = DiffPreviewResolution::Matched {
+                repo_path: file.path.clone(),
+                old_path: file.old_path.clone(),
+                status: file.status,
+                insertions: file.insertions,
+                deletions: file.deletions,
+            };
+            self.diff_preview = Some(preview);
+            return;
+        }
+        self.diff_preview = Some(DiffPreview::new(target.to_owned(), revision, true));
+        if self.status.is_some() {
+            // Refresh once so recent agent edits or renames are checked against
+            // live Git status instead of trusting a stale cached snapshot.
+            self.refresh();
+        } else if self.failure == Some(Request::Status) {
+            self.failure = None;
+        }
+    }
+
+    pub(crate) fn retry_diff_preview(&mut self) {
+        if self.writing() {
+            return;
+        }
+        if let Some(preview) = &mut self.diff_preview {
+            preview.diff_failed = false;
+            preview.diff = None;
+        }
+        if self.pending.is_some_and(|(_, r)| r == Request::PreviewDiff) {
+            self.pending = None;
+        }
+    }
+
+    pub(crate) fn clear_diff_preview(&mut self, id: usize, workspace: &str) {
+        if !workspace.is_empty() {
+            self.saved_diff_previews.remove(&(id, workspace.to_owned()));
+        }
+        if self.id == id && self.workspace == workspace {
+            self.diff_preview = None;
+            if self.pending.is_some_and(|(_, r)| r == Request::PreviewDiff) {
+                self.pending = None;
+            }
+        }
+    }
+
+    pub(crate) fn diff_preview_path_for(&self, id: usize, workspace: &str) -> Option<&str> {
+        if workspace.is_empty() {
+            return None;
+        }
+        if self.id == id && self.workspace == workspace {
+            self.diff_preview.as_ref().map(DiffPreview::display_path)
+        } else {
+            self.saved_diff_previews
+                .get(&(id, workspace.to_owned()))
+                .map(String::as_str)
+        }
+    }
+
+    pub(crate) fn diff_preview_matched_workspace_path(&self) -> Option<String> {
+        let preview = self.diff_preview.as_ref()?;
+        matches!(preview.resolution, DiffPreviewResolution::Matched { .. })
+            .then(|| preview.workspace_path.clone())
+    }
+
+    fn prepare_for_pane(&mut self, for_diff_pane: bool) {
+        if self.writing() {
+            return;
+        }
+        if for_diff_pane {
+            if self
+                .pending
+                .is_some_and(|(_, r)| !matches!(r, Request::Status | Request::PreviewDiff))
+            {
+                self.pending = None;
+            }
+        } else if self.pending.is_some_and(|(_, r)| r == Request::PreviewDiff) {
+            self.pending = None;
+        }
+    }
+
+    fn read_for_diff(&self) -> Option<(Request, Value)> {
+        if self.workspace.is_empty() || self.writing() || self.pending.is_some() {
+            return None;
+        }
+        let project = &self.workspace;
+        if self.status.is_none() {
+            if self.failure == Some(Request::Status) {
+                return None;
+            }
+            return Some((
+                Request::Status,
+                json!({"action":"status","project":project}),
+            ));
+        }
+        let preview = self.diff_preview.as_ref()?;
+        if preview.diff.is_some()
+            || preview.diff_failed
+            || self.version == 0
+            || preview.resolved_version != self.version
+        {
+            return None;
+        }
+        self.repo()?;
+        let repo_path = preview.matched_repo_path()?;
+        Some((
+            Request::PreviewDiff,
+            json!({
+                "action":"diff",
+                "project":project,
+                "version":self.version,
+                "path":repo_path,
+                "oid":null
+            }),
+        ))
     }
 
     pub fn select(&mut self, index: Option<usize>) {
@@ -1470,7 +1714,9 @@ impl State {
                     Snapshot::Repo(repo) => {
                         if let Some(target_path) = target {
                             self.page = Page::Changes;
-                            if let Some(index) = find_working_file(repo, &target_path) {
+                            if let Some(index) =
+                                find_working_file(repo, &self.workspace, &target_path)
+                            {
                                 self.expanded = Some(index);
                                 reveal = Some(index);
                             } else {
@@ -1499,6 +1745,13 @@ impl State {
                     }
                     Snapshot::Stale => {
                         self.expanded = None;
+                    }
+                }
+                if let Some(preview) = &mut self.diff_preview {
+                    let preview_notice =
+                        resolve_diff_preview(preview, &self.workspace, &status, token);
+                    if notice.is_none() {
+                        notice = preview_notice;
                     }
                 }
                 self.status = Some(status);
@@ -1565,13 +1818,31 @@ impl State {
                 self.reset_list();
             }
             ReadResult::Diff(diff) => self.diff = Some(diff),
+            ReadResult::PreviewDiff(diff) => {
+                if let Some(preview) = &mut self.diff_preview
+                    && preview.resolved_version == self.version
+                    && matches!(preview.resolution, DiffPreviewResolution::Matched { .. })
+                {
+                    preview.diff = Some(diff);
+                    preview.diff_failed = false;
+                }
+            }
             ReadResult::Failed => {
                 if request == Request::Repositories {
                     self.repositories_failed = true;
                     return None;
                 }
+                if request == Request::PreviewDiff {
+                    if let Some(preview) = &mut self.diff_preview {
+                        preview.diff_failed = true;
+                    }
+                    return None;
+                }
                 if request == Request::Status {
                     self.diff_target = None;
+                    if let Some(preview) = &mut self.diff_preview {
+                        preview.notify_if_missing = false;
+                    }
                 }
                 if request == Request::Graph
                     && let Some(graph) = &mut self.graph
@@ -1611,11 +1882,77 @@ enum TargetNotice {
     NotGitRepo,
 }
 
-fn working_path_eq(a: &str, b: &str) -> bool {
-    a == b || (cfg!(windows) && a.eq_ignore_ascii_case(b))
+fn is_windows_workspace(workspace: &str) -> bool {
+    workspace.as_bytes().get(1) == Some(&b':') || workspace.starts_with("\\\\")
 }
 
-fn find_working_file(repo: &Repo, target: &str) -> Option<usize> {
+fn working_path_eq(a: &str, b: &str, case_insensitive: bool) -> bool {
+    a == b || (case_insensitive && a.eq_ignore_ascii_case(b))
+}
+
+pub(crate) fn workspace_relative_from_repo_path<'a>(
+    workspace: &str,
+    workspace_prefix: Option<&str>,
+    repo_path: &'a str,
+) -> Option<&'a str> {
+    let Some(prefix) = workspace_prefix
+        .map(|prefix| prefix.trim_matches('/'))
+        .filter(|prefix| !prefix.is_empty())
+    else {
+        return (!repo_path.is_empty()).then_some(repo_path);
+    };
+    let head = repo_path.get(..prefix.len())?;
+    let rest = repo_path.get(prefix.len()..)?;
+    if working_path_eq(head, prefix, is_windows_workspace(workspace))
+        && let Some(stripped) = rest.strip_prefix('/')
+        && !stripped.is_empty()
+    {
+        return Some(stripped);
+    }
+    None
+}
+
+fn resolve_diff_preview(
+    preview: &mut DiffPreview,
+    workspace: &str,
+    status: &Snapshot,
+    version: u32,
+) -> Option<TargetNotice> {
+    let notify = std::mem::take(&mut preview.notify_if_missing);
+    preview.diff = None;
+    preview.diff_failed = false;
+    match status {
+        Snapshot::Repo(repo) => {
+            preview.resolved_version = version;
+            if let Some(index) = find_working_file(repo, workspace, &preview.workspace_path) {
+                let file = &repo.files[index];
+                preview.resolution = DiffPreviewResolution::Matched {
+                    repo_path: file.path.clone(),
+                    old_path: file.old_path.clone(),
+                    status: file.status,
+                    insertions: file.insertions,
+                    deletions: file.deletions,
+                };
+                None
+            } else {
+                preview.resolution = DiffPreviewResolution::NotInWorkingTree;
+                notify.then_some(TargetNotice::NoWorkingChanges)
+            }
+        }
+        Snapshot::Empty => {
+            preview.resolved_version = version;
+            preview.resolution = DiffPreviewResolution::NotGitRepo;
+            notify.then_some(TargetNotice::NotGitRepo)
+        }
+        Snapshot::Stale => {
+            preview.resolved_version = 0;
+            preview.resolution = DiffPreviewResolution::Pending;
+            None
+        }
+    }
+}
+
+fn find_working_file(repo: &Repo, workspace: &str, target: &str) -> Option<usize> {
     if target.is_empty() {
         return None;
     }
@@ -1626,18 +1963,31 @@ fn find_working_file(repo: &Repo, target: &str) -> Option<usize> {
         .filter(|prefix| !prefix.is_empty())
         .map(|prefix| format!("{prefix}/{target}"));
     let expected = prefixed.as_deref().unwrap_or(target);
+    if let Some(idx) = repo.files.iter().position(|f| f.path == expected) {
+        return Some(idx);
+    }
     if let Some(idx) = repo
         .files
         .iter()
-        .position(|f| working_path_eq(&f.path, expected))
+        .position(|f| f.old_path.as_deref() == Some(expected))
     {
         return Some(idx);
     }
-    repo.files.iter().position(|f| {
-        f.old_path
-            .as_deref()
-            .is_some_and(|old| working_path_eq(old, expected))
-    })
+    if is_windows_workspace(workspace) {
+        if let Some(idx) = repo
+            .files
+            .iter()
+            .position(|f| f.path.eq_ignore_ascii_case(expected))
+        {
+            return Some(idx);
+        }
+        return repo.files.iter().position(|f| {
+            f.old_path
+                .as_deref()
+                .is_some_and(|old| old.eq_ignore_ascii_case(expected))
+        });
+    }
+    None
 }
 
 enum ReadResult {
@@ -1652,6 +2002,7 @@ enum ReadResult {
     PullRequest(PullRequestView),
     Details(Details),
     Diff(Diff),
+    PreviewDiff(Diff),
     Failed,
 }
 
@@ -1672,6 +2023,7 @@ impl ReadResult {
             Request::PullRequest => serde_json::from_value(data).map(Self::PullRequest),
             Request::Details => serde_json::from_value(data).map(Self::Details),
             Request::Diff => serde_json::from_value(data).map(Self::Diff),
+            Request::PreviewDiff => serde_json::from_value(data).map(Self::PreviewDiff),
             _ => return Self::Failed,
         }
         .unwrap_or(Self::Failed)
@@ -1753,11 +2105,48 @@ impl Workbench {
             );
             return false;
         }
-        let _ = self.live_git.focus_working_diff(&rel_path);
-        self.show_pane(Some(crate::Pane::Git), cx);
+        self.live_git.open_diff_preview(&rel_path);
+        self.show_pane(Some(crate::Pane::Diff), cx);
         self.ensure_git(window, cx);
         cx.notify();
         true
+    }
+
+    pub(crate) fn open_git_from_live_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live_git.writing()
+            && let Some(target) = self.live_git.diff_preview_matched_workspace_path()
+        {
+            let _ = self.live_git.focus_working_diff(&target);
+        }
+        self.show_pane(Some(crate::Pane::Git), cx);
+        self.ensure_git_pane(window, cx);
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn live_diff_title(&self) -> Option<&str> {
+        self.live.as_ref()?;
+        let workspace = self
+            .sessions
+            .get(self.active)
+            .and_then(|s| s.workspace_folder())?;
+        self.live_git
+            .diff_preview_path_for(self.active, workspace)?
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_live_diff(&mut self) {
+        if let Some(workspace) = self
+            .sessions
+            .get(self.active)
+            .and_then(|s| s.workspace_folder())
+            .map(str::to_owned)
+        {
+            self.live_git.clear_diff_preview(self.active, &workspace);
+        }
     }
 
     pub(crate) fn ensure_git_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1767,11 +2156,14 @@ impl Workbench {
             .and_then(|s| s.workspace_folder())
             .unwrap_or("");
         self.live_git.bind(self.active, workspace);
-        self.live_git.enable_repositories();
+        if self.pane != Some(crate::Pane::Diff) {
+            self.live_git.enable_repositories();
+        }
         self.ensure_git(window, cx);
     }
 
     pub(crate) fn ensure_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let for_diff_pane = self.pane == Some(crate::Pane::Diff);
         let workspace = self
             .sessions
             .get(self.active)
@@ -1779,6 +2171,13 @@ impl Workbench {
             .unwrap_or("");
         self.live_git.bind(self.active, workspace);
         if !self.services_ready() || workspace.is_empty() {
+            return;
+        }
+        self.live_git.prepare_for_pane(for_diff_pane);
+        if for_diff_pane {
+            if let Some((request, data)) = self.live_git.read_for_diff() {
+                self.send_git(request, data, cx);
+            }
             return;
         }
         if self.live_git.draft.input.is_none() {
@@ -1919,6 +2318,10 @@ impl Workbench {
                 );
             } else if request == Request::Repositories {
                 self.live_git.repositories_failed = true;
+            } else if request == Request::PreviewDiff {
+                if let Some(preview) = &mut self.live_git.diff_preview {
+                    preview.diff_failed = true;
+                }
             } else {
                 self.live_git.failure = Some(request);
             }
@@ -2116,7 +2519,7 @@ impl Workbench {
                     let target_notice = this.live_git.apply(token, request, data);
                     if let Some(notice) = target_notice
                         && this.active == id
-                        && this.pane == Some(crate::Pane::Git)
+                        && matches!(this.pane, Some(crate::Pane::Git | crate::Pane::Diff))
                     {
                         let t = this.theme;
                         this.notice(
@@ -3067,5 +3470,370 @@ mod tests {
         assert!(state.repositories.is_none());
         assert!(state.active_subrepo.is_none());
         assert!(state.accepts(1, "/mono", 14).is_none());
+    }
+
+    #[test]
+    fn diff_preview_stays_isolated_from_git_pane_navigation_and_updates_safely_on_refresh() {
+        let mut state = State::default();
+        state.bind(1, "/repo");
+        load(&mut state, 10, &["src/a.rs", "src/b.rs"]);
+
+        // Expand `src/a.rs` in the Git pane and open `src/b.rs` in the dedicated Diff preview.
+        state.toggle_diff(0);
+        state.open_diff_preview("src/b.rs");
+        assert_eq!(state.expanded, Some(0));
+        assert_eq!(
+            state
+                .diff_preview
+                .as_ref()
+                .and_then(DiffPreview::matched_repo_path),
+            Some("src/b.rs")
+        );
+
+        // Diff pane requests PreviewDiff strictly for `src/b.rs`, never `src/a.rs`.
+        let (req, payload) = state.read_for_diff().expect("preview diff request");
+        assert_eq!(req, Request::PreviewDiff);
+        assert_eq!(
+            payload,
+            json!({
+                "action": "diff",
+                "project": "/repo",
+                "version": 10,
+                "path": "src/b.rs",
+                "oid": null
+            })
+        );
+        state.pending = Some((11, Request::PreviewDiff));
+        let diff_payload = json!({
+            "kind": "text",
+            "rows": [[null, 1, "fn b() {}"]],
+            "truncated": false,
+            "masked": false
+        });
+        assert_eq!(
+            state.apply(
+                11,
+                Request::PreviewDiff,
+                ReadResult::decode(Request::PreviewDiff, Ok(diff_payload)),
+            ),
+            None
+        );
+        assert!(matches!(
+            state.diff_preview.as_ref().and_then(|p| p.diff.as_ref()),
+            Some(Diff::Text { rows, .. }) if rows.len() == 1
+        ));
+        // Git pane's inline diff slot stays untouched.
+        assert!(state.diff.is_none());
+
+        // Switching Git pane to Commits does not overwrite or clear the Diff preview target.
+        state.navigate(Page::Commits);
+        assert_eq!(
+            state
+                .diff_preview
+                .as_ref()
+                .and_then(DiffPreview::matched_repo_path),
+            Some("src/b.rs")
+        );
+        assert!(state.diff_preview.as_ref().unwrap().diff.is_some());
+
+        // Watcher invalidation refreshes status; if `src/b.rs` is no longer modified and `src/c.rs`
+        // takes index 0, Diff preview reports NotInWorkingTree and never shows `src/c.rs`.
+        assert!(state.invalidate(&json!({
+            "action": "changed",
+            "project": "/repo",
+            "version": 10
+        })));
+        assert_eq!(
+            state.diff_preview.as_ref().map(|p| &p.resolution),
+            Some(&DiffPreviewResolution::Pending)
+        );
+        assert!(state.diff_preview.as_ref().unwrap().diff.is_none());
+        let (req, _) = state.read_for_diff().expect("status refresh");
+        assert_eq!(req, Request::Status);
+        load(&mut state, 12, &["src/c.rs"]);
+        assert_eq!(
+            state.diff_preview.as_ref().map(|p| &p.resolution),
+            Some(&DiffPreviewResolution::NotInWorkingTree)
+        );
+        assert!(state.diff_preview.as_ref().unwrap().diff.is_none());
+        assert!(state.read_for_diff().is_none());
+
+        // PreviewDiff failure stops retry loops without poisoning Git pane's `failure`,
+        // and explicit retry re-enables PreviewDiff.
+        load(&mut state, 13, &["src/b.rs"]);
+        assert_eq!(
+            state
+                .diff_preview
+                .as_ref()
+                .and_then(DiffPreview::matched_repo_path),
+            Some("src/b.rs")
+        );
+        assert_eq!(state.read_for_diff().unwrap().0, Request::PreviewDiff);
+        state.pending = Some((14, Request::PreviewDiff));
+        assert_eq!(
+            state.apply(14, Request::PreviewDiff, ReadResult::Failed),
+            None
+        );
+        assert!(state.failure.is_none());
+        assert!(state.diff_preview.as_ref().unwrap().diff_failed);
+        assert!(state.read_for_diff().is_none());
+        state.retry_diff_preview();
+        assert_eq!(state.read_for_diff().unwrap().0, Request::PreviewDiff);
+    }
+
+    #[test]
+    fn diff_preview_is_bound_per_session_and_workspace_and_handles_binary_deleted_and_untracked() {
+        let mut state = State::default();
+        state.bind(1, "/repo/wt-a");
+        let status = json!({
+            "kind": "repo",
+            "workspacePrefix": null,
+            "branch": "feat",
+            "oid": "abc",
+            "detached": false,
+            "operation": null,
+            "conflicts": 0,
+            "insertions": 5,
+            "deletions": 2,
+            "commits": [],
+            "files": [
+                {"path": "assets/icon.png", "status": "modified", "insertions": null, "deletions": null},
+                {"path": "src/deleted.rs", "status": "deleted", "insertions": 0, "deletions": 2},
+                {"path": "notes.md", "status": "untracked", "insertions": 5, "deletions": 0}
+            ],
+            "omitted": 0
+        });
+        state.pending = Some((20, Request::Status));
+        state.apply(
+            20,
+            Request::Status,
+            ReadResult::decode(Request::Status, Ok(status)),
+        );
+
+        // Open binary file, then untracked file, then deleted file; revision changes on target change.
+        state.open_diff_preview("assets/icon.png");
+        let rev1 = state.diff_preview.as_ref().unwrap().revision;
+        state.pending = Some((21, Request::PreviewDiff));
+        state.apply(
+            21,
+            Request::PreviewDiff,
+            ReadResult::decode(Request::PreviewDiff, Ok(json!({"kind": "binary"}))),
+        );
+        assert!(matches!(
+            state.diff_preview.as_ref().and_then(|p| p.diff.as_ref()),
+            Some(Diff::Binary)
+        ));
+
+        state.open_diff_preview("notes.md");
+        let rev2 = state.diff_preview.as_ref().unwrap().revision;
+        assert_ne!(rev1, rev2);
+        assert!(matches!(
+            state.diff_preview.as_ref().map(|p| &p.resolution),
+            Some(DiffPreviewResolution::Matched {
+                status: Change::Untracked,
+                ..
+            })
+        ));
+
+        state.open_diff_preview("src/deleted.rs");
+        assert!(matches!(
+            state.diff_preview.as_ref().map(|p| &p.resolution),
+            Some(DiffPreviewResolution::Matched {
+                status: Change::Deleted,
+                ..
+            })
+        ));
+        assert_eq!(
+            state.diff_preview_path_for(1, "/repo/wt-a"),
+            Some("src/deleted.rs")
+        );
+        assert!(state.has_protected_other_state(2, "/repo/wt-a"));
+
+        // Switching to session 2 (even in the same folder!) must NEVER show session 1's file.
+        state.bind(2, "/repo/wt-a");
+        assert!(state.diff_preview.is_none());
+        assert_eq!(state.diff_preview_path_for(2, "/repo/wt-a"), None);
+        assert_eq!(
+            state.diff_preview_path_for(1, "/repo/wt-a"),
+            Some("src/deleted.rs")
+        );
+
+        // Switching session 1 to a different worktree must NOT show wt-a's file.
+        state.bind(1, "/repo/wt-b");
+        assert!(state.diff_preview.is_none());
+        assert_eq!(state.diff_preview_path_for(1, "/repo/wt-b"), None);
+
+        // Returning to (1, "/repo/wt-a") restores target as Pending (must re-validate via status).
+        state.bind(1, "/repo/wt-a");
+        let restored = state.diff_preview.as_ref().expect("restored target");
+        assert_eq!(restored.workspace_path, "src/deleted.rs");
+        assert_eq!(restored.resolution, DiffPreviewResolution::Pending);
+        assert!(restored.diff.is_none());
+        assert_eq!(state.read_for_diff().unwrap().0, Request::Status);
+
+        // Clearing removes both live and saved entries for that session+workspace.
+        state.clear_diff_preview(1, "/repo/wt-a");
+        assert!(state.diff_preview.is_none());
+        assert_eq!(state.diff_preview_path_for(1, "/repo/wt-a"), None);
+    }
+
+    #[test]
+    fn open_diff_preview_missing_in_cache_refreshes_and_surfaces_not_git_repo_or_no_changes() {
+        let mut state = State::default();
+        state.bind(3, "/repo");
+        load(&mut state, 30, &["src/other.rs"]);
+
+        // Missing file refreshes status once and emits NoWorkingChanges when confirmed absent.
+        state.open_diff_preview("src/clean.rs");
+        assert_eq!(state.read_for_diff().unwrap().0, Request::Status);
+        state.pending = Some((31, Request::Status));
+        let notice = state.apply(
+            31,
+            Request::Status,
+            ReadResult::decode(
+                Request::Status,
+                Ok(json!({
+                    "kind": "repo", "workspacePrefix": null, "branch": "main", "oid": "abc",
+                    "detached": false, "operation": null, "conflicts": 0, "insertions": 1,
+                    "deletions": 0, "commits": [], "omitted": 0,
+                    "files": [{"path": "src/other.rs", "status": "modified", "insertions": 1, "deletions": 0}]
+                })),
+            ),
+        );
+        assert_eq!(notice, Some(TargetNotice::NoWorkingChanges));
+        assert_eq!(
+            state.diff_preview.as_ref().map(|p| &p.resolution),
+            Some(&DiffPreviewResolution::NotInWorkingTree)
+        );
+
+        // Non-Git folder transitions cleanly to NotGitRepo and emits NotGitRepo once.
+        state.open_diff_preview("README.md");
+        state.pending = Some((32, Request::Status));
+        assert_eq!(
+            state.apply(32, Request::Status, ReadResult::Status(Snapshot::Empty)),
+            Some(TargetNotice::NotGitRepo)
+        );
+        assert_eq!(
+            state.diff_preview.as_ref().map(|p| &p.resolution),
+            Some(&DiffPreviewResolution::NotGitRepo)
+        );
+    }
+
+    #[test]
+    fn prepare_for_pane_drops_conflicting_non_status_reads_between_git_and_diff() {
+        let mut state = State::default();
+        state.bind(1, "/repo");
+        load(&mut state, 40, &["src/a.rs"]);
+        state.open_diff_preview("src/a.rs");
+
+        state.pending = Some((41, Request::Branches));
+        state.prepare_for_pane(true);
+        assert!(state.pending.is_none());
+        assert_eq!(state.read_for_diff().unwrap().0, Request::PreviewDiff);
+
+        state.pending = Some((42, Request::PreviewDiff));
+        state.prepare_for_pane(false);
+        assert!(state.pending.is_none());
+
+        // Shared Request::Status is preserved across pane switches.
+        state.status = None;
+        state.pending = Some((43, Request::Status));
+        state.prepare_for_pane(true);
+        assert_eq!(state.pending, Some((43, Request::Status)));
+        state.prepare_for_pane(false);
+        assert_eq!(state.pending, Some((43, Request::Status)));
+    }
+
+    #[test]
+    fn remote_diff_uses_only_authorized_git_status_and_diff_and_respects_posix_vs_windows_case() {
+        // Remote POSIX host workspace: only `status` and `diff` actions are ever requested,
+        // and case-sensitive paths (`src/App.rs` vs `src/app.rs`) never cross-match even on Windows.
+        let mut state = State::default();
+        state.bind(1, "/srv/remote-repo");
+        state.open_diff_preview("src/app.rs");
+        let (req, status_payload) = state.read_for_diff().expect("remote status request");
+        assert_eq!(req, Request::Status);
+        assert_eq!(
+            status_payload,
+            json!({"action": "status", "project": "/srv/remote-repo"})
+        );
+        state.pending = Some((50, Request::Status));
+        let notice = state.apply(
+            50,
+            Request::Status,
+            ReadResult::decode(
+                Request::Status,
+                Ok(json!({
+                    "kind": "repo", "workspacePrefix": null, "branch": "main", "oid": "def",
+                    "detached": false, "operation": null, "conflicts": 0, "insertions": 2,
+                    "deletions": 0, "commits": [], "omitted": 0,
+                    "files": [
+                        {"path": "src/App.rs", "status": "modified", "insertions": 2, "deletions": 0}
+                    ]
+                })),
+            ),
+        );
+        assert_eq!(notice, Some(TargetNotice::NoWorkingChanges));
+        assert_eq!(
+            state.diff_preview.as_ref().map(|p| &p.resolution),
+            Some(&DiffPreviewResolution::NotInWorkingTree)
+        );
+        assert!(state.read_for_diff().is_none());
+
+        // Exact POSIX match sends only the authorized `diff` action with `oid: null`.
+        state.open_diff_preview("src/App.rs");
+        let (req, diff_payload) = state.read_for_diff().expect("remote diff request");
+        assert_eq!(req, Request::PreviewDiff);
+        assert_eq!(
+            diff_payload,
+            json!({
+                "action": "diff",
+                "project": "/srv/remote-repo",
+                "version": 50,
+                "path": "src/App.rs",
+                "oid": null
+            })
+        );
+
+        // Remote error (`operation_restricted`) fails cleanly without retry loop or poisoning Git pane.
+        state.pending = Some((51, Request::PreviewDiff));
+        assert_eq!(
+            state.apply(
+                51,
+                Request::PreviewDiff,
+                ReadResult::decode(Request::PreviewDiff, Err("operation_restricted".into())),
+            ),
+            None
+        );
+        assert!(state.diff_preview.as_ref().unwrap().diff_failed);
+        assert!(state.failure.is_none());
+        assert!(state.read_for_diff().is_none());
+
+        // Windows workspace path matches exact-first and falls back case-insensitively.
+        let mut win = State::default();
+        win.bind(2, r"C:\Work\Repo");
+        win.pending = Some((60, Request::Status));
+        win.apply(
+            60,
+            Request::Status,
+            ReadResult::decode(
+                Request::Status,
+                Ok(json!({
+                    "kind": "repo", "workspacePrefix": null, "branch": "main", "oid": "123",
+                    "detached": false, "operation": null, "conflicts": 0, "insertions": 1,
+                    "deletions": 0, "commits": [], "omitted": 0,
+                    "files": [
+                        {"path": "src/App.rs", "status": "modified", "insertions": 1, "deletions": 0}
+                    ]
+                })),
+            ),
+        );
+        win.open_diff_preview("src/app.rs");
+        assert_eq!(
+            win.diff_preview
+                .as_ref()
+                .and_then(DiffPreview::matched_repo_path),
+            Some("src/App.rs")
+        );
     }
 }

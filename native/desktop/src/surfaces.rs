@@ -8,8 +8,8 @@ use crate::{
 };
 use gpui::{
     Anchor, AnyElement, App, BoxShadow, Context, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, Role, ScrollHandle, Window, anchored, deferred, div, point, prelude::*, px,
-    relative,
+    MouseButton, Role, ScrollHandle, SharedString, Window, anchored, deferred, div, point,
+    prelude::*, px, relative,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -25,6 +25,7 @@ struct Availability {
     project: bool,
     started: bool,
     live: bool,
+    remote: bool,
     requests: bool,
     swarm: bool,
     swarm_present: bool,
@@ -32,8 +33,17 @@ struct Availability {
 }
 
 impl Pane {
-    pub(crate) fn available_in_live(self) -> bool {
-        !matches!(self, Self::Diff | Self::Deck)
+    pub(crate) fn available_in_remote(self) -> bool {
+        matches!(
+            self,
+            Self::Surfaces
+                | Self::Terminal
+                | Self::Files
+                | Self::Git
+                | Self::Diff
+                | Self::SideChat
+                | Self::Requests
+        )
     }
 }
 
@@ -93,12 +103,30 @@ impl Item {
             },
         }
     }
+}
 
-    fn position(self, index: usize) -> usize {
-        // The scroll handle addresses direct children, including group dividers
-        // and the heading above the example deck.
-        index + usize::from(index >= 3) + 2 * usize::from(self.tab == Some(Pane::Deck))
+fn has_divider_before(items: &[Item], index: usize) -> bool {
+    items
+        .get(index)
+        .is_some_and(|item| index == 3 || item.tab == Some(Pane::Deck))
+}
+
+// The scroll handle addresses direct children, including group dividers
+// and the heading above the deck entry.
+fn child_index(items: &[Item], target: usize) -> usize {
+    let mut pos = 0;
+    for i in 0..=target {
+        if has_divider_before(items, i) {
+            pos += 1;
+        }
+        if items[i].tab == Some(Pane::Deck) {
+            pos += 1;
+        }
+        if i < target {
+            pos += 1;
+        }
     }
+    pos
 }
 
 impl Availability {
@@ -111,7 +139,7 @@ impl Availability {
         push("surface-terminal", Some(Pane::Terminal), Some("T"), project);
         push("surface-browser", None, None, Some(Unsupported));
         push("surface-devices", None, None, first.or(Some(Unsupported)));
-        if self.live && !self.project {
+        if self.live && !self.remote && !self.project {
             push("surface-open-project", Some(Pane::Files), Some("F"), None);
         } else {
             push("surface-files", Some(Pane::Files), Some("F"), project);
@@ -135,13 +163,17 @@ impl Availability {
             first.or((!self.requests).then_some(Requests)),
         );
         push("surface-computer", None, None, Some(Unsupported));
-        if self.deck {
+        if self.deck && !(self.live && self.remote) {
             push("surface-deck", Some(Pane::Deck), None, None);
         }
         if self.live {
             // Keep the native picker limited to working tools. The preview's
-            // disabled page and device rows have no live panel behind them.
-            items.retain(|item| item.tab.is_some_and(Pane::available_in_live));
+            // disabled page and device rows have no live panel behind them, and
+            // remote host windows hide tools that open local machine resources.
+            items.retain(|item| {
+                item.tab
+                    .is_some_and(|tab| !self.remote || tab.available_in_remote())
+            });
         }
         items
     }
@@ -183,12 +215,8 @@ impl Surfaces {
 
     fn select(&mut self, tab: Pane, items: &[Item]) {
         self.selected = Some(tab);
-        if let Some((index, item)) = items
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.available() == Some(tab))
-        {
-            self.scroll.scroll_to_item(item.position(index));
+        if let Some(index) = items.iter().position(|item| item.available() == Some(tab)) {
+            self.scroll.scroll_to_item(child_index(items, index));
         }
     }
 }
@@ -205,16 +233,24 @@ impl Workbench {
 
     fn surface_items(&self) -> Vec<Item> {
         let session = &self.sessions[self.active];
-        let swarm_present = session.has_swarm();
-        let swarm = self.demo || swarm_present || (self.live.is_some() && session.supports_swarm());
+        let live = self.live.is_some();
+        let remote = live && self.is_remote_workspace();
+        let swarm_present = !remote && session.has_swarm();
+        let swarm = self.demo || swarm_present || (live && !remote && session.supports_swarm());
+        let deck = if live {
+            !remote && self.live_deck_available()
+        } else {
+            self.demo && session.example_artifact() == Some(ExampleArtifact::RetentionDeck)
+        };
         Availability {
             project: !session.project.trim().is_empty(),
             started: !session.messages.is_empty(),
-            live: self.live.is_some(),
+            live,
+            remote,
             requests: self.host.is_some(),
             swarm,
             swarm_present,
-            deck: self.demo && session.example_artifact() == Some(ExampleArtifact::RetentionDeck),
+            deck,
         }
         .items()
     }
@@ -242,7 +278,11 @@ impl Workbench {
                 self.layout.tabs_menu = false;
                 self.toggle_board(Some(true), window, cx);
             }
-            Pane::Files if self.live.is_some() && self.sessions[self.active].project.is_empty() => {
+            Pane::Files
+                if self.live.is_some()
+                    && !self.is_remote_workspace()
+                    && self.sessions[self.active].project.is_empty() =>
+            {
                 self.layout.tabs_menu = false;
                 self.prompt_open_project(window, cx);
             }
@@ -272,6 +312,7 @@ impl Workbench {
             || modifiers.platform
             || modifiers.alt
             || self.composer.is_composing(cx)
+            || crate::keys::is_ime_preedit(&event.keystroke)
         {
             return false;
         }
@@ -413,6 +454,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        if self.live.is_some() && !self.is_remote_workspace() {
+            self.ensure_live_artifacts_loaded(cx);
+        }
         let focus = self.surfaces.handle(cx);
         let focused = focus.is_focused(window);
         let items = self.surface_items();
@@ -480,9 +524,9 @@ impl Workbench {
                         }
                     }))
             });
-        for (index, item) in items.into_iter().enumerate() {
+        for (index, &item) in items.iter().enumerate() {
             let artifact = item.tab == Some(Pane::Deck);
-            if index == 3 || artifact {
+            if has_divider_before(&items, index) {
                 picker = picker.child(
                     div()
                         .flex_shrink_0()
@@ -523,7 +567,11 @@ impl Workbench {
         let t = self.theme;
         let tab = item.available();
         let off = item.off.map(|reason| reason.notice(t));
-        let label = item.label(t);
+        let label: SharedString = if item.tab == Some(Pane::Deck) && self.live.is_some() {
+            self.live_deck_label()
+        } else {
+            item.label(t).into()
+        };
         let selected = focused && tab.is_some() && self.surfaces.selected == tab;
         let opened = tab.is_some_and(|tab| {
             !matches!(tab, Pane::Terminal | Pane::Deck)
@@ -558,7 +606,7 @@ impl Workbench {
         } else {
             None
         };
-        let accessible = caption.map_or_else(|| label.to_owned(), |s| format!("{label} · {s}"));
+        let accessible = caption.map_or_else(|| label.to_string(), |s| format!("{label} · {s}"));
         let dim = off.is_some() && !menu;
         let mut button = test_target(row(), item.id)
             .id(item.id)
@@ -683,6 +731,7 @@ mod tests {
         project: false,
         started: false,
         live: false,
+        remote: false,
         requests: false,
         swarm: false,
         swarm_present: false,
@@ -708,10 +757,28 @@ mod tests {
         assert!(items.iter().all(|item| item.tab.is_some()));
         assert_eq!(selection(&items, None, "a"), Some(Pane::Artifacts));
         assert_eq!(selection(&items, None, "A"), Some(Pane::Artifacts));
-        assert!(Pane::Artifacts.available_in_live());
-        assert!(Pane::Swarm.available_in_live());
-        assert!(!Pane::Diff.available_in_live());
-        assert!(!Pane::Deck.available_in_live());
+        assert!(!items.iter().any(|item| item.tab == Some(Pane::Diff)));
+        assert!(!items.iter().any(|item| item.tab == Some(Pane::Deck)));
+        let with_deck = Availability {
+            live: true,
+            project: true,
+            started: true,
+            requests: true,
+            deck: true,
+            ..EMPTY
+        }
+        .items();
+        assert!(
+            with_deck
+                .iter()
+                .any(|item| item.id == "surface-deck" && item.available() == Some(Pane::Deck))
+        );
+        assert_eq!(selection(&with_deck, None, "end"), Some(Pane::Deck));
+        assert_eq!(
+            selection(&with_deck, Some(Pane::Deck), "enter"),
+            Some(Pane::Deck)
+        );
+        assert!(!with_deck.iter().any(|item| item.tab == Some(Pane::Diff)));
         let draft = Availability {
             live: true,
             requests: true,
@@ -814,10 +881,7 @@ mod tests {
         );
         assert_eq!(selection(&demo, None, "r"), None);
         assert_eq!(selection(&demo, None, "end"), Some(Pane::Deck));
-        assert_eq!(
-            demo.last().unwrap().position(demo.len() - 1),
-            demo.len() + 2
-        );
+        assert_eq!(child_index(&demo, demo.len() - 1), demo.len() + 2);
     }
 
     #[test]
@@ -869,5 +933,76 @@ mod tests {
                 .iter()
                 .any(|i| i.tab == Some(Pane::Swarm) && i.off.is_none())
         );
+    }
+
+    #[test]
+    fn remote_live_picker_keeps_remote_port_tools_and_disables_local_resources() {
+        for pane in [
+            Pane::Surfaces,
+            Pane::Terminal,
+            Pane::Files,
+            Pane::Git,
+            Pane::Diff,
+            Pane::SideChat,
+            Pane::Requests,
+        ] {
+            assert!(pane.available_in_remote(), "{pane:?} should work in remote");
+        }
+        for pane in [Pane::Board, Pane::Swarm, Pane::Artifacts, Pane::Deck] {
+            assert!(
+                !pane.available_in_remote(),
+                "{pane:?} must be disabled in remote"
+            );
+        }
+
+        let remote_ready = Availability {
+            live: true,
+            remote: true,
+            project: true,
+            started: true,
+            requests: true,
+            swarm: true,
+            swarm_present: true,
+            deck: true,
+        }
+        .items();
+        let tabs: Vec<_> = remote_ready.iter().filter_map(|i| i.tab).collect();
+        assert_eq!(
+            tabs,
+            vec![
+                Pane::Terminal,
+                Pane::Files,
+                Pane::Git,
+                Pane::SideChat,
+                Pane::Requests
+            ]
+        );
+        assert_eq!(selection(&remote_ready, None, "t"), Some(Pane::Terminal));
+        assert_eq!(selection(&remote_ready, None, "f"), Some(Pane::Files));
+        assert_eq!(selection(&remote_ready, None, "g"), Some(Pane::Git));
+        assert_eq!(selection(&remote_ready, None, "r"), Some(Pane::Requests));
+        assert_eq!(selection(&remote_ready, None, "b"), None);
+        assert_eq!(selection(&remote_ready, None, "a"), None);
+        assert!(!remote_ready.iter().any(|i| i.tab == Some(Pane::Deck)));
+        assert!(!remote_ready.iter().any(|i| i.tab == Some(Pane::Diff)));
+        assert_eq!(selection(&remote_ready, None, "home"), Some(Pane::Terminal));
+        assert_eq!(selection(&remote_ready, None, "end"), Some(Pane::Requests));
+        assert_eq!(child_index(&remote_ready, 0), 0);
+        assert_eq!(child_index(&remote_ready, 1), 1);
+        assert_eq!(child_index(&remote_ready, 2), 2);
+        assert_eq!(child_index(&remote_ready, 3), 4);
+        assert_eq!(child_index(&remote_ready, 4), 5);
+
+        let remote_draft = Availability {
+            live: true,
+            remote: true,
+            requests: true,
+            ..EMPTY
+        }
+        .items();
+        assert!(!remote_draft.iter().any(|i| i.id == "surface-open-project"));
+        assert!(remote_draft.iter().all(|i| i.available().is_none()));
+        assert_eq!(selection(&remote_draft, None, "t"), None);
+        assert_eq!(selection(&remote_draft, None, "home"), None);
     }
 }

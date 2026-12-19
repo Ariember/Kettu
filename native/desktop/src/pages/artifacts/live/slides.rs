@@ -7,10 +7,25 @@ use gpui_component::input::InputState;
 
 use crate::{
     Page, Workbench,
-    artifacts_live::{ArtifactContent, ArtifactDetail, CommentTarget, Slide},
+    artifacts_live::{
+        ArtifactContent, ArtifactDetail, CommentTarget, Slide, SlideColumn,
+        annotations::{match_slide_index, thread_numbers},
+    },
     pages::kit::{action_btn, chip_btn, empty_card, pill_badge, surface_card},
-    ui::{Theme, col, row},
+    ui::{Theme, col, icon, row},
 };
+
+use super::images::{ImageBoxSpec, ImageStore};
+
+pub(super) struct SlideCardOpts<'a> {
+    pub(super) total: usize,
+    pub(super) aspect: Option<&'a str>,
+    pub(super) stage_w: f32,
+    pub(super) presenting: bool,
+    pub(super) show_notes: bool,
+    pub(super) slide_pins: &'a [(String, usize)],
+    pub(super) image_store: ImageStore,
+}
 
 fn aspect_ratio(aspect: Option<&str>) -> f32 {
     match aspect {
@@ -19,7 +34,7 @@ fn aspect_ratio(aspect: Option<&str>) -> f32 {
     }
 }
 
-fn slide_short_title(slide: &Slide, t: Theme) -> String {
+pub(super) fn slide_short_title(slide: &Slide, t: Theme) -> String {
     if let Some(title) = slide
         .title
         .as_deref()
@@ -39,240 +54,422 @@ fn slide_short_title(slide: &Slide, t: Theme) -> String {
     }
 }
 
-fn render_slide_card(
-    slide: &Slide,
-    total: usize,
-    aspect: Option<&str>,
-    stage_w: f32,
-    presenting: bool,
-    t: Theme,
-) -> Div {
-    let ratio = aspect_ratio(aspect);
-    let min_h = (stage_w / ratio).clamp(
-        if presenting { 320.0 } else { 220.0 },
-        if presenting { 540.0 } else { 400.0 },
-    );
-    let pad = if presenting { 28.0 } else { 20.0 };
-    let title_sz = if presenting { 23.0 } else { 18.0 };
-    let body_sz = if presenting { 15.0 } else { 13.5 };
-    let body_lh = if presenting { 23.0 } else { 20.0 };
-
-    let mut card = surface_card(t)
-        .w_full()
-        .min_w_0()
-        .min_h(px(min_h))
-        .p(px(pad))
-        .gap(px(if presenting { 14.0 } else { 12.0 }))
-        .bg(t.c("bg-surface"));
-
-    let mut badges = row().flex_wrap().gap(px(6.0)).child(pill_badge(
-        format!("{} / {}", slide.index, total),
-        t.c("kind-slides-tint"),
-        t.c("kind-slides"),
-    ));
-    if let Some(asp) = aspect {
-        badges = badges.child(pill_badge(
-            asp.to_owned(),
-            t.c("bg-subtle"),
-            t.c("text-secondary"),
-        ));
-    }
-
-    card = card.child(
-        row()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .justify_between()
-            .gap(px(8.0))
-            .child(badges)
-            .child(pill_badge(
-                slide.layout.clone(),
-                t.c("bg-subtle"),
-                t.c("text-tertiary"),
-            )),
-    );
-
-    if let Some(title) = &slide.title {
-        card = card.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .whitespace_normal()
-                .text_size(px(title_sz))
-                .line_height(px(title_sz + 8.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.c("text-primary"))
-                .child(title.clone()),
-        );
-    }
-    if let Some(sub) = &slide.subtitle {
-        card = card.child(
+fn render_slide_column(column: &SlideColumn, body_sz: f32, body_lh: f32, t: Theme) -> Div {
+    let mut box_col = col()
+        .flex_1()
+        .min_w(px(140.0))
+        .p(px(12.0))
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(t.c("border-subtle"))
+        .bg(t.c("bg-app"));
+    if let Some(heading) = &column.heading {
+        box_col = box_col.child(
             div()
                 .w_full()
                 .min_w_0()
                 .whitespace_normal()
                 .text_size(px(body_sz))
                 .line_height(px(body_lh))
-                .text_color(t.c("text-secondary"))
-                .child(sub.clone()),
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.c("text-primary"))
+                .child(heading.clone()),
         );
     }
-    if let Some(quote) = &slide.quote {
-        card = card.child(
-            col()
+    if let Some(text) = &column.text {
+        box_col = box_col.child(
+            div()
                 .w_full()
                 .min_w_0()
-                .pl(px(12.0))
-                .py(px(6.0))
-                .border_l_2()
-                .border_color(t.c("kind-slides"))
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(px(body_sz + 1.5))
-                        .line_height(px(body_lh + 3.0))
-                        .text_color(t.c("text-primary"))
-                        .child(format!("“{quote}”")),
-                )
-                .when_some(slide.attribution.clone(), |el, attr| {
-                    el.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(t.c("text-tertiary"))
-                            .child(format!("— {attr}")),
-                    )
-                }),
+                .whitespace_normal()
+                .text_size(px(body_sz - 0.5))
+                .line_height(px(body_lh - 1.0))
+                .text_color(t.c("text-secondary"))
+                .child(text.clone()),
         );
     }
-    if !slide.stats.is_empty() {
-        let mut stats_row = row().w_full().flex_wrap().gap(px(10.0));
-        for stat in &slide.stats {
-            stats_row = stats_row.child(
-                col()
-                    .min_w(px(110.0))
-                    .p(px(10.0))
-                    .gap(px(2.0))
-                    .rounded(px(8.0))
-                    .bg(t.c("bg-subtle"))
-                    .child(
-                        div()
-                            .text_size(px(if presenting { 22.0 } else { 18.0 }))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("text-primary"))
-                            .child(stat.value.clone()),
+    for bullet in &column.bullets {
+        box_col = box_col.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(body_sz - 0.5))
+                .line_height(px(body_lh - 1.0))
+                .text_color(t.c("text-primary"))
+                .child(format!("• {bullet}")),
+        );
+    }
+    box_col
+}
+
+impl Workbench {
+    pub(super) fn render_slide_card(
+        &self,
+        slide: &Slide,
+        opts: SlideCardOpts<'_>,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
+        let SlideCardOpts {
+            total,
+            aspect,
+            stage_w,
+            presenting,
+            show_notes,
+            slide_pins,
+            image_store,
+        } = opts;
+        let t = self.theme;
+        let compact = !presenting && stage_w < 460.0;
+        let ratio = aspect_ratio(aspect);
+        let min_h = (stage_w / ratio).clamp(
+            if presenting {
+                320.0
+            } else if compact {
+                176.0
+            } else {
+                220.0
+            },
+            if presenting {
+                540.0
+            } else if compact {
+                300.0
+            } else {
+                400.0
+            },
+        );
+        let pad = if presenting {
+            28.0
+        } else if compact {
+            14.0
+        } else {
+            20.0
+        };
+        let title_sz = if presenting {
+            23.0
+        } else if compact {
+            15.5
+        } else {
+            18.0
+        };
+        let body_sz = if presenting {
+            15.0
+        } else if compact {
+            12.5
+        } else {
+            13.5
+        };
+        let body_lh = if presenting {
+            23.0
+        } else if compact {
+            18.5
+        } else {
+            20.0
+        };
+
+        let mut card = surface_card(t)
+            .w_full()
+            .min_w_0()
+            .min_h(px(min_h))
+            .p(px(pad))
+            .gap(px(if presenting { 14.0 } else { 12.0 }))
+            .bg(t.c("bg-surface"));
+
+        let mut badges = row().flex_wrap().gap(px(6.0)).child(pill_badge(
+            format!("{} / {}", slide.index, total),
+            t.c("kind-slides-tint"),
+            t.c("kind-slides"),
+        ));
+        if let Some(asp) = aspect {
+            badges = badges.child(pill_badge(
+                asp.to_owned(),
+                t.c("bg-subtle"),
+                t.c("text-secondary"),
+            ));
+        }
+        if !presenting && !slide_pins.is_empty() {
+            for (pin_idx, (tid, num)) in slide_pins.iter().take(6).enumerate() {
+                let target_tid = tid.clone();
+                let focused =
+                    self.live_artifacts.focused_thread_id.as_deref() == Some(tid.as_str());
+                badges = badges.child(
+                    chip_btn(
+                        ("live-slide-pin", slide.index * 16 + pin_idx),
+                        format!("#{num}"),
+                        focused,
+                        t,
                     )
-                    .when_some(stat.label.clone(), |el, label| {
-                        el.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(t.c("text-secondary"))
-                                .child(label),
-                        )
-                    }),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.locate_live_artifact_thread(&target_tid, cx);
+                    })),
+                );
+            }
+        }
+
+        card = card.child(
+            row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(8.0))
+                .child(badges)
+                .child(pill_badge(
+                    slide.layout.clone(),
+                    t.c("bg-subtle"),
+                    t.c("text-tertiary"),
+                )),
+        );
+
+        if let Some(title) = &slide.title {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(title_sz))
+                    .line_height(px(title_sz + 8.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.c("text-primary"))
+                    .child(title.clone()),
             );
         }
-        card = card.child(stats_row);
-    }
-    if !slide.bullets.is_empty() {
-        let mut list = col().w_full().min_w_0().gap(px(6.0));
-        for bullet in &slide.bullets {
-            list = list.child(
+        if let Some(sub) = &slide.subtitle {
+            card = card.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .whitespace_normal()
                     .text_size(px(body_sz))
                     .line_height(px(body_lh))
-                    .text_color(t.c("text-primary"))
-                    .child(format!("• {bullet}")),
+                    .text_color(t.c("text-secondary"))
+                    .child(sub.clone()),
             );
         }
-        card = card.child(list);
-    }
-    if !slide.columns.is_empty() || !slide.rows.is_empty() {
-        let mut tbl = col()
-            .w_full()
-            .min_w_0()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(t.c("border-subtle"))
-            .overflow_hidden();
-        if !slide.columns.is_empty() {
-            let mut hdr = row()
-                .bg(t.c("bg-subtle"))
-                .px(px(8.0))
-                .py(px(6.0))
-                .gap(px(8.0));
-            for c in &slide.columns {
-                hdr = hdr.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(56.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-primary"))
-                        .child(c.clone()),
+        if let Some(quote) = &slide.quote {
+            card = card.child(
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(12.0))
+                    .py(px(6.0))
+                    .border_l_2()
+                    .border_color(t.c("kind-slides"))
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(body_sz + 1.5))
+                            .line_height(px(body_lh + 3.0))
+                            .text_color(t.c("text-primary"))
+                            .child(format!("“{quote}”")),
+                    )
+                    .when_some(slide.attribution.clone(), |el, attr| {
+                        el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.c("text-tertiary"))
+                                .child(format!("— {attr}")),
+                        )
+                    }),
+            );
+        }
+        if !slide.stats.is_empty() {
+            let mut stats_row = row().w_full().flex_wrap().gap(px(10.0));
+            for stat in &slide.stats {
+                stats_row = stats_row.child(
+                    col()
+                        .min_w(px(110.0))
+                        .p(px(10.0))
+                        .gap(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(t.c("bg-subtle"))
+                        .child(
+                            div()
+                                .text_size(px(if presenting { 22.0 } else { 18.0 }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("text-primary"))
+                                .child(stat.value.clone()),
+                        )
+                        .when_some(stat.label.clone(), |el, label| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text-secondary"))
+                                    .child(label),
+                            )
+                        }),
                 );
             }
-            tbl = tbl.child(hdr);
+            card = card.child(stats_row);
         }
-        for r in &slide.rows {
-            let mut line = row()
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .px(px(8.0))
-                .py(px(5.0))
-                .gap(px(8.0));
-            for cell in r {
-                line = line.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(56.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(t.c("text-secondary"))
-                        .child(cell.clone()),
-                );
-            }
-            tbl = tbl.child(line);
-        }
-        card = card.child(tbl);
-    }
-    if !presenting && let Some(notes) = &slide.notes {
-        card = card.child(
-            col()
+        if slide.left_column.is_some() || slide.right_column.is_some() {
+            let mut cols_row = row()
                 .w_full()
                 .min_w_0()
-                .mt(px(4.0))
-                .pt(px(10.0))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-tertiary"))
-                        .child(t.tr("Speaker notes", "演讲备注")),
-                )
-                .child(
+                .flex_wrap()
+                .items_stretch()
+                .gap(px(10.0));
+            if let Some(left) = &slide.left_column {
+                cols_row = cols_row.child(render_slide_column(left, body_sz, body_lh, t));
+            }
+            if let Some(right) = &slide.right_column {
+                cols_row = cols_row.child(render_slide_column(right, body_sz, body_lh, t));
+            }
+            card = card.child(cols_row);
+        } else if !slide.bullets.is_empty() {
+            let mut list = col().w_full().min_w_0().gap(px(6.0));
+            for bullet in &slide.bullets {
+                list = list.child(
                     div()
                         .w_full()
                         .min_w_0()
                         .whitespace_normal()
-                        .text_size(px(12.5))
-                        .line_height(px(18.0))
-                        .text_color(t.c("text-secondary"))
-                        .child(notes.clone()),
-                ),
-        );
+                        .text_size(px(body_sz))
+                        .line_height(px(body_lh))
+                        .text_color(t.c("text-primary"))
+                        .child(format!("• {bullet}")),
+                );
+            }
+            card = card.child(list);
+        }
+        let img_prefix = match image_store {
+            ImageStore::FullPage => "live-slide-img",
+            ImageStore::DeckPane => "live-deck-slide-img",
+        };
+        if !slide.images.is_empty() {
+            let max_h = if presenting {
+                360.0
+            } else if compact {
+                190.0
+            } else {
+                260.0
+            };
+            for (img_idx, img) in slide.images.iter().enumerate() {
+                card = card.child(self.render_live_image_box_with(
+                    ImageBoxSpec {
+                        id_prefix: img_prefix,
+                        index: slide.index * 16 + img_idx,
+                        path: &img.path,
+                        alt: img.alt.as_deref(),
+                        max_h,
+                        store: image_store,
+                    },
+                    cx,
+                ));
+            }
+        } else if let Some(path) = slide.image.as_deref() {
+            let max_h = if presenting {
+                360.0
+            } else if compact {
+                190.0
+            } else {
+                260.0
+            };
+            card = card.child(self.render_live_image_box_with(
+                ImageBoxSpec {
+                    id_prefix: img_prefix,
+                    index: slide.index * 16,
+                    path,
+                    alt: slide.image_alt.as_deref(),
+                    max_h,
+                    store: image_store,
+                },
+                cx,
+            ));
+        }
+        if !slide.columns.is_empty() || !slide.rows.is_empty() {
+            let mut tbl = col()
+                .w_full()
+                .min_w_0()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .overflow_hidden();
+            if !slide.columns.is_empty() {
+                let mut hdr = row()
+                    .bg(t.c("bg-subtle"))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .gap(px(8.0));
+                for c in &slide.columns {
+                    hdr = hdr.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(56.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-primary"))
+                            .child(c.clone()),
+                    );
+                }
+                tbl = tbl.child(hdr);
+            }
+            for r in &slide.rows {
+                let mut line = row()
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .gap(px(8.0));
+                for cell in r {
+                    line = line.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(56.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(cell.clone()),
+                    );
+                }
+                tbl = tbl.child(line);
+            }
+            card = card.child(tbl);
+        }
+        if !presenting
+            && show_notes
+            && let Some(notes) = &slide.notes
+        {
+            card = card.child(
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .mt(px(4.0))
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(t.c("border-subtle"))
+                    .gap(px(3.0))
+                    .child(
+                        row()
+                            .gap(px(5.0))
+                            .child(icon("Note01Icon", 12.0, t.c("text-tertiary")))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.c("text-tertiary"))
+                                    .child(t.tr("Speaker notes", "演讲备注")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(t.c("text-secondary"))
+                            .child(notes.clone()),
+                    ),
+            );
+        }
+        card
     }
-    card
 }
 
 impl Workbench {
@@ -394,6 +591,7 @@ impl Workbench {
         slides: &[Slide],
         active: usize,
         stage_w: f32,
+        open_counts: &[usize],
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -409,6 +607,8 @@ impl Workbench {
             for (offset, slide) in chunk.iter().enumerate() {
                 let idx = row_idx * cols + offset;
                 let selected = idx == active;
+                let comment_count = open_counts.get(idx).copied().unwrap_or(0);
+                let has_img = slide.image.is_some() || !slide.images.is_empty();
                 let summary = slide
                     .subtitle
                     .as_deref()
@@ -455,11 +655,29 @@ impl Workbench {
                                     t.c("kind-slides"),
                                 ))
                                 .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(10.5))
-                                        .text_color(t.c("text-tertiary"))
-                                        .child(slide.layout.clone()),
+                                    row()
+                                        .gap(px(4.0))
+                                        .when(has_img, |el| {
+                                            el.child(icon(
+                                                "Image01Icon",
+                                                11.0,
+                                                t.c("text-tertiary"),
+                                            ))
+                                        })
+                                        .when(comment_count > 0, |el| {
+                                            el.child(pill_badge(
+                                                comment_count.to_string(),
+                                                t.c("kind-document-tint"),
+                                                t.c("kind-document"),
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(t.c("text-tertiary"))
+                                                .child(slide.layout.clone()),
+                                        ),
                                 ),
                         )
                         .child(
@@ -525,11 +743,45 @@ impl Workbench {
         let slide_count = slides.len();
         let active = self.live_artifacts.selected_slide.min(slide_count - 1);
         let active_slide = &slides[active];
+        // Preload active slide images lazily (bounded to 2 per slide).
+        let preload_paths: Vec<String> = if !active_slide.images.is_empty() {
+            active_slide
+                .images
+                .iter()
+                .take(2)
+                .map(|i| i.path.clone())
+                .collect()
+        } else {
+            active_slide.image.iter().cloned().collect()
+        };
+        for path in preload_paths {
+            if self.live_artifacts.images.entry(&path).is_none() {
+                self.request_live_artifact_image(path, cx);
+            }
+        }
+        let mut open_counts = vec![0_usize; slide_count];
+        let mut active_pins: Vec<(String, usize)> = Vec::new();
+        if let Some(threads) = &detail.comments {
+            let nums = thread_numbers(threads);
+            for thread in threads.iter().filter(|th| !th.resolved) {
+                if let Some(sidx) = match_slide_index(slides, thread) {
+                    open_counts[sidx] += 1;
+                    if sidx == active
+                        && let Some(&n) = nums.get(&thread.id)
+                    {
+                        active_pins.push((thread.id.clone(), n));
+                    }
+                }
+            }
+        }
         let grid_open = self.live_artifacts.slides_grid;
+        let show_notes = !self.live_artifacts.slides_notes_hidden;
+        let has_notes = active_slide.notes.is_some();
         let slide_target = CommentTarget::Page {
             number: active_slide.index,
             name: active_slide.title.clone(),
             text: active_slide.title.clone().unwrap_or_default(),
+            page_file: None,
         };
 
         let mut heading = row().flex_wrap().gap(px(6.0)).child(
@@ -584,6 +836,26 @@ impl Workbench {
                             cx.notify();
                         })),
                     )
+                    .when(has_notes && !grid_open, |el| {
+                        el.child(
+                            action_btn(
+                                "live-slide-notes-toggle",
+                                Some("Note01Icon"),
+                                if show_notes {
+                                    t.tr("Hide notes", "隐藏备注")
+                                } else {
+                                    t.tr("Notes", "显示备注")
+                                },
+                                show_notes,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.live_artifacts.slides_notes_hidden =
+                                    !this.live_artifacts.slides_notes_hidden;
+                                cx.notify();
+                            })),
+                        )
+                    })
                     .child(
                         action_btn(
                             "live-slide-present",
@@ -675,25 +947,25 @@ impl Workbench {
             .child(nav);
 
         if grid_open {
-            body = body.child(self.render_slides_grid(slides, active, reader_w, cx));
+            body = body.child(self.render_slides_grid(slides, active, reader_w, &open_counts, cx));
         } else {
             if slide_count > 1 {
                 let mut outline = row().w_full().min_w_0().flex_wrap().gap(px(6.0));
                 for (i, slide) in slides.iter().enumerate() {
+                    let count = open_counts.get(i).copied().unwrap_or(0);
+                    let label = if count > 0 {
+                        format!("{} ({count})", slide_short_title(slide, t))
+                    } else {
+                        slide_short_title(slide, t)
+                    };
                     outline = outline.child(
-                        chip_btn(
-                            ("live-slide-outline", i),
-                            slide_short_title(slide, t),
-                            i == active,
-                            t,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
+                        chip_btn(("live-slide-outline", i), label, i == active, t).on_click(
+                            cx.listener(move |this, _, window, cx| {
                                 this.live_artifacts.selected_slide = i;
                                 this.focus_live_slides(window, cx);
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     );
                 }
                 body = body.child(outline);
@@ -706,13 +978,18 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.focus_live_slides(window, cx);
                     }))
-                    .child(render_slide_card(
+                    .child(self.render_slide_card(
                         active_slide,
-                        *total_slides,
-                        aspect.as_deref(),
-                        reader_w,
-                        false,
-                        t,
+                        SlideCardOpts {
+                            total: *total_slides,
+                            aspect: aspect.as_deref(),
+                            stage_w: reader_w,
+                            presenting: false,
+                            show_notes,
+                            slide_pins: &active_pins,
+                            image_store: ImageStore::FullPage,
+                        },
+                        cx,
                     )),
             );
         }
@@ -745,6 +1022,22 @@ impl Workbench {
         let slide_count = slides.len();
         let active = self.live_artifacts.selected_slide.min(slide_count - 1);
         let active_slide = &slides[active];
+        let preload_paths: Vec<String> = if !active_slide.images.is_empty() {
+            active_slide
+                .images
+                .iter()
+                .take(2)
+                .map(|i| i.path.clone())
+                .collect()
+        } else {
+            active_slide.image.iter().cloned().collect()
+        };
+        for path in preload_paths {
+            if self.live_artifacts.images.entry(&path).is_none() {
+                self.request_live_artifact_image(path, cx);
+            }
+        }
+        let open_counts = vec![0_usize; slide_count];
         let grid_open = self.live_artifacts.slides_grid;
         let stage_w = inner_w.min(960.0);
 
@@ -823,19 +1116,24 @@ impl Workbench {
             );
 
         let stage_inner = if grid_open {
-            self.render_slides_grid(slides, active, stage_w, cx)
+            self.render_slides_grid(slides, active, stage_w, &open_counts, cx)
         } else {
             col()
                 .w_full()
                 .max_w(px(stage_w))
                 .mx_auto()
-                .child(render_slide_card(
+                .child(self.render_slide_card(
                     active_slide,
-                    *total_slides,
-                    aspect.as_deref(),
-                    stage_w,
-                    true,
-                    t,
+                    SlideCardOpts {
+                        total: *total_slides,
+                        aspect: aspect.as_deref(),
+                        stage_w,
+                        presenting: true,
+                        show_notes: false,
+                        slide_pins: &[],
+                        image_store: ImageStore::FullPage,
+                    },
+                    cx,
                 ))
         };
 

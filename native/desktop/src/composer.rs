@@ -1,6 +1,6 @@
 mod artifact_picker;
 mod attachments;
-pub(crate) use attachments::Submission;
+pub(crate) use attachments::{ImagePreview, Submission};
 mod builtin_commands;
 mod cache_notice;
 mod completions;
