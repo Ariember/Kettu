@@ -36,9 +36,9 @@ Kettu 现在有什么、接下来做什么。版本没有固定的发布日期�
 - [ ] 把对话导出成文件（[#1836](https://github.com/KettuAI/Kettu/issues/1836)），往项目里上传文件（[#1838](https://github.com/KettuAI/Kettu/issues/1838)），以及预览 PDF 和 Word 文件（[#1839](https://github.com/KettuAI/Kettu/issues/1839)）
 - [ ] 自己设定界面、回复和代码的字体、字重和字号（[#1841](https://github.com/KettuAI/Kettu/issues/1841)）
 
-### `rust` 分支的原生桌面界面
+### `main` 上的原生桌面界面
 
-本分支的桌面端统一使用 [Rust 和 GPUI](./native/desktop/README.md)。执行 `pnpm dev --zh` 即可在独立配置目录里使用[本机智能体](./docs/gpui-desktop.md#local-services)，执行 `pnpm package:gpui` 可打包自带运行时的桌面程序。示例会话和测试主机保持隔离。
+[Rust 和 GPUI 桌面端](./native/desktop/README.md)统一在 `main` 上开发和发布。执行 `pnpm dev --zh` 即可在独立配置目录里使用[本机智能体](./docs/gpui-desktop.md#local-services)，执行 `pnpm package:gpui` 可打包自带运行时的桌面程序。示例会话和测试主机保持隔离。
 
 - [x] 用 GPUI 实现侧边栏、会话、输入框、分屏、设置和可调宽度的工具面板。通过测试主机验证流式回复、审批、侧聊和历史消息。
 - [x] 接入现有 TypeScript 服务。选择本机项目、智能体和模型，发送消息，实时查看工具结果，允许或拒绝操作，取消正在生成的回复。重启后能重新打开已保存的会话并继续工作。

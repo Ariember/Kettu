@@ -1,6 +1,6 @@
 name: Docker
 
-# Publishes the daemon's image to GitHub's container registry, ghcr.io/kettuai/kettu, from the
+# Publishes the daemon's image to this repository's GitHub container registry from the
 # daemon packages of a release once it is published, so a draft release pushes nothing. Run it by
 # hand with a version to publish the image of an earlier release again, or after a failure.
 on:
@@ -23,6 +23,7 @@ concurrency:
 jobs:
   image:
     name: Image
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.release.assets.*.name, 'kettu-daemon-sha256sums.txt')
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
@@ -66,7 +67,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/kettuai/kettu
+          images: ghcr.io/${{ github.repository }}
           flavor: latest=false
           tags: |
             type=raw,value=${{ steps.version.outputs.version }}
@@ -94,7 +95,9 @@ jobs:
           context: tools/daemon
           file: tools/daemon/Dockerfile
           platforms: linux/amd64
-          build-args: VERSION=${{ steps.version.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            RELEASES_URL=${{ github.server_url }}/${{ github.repository }}/releases
           load: true
           tags: kettu-check
       - name: Check the daemon in the image
@@ -160,7 +163,9 @@ jobs:
           context: tools/daemon
           file: tools/daemon/Dockerfile
           platforms: linux/amd64,linux/arm64
-          build-args: VERSION=${{ steps.version.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            RELEASES_URL=${{ github.server_url }}/${{ github.repository }}/releases
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

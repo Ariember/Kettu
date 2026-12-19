@@ -36,9 +36,9 @@ Asked for and being weighed. A thumbs-up on the issue helps:
 - [ ] Exporting a conversation to a file ([#1836](https://github.com/KettuAI/Kettu/issues/1836)), uploading files into a project ([#1838](https://github.com/KettuAI/Kettu/issues/1838)) and previewing PDF and Word files ([#1839](https://github.com/KettuAI/Kettu/issues/1839))
 - [ ] Your own font, weight and size for the interface, replies and code ([#1841](https://github.com/KettuAI/Kettu/issues/1841))
 
-### Native desktop interface on the `rust` branch
+### Native desktop interface on `main`
 
-The [GPUI desktop](./native/desktop/README.md) is the only desktop client on this branch. Start `pnpm dev` for [local agents](./docs/gpui-desktop.md#local-services) in a separate persistent profile. `pnpm package:gpui` bundles the runtime. Sample sessions and the test host stay isolated.
+The [GPUI desktop](./native/desktop/README.md) is developed and released directly on `main`. Start `pnpm dev` for [local agents](./docs/gpui-desktop.md#local-services) in a separate persistent profile. `pnpm package:gpui` bundles the runtime. Sample sessions and the test host stay isolated.
 
 - [x] Build the native sidebar, conversation, composer, split panes, settings and resizable tool panel. Exercise streaming, approvals, side chat and history with the test host.
 - [x] Connect the existing TypeScript services. Choose a local project, agent and model, send a prompt, see live tool results, approve or deny actions and cancel a turn. Reopen the saved session after a restart and continue working.

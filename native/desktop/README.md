@@ -1,6 +1,6 @@
 # Kettu desktop in GPUI
 
-This is the native workbench on the local `rust` branch. GPUI draws the window, editor input, conversation, menus, panels and settings.
+Develop the native workbench directly on `main`. GPUI draws the window, editor input, conversation, menus, panels and settings. See [desktop releases](../../CONTRIBUTING.md#desktop-releases) for packaging on GitHub Actions.
 
 Use `pnpm desktop --zh` for a [local agent session](../../docs/gpui-desktop.md#local-services) in a separate GPUI profile. Use `pnpm package:gpui` to build a desktop folder that runs outside the checkout. `pnpm dev` and `pnpm preview` also start the native desktop with local services.
 

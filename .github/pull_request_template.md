@@ -19,7 +19,7 @@ Closes #
 
 ## Checklist
 
-- [ ] Base branch is `dev` (not `main`)
+- [ ] Base branch is `main`
 - [ ] PR title follows Conventional Commits 1.0.0 in English (e.g. `fix: ...`)
 - [ ] UI changes include **Before & After comparison screenshots / recording** (or N/A)
 - [ ] Logic / behavior changes clearly explain **how it works** and **end-to-end verification results**

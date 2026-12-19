@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   pr-guard:
-    uses: KettuAI/.github/.github/workflows/pr-guard.yml@main
-    with:
-      expected_base: dev
-      allow_release_promotion: true
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check the target branch
+        run: |
+          if [ "$GITHUB_BASE_REF" != main ]; then
+            echo "::error::Open pull requests against main."
+            exit 1
+          fi

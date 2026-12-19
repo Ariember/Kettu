@@ -1,26 +1,39 @@
 name: Release
 
-# Each native runner builds and checks a standalone desktop archive. Once all builds and tests
-# pass, a versioned run on main uploads the assets to a draft. Publishing the draft creates the
-# tag and starts docker.yml. A run without a version checks the build and signing only.
+# Only full-signed distributes daemon updates and native plugin manifests.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version to release, such as 0.0.4; empty to only check
+        description: Version like 1.2.3 (leave empty for a build check)
         type: string
         default: ''
-      notes:
-        description: Release notes, needed with a version
-        type: string
-        default: ''
-      channel:
-        description: Release channel for the draft (beta creates a prerelease draft, stable creates a regular draft)
+      target:
+        description: Desktop target (full-signed also requires the release signing key)
         type: choice
         options:
-          - beta
-          - stable
-        default: beta
+          - win32-x64
+          - win32-arm64
+          - darwin-arm64
+          - darwin-x64
+          - linux-x64
+          - linux-arm64
+          - all
+          - full-signed
+        default: win32-x64
+      channel:
+        description: Stable release or beta prerelease
+        type: choice
+        options: [stable, beta]
+        default: stable
+      notes:
+        description: Optional release notes
+        type: string
+        default: ''
+      publish:
+        description: Publish immediately after upload (otherwise leave a draft)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,44 +44,10 @@ concurrency:
 
 jobs:
   version:
-    name: Version
+    name: Check release inputs
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - name: Check the version
-        if: inputs.version != ''
-        env:
-          VERSION: ${{ inputs.version }}
-          NOTES: ${{ inputs.notes }}
-        run: |
-          if [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "A release is built from main, not $GITHUB_REF" >&2
-            exit 1
-          fi
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Version $VERSION is not X.Y.Z" >&2
-            exit 1
-          fi
-          if [ -z "$NOTES" ]; then
-            echo "A release needs its notes" >&2
-            exit 1
-          fi
-          # 2 means no such tag; anything else is a tag already there or a failed lookup.
-          status=0
-          git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/v$VERSION" > /dev/null || status=$?
-          if [ "$status" != 2 ]; then
-            echo "v$VERSION is already tagged, or the tags could not be read" >&2
-            exit 1
-          fi
-
-  # Only the protocol bridge uses Developer ID signing. Reject incomplete credentials up front.
-  mac-signing:
-    name: macOS protocol bridge signing
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
     outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
       signed: ${{ steps.decide.outputs.signed }}
       notarize: ${{ steps.decide.outputs.notarize }}
     steps:
@@ -76,7 +55,34 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - id: plan
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ inputs.target }}
+          CHANNEL: ${{ inputs.channel }}
+          PUBLISH: ${{ inputs.publish }}
+          HAS_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
+          WINDOWS_RUNNER: ${{ vars.WINDOWS_RUNNER }}
+          MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+          LINUX_RUNNER: ${{ vars.LINUX_RUNNER }}
+          LINUX_ARM_RUNNER: ${{ vars.LINUX_ARM_RUNNER }}
+        run: node tools/workflow/release.mjs plan
+      - name: Reject existing tags
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          status=0
+          git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null || status=$?
+          if [ "$status" = 0 ]; then
+            echo "::error::v$VERSION already exists. Choose a new version."
+            exit 1
+          elif [ "$status" != 2 ]; then
+            echo "::error::Could not check tags on origin."
+            exit 1
+          fi
       - id: decide
+        if: inputs.target == 'full-signed'
         run: node tools/workflow/mac-signing.mjs
         # Only whether each secret is set reaches this job, never its value.
         env:
@@ -91,26 +97,10 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
-    needs: [version, mac-signing]
+    needs: version
     strategy:
       fail-fast: false
-      matrix:
-        # Each architecture builds on its own runner, so node-pty is compiled or picked for the
-        # machine that tests it. The *_RUNNER repository variables, when set, replace GitHub's
-        # runners; Intel macOS and Arm Windows keep GitHub's.
-        include:
-          - os: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
-            target: darwin-arm64
-          - os: macos-15-intel
-            target: darwin-x64
-          - os: ${{ vars.WINDOWS_RUNNER || 'windows-latest' }}
-            target: win32-x64
-          - os: windows-11-arm
-            target: win32-arm64
-          - os: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-            target: linux-x64
-          - os: ${{ vars.LINUX_ARM_RUNNER || 'ubuntu-24.04-arm' }}
-            target: linux-arm64
+      matrix: ${{ fromJSON(needs.version.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -154,12 +144,12 @@ jobs:
         run: node tools/install/device-helpers.mjs
       # Keep the Linux daemon's glibc 2.28 baseline even when building on Ubuntu 24.04.
       - name: Build glibc 2.28 node-pty for Linux
-        if: runner.os == 'Linux'
+        if: inputs.target == 'full-signed' && runner.os == 'Linux'
         run: node tools/daemon/build-pty-linux.mjs --node-out "$RUNNER_TEMP/daemon-node"
       # After the helpers, which the daemon's package carries beside it.
       # It has no Intel macOS package; the Intel build ships the desktop app only.
       - name: Package the daemon
-        if: runner.os != 'Windows' && matrix.target != 'darwin-x64'
+        if: inputs.target == 'full-signed' && runner.os != 'Windows' && matrix.target != 'darwin-x64'
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
@@ -177,7 +167,7 @@ jobs:
           path: dist/Kettu-GPUI-${{ matrix.target }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}
           compression-level: 0
           if-no-files-found: error
-      - if: runner.os != 'Windows' && matrix.target != 'darwin-x64'
+      - if: inputs.target == 'full-signed' && runner.os != 'Windows' && matrix.target != 'darwin-x64'
         uses: actions/upload-artifact@v7
         with:
           name: release-daemon-${{ matrix.os }}
@@ -188,12 +178,13 @@ jobs:
   # signing and notarization of the macOS binaries. The manifest pins the bridge's own version.
   protocol-bridge:
     name: Protocol bridge
-    needs: [version, mac-signing]
+    needs: version
+    if: inputs.target == 'full-signed'
     runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
     permissions:
       contents: read
     env:
-      MAC_SIGNED: ${{ needs.mac-signing.outputs.signed == 'true' }}
+      MAC_SIGNED: ${{ needs.version.outputs.signed == 'true' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -216,7 +207,7 @@ jobs:
           done
           ls -l protocol-bridge
       - name: Write the App Store Connect API key
-        if: env.MAC_SIGNED == 'true' && needs.mac-signing.outputs.notarize == 'api-key'
+        if: env.MAC_SIGNED == 'true' && needs.version.outputs.notarize == 'api-key'
         run: |
           (umask 077 && printf '%s\n' "$APPLE_API_KEY" > "$RUNNER_TEMP/notarization-key.p8")
           if ! grep -q -- '-----BEGIN PRIVATE KEY-----' "$RUNNER_TEMP/notarization-key.p8"; then
@@ -235,12 +226,12 @@ jobs:
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_API_KEY: ${{ needs.mac-signing.outputs.notarize == 'api-key' && format('{0}/notarization-key.p8', runner.temp) || '' }}
-          APPLE_API_KEY_ID: ${{ needs.mac-signing.outputs.notarize == 'api-key' && secrets.APPLE_API_KEY_ID || '' }}
-          APPLE_API_ISSUER: ${{ needs.mac-signing.outputs.notarize == 'api-key' && secrets.APPLE_API_ISSUER || '' }}
-          APPLE_ID: ${{ needs.mac-signing.outputs.notarize == 'apple-id' && secrets.APPLE_ID || '' }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ needs.mac-signing.outputs.notarize == 'apple-id' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ needs.mac-signing.outputs.notarize == 'apple-id' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_API_KEY: ${{ needs.version.outputs.notarize == 'api-key' && format('{0}/notarization-key.p8', runner.temp) || '' }}
+          APPLE_API_KEY_ID: ${{ needs.version.outputs.notarize == 'api-key' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ needs.version.outputs.notarize == 'api-key' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_ID: ${{ needs.version.outputs.notarize == 'apple-id' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ needs.version.outputs.notarize == 'apple-id' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ needs.version.outputs.notarize == 'apple-id' && secrets.APPLE_TEAM_ID || '' }}
       - uses: actions/upload-artifact@v7
         with:
           name: release-protocol-bridge
@@ -248,6 +239,7 @@ jobs:
           if-no-files-found: error
 
   test:
+    needs: version
     name: Test
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
@@ -260,6 +252,7 @@ jobs:
           node-version: 24
           cache: pnpm
       - uses: actions/setup-go@v7
+        if: inputs.target == 'full-signed'
         with:
           go-version-file: native/bridge/go.mod
           cache-dependency-path: native/bridge/go.sum
@@ -268,13 +261,19 @@ jobs:
         run: bash tools/workflow/gpui-linux-deps.sh
       - run: pnpm install --frozen-lockfile
       - name: Test the protocol bridge helper
+        if: inputs.target == 'full-signed'
         working-directory: native/bridge
         run: go test -race ./...
       - run: pnpm test
       - run: pnpm test:gpui
 
   publish:
-    needs: [mac-signing, build, protocol-bridge, test]
+    needs: [version, build, protocol-bridge, test]
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' &&
+      needs.test.result == 'success' &&
+      ((inputs.target == 'full-signed' && needs.protocol-bridge.result == 'success') ||
+       (inputs.target != 'full-signed' && inputs.version != '' && needs.protocol-bridge.result == 'skipped'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -297,19 +296,20 @@ jobs:
         with:
           path: artifacts
           pattern: release-*
-      - name: Collect release assets
+      - name: Collect the selected desktop archives
+        env:
+          MATRIX: ${{ needs.version.outputs.matrix }}
         run: |
           mkdir release
-          # Require both architectures of each platform. These are unsigned directory archives.
-          for arch in x64 arm64; do
-            for platform in darwin linux win32; do
-              target="$platform-$arch"
-              extension=tar.gz
-              if [ "$platform" = win32 ]; then extension=zip; fi
-              cp "artifacts/release-gpui-$target/Kettu-GPUI-$target.$extension" release/
-            done
+          for target in $(jq -r '.include[].target' <<< "$MATRIX"); do
+            extension=tar.gz
+            if [[ "$target" == win32-* ]]; then extension=zip; fi
+            cp "artifacts/release-gpui-$target/Kettu-GPUI-$target.$extension" release/
           done
           (cd release && sha256sum Kettu-GPUI-* > sha256sums.txt)
+      - name: Collect daemon and protocol bridge assets
+        if: inputs.target == 'full-signed'
+        run: |
           # The daemon's packages, with one list of their checksums for the install script.
           cp artifacts/*/kettu-daemon-*.tar.gz tools/daemon/install.sh release/
           cat artifacts/*/kettu-daemon-*.tar.gz.sha256 > release/kettu-daemon-sha256sums.txt
@@ -328,6 +328,7 @@ jobs:
           fi
           ls -l release
       - name: Sign the daemon install script, checksums and native plugin manifest
+        if: inputs.target == 'full-signed'
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           VERSION: ${{ inputs.version }}
@@ -339,36 +340,13 @@ jobs:
             --version "$release_version" \
             --bridge-dir artifacts/release-protocol-bridge \
             --out release/native-plugins-manifest.json
-      # A draft creates no tag: publishing it tags the commit it targets. A run after a fix moves the
-      # draft to the newer commit.
-      - name: Upload to a draft release
+      - name: Upload a draft and optionally publish it
         if: inputs.version != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
           NOTES: ${{ inputs.notes }}
           CHANNEL: ${{ inputs.channel }}
-        run: |
-          tag="v$VERSION"
-          channel="${CHANNEL:-beta}"
-          prerelease_flag=()
-          if [ "$channel" = beta ]; then
-            prerelease_flag=(--prerelease)
-          fi
-          draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)"
-          if [ -z "$draft" ]; then
-            gh release create "$tag" release/* --draft "${prerelease_flag[@]}" --target "$GITHUB_SHA" \
-              --title "Kettu $VERSION" --notes "$NOTES"
-          elif [ "$draft" = true ]; then
-            if [ "$channel" = beta ]; then
-              gh release edit "$tag" --prerelease --target "$GITHUB_SHA" --notes "$NOTES"
-            else
-              gh release edit "$tag" --prerelease=false --target "$GITHUB_SHA" --notes "$NOTES"
-            fi
-            gh release upload "$tag" release/* --clobber
-          else
-            # Publishing created its tag, which a draft again could not move.
-            echo "Release $tag is published; release the fix as a new version" >&2
-            exit 1
-          fi
+          PUBLISH: ${{ inputs.publish }}
+        run: node tools/workflow/release.mjs upload

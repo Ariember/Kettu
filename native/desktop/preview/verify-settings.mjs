@@ -37,6 +37,7 @@ const suites = [
   'live-artifact-sharing',
   'live-diagnostics',
   'package-cua-driver',
+  'package-release',
   'package-web',
 ]
 

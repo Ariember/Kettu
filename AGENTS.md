@@ -10,7 +10,7 @@ Kettu is a workbench for terminal coding agents. The [native desktop](./native/d
 
 ### Native desktop work
 
-- Work on the local `rust` branch for the migration. Check the current branch and `git status --short` before editing. Preserve existing work, keep `main` unchanged and review the diff before handing it back.
+- Develop, commit and release directly on `main`, including Rust and GPUI changes. The migration branch `rust` is retired. Check the current branch and `git status --short` before editing, preserve existing work and review the diff before handing it back.
 - Draw the desktop UI in GPUI. Use the shared theme tokens, translations and workbench images as visual references.
 - Reuse the existing TypeScript services and their host contract. The side browser remains out of scope for the native desktop.
 - Keep the demo and `--test-host` isolated. Real service access must be explicit. Let the host own credentials and persisted sessions, surface connection failures and never substitute a simulated answer for a failed request.

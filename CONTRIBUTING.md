@@ -2,9 +2,24 @@
 
 [简体中文](./CONTRIBUTING.zh-CN.md)
 
-Thanks for helping shape Kettu.
+## Working in this fork
 
-## How to contribute
+Use `main` for all development, commits, pull requests and releases, including Rust and GPUI. The former `rust` migration branch is retired. See [Run from source](#run-from-source) and [AGENTS.md](./AGENTS.md) for local checks.
+
+### Desktop releases
+
+1. Push the tested commit to `main`. Open [Actions → Release](https://github.com/Ariember/Kettu/actions/workflows/release.yml), select **Run workflow** and choose `main`.
+2. Enter a new `version` such as `1.2.3`. The workflow sets the version in the build checkout and targets that commit with `v1.2.3`. Leave it empty with `publish` unchecked to test the build and download the run's artifacts.
+3. Choose `target`. The default is `win32-x64`. Select another platform and architecture or `all` for all six desktop archives. Choose `stable` or `beta` (prerelease) and optionally fill in `notes`.
+4. Run the workflow. By default, review the archives and `sha256sums.txt` in the [release draft](https://github.com/Ariember/Kettu/releases), then select **Publish release**. Check `publish` when starting the run to publish automatically after the tests and uploads succeed.
+
+You can rerun a draft with the same targets. A run stops if the tag exists or the draft contains unexpected assets. Use a new version for a published fix.
+
+Desktop archives are unsigned and use the workflow's built-in GitHub token. Only `full-signed` adds daemon packages, the protocol bridge and signed update files. It requires `UPDATE_SIGNING_KEY` matching the trusted release key. Desktop-only releases skip the daemon image.
+
+## Contributing upstream
+
+The following issue, `dev` branch, review and CLA instructions apply only to [KettuAI/Kettu](https://github.com/KettuAI/Kettu).
 
 Starting with v0.2, Kettu welcomes community pull requests alongside bug reports and feature ideas. Every pull request is reviewed and approved by the maintainer (`@Amigoer`) before merge.
 
@@ -19,7 +34,7 @@ Starting with v0.2, Kettu welcomes community pull requests alongside bug reports
 
 ### Pull request workflow
 
-1. Fork this repository and branch from **`dev`** (never from `main`).
+1. Fork KettuAI/Kettu and branch from upstream **`dev`**.
 2. Keep changes focused on one issue and follow the engineering, UI stack, and security rules in [AGENTS.md](./AGENTS.md).
 3. Run the local checks before marking the PR ready for review:
 

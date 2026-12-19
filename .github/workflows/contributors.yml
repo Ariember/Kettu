@@ -2,7 +2,7 @@ name: Update contributors
 
 # 汇总 Kettu 全公开生态仓库（桌面端、iOS、Android、鸿蒙、自建中继、插件、工作流、主题等）的
 # 代码提交、已合并 PR 与被采纳/已解决公开 Issue，按综合贡献值刷新 README.md 与 README.zh-CN.md 中的贡献者墙。
-# 遵守 dev -> main 晋升流程，基于 dev 分支通过独立分支提 PR 更新，而非直接面向 main。
+# Propose contributor updates against main.
 on:
   schedule:
     - cron: '0 2 * * 1'
@@ -23,6 +23,7 @@ concurrency:
 jobs:
   update:
     name: Refresh README contributors wall
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'KettuAI/Kettu'
     runs-on: ubuntu-24.04
     permissions:
       checks: read
@@ -40,9 +41,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: dev
+          ref: main
           # Prefer CONTRIBUTORS_TOKEN over github.token so pushes and PR creation emit events
-          # that trigger required CI checks on dev.
+          # that trigger required CI checks on main.
           token: ${{ secrets.CONTRIBUTORS_TOKEN || github.token }}
       - uses: actions/setup-node@v7
         with:
@@ -69,7 +70,7 @@ jobs:
           HAS_CONTRIBUTORS_TOKEN: ${{ secrets.CONTRIBUTORS_TOKEN != '' }}
         run: |
           branch="chore/update-contributors"
-          base_branch="dev"
+          base_branch="main"
           used_custom_token="$HAS_CONTRIBUTORS_TOKEN"
           token_lacked_write=false
           git config user.name "github-actions[bot]"

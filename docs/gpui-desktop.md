@@ -1,6 +1,6 @@
 # A native desktop interface for Kettu
 
-Migration plan for the `rust` branch · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md)
+Development and releases on `main` · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md)
 
 The [GPUI](https://github.com/zed-industries/gpui) desktop runs local agents and restores conversations in an independent profile. It can run from [an unpacked desktop folder](../native/desktop/README.md#package-the-desktop) with a bundled Node host. Beyond local chat, `--live` connects the main workbench pages (Overview, Tasks, Artifacts, Routines, Marketplace, Workflows, Bots, Remote Desktop, Usage and Settings), project and worktree tools (Files, Git & PRs, Diff, Terminal) and the Board, Artifacts, Deck, Devices and Swarm side panels. The native desktop excludes the side browser and does not provide full web browsing or control.
 

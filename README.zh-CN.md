@@ -22,7 +22,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/KettuAI/Kettu/releases/latest"><img src="https://img.shields.io/github/v/release/KettuAI/Kettu?include_prereleases&label=%E7%89%88%E6%9C%AC&style=flat-square&labelColor=27272a&color=fa5615" alt="最新版本"></a>
+  <a href="https://github.com/Ariember/Kettu/releases"><img src="https://img.shields.io/github/v/release/Ariember/Kettu?include_prereleases&label=%E7%89%88%E6%9C%AC&style=flat-square&labelColor=27272a&color=fa5615" alt="最新版本"></a>
   <a href="https://github.com/KettuAI/Kettu/releases"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fdownload.kettu.sh%2Fbadges%2Fdownloads.json&label=%E4%B8%8B%E8%BD%BD%E9%87%8F&style=flat-square&labelColor=27272a&color=52525b" alt="总下载量"></a>
   <a href="#支持的-agent"><img src="https://img.shields.io/badge/Agent-49-52525b?style=flat-square&labelColor=27272a" alt="支持 49 款 Agent"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/KettuAI/Kettu?label=%E8%AE%B8%E5%8F%AF%E8%AF%81&style=flat-square&labelColor=27272a&color=52525b" alt="开源许可证"></a>
@@ -49,7 +49,9 @@
 
 ## 下载与安装
 
-**`rust` 分支仅提供原生桌面客户端。** 按[开发环境说明](./native/desktop/README.md#run)装好工具，执行 `pnpm install --frozen-lockfile`，再运行 `pnpm dev --zh`。Rust 和 GPUI 负责桌面界面，Node.js 服务连接本机智能体。执行 `pnpm package:gpui` 可生成自带运行时的独立目录。桌面端使用独立配置，暂不支持侧边浏览器。详见[本分支的桌面功能和验证说明](./docs/gpui-desktop.md)。
+**本仓库的原生桌面端统一在 `main` 上开发和发布。** 从 [Releases](https://github.com/Ariember/Kettu/releases) 下载对应平台的压缩包，完整解压后运行，保留可执行文件旁的 `runtime` 目录。这些独立构建的桌面包未经签名。
+
+从源码运行时，先按[开发环境说明](./native/desktop/README.md#run)装好工具，执行 `pnpm install --frozen-lockfile`，再运行 `pnpm dev --zh`。桌面端采用 Rust 和 GPUI，使用独立配置，Node.js 服务连接本机智能体。执行 `pnpm package:gpui` 可生成自带运行时的独立目录。详见[桌面功能和验证说明](./docs/gpui-desktop.md)和[发版步骤](./CONTRIBUTING.zh-CN.md#发布桌面版)。
 
 ### 上游版本下载
 

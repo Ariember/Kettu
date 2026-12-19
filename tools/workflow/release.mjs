@@ -1,0 +1,101 @@
+// @ts-check
+import { execFileSync } from 'node:child_process'
+import { appendFileSync, readdirSync } from 'node:fs'
+
+/** @param {NodeJS.ProcessEnv} env */
+export function releasePlan(env) {
+  const { GITHUB_REF, VERSION = '', TARGET, CHANNEL, PUBLISH } = env
+  if (GITHUB_REF !== 'refs/heads/main') throw new Error('Run Release from main')
+  if (VERSION && !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(VERSION)) {
+    throw new Error('Enter a version like 1.2.3 without the v prefix')
+  }
+  if (!['true', 'false'].includes(PUBLISH ?? '') || (!VERSION && PUBLISH === 'true')) {
+    throw new Error('Publishing requires a version')
+  }
+  if (CHANNEL !== 'stable' && CHANNEL !== 'beta') throw new Error('Unknown release channel')
+
+  // Each runner packages its own Node runtime and native node-pty binding.
+  const runners = {
+    'win32-x64': env.WINDOWS_RUNNER || 'windows-latest',
+    'win32-arm64': 'windows-11-arm',
+    'darwin-arm64': env.MACOS_RUNNER || 'macos-latest',
+    'darwin-x64': 'macos-15-intel',
+    'linux-x64': env.LINUX_RUNNER || 'ubuntu-24.04',
+    'linux-arm64': env.LINUX_ARM_RUNNER || 'ubuntu-24.04-arm',
+  }
+  const full = TARGET === 'full-signed'
+  if (full && env.HAS_SIGNING_KEY !== 'true') {
+    throw new Error('full-signed requires UPDATE_SIGNING_KEY. Choose all for desktop archives.')
+  }
+  const include = Object.entries(runners)
+    .filter(([target]) => full || TARGET === 'all' || target === TARGET)
+    .map(([target, os]) => ({ target, os }))
+  if (!include.length) throw new Error('Unknown desktop target')
+  return { include }
+}
+
+/**
+ * A retry can finish an interrupted upload, but changing platforms in a draft
+ * would leave old binaries next to the new checksums.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string[]} files
+ * @param {(args: string[]) => string} run
+ */
+export function uploadRelease(env, files, run) {
+  const { VERSION, GITHUB_SHA, CHANNEL, NOTES, PUBLISH } = env
+  if (!VERSION || !GITHUB_SHA || !files.includes('sha256sums.txt')) {
+    throw new Error('Missing release version, commit or checksums')
+  }
+  const tag = 'v' + VERSION
+  const paths = files.map((name) => 'release/' + name)
+  // A failed API request must stop the run, even when creating the first release.
+  const match = run([
+    'api',
+    '--paginate',
+    'repos/{owner}/{repo}/releases?per_page=100',
+    '--jq',
+    `.[] | select(.tag_name == ${JSON.stringify(tag)}) | {draft, assets: [.assets[].name]} | @json`,
+  ])
+  /** @type {{draft: boolean, assets: string[]} | undefined} */
+  const previous = match ? JSON.parse(match) : undefined
+  if (previous && !previous.draft) throw new Error('Already published. Choose a new version.')
+  if (previous?.assets.some((name) => !files.includes(name))) {
+    throw new Error('The draft has other assets. Review it or choose another version.')
+  }
+  const notes =
+    NOTES?.trim() ||
+    'Extract the entire archive and keep the runtime folder next to the executable.'
+  const options = [
+    '--target',
+    GITHUB_SHA,
+    '--title',
+    'Kettu GPUI ' + VERSION,
+    '--notes',
+    `Independent desktop build from ${env.GITHUB_REPOSITORY}. Desktop archives are unsigned.\n\n${notes}`,
+    '--prerelease=' + (CHANNEL === 'beta'),
+  ]
+  if (previous) {
+    run(['release', 'edit', tag, ...options])
+    run(['release', 'upload', tag, ...paths, '--clobber'])
+  } else {
+    run(['release', 'create', tag, '--draft', ...options, ...paths])
+  }
+  if (PUBLISH === 'true') run(['release', 'edit', tag, '--draft=false'])
+}
+
+/** @param {string[]} args */
+function gh(args) {
+  return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim()
+}
+
+if (import.meta.main) {
+  const { GITHUB_OUTPUT } = process.env
+  if (process.argv[2] === 'plan' && GITHUB_OUTPUT) {
+    const matrix = releasePlan(process.env)
+    appendFileSync(GITHUB_OUTPUT, `matrix=${JSON.stringify(matrix)}\n`)
+  } else if (process.argv[2] === 'upload') {
+    uploadRelease(process.env, readdirSync('release'), gh)
+  } else {
+    throw new Error('Expected plan or upload with the GitHub Actions release environment')
+  }
+}

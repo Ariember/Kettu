@@ -22,7 +22,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/KettuAI/Kettu/releases/latest"><img src="https://img.shields.io/github/v/release/KettuAI/Kettu?include_prereleases&label=release&style=flat-square&labelColor=27272a&color=fa5615" alt="Latest release"></a>
+  <a href="https://github.com/Ariember/Kettu/releases"><img src="https://img.shields.io/github/v/release/Ariember/Kettu?include_prereleases&label=release&style=flat-square&labelColor=27272a&color=fa5615" alt="Latest release"></a>
   <a href="https://github.com/KettuAI/Kettu/releases"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fdownload.kettu.sh%2Fbadges%2Fdownloads.json&label=downloads&style=flat-square&labelColor=27272a&color=52525b" alt="Downloads"></a>
   <a href="#agents"><img src="https://img.shields.io/badge/agents-49-52525b?style=flat-square&labelColor=27272a" alt="49 coding agents"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/KettuAI/Kettu?style=flat-square&labelColor=27272a&color=52525b" alt="License"></a>
@@ -49,7 +49,9 @@
 
 ## Download & Install
 
-**The `rust` branch ships only the native desktop client.** Install [the prerequisites](./native/desktop/README.md#run), run `pnpm install --frozen-lockfile`, then `pnpm dev`. The desktop uses Rust and GPUI with a Node.js host for local agents. Build an unpacked desktop for this computer with `pnpm package:gpui`. It uses a separate profile. The side browser is deferred. See [desktop features and checks](./docs/gpui-desktop.md) for this branch.
+**This fork develops and releases the native desktop on `main`.** Download the archive for your platform from [Releases](https://github.com/Ariember/Kettu/releases), extract the entire folder and keep `runtime` next to the executable. These are independent, unsigned builds.
+
+To build from source, install [the prerequisites](./native/desktop/README.md#run), run `pnpm install --frozen-lockfile`, then `pnpm dev`. The desktop uses Rust and GPUI with a Node.js host for local agents and a separate profile. Run `pnpm package:gpui` to build an unpacked desktop for this computer. See [desktop features and checks](./docs/gpui-desktop.md) and [how to release](./CONTRIBUTING.md#desktop-releases).
 
 ### Upstream downloads
 

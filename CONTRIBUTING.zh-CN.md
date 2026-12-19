@@ -2,9 +2,24 @@
 
 [English](./CONTRIBUTING.md)
 
-感谢你帮助打磨 Kettu。
+## 本仓库的开发方式
 
-## 如何参与
+所有开发、提交、合并请求和发版都使用 `main`，包括 Rust 和 GPUI。原迁移分支 `rust` 已停用，无需切换或重新创建。开发环境和检查命令见[源码运行说明](./CONTRIBUTING.md#run-from-source)和 [AGENTS.md](./AGENTS.md)。
+
+### 发布桌面版
+
+1. 把验证过的提交推到 `main`，打开 [Actions → Release](https://github.com/Ariember/Kettu/actions/workflows/release.yml)，点击 **Run workflow**，选择 `main`。
+2. 在 `version` 填入新版本号，例如 `1.2.3`。工作流只在构建目录中设置版本号，发布时为该提交打上 `v1.2.3` 标签。只想试打包时，留空版本号并保持 `publish` 未勾选，在运行记录里下载构建产物。
+3. `target` 默认是 `win32-x64`，也可选择其他平台和架构，或选择 `all` 构建全部六个桌面包。`channel` 选正式版 `stable` 或预发布版 `beta`，发布说明 `notes` 可留空。
+4. 运行工作流。默认生成[发布草稿](https://github.com/Ariember/Kettu/releases)，核对压缩包和 `sha256sums.txt` 后点击 **Publish release**。如需测试和上传成功后自动发布，在启动时勾选 `publish`。
+
+草稿可以用同一组目标重新构建。标签已存在或草稿中有本次构建未包含的附件时，工作流会停止。修复已发布版本时请使用新版本号。
+
+桌面包未经签名，发布只用工作流内置的 GitHub 令牌。仅 `full-signed` 额外生成守护进程、协议桥和签名更新文件，要求配置与受信任公钥匹配的 `UPDATE_SIGNING_KEY`。只发桌面包时会跳过守护进程镜像。
+
+## 向上游贡献
+
+以下关于 Issue、`dev` 分支、审批和 CLA 的要求仅适用于向 [KettuAI/Kettu](https://github.com/KettuAI/Kettu) 贡献。
 
 从 v0.2 起，Kettu 正式欢迎社区提交 Pull Request、Bug 反馈与功能建议。**所有 Pull Request 均须经过维护者（`@Amigoer`）Code Review 批准且通过检查后才能合并。**
 
@@ -19,7 +34,7 @@
 
 ### Pull Request 提交流程
 
-1. Fork 本仓库，并从 **`dev`** 分支切出特性/修复分支（切勿基于 `main`）。
+1. Fork KettuAI/Kettu，并从上游 **`dev`** 分支切出特性或修复分支。
 2. 保持改动聚焦于单个问题，并遵守 [AGENTS.md](./AGENTS.md) 中的架构、UI 技术栈与安全红线。
 3. 提 PR 前在本地运行检查：
 

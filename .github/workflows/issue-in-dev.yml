@@ -24,6 +24,7 @@ permissions:
 jobs:
   mark:
     name: Mark linked issues in dev
+    if: github.repository == 'KettuAI/Kettu'
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
