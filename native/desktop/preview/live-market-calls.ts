@@ -7,9 +7,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { HostToMain } from '@shared/host-control'
 import type { MarketCall, MarketCallAnswer, MarketFailure } from '@shared/market-publish'
-import { classifyHost } from '@shared/network-host'
 import type { AgentHost } from '../../../src/agent-host/host'
-import { isPublicHost } from '../../../src/agent-host/plugin-runtime/network'
 import { NotSignedIn } from '../../../src/host-services/account'
 import { ACCOUNT_URL, AccountNetworkError } from '../../../src/host-services/account/service'
 import {
@@ -19,7 +17,10 @@ import {
   runMarketCall,
   type Fetch,
 } from '../../../src/host-services/market-api'
+import { validateMarketBrowserUrl } from './authorization-url'
 import { PreviewError } from './protocol'
+
+export { validateMarketBrowserUrl } from './authorization-url'
 
 export type MarketCallHost = Pick<AgentHost, 'marketResult'>
 
@@ -41,7 +42,6 @@ export interface LiveMarketCallsOptions {
 }
 
 const MARKET_API_PREFIX = '/api/v1/marketplace/'
-const MAX_BROWSER_URL_CHARS = 16_384
 const MAX_VERIFICATION_LOCATION_CHARS = 160
 const MAX_ERROR_MESSAGE_CHARS = 500
 const OPEN_BROWSER_TIMEOUT_MS = 15_000
@@ -100,23 +100,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
-function hasUnsafeUrlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i)
-    if (
-      code <= 0x20 ||
-      code === 0x7f ||
-      (code >= 0x80 && code <= 0x9f) ||
-      (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x2069) ||
-      (code >= 0xd800 && code <= 0xdfff)
-    ) {
-      return true
-    }
-  }
-  return false
-}
-
 function sanitizeErrorText(value: string): string {
   const cleaned = value
     // eslint-disable-next-line no-control-regex
@@ -170,66 +153,6 @@ function normalizeMarketBase(raw?: string): { base: string; origin: string } {
     base: `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, ''),
     origin: parsed.origin,
   }
-}
-
-/**
- * Validates an OAuth authorization URL for system-browser launch from local marketplace
- * connections. Defaults to public HTTPS hosts plus strict canonical loopback (`127.0.0.1`,
- * `[::1]`, `localhost`) for http/https, rejecting userinfo, non-http(s) schemes, control/space
- * characters, backslashes in authority, port 0, private/LAN/metadata/reserved hosts, and
- * single-label non-loopback hostnames.
- */
-export function validateMarketBrowserUrl(target: unknown): string | null {
-  if (typeof target !== 'string' || target.length === 0 || target.length > MAX_BROWSER_URL_CHARS) {
-    return null
-  }
-  if (hasUnsafeUrlChars(target)) return null
-  const schemeEnd = target.indexOf('://')
-  if (schemeEnd <= 0) return null
-  const afterScheme = target.slice(schemeEnd + 3)
-  const slashIdx = afterScheme.search(/[/?#]/)
-  const authority = slashIdx < 0 ? afterScheme : afterScheme.slice(0, slashIdx)
-  if (!authority || authority.includes('@') || authority.includes('\\')) return null
-
-  const parsed = URL.parse(target)
-  if (!parsed) return null
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
-  if (parsed.username !== '' || parsed.password !== '') return null
-  if (!parsed.hostname || parsed.port === '0') return null
-
-  const classified = classifyHost(parsed.hostname)
-  if (classified.kind === 'invalid' || classified.hasZone || classified.nonStandardIpv4Embedding) {
-    return null
-  }
-
-  let rawHost: string
-  if (authority.startsWith('[')) {
-    const closeIdx = authority.indexOf(']')
-    if (closeIdx < 0) return null
-    rawHost = authority.slice(0, closeIdx + 1).toLowerCase()
-  } else {
-    const colonIdx = authority.indexOf(':')
-    rawHost = (colonIdx < 0 ? authority : authority.slice(0, colonIdx)).toLowerCase()
-  }
-
-  const legalLoopback =
-    (rawHost === 'localhost' || rawHost === '127.0.0.1' || rawHost === '[::1]') &&
-    (parsed.hostname === 'localhost' ||
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === '[::1]')
-
-  if (parsed.protocol === 'http:') {
-    return legalLoopback ? parsed.href : null
-  }
-
-  if (legalLoopback) return parsed.href
-  if (classified.kind !== 'hostname' && classified.kind !== 'public') return null
-  const normalizedHost = parsed.hostname.endsWith('.')
-    ? parsed.hostname.slice(0, -1)
-    : parsed.hostname
-  if (classified.kind === 'hostname' && !normalizedHost.includes('.')) return null
-  if (!isPublicHost(parsed.hostname)) return null
-  return parsed.href
 }
 
 /**

@@ -878,7 +878,11 @@ impl Workbench {
                 }
             }
             "choose" => {
-                if let Some(state) = self.host.as_mut().and_then(|h| h.sessions.get_mut(&id))
+                // When the host already confirmed the permission and only the
+                // browser failed to launch, keep the card locked until the
+                // settling thread snapshot arrives.
+                if error != "permission_browser_failed"
+                    && let Some(state) = self.host.as_mut().and_then(|h| h.sessions.get_mut(&id))
                     && let Some(entry) = entry
                 {
                     state.review_failed(&entry, row);
@@ -1252,5 +1256,44 @@ mod tests {
             "Untitled session",
         );
         assert!(row.archived && !row.unread);
+    }
+
+    #[test]
+    fn permission_browser_failed_frame_and_labels_stay_visible_and_safe() {
+        let Update::Failure(failure) = from_value::<Response>(json!({
+            "v": 1,
+            "op": "failure",
+            "id": 2,
+            "action": "choose",
+            "entry": "auth-1",
+            "error": "permission_browser_failed"
+        }))
+        .unwrap()
+        .update
+        else {
+            panic!("Expected failure")
+        };
+        assert_eq!(failure.id, 2);
+        assert_eq!(failure.action, "choose");
+        assert_eq!(failure.entry.as_deref(), Some("auth-1"));
+        assert_eq!(failure.error, "permission_browser_failed");
+
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        assert_eq!(
+            label("permission_browser_failed", zh),
+            "请求已确认，浏览器未能打开，请让智能体重新发起请求"
+        );
+        assert_eq!(
+            label("permission_browser_failed", en),
+            "Request confirmed, but the browser could not be opened. Ask the agent to send the request again."
+        );
     }
 }

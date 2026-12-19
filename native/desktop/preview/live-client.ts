@@ -230,10 +230,19 @@ export class LiveClient {
       this.remote,
       this.remote ? this.remoteTerminal : undefined,
     )
+    const marketCalls = !this.remote ? runtime?.marketCalls : undefined
+    const openAuthorization =
+      typeof marketCalls?.openBrowser === 'function'
+        ? async (url: string): Promise<boolean> => {
+            if (this.closing || this.remote) return false
+            return (await marketCalls.openBrowser(url)) === true
+          }
+        : undefined
     this.replicas = new ReplicaManager({
       port,
       projectPath: null,
       live: true,
+      ...(openAuthorization ? { openAuthorization } : {}),
       emit: (frame) => {
         if (this.closing || (frame.op !== 'thread' && frame.op !== 'side' && frame.op !== 'error'))
           return
@@ -650,8 +659,22 @@ export class LiveClient {
         })
         this.emit({ v: 1, op: 'accepted', id })
         return
-      case 'choose':
-        return this.replicas.respondPermission(id, req.entry, req)
+      case 'choose': {
+        const epoch = this.epochs.get(id)
+        if (epoch === undefined || this.boundSession(id) !== sessionId) {
+          throw new PreviewError('session_closed')
+        }
+        return this.replicas.respondPermission(
+          id,
+          req.entry,
+          req,
+          () =>
+            !this.closing &&
+            !this.remote &&
+            this.epochs.get(id) === epoch &&
+            this.boundSession(id) === sessionId,
+        )
+      }
       case 'cancel':
         return this.port.request('sessions.cancel', { sessionId })
       case 'page':

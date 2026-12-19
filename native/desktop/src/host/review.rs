@@ -56,6 +56,45 @@ impl Choice {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Authorization {
+    pub server: String,
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub can_open: bool,
+}
+
+fn safe_origin(raw: &str) -> Option<&str> {
+    let origin = raw.trim();
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
+    if authority.is_empty()
+        || authority.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\')
+        })
+    {
+        return None;
+    }
+    Some(origin)
+}
+
+impl Authorization {
+    pub(crate) fn server_name(&self) -> Option<&str> {
+        let name = self.server.trim();
+        (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+    }
+
+    pub(crate) fn origin(&self) -> Option<&str> {
+        safe_origin(self.origin.as_deref()?)
+    }
+
+    pub(crate) fn can_open(&self) -> bool {
+        self.can_open && self.origin().is_some()
+    }
+}
+
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 pub(crate) struct Review {
     pub entry: String,
@@ -66,6 +105,7 @@ pub(crate) struct Review {
     #[serde(default)]
     pub questions: Vec<Question>,
     pub form: Option<String>,
+    pub authorization: Option<Authorization>,
     pub answered: Option<usize>,
     #[serde(default)]
     pub submitted: bool,
@@ -84,8 +124,40 @@ impl Review {
         self.form.is_some() || !self.questions.is_empty()
     }
 
+    pub(crate) fn is_authorization(&self) -> bool {
+        self.authorization.is_some()
+    }
+
     pub(crate) fn requires_choice(&self) -> bool {
-        self.binding.is_some() && !self.quick_actions
+        self.is_authorization() || (self.binding.is_some() && !self.quick_actions)
+    }
+
+    fn valid_authorization(&self) -> bool {
+        let Some(auth) = self.authorization.as_ref() else {
+            return false;
+        };
+        if self.structured() || auth.server_name().is_none() || self.options.is_empty() {
+            return false;
+        }
+        let mut allow_once = 0usize;
+        let mut reject_once = 0usize;
+        for (i, opt) in self.options.iter().enumerate() {
+            if !opt.selectable() || self.options[i + 1..].iter().any(|other| other.id == opt.id) {
+                return false;
+            }
+            match opt.kind {
+                Outcome::AllowOnce => allow_once += 1,
+                Outcome::RejectOnce => reject_once += 1,
+                Outcome::AllowAlways
+                | Outcome::RejectAlways
+                | Outcome::Cancelled
+                | Outcome::Withdrawn => return false,
+            }
+        }
+        if allow_once > 1 || reject_once > 1 {
+            return false;
+        }
+        reject_once == 1 || (auth.can_open() && allow_once == 1)
     }
 
     pub(crate) fn can_answer(&self) -> bool {
@@ -97,10 +169,12 @@ impl Review {
                 .as_deref()
                 .is_some_and(|v| !v.trim().is_empty())
             && (!self.structured() || self.binding.is_some())
+            && (!self.is_authorization() || (self.binding.is_some() && self.valid_authorization()))
     }
 
     pub(crate) fn selectable(&self, choice: &Choice) -> bool {
         !self.structured()
+            && !self.is_authorization()
             && choice.valid()
             && (!choice.note || self.binding.is_some())
             && self.options.iter().filter(|o| o.id == choice.id).count() == 1
@@ -117,6 +191,7 @@ impl Review {
         if !self.can_answer()
             || self.requires_choice()
             || self.structured()
+            || self.is_authorization()
             || (allow && self.question.as_ref().is_some_and(|s| !s.trim().is_empty()))
         {
             return None;
@@ -154,6 +229,24 @@ impl Review {
         matches.next().is_none().then_some(choice)
     }
 
+    pub(crate) fn authorization_option(&self, allow: bool) -> Option<&Choice> {
+        let auth = self.authorization.as_ref()?;
+        if !self.can_answer() || (allow && !auth.can_open()) {
+            return None;
+        }
+        let kind = if allow {
+            Outcome::AllowOnce
+        } else {
+            Outcome::RejectOnce
+        };
+        let mut matches = self
+            .options
+            .iter()
+            .filter(|o| o.kind == kind && o.selectable());
+        let choice = matches.next()?;
+        matches.next().is_none().then_some(choice)
+    }
+
     pub(crate) fn outcome_label(&self, t: Theme) -> Option<String> {
         if self.submitted {
             return Some(t.tr("Form submitted", "已提交表单").to_owned());
@@ -168,6 +261,25 @@ impl Review {
             } else {
                 format!("{count} questions answered")
             });
+        }
+        if self.is_authorization() {
+            return Some(
+                match self.result? {
+                    Outcome::AllowOnce => t.tr(
+                        "Allowed once · continue in browser",
+                        "已允许一次 · 请在系统浏览器中继续",
+                    ),
+                    Outcome::AllowAlways => t.tr(
+                        "Allowed · continue in browser",
+                        "已允许 · 请在系统浏览器中继续",
+                    ),
+                    Outcome::RejectOnce => t.tr("Declined", "已拒绝"),
+                    Outcome::RejectAlways => t.tr("Always declined", "已始终拒绝"),
+                    Outcome::Cancelled => t.tr("Cancelled", "已取消"),
+                    Outcome::Withdrawn => t.tr("Withdrawn", "已撤回"),
+                }
+                .to_owned(),
+            );
         }
         if let Some(answer) = &self.answer
             && !answer.trim().is_empty()
@@ -315,9 +427,10 @@ impl Host {
             .filter(|s| s.matches(review));
         Some(Card {
             review,
-            expanded: state.map_or(review.requires_choice() && !review.structured(), |s| {
-                s.expanded
-            }),
+            expanded: state.map_or(
+                review.requires_choice() && !review.structured() && !review.is_authorization(),
+                |s| s.expanded,
+            ),
             selected: state.and_then(|s| s.selected),
             sending: session.answering.contains_key(&review.entry),
             state,
@@ -346,7 +459,9 @@ impl Host {
             .entry(painted.entry.clone());
         Some(state.or_insert_with(|| ReviewState {
             painted: painted.clone(),
-            expanded: painted.requires_choice() && !painted.structured(),
+            expanded: painted.requires_choice()
+                && !painted.structured()
+                && !painted.is_authorization(),
             ..Default::default()
         }))
     }
@@ -363,7 +478,7 @@ impl Host {
         if !self.current(id, index, painted) {
             return Err("permission_not_pending");
         }
-        if !painted.can_answer() || painted.structured() {
+        if !painted.can_answer() || painted.structured() || painted.is_authorization() {
             return Err("permission_unsupported");
         }
         if explicit.is_some() && explicit != self.review_card(id, index).and_then(|s| s.selected) {
@@ -380,6 +495,28 @@ impl Host {
         painted.request(Reply::Option {
             option: choice.id.clone(),
             note: note_text(note.unwrap_or(""))?,
+        })
+    }
+
+    fn authorization_response(
+        &self,
+        id: usize,
+        index: usize,
+        painted: &Arc<Review>,
+        allow: bool,
+    ) -> Result<Request, &'static str> {
+        if !self.current(id, index, painted) {
+            return Err("permission_not_pending");
+        }
+        if !painted.is_authorization() || !painted.can_answer() {
+            return Err("permission_unsupported");
+        }
+        let choice = painted
+            .authorization_option(allow)
+            .ok_or("permission_option_missing")?;
+        painted.request(Reply::Option {
+            option: choice.id.clone(),
+            note: None,
         })
     }
 }
@@ -428,7 +565,7 @@ impl Workbench {
         if id != self.active || self.overlay.is_some() || self.page != Page::Chat {
             return;
         }
-        if painted.structured() {
+        if painted.structured() || painted.is_authorization() {
             return;
         }
         if let Some(i) = choice
@@ -488,6 +625,38 @@ impl Workbench {
             Ok(request) => {
                 if self.send_host_for(id, request, cx) {
                     self.sessions[id].list.remeasure_items(index..index + 1);
+                    cx.notify();
+                }
+            }
+            Err(code) => self.notice(error_label(code, self.theme).unwrap_or(code), cx),
+        }
+    }
+
+    pub(crate) fn answer_authorization(
+        &mut self,
+        id: usize,
+        index: usize,
+        painted: &Arc<Review>,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Chat || self.active != id || self.overlay.is_some() {
+            return;
+        }
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let result = if allow && (self.live.is_none() || self.is_remote_workspace()) {
+            Err("permission_unsupported")
+        } else {
+            host.authorization_response(id, index, painted, allow)
+        };
+        match result {
+            Ok(request) => {
+                if self.send_host_for(id, request, cx) {
+                    self.composer.focus(window, cx);
+                    self.remeasure_thread_item(index);
                     cx.notify();
                 }
             }
@@ -651,6 +820,10 @@ pub(super) fn error_label(code: &str, t: Theme) -> Option<&'static str> {
         "invalid_permission_form" => Some(t.tr(
             "Check the required fields, formats and limits, then submit again.",
             "请核对必填项、格式和取值范围后重新提交。",
+        )),
+        "permission_browser_failed" => Some(t.tr(
+            "Request confirmed, but the browser could not be opened. Ask the agent to send the request again.",
+            "请求已确认，浏览器未能打开，请让智能体重新发起请求",
         )),
         _ => None,
     }
@@ -938,5 +1111,233 @@ mod tests {
         card.unsupported = false;
         card.result = Some(Outcome::Withdrawn);
         assert!(!card.can_answer());
+    }
+
+    fn authorization_card(
+        origin: Option<&str>,
+        can_open: bool,
+        options: serde_json::Value,
+    ) -> Arc<Review> {
+        let payload = serde_json::json!({
+            "kind": "permission",
+            "entry": "auth-1",
+            "title": "Linear asks to continue",
+            "detail": "Sign in to Linear in your browser.",
+            "approved": null,
+            "request": "req-auth-1",
+            "binding": "c".repeat(64),
+            "authorization": {
+                "server": "Linear",
+                "origin": origin,
+                "canOpen": can_open
+            },
+            "options": options
+        });
+        let WireMessage::Permission { review, .. } = serde_json::from_value(payload).unwrap()
+        else {
+            panic!("wrong message type");
+        };
+        Arc::from(review)
+    }
+
+    #[test]
+    fn authorization_requires_explicit_choice_binding_and_blocks_quick_actions() {
+        let mut review = Arc::try_unwrap(authorization_card(
+            Some("https://auth.linear.app:8443"),
+            true,
+            serde_json::json!([
+                {"id":"allow","kind":"allow_once","name":"Open"},
+                {"id":"deny","kind":"reject_once","name":"Decline"}
+            ]),
+        ))
+        .unwrap();
+        // Even if quickActions were somehow set, authorization never permits shortcuts.
+        review.quick_actions = true;
+        let card = Arc::new(review);
+        assert!(card.is_authorization());
+        assert!(!card.structured());
+        assert!(card.requires_choice());
+        assert!(card.can_answer());
+        assert_eq!(card.default_index(true), None);
+        assert_eq!(card.default_index(false), None);
+        assert!(!card.selectable(&card.options[0]));
+        assert!(!card.selectable(&card.options[1]));
+
+        let mut host = host(card.clone());
+        assert!(!host.review_card(0, 3).unwrap().expanded);
+        assert!(host.response(0, 3, &card, true, None, None).is_err());
+        assert!(host.response(0, 3, &card, false, None, None).is_err());
+
+        let allow = host.authorization_response(0, 3, &card, true).unwrap();
+        assert_eq!(
+            serde_json::to_value(allow).unwrap(),
+            serde_json::json!({
+                "op": "choose",
+                "entry": "auth-1",
+                "request": "req-auth-1",
+                "option": "allow",
+                "binding": "c".repeat(64)
+            })
+        );
+        let deny = host.authorization_response(0, 3, &card, false).unwrap();
+        assert_eq!(
+            serde_json::to_value(deny).unwrap(),
+            serde_json::json!({
+                "op": "choose",
+                "entry": "auth-1",
+                "request": "req-auth-1",
+                "option": "deny",
+                "binding": "c".repeat(64)
+            })
+        );
+        // Stale card pointer or in-flight answer is refused.
+        let duplicate = authorization_card(
+            Some("https://auth.linear.app:8443"),
+            true,
+            serde_json::json!([
+                {"id":"allow","kind":"allow_once","name":"Open"},
+                {"id":"deny","kind":"reject_once","name":"Decline"}
+            ]),
+        );
+        assert_eq!(
+            host.authorization_response(0, 3, &duplicate, true).err(),
+            Some("permission_not_pending")
+        );
+        host.sessions
+            .get_mut(&0)
+            .unwrap()
+            .answering
+            .insert("auth-1".into(), "req-auth-1".into());
+        assert_eq!(
+            host.authorization_response(0, 3, &card, true).err(),
+            Some("permission_not_pending")
+        );
+    }
+
+    #[test]
+    fn authorization_without_open_capability_or_safe_origin_allows_only_decline() {
+        let both = serde_json::json!([
+            {"id":"allow","kind":"allow_once","name":"Open"},
+            {"id":"deny","kind":"reject_once","name":"Decline"}
+        ]);
+        for card in [
+            authorization_card(Some("https://auth.linear.app"), false, both.clone()),
+            authorization_card(None, true, both.clone()),
+            authorization_card(
+                Some("https://auth.linear.app/oauth?code=secret#frag"),
+                true,
+                both.clone(),
+            ),
+            authorization_card(Some("javascript:alert(1)"), true, both),
+        ] {
+            assert!(card.can_answer());
+            assert!(card.authorization_option(true).is_none());
+            assert_eq!(card.authorization_option(false).unwrap().id, "deny");
+            let host = host(card.clone());
+            assert_eq!(
+                host.authorization_response(0, 3, &card, true).err(),
+                Some("permission_option_missing")
+            );
+            assert!(host.authorization_response(0, 3, &card, false).is_ok());
+        }
+
+        let no_decline = authorization_card(
+            Some("https://auth.linear.app"),
+            false,
+            serde_json::json!([{"id":"allow","kind":"allow_once","name":"Open"}]),
+        );
+        assert!(!no_decline.can_answer());
+        assert!(no_decline.authorization_option(true).is_none());
+        assert!(no_decline.authorization_option(false).is_none());
+    }
+
+    #[test]
+    fn authorization_rejects_permanent_note_mixed_and_unbound_payloads() {
+        let valid_options = serde_json::json!([
+            {"id":"allow","kind":"allow_once","name":"Open"},
+            {"id":"deny","kind":"reject_once","name":"Decline"}
+        ]);
+        let mut unbound = Arc::try_unwrap(authorization_card(
+            Some("https://auth.linear.app"),
+            true,
+            valid_options.clone(),
+        ))
+        .unwrap();
+        unbound.binding = None;
+        assert!(!unbound.can_answer());
+
+        let mut mixed_form = Arc::try_unwrap(authorization_card(
+            Some("https://auth.linear.app"),
+            true,
+            valid_options,
+        ))
+        .unwrap();
+        mixed_form.form = Some("Linear".into());
+        assert!(!mixed_form.can_answer());
+
+        let permanent = authorization_card(
+            Some("https://auth.linear.app"),
+            true,
+            serde_json::json!([
+                {"id":"always","kind":"allow_always","name":"Always"},
+                {"id":"deny","kind":"reject_once","name":"Decline"}
+            ]),
+        );
+        assert!(!permanent.can_answer());
+
+        let with_note = authorization_card(
+            Some("https://auth.linear.app"),
+            true,
+            serde_json::json!([
+                {"id":"allow","kind":"allow_once","name":"Open"},
+                {"id":"deny","kind":"reject_once","name":"Decline","note":true}
+            ]),
+        );
+        assert!(!with_note.can_answer());
+    }
+
+    #[test]
+    fn authorization_outcomes_and_browser_failure_never_claim_oauth_success() {
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        let mut card = Review {
+            entry: "auth-1".into(),
+            authorization: Some(Authorization {
+                server: "Linear".into(),
+                origin: Some("https://auth.linear.app".into()),
+                can_open: false,
+            }),
+            result: Some(Outcome::AllowOnce),
+            answer: Some("OAuth succeeded".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            card.outcome_label(en).as_deref(),
+            Some("Allowed once · continue in browser")
+        );
+        assert_eq!(
+            card.outcome_label(zh).as_deref(),
+            Some("已允许一次 · 请在系统浏览器中继续")
+        );
+        card.result = Some(Outcome::RejectOnce);
+        assert_eq!(card.outcome_label(en).as_deref(), Some("Declined"));
+        assert_eq!(card.outcome_label(zh).as_deref(), Some("已拒绝"));
+        assert_eq!(
+            error_label("permission_browser_failed", zh),
+            Some("请求已确认，浏览器未能打开，请让智能体重新发起请求")
+        );
+        assert_eq!(
+            error_label("permission_browser_failed", en),
+            Some(
+                "Request confirmed, but the browser could not be opened. Ask the agent to send the request again."
+            )
+        );
     }
 }

@@ -41,6 +41,7 @@ import {
   type SentThreadSnapshot,
   type WireMessage,
 } from './protocol'
+import { validateMarketBrowserUrl } from './authorization-url'
 import { modeLabel } from './live-agents'
 import { projectInterruption } from './live-recovery'
 import { hasReplyCommandInMarkdown } from './live-terminal-binding'
@@ -65,6 +66,7 @@ export interface ReplicaManagerOptions {
   port: HostRequester
   projectPath: string | null
   live?: boolean
+  openAuthorization?: (url: string) => Promise<boolean>
   working?: WorkingProject
   emit: (response: AdapterResponse) => void
   batchWindowMs?: number
@@ -175,6 +177,7 @@ interface SessionSlot {
 export class ReplicaManager {
   private readonly port: HostRequester
   private readonly live: boolean
+  private readonly openAuthorization: ((url: string) => Promise<boolean>) | undefined
   private readonly mapper: MessageMapper
   private readonly working: WorkingProject | undefined
   private readonly plans = new Map<string, PreviewPlan>()
@@ -190,7 +193,11 @@ export class ReplicaManager {
   constructor(options: ReplicaManagerOptions) {
     this.port = options.port
     this.live = options.live === true
-    this.mapper = new MessageMapper(options.projectPath, this.live)
+    this.openAuthorization =
+      this.live && typeof options.openAuthorization === 'function'
+        ? options.openAuthorization
+        : undefined
+    this.mapper = new MessageMapper(options.projectPath, this.live, !!this.openAuthorization)
     this.working = options.working?.project === options.projectPath ? options.working : undefined
     this.emit = options.emit
     this.batchWindowMs = options.batchWindowMs ?? DEFAULT_BATCH_WINDOW_MS
@@ -1018,6 +1025,7 @@ export class ReplicaManager {
     id: number,
     entryId: string,
     choice: boolean | PermissionChoice,
+    canOpenAuthorization?: () => boolean,
   ): Promise<void> {
     if (this.closed) throw new PreviewError('session_closed')
     const slot = this.slotsById.get(id)
@@ -1065,6 +1073,7 @@ export class ReplicaManager {
         throw new PreviewError('permission_already_answered')
       const params: HostParams<'permissions.respond'> = { sessionId: slot.sessionId, requestId }
       const { questions, elicitation } = entry.permission
+      let authorizationUrl: string | null = null
       if (questions) {
         if (!choice.answers || choice.option !== undefined || choice.note !== undefined)
           throw new PreviewError('invalid_permission_answers')
@@ -1091,10 +1100,52 @@ export class ReplicaManager {
           if (choice.fields !== undefined) throw new PreviewError('invalid_permission_form')
           if (choice.note !== undefined && !picked.note)
             throw new PreviewError('invalid_permission_note')
+          if (elicitation?.kind === 'url' || card.authorization !== undefined) {
+            if (
+              elicitation?.kind !== 'url' ||
+              card.authorization === undefined ||
+              typeof card.authorization.server !== 'string' ||
+              !card.authorization.server.trim() ||
+              card.quickActions ||
+              card.form !== undefined ||
+              card.questions !== undefined ||
+              entry.permission.plan !== undefined ||
+              (elicitation as { fields?: unknown }).fields !== undefined ||
+              picked.note ||
+              choice.note !== undefined ||
+              (picked.kind !== 'allow_once' && picked.kind !== 'reject_once') ||
+              (entry.elicitation !== undefined &&
+                (entry.elicitation.kind !== 'url' ||
+                  entry.elicitation.server !== elicitation.server ||
+                  (entry.elicitation.url !== undefined &&
+                    entry.elicitation.url !== elicitation.url)))
+            ) {
+              throw new PreviewError('permission_unsupported')
+            }
+            if (picked.kind === 'allow_once') {
+              if (!card.authorization.canOpen || !this.openAuthorization) {
+                throw new PreviewError('permission_unsupported')
+              }
+              const safeUrl = validateMarketBrowserUrl(elicitation.url)
+              const parsed = safeUrl ? URL.parse(safeUrl) : null
+              if (
+                !safeUrl ||
+                !parsed ||
+                !card.authorization.origin ||
+                parsed.origin !== card.authorization.origin
+              ) {
+                throw new PreviewError('permission_unsupported')
+              }
+              authorizationUrl = safeUrl
+            }
+          }
           params.optionId = picked.id
           if (choice.note !== undefined) params.note = choice.note
         }
       }
+      const launcher = authorizationUrl ? this.openAuthorization : undefined
+      const slotGen = slot.gen
+      const sessionId = slot.sessionId
       // A second click can reach the adapter before the settling patch does.
       slot.permissionReplies.set(requestId, entryId)
       try {
@@ -1102,6 +1153,39 @@ export class ReplicaManager {
       } catch (error) {
         slot.permissionReplies.delete(requestId)
         throw error
+      }
+      if (authorizationUrl) {
+        // The host has already accepted allow_once; never release the reply lock
+        // or re-open if session state changed or the system browser fails to launch.
+        if (this.closed) throw new PreviewError('session_closed')
+        const currentEntry = slot.state?.byId[entryId]
+        const settledWithoutAllow =
+          currentEntry?.kind === 'tool' &&
+          currentEntry.permissionResult !== null &&
+          (currentEntry.permissionResult === 'cancelled' ||
+            currentEntry.permissionResult === 'withdrawn' ||
+            currentEntry.permissionResult.kind !== 'allow_once')
+        if (
+          !launcher ||
+          this.slotsById.get(id) !== slot ||
+          slot.gen !== slotGen ||
+          this.slotsBySessionId.get(sessionId) !== slot ||
+          slot.state?.session.id !== sessionId ||
+          slot.suppressEmit ||
+          settledWithoutAllow ||
+          (canOpenAuthorization && !canOpenAuthorization())
+        ) {
+          throw new PreviewError('permission_browser_failed')
+        }
+        let opened: boolean
+        try {
+          opened = (await launcher(authorizationUrl)) === true
+        } catch {
+          opened = false
+        }
+        if (!opened) {
+          throw new PreviewError('permission_browser_failed')
+        }
       }
       return
     }

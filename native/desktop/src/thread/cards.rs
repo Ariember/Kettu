@@ -2318,6 +2318,7 @@ pub(super) fn needs_explicit_confirmation(
     review: Option<crate::host::review::Card<'_>>,
 ) -> bool {
     permission_risk(title, detail, review.and_then(|c| c.review.risk)) == Some(true)
+        || review.is_some_and(|c| c.review.is_authorization())
         || review
             .and_then(|c| c.selected.and_then(|i| c.review.options.get(i)))
             .is_some_and(|o| matches!(o.kind, Outcome::AllowAlways | Outcome::RejectAlways))
@@ -2327,7 +2328,12 @@ pub(super) fn needs_explicit_confirmation(
 // Questions, custom scopes and note requirements retain their named choices.
 fn inline_permission_scope(card: crate::host::review::Card<'_>) -> Option<usize> {
     let review = card.review;
-    if card.sending || card.expanded || review.question.is_some() || review.options.len() != 3 {
+    if card.sending
+        || card.expanded
+        || review.is_authorization()
+        || review.question.is_some()
+        || review.options.len() != 3
+    {
         return None;
     }
     let once = review.default_index(true)?;
@@ -2503,6 +2509,23 @@ pub(super) fn render_review_message(
     )
 }
 
+fn settled_permission_parts<'a>(
+    title: &'a str,
+    detail: &'a str,
+    auth: Option<&'a crate::host::review::Authorization>,
+) -> (&'a str, &'a str, bool) {
+    let settled_title = auth.and_then(|a| a.server_name()).unwrap_or(title);
+    if let Some(origin) = auth.and_then(|a| a.origin()) {
+        (settled_title, origin, true)
+    } else {
+        (
+            settled_title,
+            detail.lines().next().unwrap_or("").trim(),
+            false,
+        )
+    }
+}
+
 pub(super) fn render_permission_message(
     title: &str,
     detail: &str,
@@ -2548,7 +2571,11 @@ pub(super) fn render_permission_message(
                 .to_owned()
             });
 
-        let first_line = detail.lines().next().unwrap_or("").trim();
+        let (settled_title, first_line, is_origin) = settled_permission_parts(
+            title,
+            detail,
+            review_card.and_then(|card| card.review.authorization.as_ref()),
+        );
 
         let settled = row()
             .w_full()
@@ -2600,7 +2627,7 @@ pub(super) fn render_permission_message(
                                     .min_w_0()
                                     .text_color(t.c("thread-muted"))
                                     .truncate()
-                                    .child(title.to_string()),
+                                    .child(settled_title.to_string()),
                             ),
                     )
                     .when(!first_line.is_empty(), |d| {
@@ -2610,8 +2637,13 @@ pub(super) fn render_permission_message(
                                 .font_family(settings.code_family())
                                 .text_size(px(12.))
                                 .line_height(px(16.0))
-                                .text_color(t.c("thread-faint"))
-                                .truncate()
+                                .text_color(if is_origin {
+                                    t.c("thread-muted")
+                                } else {
+                                    t.c("thread-faint")
+                                })
+                                .when(is_origin, |s| s.whitespace_normal())
+                                .when(!is_origin, |s| s.truncate())
                                 .child(first_line.to_string()),
                         )
                     }),
@@ -2621,6 +2653,11 @@ pub(super) fn render_permission_message(
     }
 
     let agent_name = agent_display_name(agent_mark);
+    if let Some(review) = review_card
+        && review.review.is_authorization()
+    {
+        return permissions::authorization(card, review, detail, agent_name, cx);
+    }
     if let Some(review) = review_card
         && review.review.structured()
     {
@@ -3757,6 +3794,32 @@ mod message_card_tests {
         assert_eq!(turn_duration(3599, THEME), "59 m 59 s");
         assert_eq!(turn_duration(3600, zh), "1 小时 0 分");
         assert_eq!(turn_duration(3690, THEME), "1 h 1 m");
+    }
+
+    #[test]
+    fn settled_authorization_shows_safe_server_and_complete_origin() {
+        assert_eq!(
+            settled_permission_parts("Run command", "echo hi\nmore", None),
+            ("Run command", "echo hi", false)
+        );
+        let auth = crate::host::review::Authorization {
+            server: "Linear".into(),
+            origin: Some("https://auth.linear.app:8443".into()),
+            can_open: false,
+        };
+        assert_eq!(
+            settled_permission_parts("Generic", "Sign in", Some(&auth)),
+            ("Linear", "https://auth.linear.app:8443", true)
+        );
+        let unsafe_auth = crate::host::review::Authorization {
+            server: "Linear".into(),
+            origin: Some("https://auth.linear.app/cb?token=canary".into()),
+            can_open: false,
+        };
+        assert_eq!(
+            settled_permission_parts("Generic", "Sign in", Some(&unsafe_auth)),
+            ("Linear", "Sign in", false)
+        );
     }
 }
 

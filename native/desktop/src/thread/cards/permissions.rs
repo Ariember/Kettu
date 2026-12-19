@@ -598,3 +598,353 @@ pub(super) fn form(
     }
     div().w_full().min_w_0().child(body.child(actions))
 }
+
+pub(super) fn authorization(
+    context: CardContext<'_>,
+    card: Card<'_>,
+    detail: &str,
+    agent: &str,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let CardContext {
+        session_ix,
+        msg_ix,
+        focused,
+        t,
+        settings,
+        ..
+    } = context;
+    let review = card.review;
+    let Some(auth) = review.authorization.as_ref() else {
+        return div();
+    };
+    let server = auth
+        .server_name()
+        .unwrap_or_else(|| t.tr("External service", "外部服务"));
+    let origin = auth.origin();
+    let allow_option = review.authorization_option(true);
+    let deny_option = review.authorization_option(false);
+
+    let badge = row()
+        .flex_none()
+        .self_start()
+        .h(px(18.))
+        .px(px(6.))
+        .rounded(px(4.))
+        .bg(t.c("bg-selected"))
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.c("text-secondary"))
+        .child(t.tr("Web authorization", "网页授权"));
+
+    let subtitle = if t.zh {
+        format!("{agent} 里的外部服务")
+    } else {
+        format!("Service in {agent}")
+    };
+
+    let mut body = col()
+        .id(("review-authorization", msg_ix))
+        .w_full()
+        .min_w_0()
+        .gap(px(8.))
+        .p(px(14.))
+        .rounded(px(12.))
+        .bg(t.c("bg-surface"))
+        .shadow(crate::ui::elevated_card_shadow(t, t.c("border-default")))
+        .text_size(px(t.ui))
+        .line_height(px(19.))
+        .text_color(t.c("text-primary"))
+        .child(
+            row()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .gap(px(10.))
+                .child(
+                    row()
+                        .justify_center()
+                        .size(px(28.))
+                        .flex_none()
+                        .rounded(px(8.))
+                        .bg(t.c("bg-subtle"))
+                        .border(px(0.5))
+                        .border_color(t.c("border-subtle"))
+                        .child(icon("Globe02Icon", 15., t.c("text-secondary"))),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .gap_x(px(8.))
+                                .gap_y(px(4.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.c("text-primary"))
+                                        .child(server.to_owned()),
+                                )
+                                .child(badge),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(t.ui - 1.))
+                                .line_height(px(16.))
+                                .text_color(t.c("thread-muted"))
+                                .child(subtitle),
+                        ),
+                ),
+        );
+
+    if !detail.trim().is_empty() {
+        body = body.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(t.c("text-secondary"))
+                .child(detail.to_owned()),
+        );
+    }
+
+    let origin_box = if let Some(origin) = origin {
+        row()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .bg(t.c("bg-code-block"))
+            .border(px(0.5))
+            .border_color(t.c("border-subtle"))
+            .child(div().flex_none().pt(px(2.)).child(icon(
+                "LinkSquare02Icon",
+                14.,
+                t.c("text-secondary"),
+            )))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 1.5))
+                            .line_height(px(15.))
+                            .text_color(t.c("thread-muted"))
+                            .child(t.tr("Website origin", "目标站点来源")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .font_family(settings.code_family())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(settings.code_px().max(t.ui)))
+                            .line_height(px(19.))
+                            .text_color(t.c("text-primary"))
+                            .child(origin.to_owned()),
+                    ),
+            )
+    } else {
+        row()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .bg(t.c("warning-tint"))
+            .border(px(0.5))
+            .border_color(t.c("border-subtle"))
+            .child(
+                div()
+                    .flex_none()
+                    .pt(px(2.))
+                    .child(icon("Alert02Icon", 14., t.c("warning"))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(t.ui - 0.5))
+                    .line_height(px(18.))
+                    .text_color(t.c("text-primary"))
+                    .child(t.tr(
+                        "Invalid or missing website address. This link cannot be opened.",
+                        "网页地址无效或缺失，无法打开此链接。",
+                    )),
+            )
+    };
+    body = body.child(origin_box);
+
+    let notice = if allow_option.is_some() {
+        Some(t.tr(
+            "Continues in your system browser. Kettu doesn't see what you enter there.",
+            "允许后将在系统浏览器中继续。你在浏览器中填写的内容 Kettu 看不到。",
+        ))
+    } else if deny_option.is_some() {
+        Some(if origin.is_some() {
+            t.tr(
+                "Opening browser pages is unavailable in this session. You can decline this request.",
+                "当前会话无法打开系统浏览器页面，你可以拒绝此请求。",
+            )
+        } else {
+            t.tr(
+                "This request cannot be opened in a browser. You can decline it.",
+                "此请求无法在浏览器中打开，你可以拒绝它。",
+            )
+        })
+    } else {
+        None
+    };
+    if let Some(notice) = notice {
+        body = body.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(t.ui - 1.))
+                .line_height(px(17.))
+                .text_color(t.c("thread-muted"))
+                .child(notice),
+        );
+    }
+
+    if card.sending || !review.can_answer() {
+        return div().w_full().min_w_0().child(
+            body.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(8.))
+                    .border_t(px(0.5))
+                    .border_color(t.c("border-subtle"))
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("thread-muted"))
+                    .child(if card.sending {
+                        t.tr("Sending response…", "正在提交答复…")
+                    } else {
+                        t.tr(
+                            "This authorization request cannot be answered here. Stop the turn to dismiss it.",
+                            "此处暂不支持这项网页授权请求。可停止本轮对话以关闭请求。",
+                        )
+                    }),
+            ),
+        );
+    }
+
+    let mut actions = row()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(8.))
+        .pt(px(8.))
+        .border_t(px(0.5))
+        .border_color(t.c("border-subtle"));
+
+    if deny_option.is_some() {
+        let target = review.clone();
+        let label = t.tr("Decline", "拒绝");
+        actions = actions.child(
+            row()
+                .id(("review-auth-deny", msg_ix))
+                .role(Role::Button)
+                .aria_label(label)
+                .flex_none()
+                .justify_center()
+                .gap(px(6.))
+                .min_h(px(30.))
+                .px(px(11.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.c("border-subtle"))
+                .bg(t.c("bg-surface"))
+                .text_size(px(t.ui))
+                .line_height(px(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("danger"))
+                .when(focused, |s| {
+                    s.focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.border_color(t.c("focus")))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("danger-tint")))
+                        .active(|s| s.opacity(0.88))
+                })
+                .when(!focused, |s| s.opacity(0.65))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    if focused && ev.click_count() <= 1 {
+                        this.answer_authorization(session_ix, msg_ix, &target, false, window, cx);
+                    }
+                }))
+                .child(icon("Cancel01Icon", 14., t.c("danger")))
+                .child(label),
+        );
+    }
+
+    if allow_option.is_some() {
+        let target = review.clone();
+        let label = t.tr("Allow once", "允许一次");
+        actions = actions.child(
+            row()
+                .id(("review-auth-allow", msg_ix))
+                .role(Role::Button)
+                .aria_label(label)
+                .flex_none()
+                .justify_center()
+                .gap(px(6.))
+                .min_h(px(30.))
+                .px(px(11.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .bg(t.c("primary-from"))
+                .text_size(px(t.ui))
+                .line_height(px(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("primary-foreground"))
+                .when(focused, |s| {
+                    s.focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| {
+                            s.shadow(crate::ui::elevated_card_shadow(t, t.c("focus-ring-color")))
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("primary-hover-from")))
+                        .active(|s| s.opacity(0.88))
+                })
+                .when(!focused, |s| s.opacity(0.65))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    if focused && ev.click_count() <= 1 {
+                        this.answer_authorization(session_ix, msg_ix, &target, true, window, cx);
+                    }
+                }))
+                .child(icon("LinkSquare02Icon", 14., t.c("primary-foreground")))
+                .child(label),
+        );
+    }
+
+    div().w_full().min_w_0().child(body.child(actions))
+}

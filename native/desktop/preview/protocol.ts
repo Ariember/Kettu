@@ -36,6 +36,7 @@ import type {
 import { isToolContentDigest, toolContentItems } from '@shared/thread'
 import type { WireRecords } from './records'
 import type { WireRequestsPage } from './requests'
+import { authorizationOrigin, validateMarketBrowserUrl } from './authorization-url'
 import { projectInterruption, type WireInterruption } from './live-recovery'
 import { projectReviewEntry, type WireReview } from './review-entries'
 import { isSideOp, sideIdentifier, SIDE_TEXT, type SideRequest, type WireSideChat } from './side'
@@ -75,6 +76,7 @@ export type SafeErrorCode =
   | 'permission_option_missing'
   | 'permission_request_mismatch'
   | 'permission_unsupported'
+  | 'permission_browser_failed'
   | 'agent_unavailable'
   | 'auth_required'
   | 'operation_restricted'
@@ -186,6 +188,12 @@ interface WireToolInfo {
   review?: WireReview
 }
 
+export interface WirePermissionAuthorization {
+  server: string
+  origin: string | null
+  canOpen: boolean
+}
+
 export type WireMessage = { anchor?: string } & (
   | { kind: 'user' | 'assistant'; text: string }
   | { kind: 'tool'; title: string; body: string; info?: WireToolInfo }
@@ -201,6 +209,7 @@ export type WireMessage = { anchor?: string } & (
       quickActions?: true
       questions?: WireQuestion[]
       form?: string
+      authorization?: WirePermissionAuthorization
       answered?: number
       submitted?: boolean
       risk?: PendingPermission['risk']
@@ -1025,10 +1034,58 @@ function wireFields(fields: FormField[]): WireQuestion[] | undefined {
 
 type PermissionMessage = Extract<WireMessage, { kind: 'permission' }>
 
+const MAX_AUTHORIZATION_SERVER_CHARS = 120
+const SCOPED_PACKAGE_SERVER_RE = /^@[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63}$/i
+const URL_SCHEME_IN_SERVER_RE = /(?:^|\s)[a-z][a-z0-9+.-]*:\S/i
+const PERCENT_ENCODED_RE = /%[0-9a-f]{2}/i
+
+function sanitizeAuthorizationServer(value: unknown): string | null {
+  if (!permissionText(value, MAX_ANSWER_CHARS)) return null
+  const clean = value
+    .replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/\p{Cc}+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!clean || Array.from(clean).length > MAX_AUTHORIZATION_SERVER_CHARS) return null
+  if (
+    clean.includes('?') ||
+    clean.includes('#') ||
+    clean.includes('\\') ||
+    clean.includes('..') ||
+    clean.includes('=') ||
+    PERCENT_ENCODED_RE.test(clean)
+  ) {
+    return null
+  }
+  // Never echo URLs with paths/queries/fragments, protocol-relative URLs, or arbitrary paths.
+  if (clean.includes('://')) {
+    const origin = authorizationOrigin(clean)
+    if (!origin) return null
+    const afterScheme = clean.slice(clean.indexOf('://') + 3)
+    if (afterScheme.includes('/')) return null
+    return origin
+  }
+  if (clean.includes('/')) {
+    return SCOPED_PACKAGE_SERVER_RE.test(clean) ? clean : null
+  }
+  if (clean.includes('@') || URL_SCHEME_IN_SERVER_RE.test(clean)) return null
+  return clean
+}
+
+function authorizationWireOption(option: WirePermissionOption): WirePermissionOption {
+  // Strip upstream option labels, descriptions, and preferred flags; GPUI localizes by kind.
+  return {
+    id: option.id,
+    name: option.kind === 'allow_once' ? 'Allow once' : 'Decline',
+    kind: option.kind,
+  }
+}
+
 function permissionMessage(
   entry: ToolEntry,
   projectPath: string | null,
   liveSession?: string,
+  canOpenAuthorization = false,
 ): PermissionMessage {
   const pending = entry.permission
   const result = entry.permissionResult
@@ -1036,11 +1093,22 @@ function permissionMessage(
   const elicitation = pending?.elicitation
   const structured =
     ask !== undefined || elicitation !== undefined || entry.elicitation !== undefined
+  const isUrlElicitation = elicitation?.kind === 'url' || entry.elicitation?.kind === 'url'
+  const urlServer = isUrlElicitation
+    ? sanitizeAuthorizationServer(
+        elicitation?.kind === 'url'
+          ? elicitation.server
+          : entry.elicitation?.kind === 'url'
+            ? entry.elicitation.server
+            : undefined,
+      )
+    : null
   const plan = pending?.plan
   // Raw tool input can include the whole original schema or private answers.
   const answered = result && typeof result === 'object' && (result.questions || result.fields)
-  const detail =
-    liveSession && (structured || answered || plan || entry.question !== undefined)
+  const detail = isUrlElicitation
+    ? ''
+    : liveSession && (structured || answered || plan || entry.question !== undefined)
       ? [
           !structured && entry.question,
           pending?.reason,
@@ -1053,9 +1121,9 @@ function permissionMessage(
   const base = {
     kind: 'permission' as const,
     entry: entry.id,
-    title: entry.title,
+    title: isUrlElicitation ? (urlServer ?? '') : entry.title,
     detail,
-    ...(entry.question !== undefined ? { question: entry.question } : {}),
+    ...(!isUrlElicitation && entry.question !== undefined ? { question: entry.question } : {}),
   }
   if (pending) {
     const risky = pending.risky ?? (entry.toolKind === 'execute' || entry.toolKind === 'delete')
@@ -1071,6 +1139,7 @@ function permissionMessage(
     }
     if (!liveSession) {
       if (!acceptsPermissionChoice(entry) || !options.some((o) => !o.note)) card.unsupported = true
+      if (isUrlElicitation) card.options = []
       return card
     }
     if (
@@ -1096,50 +1165,103 @@ function permissionMessage(
       )
         return { ...card, unsupported: true, options: [] }
       if (structured) {
-        const questions = elicitation?.kind === 'form' && wireFields(elicitation.fields)
-        if (
-          !questions ||
-          !permissionText(elicitation.server, MAX_ANSWER_CHARS) ||
-          typeof elicitation.message !== 'string' ||
-          (entry.elicitation !== undefined &&
-            (entry.elicitation.kind !== 'form' ||
-              entry.elicitation.server !== elicitation.server)) ||
-          options.filter((o) => o.kind === 'allow_once').length !== 1 ||
-          options.filter((o) => o.kind === 'reject_once').length > 1 ||
-          options.some((o) => o.note || !['allow_once', 'reject_once'].includes(o.kind))
-        )
+        if (elicitation?.kind === 'form') {
+          const questions = wireFields(elicitation.fields)
+          if (
+            !questions ||
+            ('url' in elicitation && (elicitation as { url?: unknown }).url !== undefined) ||
+            !permissionText(elicitation.server, MAX_ANSWER_CHARS) ||
+            typeof elicitation.message !== 'string' ||
+            (entry.elicitation !== undefined &&
+              (entry.elicitation.kind !== 'form' ||
+                entry.elicitation.server !== elicitation.server ||
+                entry.elicitation.url !== undefined)) ||
+            options.filter((o) => o.kind === 'allow_once').length !== 1 ||
+            options.filter((o) => o.kind === 'reject_once').length > 1 ||
+            options.some((o) => o.note || !['allow_once', 'reject_once'].includes(o.kind))
+          )
+            return { ...card, unsupported: true, options: [] }
+          card.form = elicitation.server
+          card.questions = questions
+        } else if (elicitation?.kind === 'url') {
+          const allowOptions = options.filter((o) => o.kind === 'allow_once')
+          const rejectOptions = options.filter((o) => o.kind === 'reject_once')
+          if (
+            ('fields' in elicitation &&
+              (elicitation as { fields?: unknown }).fields !== undefined) ||
+            entry.question !== undefined ||
+            !urlServer ||
+            typeof elicitation.message !== 'string' ||
+            typeof elicitation.url !== 'string' ||
+            (entry.elicitation !== undefined &&
+              (entry.elicitation.kind !== 'url' ||
+                entry.elicitation.server !== elicitation.server ||
+                (entry.elicitation.url !== undefined &&
+                  entry.elicitation.url !== elicitation.url))) ||
+            allowOptions.length > 1 ||
+            rejectOptions.length > 1 ||
+            options.some((o) => o.note || !['allow_once', 'reject_once'].includes(o.kind))
+          )
+            return { ...card, unsupported: true, options: [] }
+          const safeUrl = validateMarketBrowserUrl(elicitation.url)
+          const origin = safeUrl ? authorizationOrigin(safeUrl) : null
+          const canOpen = Boolean(
+            canOpenAuthorization && safeUrl && origin && allowOptions.length === 1,
+          )
+          const visibleOptions = canOpen ? options : rejectOptions
+          if (!visibleOptions.length) return { ...card, unsupported: true, options: [] }
+          card.options = visibleOptions.map(authorizationWireOption)
+          card.authorization = { server: urlServer, origin, canOpen }
+        } else {
           return { ...card, unsupported: true, options: [] }
-        card.form = elicitation.server
-        card.questions = questions
+        }
       }
     }
     if (!structured && !plan && entry.question === undefined && !options.some((o) => o.note))
       card.quickActions = true
     // An updated command can reuse a request id before the window has repainted.
-    // Include hidden field mappings, never defaults or other provider metadata.
+    // Include hidden field mappings and raw authorization URLs in the hash, never on the wire.
     const mapping =
       elicitation?.kind === 'form'
         ? elicitation.fields.map((f) => [
             f.key,
             f.type === 'choice' || f.type === 'choices' ? f.choices.map((o) => o.value) : null,
           ])
-        : null
+        : elicitation?.kind === 'url'
+          ? ['url', elicitation.url]
+          : null
     card.binding = createHash('sha256')
       .update(JSON.stringify([liveSession, card, mapping]))
       .digest('hex')
     return card
   }
   if (!result) throw new PreviewError('permission_not_pending')
-  if (result === 'cancelled' || result === 'withdrawn') return { ...base, approved: false, result }
+  const settledAuthorization: WirePermissionAuthorization | undefined =
+    liveSession && entry.elicitation?.kind === 'url' && urlServer
+      ? {
+          server: urlServer,
+          origin: authorizationOrigin(entry.elicitation.url),
+          canOpen: false,
+        }
+      : undefined
+  if (result === 'cancelled' || result === 'withdrawn') {
+    return {
+      ...base,
+      approved: false,
+      result,
+      ...(settledAuthorization ? { authorization: settledAuthorization } : {}),
+    }
+  }
   return {
     ...base,
     approved: result.kind === 'allow_once' || result.kind === 'allow_always',
     result: result.kind,
+    ...(settledAuthorization ? { authorization: settledAuthorization } : {}),
     ...(liveSession && result.questions
       ? { answered: result.questions.filter((q) => q.answered).length }
       : liveSession && result.fields
         ? { submitted: true }
-        : result.name !== undefined
+        : !isUrlElicitation && result.name !== undefined
           ? { answer: result.name }
           : {}),
   }
@@ -1149,6 +1271,7 @@ function mapEntryUncached(
   entry: ThreadEntry,
   projectPath: string | null,
   liveSession?: string,
+  canOpenAuthorization = false,
 ): WireMessage | null {
   switch (entry.kind) {
     case 'user': {
@@ -1162,7 +1285,20 @@ function mapEntryUncached(
         : null
     case 'tool': {
       if (entry.permission !== null || entry.permissionResult !== null) {
-        return permissionMessage(entry, projectPath, liveSession)
+        return permissionMessage(entry, projectPath, liveSession, canOpenAuthorization)
+      }
+      if (entry.elicitation?.kind === 'url') {
+        return {
+          kind: 'tool',
+          title: sanitizeAuthorizationServer(entry.elicitation.server) ?? '',
+          body: '',
+          info: {
+            kind: entry.toolKind,
+            status: entry.status,
+            path: null,
+            changes: [],
+          },
+        }
       }
       return {
         kind: 'tool',
@@ -1239,6 +1375,7 @@ export class MessageMapper {
   constructor(
     private readonly projectPath: string | null = null,
     private readonly live = false,
+    private readonly canOpenAuthorization = false,
   ) {}
 
   private anchored<T extends WireMessage | null>(message: T, session: string, id: string): T {
@@ -1247,7 +1384,12 @@ export class MessageMapper {
   }
 
   permission(entry: ToolEntry, sessionId: string): PermissionMessage {
-    const card = permissionMessage(entry, this.projectPath, this.live ? sessionId : undefined)
+    const card = permissionMessage(
+      entry,
+      this.projectPath,
+      this.live ? sessionId : undefined,
+      this.live && this.canOpenAuthorization,
+    )
     return this.anchored(card, sessionId, entry.id)
   }
 
@@ -1269,7 +1411,12 @@ export class MessageMapper {
 
   entry(entry: ThreadEntry, sessionId: string): WireMessage | null {
     if (!this.live) return null
-    const mapped = mapEntryUncached(entry, this.projectPath, sessionId)
+    const mapped = mapEntryUncached(
+      entry,
+      this.projectPath,
+      sessionId,
+      this.live && this.canOpenAuthorization,
+    )
     return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }
 
@@ -1289,7 +1436,12 @@ export class MessageMapper {
       }
       let mapped = this.cache.get(entry)
       if (mapped === undefined) {
-        mapped = mapEntryUncached(entry, this.projectPath, this.live ? state.session.id : undefined)
+        mapped = mapEntryUncached(
+          entry,
+          this.projectPath,
+          this.live ? state.session.id : undefined,
+          this.live && this.canOpenAuthorization,
+        )
         if (this.live) this.anchored(mapped, state.session.id, entry.id)
         this.cache.set(entry, mapped)
       }
@@ -1343,6 +1495,7 @@ export function sameWireMessage(a: WireMessage, b: WireMessage): boolean {
         a.binding === other.binding &&
         a.quickActions === other.quickActions &&
         a.form === other.form &&
+        isDeepStrictEqual(a.authorization, other.authorization) &&
         a.answered === other.answered &&
         a.submitted === other.submitted &&
         isDeepStrictEqual(a.questions, other.questions) &&
