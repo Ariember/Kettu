@@ -8,6 +8,7 @@ import {
   agentMarkNotice,
   standaloneThirdPartyNotices,
 } from '../../../tools/build/third-party-notices.ts'
+import { resolvePeerPackages } from './package-peers.mjs'
 
 const root = fileURLToPath(new URL('../../..', import.meta.url))
 const source = (file: string): string => resolve(root, 'src/agent-host', file)
@@ -46,6 +47,7 @@ export default defineConfig(({ mode }) => {
           root,
           [
             'node-pty',
+            ...(resolvePeerPackages({ root }).available ? ['node-datachannel'] : []),
             '@fontsource-variable/inter',
             '@fontsource-variable/manrope',
             '@fontsource-variable/jetbrains-mono',

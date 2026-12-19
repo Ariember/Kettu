@@ -17,6 +17,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { build } from 'vite'
+import { copyPeers } from './preview/package-peers.mjs'
 
 const desktop = import.meta.dirname
 const root = resolve(desktop, '../..')
@@ -141,6 +142,7 @@ async function assemble(dir) {
   await copyFile(process.execPath, join(runtime, 'node' + suffix))
   await writeFile(join(runtime, 'LICENSE-node'), await nodeLicense())
   await copyPty(runtime)
+  await copyPeers(runtime, { root })
   for (const name of [
     'desktop.cjs',
     'thread-worker.cjs',
