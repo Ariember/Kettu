@@ -1166,8 +1166,9 @@ export class GitService {
       projectPath: project,
       watcher: workspaceWatcher,
     })
-    if (status.stale) return { kind: 'stale' }
-    if (!status.repo || status.head.oid === null) return { kind: 'empty' }
+    if (!status.repo || status.head.oid === null) {
+      return status.stale ? { kind: 'stale' } : { kind: 'empty' }
+    }
     let branchTemplate = DEFAULT_BRANCH_TEMPLATE
     let defaultWorkspace: 'inherit' | 'local' | 'worktree' = 'inherit'
     let templateFailed = false
@@ -1183,7 +1184,7 @@ export class GitService {
       branch: status.head.branch === null ? null : redact(status.head.branch),
       oid: status.head.oid,
       detached: status.head.detached,
-      defaultBranch: status.defaultBranch === null ? null : redact(status.defaultBranch),
+      defaultBranch: status.defaultBranch ? redact(status.defaultBranch) : null,
       uncommitted: uncommittedCount(status),
       branchTemplate: redact(branchTemplate),
       defaultWorkspace,

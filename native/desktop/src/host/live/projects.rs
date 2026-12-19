@@ -143,6 +143,12 @@ impl Live {
         self.project(path)?.handle()
     }
 
+    pub(crate) fn mark_project_git(&mut self, path: &str, git: bool) {
+        if let Some(project) = self.projects.iter_mut().find(|p| p.path == path) {
+            project.git = git;
+        }
+    }
+
     pub(crate) fn project_pin_target(&self, path: &str) -> Option<PinTarget> {
         let project = self.project(path)?;
         if !project.supports_pin() {
