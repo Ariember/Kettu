@@ -64,6 +64,25 @@ fn should_leave_chat_session(
         || (from_page == Page::Chat && (to_page != Page::Chat || (!from_settings && to_settings)))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_leave_market(
+    from_page: Page,
+    from_subpage: SubPage,
+    from_settings: bool,
+    from_session: usize,
+    to_page: Page,
+    to_subpage: SubPage,
+    to_settings: bool,
+    to_session: usize,
+) -> bool {
+    from_session != to_session
+        || (from_page == Page::Marketplace
+            && from_subpage == SubPage::Root
+            && (to_page != Page::Marketplace
+                || to_subpage != SubPage::Root
+                || (!from_settings && to_settings)))
+}
+
 impl Workbench {
     fn page_available(&self, page: Page) -> bool {
         page_available(page, self.live.is_some(), self.is_remote_workspace())
@@ -179,6 +198,7 @@ impl Workbench {
             place.page
         };
         let settings_section = (!remote_workspace).then_some(place.settings).flatten();
+        let subpage = normalize_subpage(page, place.subpage, live);
         if should_leave_rd(
             self.page,
             self.overlay == Some(Overlay::Settings),
@@ -198,6 +218,18 @@ impl Workbench {
             self.clear_live_device_view();
             self.on_active_session_changed();
         }
+        if should_leave_market(
+            self.page,
+            self.current_subpage(),
+            self.overlay == Some(Overlay::Settings),
+            self.active,
+            page,
+            subpage,
+            settings_section.is_some(),
+            place.session,
+        ) {
+            self.leave_live_market(cx);
+        }
         if live && self.page == Page::Overview && self.live_tasks.visible {
             self.flush_live_tasks_for_history(cx);
         }
@@ -213,7 +245,6 @@ impl Workbench {
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
         self.layout.maximized = false;
-        let subpage = normalize_subpage(page, place.subpage, live);
         let detail = normalize_detail(page, subpage, place.detail, live);
         self.page = page;
         self.live_workflows.visible = subpage == SubPage::Workflows;
@@ -269,6 +300,7 @@ impl Workbench {
             return;
         }
         if page == Page::Settings {
+            let from_subpage = self.current_subpage();
             if should_leave_rd(
                 self.page,
                 self.overlay == Some(Overlay::Settings),
@@ -287,6 +319,18 @@ impl Workbench {
             ) {
                 self.clear_live_device_view();
                 self.on_active_session_changed();
+            }
+            if should_leave_market(
+                self.page,
+                from_subpage,
+                self.overlay == Some(Overlay::Settings),
+                self.active,
+                self.page,
+                from_subpage,
+                true,
+                self.active,
+            ) {
+                self.leave_live_market(cx);
             }
             if self.overlay != Some(Overlay::Settings) {
                 let current = self.place();
@@ -1072,6 +1116,120 @@ mod tests {
             Page::Chat,
             false,
             2
+        ));
+    }
+
+    #[test]
+    fn leaving_marketplace_root_cleans_up_on_page_workflows_settings_and_session_switches() {
+        assert!(should_leave_market(
+            Page::Marketplace,
+            SubPage::Root,
+            false,
+            0,
+            Page::Chat,
+            SubPage::Root,
+            false,
+            0
+        ));
+        assert!(should_leave_market(
+            Page::Marketplace,
+            SubPage::Root,
+            false,
+            0,
+            Page::Marketplace,
+            SubPage::Workflows,
+            false,
+            0
+        ));
+        assert!(should_leave_market(
+            Page::Marketplace,
+            SubPage::Root,
+            false,
+            0,
+            Page::Marketplace,
+            SubPage::Root,
+            true,
+            0
+        ));
+        assert!(should_leave_market(
+            Page::Marketplace,
+            SubPage::Root,
+            true,
+            0,
+            Page::Chat,
+            SubPage::Root,
+            false,
+            0
+        ));
+        assert!(should_leave_market(
+            Page::Marketplace,
+            SubPage::Root,
+            false,
+            0,
+            Page::Marketplace,
+            SubPage::Root,
+            false,
+            1
+        ));
+        assert!(should_leave_market(
+            Page::Overview,
+            SubPage::Root,
+            false,
+            0,
+            Page::Overview,
+            SubPage::Root,
+            false,
+            2
+        ));
+        assert!(!should_leave_market(
+            Page::Marketplace,
+            SubPage::Root,
+            false,
+            0,
+            Page::Marketplace,
+            SubPage::Root,
+            false,
+            0
+        ));
+        assert!(!should_leave_market(
+            Page::Marketplace,
+            SubPage::Root,
+            true,
+            0,
+            Page::Marketplace,
+            SubPage::Root,
+            true,
+            0
+        ));
+        assert!(!should_leave_market(
+            Page::Marketplace,
+            SubPage::Root,
+            true,
+            0,
+            Page::Marketplace,
+            SubPage::Root,
+            false,
+            0
+        ));
+        assert!(!should_leave_market(
+            Page::Marketplace,
+            SubPage::Workflows,
+            false,
+            0,
+            Page::Marketplace,
+            SubPage::Workflows,
+            false,
+            0
+        ));
+        assert!(!should_leave_market(
+            Page::Overview,
+            SubPage::Root,
+            false,
+            0,
+            Page::Usage,
+            SubPage::Root,
+            false,
+            0
         ));
     }
 

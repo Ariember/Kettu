@@ -1,6 +1,8 @@
 //! Live Marketplace directory rendered in GPUI `--live` mode.
 //! Renders local plugins, built-in skills and MCP server status immediately from the
 //! local snapshot while remote catalog/skills/community data streams in asynchronously.
+mod manual_mcp;
+
 use std::collections::HashSet;
 
 use gpui::prelude::*;
@@ -157,6 +159,9 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         self.ensure_live_market_loaded(cx);
+        if self.is_remote_workspace() && self.live_market.manual_mcp.open {
+            self.live_market.manual_mcp.close_and_clear();
+        }
 
         if let Some(target) = self.live_market.active_detail.clone() {
             return self.render_live_market_detail(target, width, height, window, cx);
@@ -179,9 +184,10 @@ impl Workbench {
             MarketSpace::You => 0,
         };
         let key = SharedString::from(format!(
-            "live-market-{space:?}-{scope_id}-{}-{}",
+            "live-market-{space:?}-{scope_id}-{}-{}-{}",
             self.live_market.expanded_section.as_deref().unwrap_or(""),
-            !query.trim().is_empty()
+            !query.trim().is_empty(),
+            self.live_market.manual_mcp.open
         ));
         let scroll = window.use_keyed_state(key, cx, |_, _| gpui::ScrollHandle::new());
         let scroll = scroll.read(cx).clone();
@@ -279,6 +285,7 @@ impl Workbench {
             })
             .when(!account_active, |el| el.hover(|s| s.bg(t.c("bg-hover"))))
             .on_click(cx.listener(|this, _, _, cx| {
+                this.close_live_manual_mcp(cx);
                 this.live_market.space = Some(MarketSpace::You);
                 cx.notify();
             }))
@@ -377,6 +384,7 @@ impl Workbench {
                         t.c("shell-muted")
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_live_manual_mcp(cx);
                         this.live_market.space = Some(MarketSpace::Discover);
                         cx.notify();
                     }))
@@ -412,6 +420,7 @@ impl Workbench {
                         t.c("shell-muted")
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_live_manual_mcp(cx);
                         this.live_market.space = Some(MarketSpace::Installed);
                         cx.notify();
                     }))
@@ -449,9 +458,32 @@ impl Workbench {
                 .as_ref()
                 .map(|s| s.read(cx).value().to_string())
                 .unwrap_or_else(|| trimmed.clone());
+            this.close_live_manual_mcp(cx);
             this.live_market.space = Some(MarketSpace::Discover);
             this.request_live_market_search(q, kind, cx);
         }));
+
+        let manual_mcp_btn = self.can_use_live_manual_mcp().then(|| {
+            let open = self.live_market.manual_mcp.open;
+            market_button(
+                "live-mkt-manual-mcp-toggle",
+                t.tr("Manual MCP", "手动 MCP"),
+                Some(if open {
+                    "Cancel01Icon"
+                } else {
+                    "PlugSocketIcon"
+                }),
+                t,
+            )
+            .when(open, |el| el.bg(t.c("bg-hover")))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.live_market.manual_mcp.open {
+                    this.close_live_manual_mcp(cx);
+                } else {
+                    this.open_live_manual_mcp(cx);
+                }
+            }))
+        });
 
         row()
             .w_full()
@@ -467,11 +499,13 @@ impl Workbench {
                 el.child(
                     row()
                         .gap(px(8.))
+                        .flex_wrap()
                         .min_w_0()
                         .max_w(px(col_w))
                         .when(col_w <= 520., |el| el.w_full().justify_between())
                         .when_some(search_box, |r, sb| r.child(sb))
-                        .child(search_btn),
+                        .child(search_btn)
+                        .when_some(manual_mcp_btn, |r, btn| r.child(btn)),
                 )
             })
     }
@@ -539,6 +573,10 @@ impl Workbench {
                 Some(("live-mkt-retry-top", t.tr("Retry", "重试"), false)),
                 cx,
             ));
+        }
+
+        if self.can_use_live_manual_mcp() && self.live_market.manual_mcp.open {
+            stack = stack.child(self.render_live_manual_mcp_panel(cx));
         }
 
         let space_view = match self.live_market.current_space() {
@@ -870,6 +908,9 @@ impl Workbench {
                         }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.live_market.current_discover_kind() != f {
+                            this.close_live_manual_mcp(cx);
+                        }
                         this.live_market.discover_kind = Some(f);
                         this.live_market.expanded_section = None;
                         cx.notify();
@@ -903,6 +944,17 @@ impl Workbench {
                     .sum(),
                 t,
                 cx,
+            ));
+        }
+
+        // Prominent local-only Manual MCP entry on the Discover > MCP page.
+        if kind_filter == MarketKindFilter::Mcp
+            && !is_searching
+            && self.can_use_live_manual_mcp()
+            && !self.live_market.manual_mcp.open
+        {
+            container = container.child(div().mt(px(8.)).child(
+                self.render_live_manual_mcp_entry_slot("live-mkt-open-manual-mcp-discover", cx),
             ));
         }
 
@@ -1705,6 +1757,9 @@ impl Workbench {
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.live_market.current_installed_filter() != f {
+                            this.close_live_manual_mcp(cx);
+                        }
                         this.live_market.installed_filter = Some(f);
                         cx.notify();
                     }))
@@ -1873,6 +1928,17 @@ impl Workbench {
 
         // 3. Installed MCP Servers (from immediate local snapshot)
         if filter == InstalledFilter::All || filter == InstalledFilter::Mcp {
+            if self.can_use_live_manual_mcp()
+                && (filter == InstalledFilter::Mcp || needle.is_empty())
+            {
+                rendered_any = true;
+                if !self.live_market.manual_mcp.open {
+                    body = body.child(self.render_live_manual_mcp_entry_slot(
+                        "live-mkt-open-manual-mcp-installed",
+                        cx,
+                    ));
+                }
+            }
             let matching_servers: Vec<&LiveMcpServerStatus> = overview
                 .mcp
                 .servers
@@ -2084,6 +2150,7 @@ impl Workbench {
                             t,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_live_manual_mcp(cx);
                             this.live_market.space = Some(MarketSpace::Discover);
                             cx.notify();
                         })),

@@ -1,6 +1,8 @@
 //! Live marketplace state and service protocol handling for GPUI `--live` mode.
 //! Keeps local snapshot reads separate from asynchronous remote discovery so
 //! network errors or slow registries never block local plugin/MCP management.
+pub(crate) mod manual_mcp;
+
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +15,13 @@ use crate::{
     Page, Workbench,
     catalog::{InstalledFilter, MarketKindFilter, MarketSpace},
     ui::Theme,
+};
+
+pub(crate) use self::manual_mcp::{
+    ManualMcpBlocked, ManualMcpCandidateSource, ManualMcpConfirm, ManualMcpOperation,
+    ManualMcpRequestKind, ManualMcpRow, ManualMcpState, ManualMcpTransport,
+    manual_mcp_blocked_detail, manual_mcp_blocked_label, manual_mcp_draft_problem_label,
+    manual_mcp_error_label,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -1061,6 +1070,8 @@ pub(crate) struct State {
     mcp_oauth_cancel_pending: HashMap<String, PendingSlot>,
     mcp_oauth_disconnect_pending: HashMap<String, PendingSlot>,
 
+    pub(crate) manual_mcp: ManualMcpState,
+
     toggle_pending: HashMap<String, PendingSlot>,
 }
 
@@ -1071,6 +1082,7 @@ enum ReceiveOutcome {
     Updated,
     ToggleFailed { code: String },
     DiscardStalePlan { row: usize, handle: String },
+    DiscardStaleManualMcp { row: usize },
     PluginInstalled { plugin_id: String, title: String },
     PluginInstallFailed { code: String },
     PluginUninstalled { plugin_id: String },
@@ -1080,6 +1092,9 @@ enum ReceiveOutcome {
     McpToolsAccepted { count: usize },
     McpAcceptFailed { server_id: String, code: String },
     McpActionFailed { code: String },
+    ManualMcpAdded,
+    ManualMcpChanged { operation: ManualMcpOperation },
+    ManualMcpActionFailed { code: String, refresh_manual: bool },
     McpOAuthConnected { server_id: String },
     McpOAuthReopened { opened: bool },
     McpOAuthCancelled { cancelled: bool },
@@ -1336,6 +1351,7 @@ impl State {
         self.mcp_oauth_reopen_pending.clear();
         self.mcp_oauth_cancel_pending.clear();
         self.mcp_oauth_disconnect_pending.clear();
+        self.manual_mcp = ManualMcpState::default();
         self.builtin_retry_pending = None;
         self.toggle_pending.clear();
     }
@@ -1352,14 +1368,27 @@ impl State {
                 && self.uninstall_pending.is_none()
                 && self.mcp_accept_pending.is_none()
                 && self.mcp_oauth_connect_pending.is_empty()
-                && self.mcp_oauth_disconnect_pending.is_empty())
+                && self.mcp_oauth_disconnect_pending.is_empty()
+                && !self.manual_mcp.is_busy())
     }
 
+    #[cfg(test)]
     fn apply_response(
         &mut self,
         id: usize,
         token: u32,
         active_row: usize,
+        result: Result<Value, String>,
+    ) -> ReceiveOutcome {
+        self.apply_response_with_page(id, token, active_row, true, result)
+    }
+
+    fn apply_response_with_page(
+        &mut self,
+        id: usize,
+        token: u32,
+        active_row: usize,
+        on_market_page: bool,
         result: Result<Value, String>,
     ) -> ReceiveOutcome {
         if token == 0 {
@@ -1444,6 +1473,16 @@ impl State {
 
         // Strict token + row + active-row validation for all responses.
         let row_matches_active = self.bound_row == Some(id) && active_row == id;
+
+        if self.manual_mcp.matches_pending(id, token) {
+            return self.manual_mcp.apply_response(
+                id,
+                token,
+                row_matches_active,
+                on_market_page,
+                result,
+            );
+        }
 
         if self
             .overview_pending
@@ -2257,6 +2296,7 @@ impl Workbench {
             return;
         }
         self.discard_live_plugin_preview_quiet(cx);
+        self.discard_live_manual_mcp_quiet(cx);
         self.live_market.rebind_row(row);
     }
 
@@ -2397,6 +2437,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.discard_live_plugin_preview_quiet(cx);
+        self.discard_live_manual_mcp_quiet(cx);
         self.live_market.clear_uninstall_state();
         self.live_market.clear_mcp_review_state();
         self.live_market.clear_mcp_oauth_transient_ui();
@@ -2410,6 +2451,7 @@ impl Workbench {
 
     pub(crate) fn close_live_market_detail(&mut self, cx: &mut Context<Self>) {
         self.discard_live_plugin_preview_quiet(cx);
+        self.discard_live_manual_mcp_quiet(cx);
         self.live_market.clear_uninstall_state();
         self.live_market.clear_mcp_review_state();
         self.live_market.clear_mcp_oauth_transient_ui();
@@ -2991,10 +3033,13 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self
-            .live_market
-            .apply_response(id, token, self.active, result)
-        {
+        match self.live_market.apply_response_with_page(
+            id,
+            token,
+            self.active,
+            self.page == Page::Marketplace,
+            result,
+        ) {
             ReceiveOutcome::Ignored => {}
             ReceiveOutcome::OverviewLoaded { start_discover } => {
                 if start_discover && self.page == Page::Marketplace {
@@ -3011,6 +3056,7 @@ impl Workbench {
                     && self.live_market.mcp_accept_pending.is_none()
                     && self.live_market.mcp_oauth_connect_pending.is_empty()
                     && self.live_market.mcp_oauth_disconnect_pending.is_empty()
+                    && !self.live_market.manual_mcp.is_busy()
                 {
                     self.request_live_market_overview(cx);
                     if let Some(LiveDetailTarget::InstalledMcp(server_id)) =
@@ -3034,6 +3080,10 @@ impl Workbench {
             }
             ReceiveOutcome::DiscardStalePlan { row, handle } => {
                 self.discard_staged_plan_on_row(row, handle, cx);
+                cx.notify();
+            }
+            ReceiveOutcome::DiscardStaleManualMcp { row } => {
+                self.discard_live_manual_mcp_on_row(row, cx);
                 cx.notify();
             }
             ReceiveOutcome::PluginInstalled { plugin_id, title } => {
@@ -3118,6 +3168,49 @@ impl Workbench {
             }
             ReceiveOutcome::McpActionFailed { code } => {
                 self.notice(market_error_label(&code, self.theme), cx);
+                cx.notify();
+            }
+            ReceiveOutcome::ManualMcpAdded => {
+                self.live_market.local_dirty = true;
+                self.request_live_market_overview(cx);
+                self.notice(
+                    self.theme.tr(
+                        "Manual MCP server added for all agents. Host check will run automatically.",
+                        "已添加手动 MCP 服务器并对全部智能体生效，宿主将自动进行连接检查。",
+                    ),
+                    cx,
+                );
+                cx.notify();
+            }
+            ReceiveOutcome::ManualMcpChanged { operation } => {
+                self.live_market.local_dirty = true;
+                self.request_live_market_overview(cx);
+                self.notice(
+                    match operation {
+                        ManualMcpOperation::Enable => self.theme.tr(
+                            "Manual MCP server enabled for all agents.",
+                            "已启用该手动 MCP 服务器（对全部智能体生效）。",
+                        ),
+                        ManualMcpOperation::Disable => self
+                            .theme
+                            .tr("Manual MCP server disabled.", "已停用该手动 MCP 服务器。"),
+                        ManualMcpOperation::Remove => self.theme.tr(
+                            "Manual MCP server removed from Kettu.",
+                            "已从 Kettu 移除该手动 MCP 服务器。",
+                        ),
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            ReceiveOutcome::ManualMcpActionFailed {
+                code,
+                refresh_manual,
+            } => {
+                self.notice(manual_mcp_error_label(&code, self.theme), cx);
+                if refresh_manual {
+                    self.request_live_manual_mcp_list(cx);
+                }
                 cx.notify();
             }
             ReceiveOutcome::McpOAuthConnected { server_id } => {
