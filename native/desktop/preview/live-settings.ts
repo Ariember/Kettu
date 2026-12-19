@@ -563,6 +563,7 @@ export class LiveSettings {
   private revision = 0
   private readonly externalListeners = new Set<(update: ExternalSettingsUpdate) => void>()
   private readonly restoreDisableHandlers = new Set<() => Promise<void>>()
+  private readonly cloudDisableListeners = new Set<() => void>()
 
   constructor(
     profile: string,
@@ -730,6 +731,7 @@ export class LiveSettings {
         throw new PreviewError('host_start_failed')
       }
     }
+    const prevCloud = this.current.cloud.enabled
     this.current = next
     this.detected = nextDetected
     this.defaultAgentCustomized = nextDefaultAgentCustomized
@@ -742,6 +744,9 @@ export class LiveSettings {
     this.boardView = parsedBoardView
     this.terminalDock = parsedTerminalDock
     this.loaded = true
+    if (prevCloud && !next.cloud.enabled) {
+      this.emitCloudDisable()
+    }
   }
 
   locale(): Locale {
@@ -780,6 +785,23 @@ export class LiveSettings {
     this.restoreDisableHandlers.add(handler)
     return () => {
       this.restoreDisableHandlers.delete(handler)
+    }
+  }
+
+  onCloudDisable(listener: () => void): () => void {
+    this.cloudDisableListeners.add(listener)
+    return () => {
+      this.cloudDisableListeners.delete(listener)
+    }
+  }
+
+  private emitCloudDisable(): void {
+    for (const listener of [...this.cloudDisableListeners]) {
+      try {
+        listener()
+      } catch {
+        // Never let a listener failure affect a committed settings write.
+      }
     }
   }
 
@@ -976,6 +998,7 @@ export class LiveSettings {
       throw error instanceof PreviewError ? error : new PreviewError('invalid_request')
     }
     const prevRestore = this.current.general.restoreLastSession
+    const prevCloud = this.current.cloud.enabled
     if (!prevRestore && next.general.restoreLastSession) {
       // Clear any leftover pre-disable drafts store (e.g. after an earlier failed
       // purge and process restart) before restoreLastSession becomes enabled again.
@@ -1007,6 +1030,9 @@ export class LiveSettings {
     }
     this.current = next
     this.revision += 1
+    if (prevCloud && !next.cloud.enabled) {
+      this.emitCloudDisable()
+    }
     if (prevRestore && !next.general.restoreLastSession) {
       await this.runRestoreLastSessionDisableHandlers()
     }
@@ -1125,6 +1151,7 @@ export class LiveSettings {
     const validated = checked(rawPatch)
     const next = mergeSettings(this.current, validated)
     const prevRestore = this.current.general.restoreLastSession
+    const prevCloud = this.current.cloud.enabled
     if (!prevRestore && next.general.restoreLastSession) {
       // Clear any leftover pre-disable drafts store (e.g. after an earlier failed
       // purge and process restart) before restoreLastSession becomes enabled again.
@@ -1159,6 +1186,9 @@ export class LiveSettings {
     }
     this.current = next
     this.revision += 1
+    if (prevCloud && !next.cloud.enabled) {
+      this.emitCloudDisable()
+    }
     if (notifyExternal) this.emitExternalChange(next)
     if (prevRestore && !next.general.restoreLastSession) {
       await this.runRestoreLastSessionDisableHandlers()

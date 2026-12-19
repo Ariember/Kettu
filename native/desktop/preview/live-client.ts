@@ -1,5 +1,7 @@
 import { realpath, stat } from 'node:fs/promises'
+import { platform as localPlatform } from 'node:process'
 import type { AgentStatus, HostEvent, SessionSummary } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
 import { sendLiveMessage } from './live-attachments'
 import { ProjectDirectory, sameProjectPath } from './live-projects'
@@ -9,7 +11,9 @@ import {
   type LiveRequest,
   type LiveResponse,
   type PanelRequest,
+  type ServiceName,
 } from './live-protocol'
+import type { RemoteTerminalPort } from './live-remote-hub'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import { ReplicaManager, type HostRequester } from './replica'
 import { liveRequestsPage } from './requests'
@@ -56,6 +60,17 @@ function panelRequest(req: LiveRequest): req is PanelRequest {
   return isSideOp(req.op) || req.op === 'context' || req.op === 'requests'
 }
 
+const REMOTE_ALLOWED_SERVICES: ReadonlySet<ServiceName> = new Set([
+  'options',
+  'sessions',
+  'projects',
+  'files',
+  'git',
+  'review',
+  'search',
+  'terminal',
+])
+
 // A desktop row never changes host identity in this connection. Only visible rows
 // hold a replica. Each new subscription gets its own epoch, even for the same row.
 export class LiveClient {
@@ -67,7 +82,7 @@ export class LiveClient {
   private readonly checkTasks = new Set<Promise<void>>()
   private readonly replicas: ReplicaManager
   private readonly services: LiveServices
-  private readonly projects = new ProjectDirectory()
+  private readonly projects: ProjectDirectory
   private readonly sessions = new SessionDirectory(
     (id) =>
       this.pending.has(id) ||
@@ -90,7 +105,11 @@ export class LiveClient {
     private readonly port: HostRequester,
     private readonly emit: (frame: LiveResponse) => void,
     runtime?: DesktopRuntime,
+    private readonly hostPlatform: Platform = localPlatform,
+    private readonly remote = false,
+    private readonly remoteTerminal?: RemoteTerminalPort,
   ) {
+    this.projects = new ProjectDirectory(this.hostPlatform, this.remote)
     this.services = new LiveServices(
       {
         port,
@@ -101,7 +120,7 @@ export class LiveClient {
           const known = this.projects.get(path)
           const roots = known?.folders?.length ? known.folders : [path]
           const matches = (candidate: string) =>
-            roots.some((root) => sameProjectPath(candidate, root))
+            roots.some((root) => sameProjectPath(candidate, root, this.hostPlatform))
           for (const [id, key] of this.bindings) {
             if (!this.epochs.has(id)) continue
             const s = this.sessions.get(key)
@@ -148,6 +167,7 @@ export class LiveClient {
             },
             id,
             path,
+            this.hostPlatform,
           ),
         session: (id) => {
           const key = this.bindings.get(id)
@@ -177,6 +197,8 @@ export class LiveClient {
       },
       emit,
       runtime,
+      this.remote,
+      this.remote ? this.remoteTerminal : undefined,
     )
     this.replicas = new ReplicaManager({
       port,
@@ -290,10 +312,49 @@ export class LiveClient {
     if (this.closing) return
     let req: LiveRequest
     try {
-      req = parseLiveRequest(line)
+      req = parseLiveRequest(line, this.hostPlatform)
     } catch (error) {
       this.emit({ v: 1, op: 'error', error: toSafeErrorCode(error, 'invalid_request') })
       return
+    }
+
+    if (this.remote) {
+      if (
+        req.op === 'service' &&
+        (!REMOTE_ALLOWED_SERVICES.has(req.service) ||
+          (req.service === 'terminal' && !this.remoteTerminal) ||
+          (req.service === 'search' &&
+            req.data !== null &&
+            typeof req.data === 'object' &&
+            !Array.isArray(req.data) &&
+            (req.data as Record<string, unknown>).action === 'resources'))
+      ) {
+        this.emit({
+          v: 1,
+          op: 'service',
+          service: req.service,
+          id: req.id,
+          token: req.token,
+          error: 'operation_restricted',
+        })
+        return
+      }
+      if (
+        req.op === 'addproject' ||
+        ((req.op === 'create' || req.op === 'prompt' || req.op === 'queue') &&
+          req.attachments !== undefined)
+      ) {
+        this.emit({
+          v: 1,
+          op: 'failure',
+          id: req.id,
+          action: req.op,
+          error: 'operation_restricted',
+          ...('epoch' in req ? { epoch: req.epoch } : {}),
+          ...('token' in req ? { token: req.token } : {}),
+        })
+        return
+      }
     }
 
     // Services have independent queues. A slow diff cannot hold up the terminal or Stop.
@@ -355,7 +416,7 @@ export class LiveClient {
     const draft =
       req.accept !== undefined && preview
         ? preview.draft
-        : new LiveAgents(this.port, this.agentCatalog)
+        : new LiveAgents(this.port, this.agentCatalog, this.hostPlatform)
     if (req.preview) {
       this.preview = { req, draft }
     } else {
@@ -476,6 +537,7 @@ export class LiveClient {
     this.sessions.checkRow(id, req.op)
     switch (req.op) {
       case 'addproject': {
+        if (this.remote) throw new PreviewError('operation_restricted')
         const path = await realpath(req.path)
         if (!(await stat(path)).isDirectory()) throw new PreviewError('invalid_path')
         const project = this.projects.track(await this.port.request('projects.add', { path }))
@@ -620,6 +682,16 @@ export class LiveClient {
 
   async close(): Promise<void> {
     this.closing = true
+    if (this.remote) {
+      // Remote workspaces fence ordinary in-flight RPCs on teardown; run service and
+      // replica unwatch cleanups immediately instead of blocking behind stalled prompts.
+      const results = await Promise.allSettled([this.services.close(), this.replicas.close()])
+      const failed = results.find(
+        (result): result is PromiseRejectedResult => result.status === 'rejected',
+      )
+      if (failed) throw failed.reason
+      return
+    }
     try {
       await Promise.all([...this.pending.values(), ...this.checkTasks, this.services.close()])
     } finally {

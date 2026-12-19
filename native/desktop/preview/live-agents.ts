@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { platform } from 'node:process'
 import type { AgentOptions, AgentStatus, HostParams } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
 import {
   harnessOf,
   isAgentId,
@@ -307,6 +308,7 @@ function selection(
   entry: AgentOptions | undefined,
   project: string | null,
   category: 'model' | 'mode',
+  hostPlatform: Platform = platform,
 ): Selection | undefined {
   if (!entry) return
   const option = entry.config.find((item) => item.category === category && item.type === 'select')
@@ -320,7 +322,7 @@ function selection(
   const own = entry.provisional
     ? undefined
     : category === 'model' && project !== null && entry.defaults
-      ? entry.defaults[pathKey(project, platform)]?.[option.id]
+      ? entry.defaults[pathKey(project, hostPlatform)]?.[option.id]
       : option.value
   const start =
     category === 'mode' && isStartMode(entry.agentId, entry.startMode) ? entry.startMode : undefined
@@ -377,6 +379,7 @@ export class LiveAgents {
   constructor(
     private readonly port: HostRequester,
     private readonly catalog?: LiveAgentCatalog,
+    private readonly hostPlatform: Platform = platform,
   ) {}
 
   private needsRetry(agent: AgentId): boolean {
@@ -475,8 +478,8 @@ export class LiveAgents {
       // Both option reads can resolve after marking the agent as requiring sign-in.
       const status = requireStatusInstalled(await this.resolveStatus(agent))
       if (stale()) throw new PreviewError('agent_unavailable')
-      const model = selection(entry, project, 'model')
-      const mode = selection(entry, project, 'mode')
+      const model = selection(entry, project, 'model', this.hostPlatform)
+      const mode = selection(entry, project, 'mode', this.hostPlatform)
       this.clearFailed(agent)
       this.checked = { agentId: agent, project, model, mode, efforts: draftLevels(entry, model) }
       return {

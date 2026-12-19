@@ -6,7 +6,7 @@ import { Worker } from 'node:worker_threads'
 import type { HostEvent } from '@shared/agent-host'
 import type { HostToMain } from '@shared/host-control'
 import { matchLocale, type Locale } from '@shared/locale'
-import { captureConsole, openProcessLogFromEnv } from '@shared/log/process-log'
+import { captureConsole, openProcessLogFromEnv, writeLog } from '@shared/log/process-log'
 import { version } from '../../../package.json'
 import { configureAgyWorker } from '../../../src/agent-host/acp/agy-worker-client'
 import { createGitService } from '../../../src/agent-host/git'
@@ -15,11 +15,21 @@ import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/path
 import { nodeThreadWorker } from '../../../src/agent-host/threads/store'
 import { nodeUsageWorker } from '../../../src/agent-host/usage/store'
 import {
+  answerUnboundCredentialCall,
+  LiveCredentials,
+  type CredentialCallHost,
+} from './live-credentials'
+import {
   answerUnboundDesktopCall,
   LiveDesktopCalls,
   type DesktopCallHost,
 } from './live-desktop-calls'
+import { answerUnboundMarketCall, LiveMarketCalls, type MarketCallHost } from './live-market-calls'
+import { LiveNative } from './live-native'
+import { answerUnboundRemoteCall, LiveRemoteCalls, type RemoteCallHost } from './live-remote-calls'
+import { RemoteHub } from './live-remote-hub'
 import { LiveSettings } from './live-settings'
+import { LiveSsh } from './live-ssh'
 import type { DesktopRuntime } from './live-services'
 import { AdapterPort } from './adapter-port'
 import type { HostRequester } from './replica'
@@ -86,7 +96,16 @@ async function lockProfile(): Promise<{ dir: string; lock: DatabaseSync }> {
 
 // Unbound / standalone calls always receive an explicit refusal so no host
 // callId ever hangs without a live profile binding.
-export function answerDesktopCall(host: DesktopCallHost, message: HostToMain): void {
+export function answerDesktopCall(
+  host: DesktopCallHost &
+    Partial<CredentialCallHost> &
+    Partial<RemoteCallHost> &
+    Partial<MarketCallHost>,
+  message: HostToMain,
+): void {
+  if (answerUnboundCredentialCall(host, message)) return
+  if (answerUnboundRemoteCall(host, message)) return
+  if (answerUnboundMarketCall(host, message)) return
   answerUnboundDesktopCall(host, message)
 }
 
@@ -102,15 +121,42 @@ export async function startLiveService(
   let lock: DatabaseSync | undefined
   let host: AgentHost | undefined
   let desktopCalls: LiveDesktopCalls | undefined
+  let credentials: LiveCredentials | undefined
+  let remoteHub: RemoteHub | undefined
+  let remoteCalls: LiveRemoteCalls | undefined
+  let marketCalls: LiveMarketCalls | undefined
+  let native: LiveNative | undefined
+  let ssh: LiveSsh | undefined
   let closing: Promise<void> | undefined
   let binding: Promise<void> | undefined
   async function shutdown(): Promise<void> {
+    let failed = false
+    const run = async (step?: () => Promise<void>): Promise<void> => {
+      if (!step) return
+      try {
+        await step()
+      } catch {
+        failed = true
+      }
+    }
     try {
       port.disconnect()
       // A settings update already handed to the host must finish before the profile unlocks.
       if (binding) await Promise.allSettled([binding])
-      await desktopCalls?.close()
-      await host?.shutdown()
+      // Stop desktop sharing first so any active viewer/controller disconnects immediately.
+      await run(() => native?.close() ?? Promise.resolve())
+      // Settle all host callbacks and unbind before closing the shared remote hub or host.
+      await Promise.all([
+        run(() => desktopCalls?.close() ?? Promise.resolve()),
+        run(() => credentials?.close() ?? Promise.resolve()),
+        run(() => marketCalls?.close() ?? Promise.resolve()),
+        run(() => remoteCalls?.close() ?? Promise.resolve()),
+      ])
+      await run(() => remoteHub?.close() ?? Promise.resolve())
+      await run(() => host?.shutdown() ?? Promise.resolve())
+      await run(() => credentials?.flush() ?? Promise.resolve())
+      await run(() => ssh?.close() ?? Promise.resolve())
+      if (failed) throw new ServiceError('cleanup_failed')
       lock?.close()
     } catch {
       // A failed shutdown may leave a writer alive. Keep its lock until process exit.
@@ -135,6 +181,23 @@ export async function startLiveService(
     const settings = new LiveSettings(profile.dir, locale)
     await settings.load()
     desktopCalls = new LiveDesktopCalls(settings)
+    credentials = await LiveCredentials.load({
+      profile: profile.dir,
+      servers: () => settings.snapshot().marketplace.mcp,
+    })
+    // Load managed SSH state lazily inside the locked profile without touching ~/.ssh
+    // or running probes/network. Keep the rest of the live session usable if loading fails.
+    try {
+      ssh = await LiveSsh.load(profile.dir)
+    } catch {
+      writeLog('warn', 'live-service', 'ssh_store_unavailable')
+      ssh = undefined
+    }
+    // RemoteHub and LiveNative perform no I/O on construction and start only on explicit actions.
+    remoteHub = new RemoteHub(profile.dir)
+    remoteCalls = new LiveRemoteCalls(remoteHub)
+    marketCalls = new LiveMarketCalls()
+    native = new LiveNative(profile.dir, settings)
     const worker = (name: string, workerData: unknown): Worker => {
       const thread = new Worker(bundle(name), { workerData, stdout: true, stderr: true })
       thread.stdout.resume()
@@ -156,13 +219,24 @@ export async function startLiveService(
       settings: settings.host(),
       baseEnv: process.env,
       liveActivityEnabled: false,
+      openBrowser: (url) =>
+        closing || !marketCalls ? Promise.resolve(false) : marketCalls.openBrowser(url),
       onCreated: (created) => {
         host = created
       },
       send(message) {
-        if (host) desktopCalls?.handle(host, message)
+        if (!host) return
+        if (credentials?.handle(host, message)) return
+        if (ssh?.handleEvent(message)) return
+        if (native?.handleEvent(host, message)) return
+        if (remoteCalls?.handle(host, message)) return
+        if (marketCalls?.handle(host, message)) return
+        desktopCalls?.handle(host, message)
       },
     })
+    credentials.bind(local)
+    ssh?.bind(local)
+    remoteCalls.bind(local)
     local.connect(port, null)
     // The host already started PATH and registry detection. Projects, saved sessions and
     // read-only preferences do not depend on the installed command line programs.
@@ -177,6 +251,9 @@ export async function startLiveService(
       await binding
     }
     const agentsReady = () => (registration ??= registerAgents())
+    const hostingHost: Pick<AgentHost, 'connect'> = {
+      connect: local.connect.bind(local),
+    }
     return {
       port: {
         async request(method, params) {
@@ -192,11 +269,20 @@ export async function startLiveService(
           return port.request(method, params)
         },
       },
-      runtime: { profile: profile.dir, settings, agentsReady },
+      runtime: {
+        profile: profile.dir,
+        settings,
+        agentsReady,
+        remoteHub,
+        marketCalls,
+        hostingHost,
+        native,
+        ...(ssh ? { ssh } : {}),
+      },
       close: () => (closing ??= shutdown()),
     }
   } catch (error) {
-    await shutdown()
+    await (closing ??= shutdown())
     throw error instanceof ServiceError ? error : new ServiceError('host_start_failed')
   }
 }

@@ -3,6 +3,7 @@
 import type { HostEvent } from '@shared/agent-host'
 import type { Locale } from '@shared/locale'
 import type { SessionView, ThreadEntry } from '@shared/thread'
+import type { AgentHost } from '../../../src/agent-host/host'
 import { AccessService } from './live-access'
 import { AccountService } from './live-account'
 import { AdminService } from './live-admin'
@@ -14,16 +15,24 @@ import { DraftsService, purgeDraftsStore } from './live-drafts'
 import { FilesService } from './live-files'
 import { GitService } from './live-git'
 import { HandoffService } from './live-handoff'
+import { HostingService } from './live-hosting'
+import { HostsService } from './live-hosts'
 import { InboxService } from './live-inbox'
 import { LinkpreviewService } from './live-linkpreview'
 import { MarketService } from './live-market'
+import type { LiveMarketCalls } from './live-market-calls'
 import { MemoryService } from './live-memory'
+import { ProviderBridgeService, SharingService, type LiveNative } from './live-native'
 import { OptionsService } from './live-options'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
 import { ProvidersService } from './live-providers'
 import { QueueundoService } from './live-queueundo'
+import { RdService } from './live-rd'
 import { RecoveryService } from './live-recovery'
+import { RemoteHub, type RemoteTerminalPort } from './live-remote-hub'
+import { RemoteTerminalService } from './live-remote-terminal'
+import { RemoteWorkspaceService } from './live-remote-workspace'
 import { ReviewService } from './live-review'
 import { RewindService } from './live-rewind'
 import { RolesService } from './live-roles'
@@ -32,6 +41,7 @@ import { SearchService } from './live-search'
 import { SessionsService } from './live-sessions'
 import { SettingsService, type LiveSettings } from './live-settings'
 import { SideagentsService } from './live-sideagents'
+import { SshService, type LiveSsh } from './live-ssh'
 import { TasksService } from './live-tasks'
 import { TerminalService } from './live-terminal'
 import { TurnundoService } from './live-turnundo'
@@ -45,6 +55,11 @@ export interface DesktopRuntime {
   profile: string
   settings: LiveSettings
   agentsReady(): Promise<void>
+  remoteHub?: RemoteHub
+  marketCalls?: LiveMarketCalls
+  hostingHost?: Pick<AgentHost, 'connect'>
+  native?: LiveNative
+  ssh?: LiveSsh
 }
 
 interface Bindings {
@@ -80,21 +95,54 @@ interface Service {
   close?(): Promise<void>
 }
 
+const REMOTE_SERVICES: ReadonlySet<ServiceName> = new Set([
+  'options',
+  'sessions',
+  'projects',
+  'files',
+  'git',
+  'review',
+  'search',
+  'terminal',
+])
+
+// Long-running native component download lanes are cancelled via their service
+// close() hooks; shutdown must never block waiting for a download to finish on its own.
+const DETACHED_INSTALL_LANES: ReadonlySet<string> = new Set([
+  'sharing:install',
+  'providerBridge:install',
+])
+
 export class LiveServices {
+  private readonly runtime?: DesktopRuntime
+  private readonly remoteTerminal?: RemoteTerminalPort
   private readonly instances = new Map<ServiceName, Service>()
   private readonly pending = new Map<string, Promise<void>>()
   private readonly unsubRestore?: () => void
+  private unbindRelayAccount?: () => void
+  private unsubCloudDisable?: () => void
+  private boundRelayHub?: RemoteHub
+  private ownedRemoteHub?: RemoteHub
   private draftsNeedsPurge = false
   private closing = false
+  private closedPromise?: Promise<void>
 
   constructor(
     private readonly bindings: Bindings,
     private readonly emit: (frame: LiveResponse) => void,
-    private readonly runtime?: DesktopRuntime,
+    runtime?: DesktopRuntime,
+    private readonly remote = false,
+    remoteTerminal?: RemoteTerminalPort,
   ) {
-    this.unsubRestore = runtime?.settings?.onRestoreLastSessionDisable?.(() =>
-      this.purgeDraftsOnDisable(runtime.profile),
+    // Remote workspaces must never touch the local DesktopRuntime (profile,
+    // settings, account, RemoteHub, or local desktop callbacks).
+    this.runtime = this.remote ? undefined : runtime
+    this.remoteTerminal = this.remote ? remoteTerminal : undefined
+    const localRuntime = this.runtime
+    this.unsubRestore = localRuntime?.settings?.onRestoreLastSessionDisable?.(() =>
+      this.purgeDraftsOnDisable(localRuntime.profile),
     )
+    localRuntime?.marketCalls?.bindAccount(() => this.ensureAccount())
   }
 
   private purgeDraftsOnDisable(profile: string): Promise<void> {
@@ -120,7 +168,48 @@ export class LiveServices {
     return run
   }
 
+  private ensureAccount(): AccountService {
+    if (this.closing || this.remote || !this.runtime) {
+      throw new PreviewError('operation_restricted')
+    }
+    let instance = this.instances.get('account')
+    if (!instance) {
+      instance = this.create('account')
+      this.instances.set('account', instance)
+    }
+    return instance as AccountService
+  }
+
+  private ensureRemoteHub(): RemoteHub {
+    const runtime = this.runtime
+    if (this.closing || this.remote || !runtime) {
+      throw new PreviewError('operation_restricted')
+    }
+    const hub = runtime.remoteHub ?? (this.ownedRemoteHub ??= new RemoteHub(runtime.profile))
+    if (this.boundRelayHub !== hub) {
+      this.unbindRelayAccount?.()
+      this.unbindRelayAccount = undefined
+      this.unsubCloudDisable?.()
+      this.unsubCloudDisable = undefined
+      this.boundRelayHub = hub
+      const relay = hub.relay
+      if (relay) {
+        this.unbindRelayAccount = relay.bindAccount(
+          () => this.ensureAccount(),
+          () => runtime.settings.cloud(),
+        )
+        this.unsubCloudDisable = runtime.settings.onCloudDisable(() => {
+          relay.disable()
+        })
+      }
+    }
+    return hub
+  }
+
   private create(service: ServiceName): Service {
+    if (this.remote && !REMOTE_SERVICES.has(service)) {
+      throw new PreviewError('operation_restricted')
+    }
     const runtime = this.runtime
     const context: ServiceContext = {
       ...this.bindings,
@@ -136,10 +225,17 @@ export class LiveServices {
     }
     switch (service) {
       case 'files':
-        return new FilesService(context)
+        return new FilesService(
+          context,
+          this.remote ? { readBytes: async () => ({ kind: 'unavailable' }) } : undefined,
+        )
       case 'git':
         return new GitService(context)
       case 'terminal':
+        if (this.remote) {
+          if (!this.remoteTerminal) throw new PreviewError('operation_restricted')
+          return new RemoteTerminalService(context, this.remoteTerminal)
+        }
         return new TerminalService(context)
       case 'usage':
         return new UsageService(context)
@@ -207,34 +303,77 @@ export class LiveServices {
       case 'account':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new AccountService(context)
+      case 'hosts':
+        if (!runtime) throw new PreviewError('operation_restricted')
+        return new HostsService(context, this.ensureRemoteHub())
+      case 'hosting':
+        if (!runtime?.hostingHost) throw new PreviewError('operation_restricted')
+        return new HostingService(context, runtime.hostingHost, {
+          ...(runtime.native ? { native: runtime.native } : {}),
+        })
+      case 'remote':
+        if (!runtime) throw new PreviewError('operation_restricted')
+        return new RemoteWorkspaceService(context, this.ensureRemoteHub())
+      case 'rd':
+        if (!runtime) throw new PreviewError('operation_restricted')
+        return new RdService(context, this.ensureRemoteHub())
+      case 'ssh':
+        if (this.remote || !runtime) throw new PreviewError('operation_restricted')
+        if (!runtime.ssh) throw new PreviewError('agent_unavailable')
+        return new SshService(context, runtime.ssh)
+      case 'sharing':
+        if (this.remote || !runtime?.native) throw new PreviewError('operation_restricted')
+        return new SharingService(context, runtime.native)
+      case 'providerBridge':
+        if (this.remote || !runtime?.native) throw new PreviewError('operation_restricted')
+        return new ProviderBridgeService(context, runtime.native)
     }
   }
 
   process({ id, service, token, data }: ServiceRequest): void {
     // Serialize writes in a service, across rows for shared project and profile
-    // state. OAuth cancellation must be able to pass an outstanding login, and
-    // long-running agent install/update tasks use their own serial lane so
-    // overview polling and task cancellation on settings remain responsive.
-    const agentTask =
-      service === 'settings' &&
+    // state. OAuth cancellation must be able to pass an outstanding login,
+    // remote child-window start/cancel must stay independent, long-running host
+    // reconnects use their own lane so pairing and control stay responsive
+    // while hosts/rd state transitions remain ordered, and agent install/update
+    // tasks use their own serial lane on settings.
+    const ownAction =
       data !== null &&
       typeof data === 'object' &&
       !Array.isArray(data) &&
-      Object.prototype.hasOwnProperty.call(data, 'action') &&
-      ((data as { action?: unknown }).action === 'agentInstall' ||
-        (data as { action?: unknown }).action === 'agentUpdate')
+      Object.prototype.hasOwnProperty.call(data, 'action')
+        ? (data as { action?: unknown }).action
+        : undefined
+    const agentTask =
+      service === 'settings' && (ownAction === 'agentInstall' || ownAction === 'agentUpdate')
+    const hostsReconnect = service === 'hosts' && ownAction === 'reconnect'
+    const hostsRelayTask =
+      service === 'hosts' && (ownAction === 'enableRelay' || ownAction === 'refreshRelay')
+    const sharingInstall = service === 'sharing' && ownAction === 'install'
+    const providerBridgeInstall = service === 'providerBridge' && ownAction === 'install'
     const key =
-      service === 'account'
-        ? service + token
+      service === 'account' || service === 'remote'
+        ? `${service}:${token}`
         : service === 'terminal'
-          ? service + id
+          ? `${service}:${id}`
           : agentTask
             ? 'settings:agent-task'
-            : service
+            : hostsReconnect
+              ? 'hosts:reconnect'
+              : hostsRelayTask
+                ? 'hosts:relay'
+                : sharingInstall
+                  ? 'sharing:install'
+                  : providerBridgeInstall
+                    ? 'providerBridge:install'
+                    : service
     const header = { v: 1, op: 'service', id, service, token } as const
     const task = (this.pending.get(key) ?? Promise.resolve())
       .then(async () => {
         if (this.closing) return
+        if (this.remote && !REMOTE_SERVICES.has(service)) {
+          throw new PreviewError('operation_restricted')
+        }
         if (service === 'drafts' && this.draftsNeedsPurge) {
           if (!this.runtime) throw new PreviewError('operation_restricted')
           const existing = this.instances.get('drafts')
@@ -272,15 +411,73 @@ export class LiveServices {
     await Promise.all(this.pending.values())
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return (this.closedPromise ??= this.closeOnce())
+  }
+
+  private async closeOnce(): Promise<void> {
     this.closing = true
     this.unsubRestore?.()
-    // Cancel a pending browser sign-in before waiting for its callback.
-    const account = this.instances.get('account')
-    this.instances.delete('account')
-    await account?.close?.()
-    await this.drain()
-    await Promise.all([...this.instances.values()].map((instance) => instance.close?.()))
+    const unsubCloud = this.unsubCloudDisable
+    this.unsubCloudDisable = undefined
+    unsubCloud?.()
+    const unbindRelay = this.unbindRelayAccount
+    this.unbindRelayAccount = undefined
+    this.boundRelayHub = undefined
+    unbindRelay?.()
+    const errors: unknown[] = []
+    const runClose = async (closeFn?: () => Promise<void>): Promise<void> => {
+      if (!closeFn) return
+      try {
+        await closeFn()
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+    // Stop desktop sharing and protocol-bridge installs first, then inbound hosting,
+    // then cancel pending browser sign-in, host pairing, or remote work before draining.
+    const sharing = this.instances.get('sharing')
+    if (sharing) {
+      this.instances.delete('sharing')
+      await runClose(sharing.close?.bind(sharing))
+    }
+    const providerBridge = this.instances.get('providerBridge')
+    if (providerBridge) {
+      this.instances.delete('providerBridge')
+      await runClose(providerBridge.close?.bind(providerBridge))
+    }
+    const hosting = this.instances.get('hosting')
+    if (hosting) {
+      this.instances.delete('hosting')
+      await runClose(hosting.close?.bind(hosting))
+    }
+    const early: Service[] = []
+    for (const name of ['account', 'hosts', 'remote', 'rd'] as const) {
+      const instance = this.instances.get(name)
+      if (instance) {
+        this.instances.delete(name)
+        early.push(instance)
+      }
+    }
+    await Promise.all(early.map((instance) => runClose(instance.close?.bind(instance))))
+    // Only close a RemoteHub created internally by this LiveServices instance;
+    // an externally provided runtime.remoteHub is owned and closed by live-service.ts.
+    const hub = this.ownedRemoteHub
+    this.ownedRemoteHub = undefined
+    await runClose(hub ? () => hub.close() : undefined)
+    try {
+      await Promise.all(
+        [...this.pending.entries()]
+          .filter(([key]) => !DETACHED_INSTALL_LANES.has(key))
+          .map(([, task]) => task),
+      )
+    } catch (error) {
+      errors.push(error)
+    }
+    const remaining = [...this.instances.values()]
     this.instances.clear()
+    await Promise.all(remaining.map((instance) => runClose(instance.close?.bind(instance))))
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) throw new AggregateError(errors, 'Failed to close live services')
   }
 }

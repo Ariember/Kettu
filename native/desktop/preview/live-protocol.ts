@@ -3,6 +3,7 @@ import { platform } from 'node:process'
 import { hasActiveBackgroundWork, type Project, type SessionSummary } from '@shared/agent-host'
 import { branchProblem } from '@shared/branch-name'
 import type { WorktreeState } from '@shared/git'
+import type { Platform } from '@shared/platform'
 import { isAbsolutePath } from '../../../src/agent-host/paths'
 import type { LiveAgent } from './live-agents'
 import type { SideRequest } from './side'
@@ -56,6 +57,13 @@ const services = [
   'board',
   'linkpreview',
   'drafts',
+  'hosts',
+  'hosting',
+  'remote',
+  'rd',
+  'ssh',
+  'sharing',
+  'providerBridge',
 ] as const
 export type ServiceName = (typeof services)[number]
 
@@ -242,15 +250,15 @@ export function liveSummary(session: SessionSummary, parentId?: string): LiveSum
   }
 }
 
-function optionalProjectPath(value: unknown): string {
-  return value === '' ? '' : projectPath(value)
+function optionalProjectPath(value: unknown, hostPlatform: Platform = platform): string {
+  return value === '' ? '' : projectPath(value, hostPlatform)
 }
 
-export function projectPath(value: unknown): string {
+export function projectPath(value: unknown, hostPlatform: Platform = platform): string {
   if (
     typeof value !== 'string' ||
     value.length > 32_768 ||
-    !isAbsolutePath(value, platform) ||
+    !isAbsolutePath(value, hostPlatform) ||
     /[\p{Cc}\ud800-\udfff]/u.test(value)
   )
     throw new PreviewError('invalid_path')
@@ -309,7 +317,7 @@ function liveMessage(id: number, data: Record<string, unknown>): LiveMessage {
   return { text: prompt.request.text, ...(attachments && { attachments }) }
 }
 
-export function parseLiveRequest(line: string): LiveRequest {
+export function parseLiveRequest(line: string, hostPlatform: Platform = platform): LiveRequest {
   let value: unknown
   try {
     value = JSON.parse(line)
@@ -340,7 +348,7 @@ export function parseLiveRequest(line: string): LiveRequest {
     }
     case 'addproject':
       fields('path')
-      return { op, id, path: projectPath(data.path) }
+      return { op, id, path: projectPath(data.path, hostPlatform) }
     case 'checkagent':
       fields('token', 'project', 'agent', 'preview', 'accept', 'model')
       if (
@@ -353,7 +361,7 @@ export function parseLiveRequest(line: string): LiveRequest {
         op,
         id,
         token: numberKey(data.token),
-        project: optionalProjectPath(data.project),
+        project: optionalProjectPath(data.project, hostPlatform),
         agent: identifier(data.agent),
         ...(data.preview === true && { preview: true }),
         ...(data.accept === undefined ? {} : { accept: numberKey(data.accept) }),
@@ -368,7 +376,7 @@ export function parseLiveRequest(line: string): LiveRequest {
       return { op, id, epoch: numberKey(data.epoch) }
     case 'create': {
       fields('epoch', 'project', 'agent', 'model', 'mode', 'worktree', 'text', 'attachments')
-      const project = optionalProjectPath(data.project)
+      const project = optionalProjectPath(data.project, hostPlatform)
       const worktree = data.worktree === undefined ? undefined : parseCreateWorktree(data.worktree)
       if (worktree && project === '') throw new PreviewError('invalid_request')
       return {

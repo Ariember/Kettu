@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { platform } from 'node:process'
+import { createRedactor } from '@shared/log/redact'
+import type { Platform } from '@shared/platform'
 import {
   hasActiveBackgroundWork,
   isPinnedSessionSortMode,
@@ -28,6 +30,19 @@ type ListedProject = Project & { handle?: string }
 
 const PROJECT_NAME_MAX = 200
 const CONTROL_OR_SURROGATE = /[\p{Cc}\ud800-\udfff]/u
+const BIDI_OR_CONTROL = /[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu
+const MAX_BROWSE_ROOTS = 32
+const MAX_BROWSE_DIRS = 200
+const MAX_BROWSE_LABEL_CHARS = 128
+const ALLOWED_ROOT_KINDS: ReadonlySet<string> = new Set([
+  'home',
+  'desktop',
+  'downloads',
+  'documents',
+  'drive',
+  'root',
+])
+const redactBrowseText = createRedactor()
 
 export interface SafeProjectGroup {
   id: string
@@ -69,15 +84,20 @@ interface Snapshot {
   noProject: SafeNoProjectMeta
 }
 
-export function projectKey(value: string): string {
-  const api = platform === 'win32' ? path.win32 : path.posix
+export function projectKey(value: string, targetPlatform: Platform = platform): string {
+  const api = targetPlatform === 'win32' ? path.win32 : path.posix
   const resolved = api.resolve(value)
-  return platform === 'win32' ? resolved.toLowerCase() : resolved
+  return targetPlatform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
-export function sameProjectPath(a: string, b: string): boolean {
-  if (!a || !b || !isAbsolutePath(a, platform) || !isAbsolutePath(b, platform)) return false
-  return projectKey(a) === projectKey(b)
+export function sameProjectPath(
+  a: string,
+  b: string,
+  targetPlatform: Platform = platform,
+): boolean {
+  if (!a || !b || !isAbsolutePath(a, targetPlatform) || !isAbsolutePath(b, targetPlatform))
+    return false
+  return projectKey(a, targetPlatform) === projectKey(b, targetPlatform)
 }
 
 function validPin(value: unknown): value is number | null {
@@ -98,13 +118,25 @@ function checkFields(raw: Record<string, unknown>, allowed: readonly string[]): 
   }
 }
 
-function activeProject(projects: Project[], targetPath: string): Project | undefined {
-  const matches = projects.filter((project) => sameProjectPath(project.path, targetPath))
+function activeProject(
+  projects: Project[],
+  targetPath: string,
+  targetPlatform: Platform = platform,
+): Project | undefined {
+  const matches = projects.filter((project) =>
+    sameProjectPath(project.path, targetPath, targetPlatform),
+  )
   return matches.length === 1 && matches[0]?.archivedAt == null ? matches[0] : undefined
 }
 
-function archivedProject(projects: Project[], targetPath: string): Project | undefined {
-  const matches = projects.filter((project) => sameProjectPath(project.path, targetPath))
+function archivedProject(
+  projects: Project[],
+  targetPath: string,
+  targetPlatform: Platform = platform,
+): Project | undefined {
+  const matches = projects.filter((project) =>
+    sameProjectPath(project.path, targetPath, targetPlatform),
+  )
   return matches.length === 1 && validNonNegInt(matches[0]?.archivedAt) ? matches[0] : undefined
 }
 
@@ -175,6 +207,7 @@ function projectMeta(raw: Project, validGroupIds: ReadonlySet<string>): SafeProj
 function projectNoProject(
   raw: NoProject | unknown,
   activeByKey: ReadonlyMap<string, string>,
+  targetPlatform: Platform = platform,
 ): SafeNoProjectMeta {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new PreviewError('request_failed')
@@ -198,8 +231,8 @@ function projectNoProject(
           seen.add(entry)
           filtered.push(entry)
         }
-      } else if (isAbsolutePath(entry, platform)) {
-        const key = projectKey(entry)
+      } else if (isAbsolutePath(entry, targetPlatform)) {
+        const key = projectKey(entry, targetPlatform)
         const canonical = activeByKey.get(key)
         if (canonical && !seen.has(key)) {
           seen.add(key)
@@ -250,20 +283,29 @@ export class ProjectDirectory {
   private readonly projects = new Map<string, ListedProject>()
   private readonly archived = new Map<string, ArchivedEntry>()
 
+  constructor(
+    readonly hostPlatform: Platform = platform,
+    readonly remote = false,
+  ) {}
+
   get(targetPath: string): ListedProject | undefined {
-    if (!targetPath || !isAbsolutePath(targetPath, platform)) return undefined
-    const row = this.projects.get(projectKey(targetPath))
+    if (!targetPath || !isAbsolutePath(targetPath, this.hostPlatform)) return undefined
+    const row = this.projects.get(projectKey(targetPath, this.hostPlatform))
     return row && row.archivedAt == null ? row : undefined
   }
 
   track(project: Project): ListedProject {
-    if (project.archivedAt != null || !project.path || !isAbsolutePath(project.path, platform)) {
+    if (
+      project.archivedAt != null ||
+      !project.path ||
+      !isAbsolutePath(project.path, this.hostPlatform)
+    ) {
       throw new PreviewError('project_unavailable')
     }
     if (project.pinnedAt !== undefined && !validPin(project.pinnedAt)) {
       throw new PreviewError('request_failed')
     }
-    const key = projectKey(project.path)
+    const key = projectKey(project.path, this.hostPlatform)
     this.archived.delete(key)
     const handle = project.pinnedAt === undefined ? undefined : randomUUID()
     const row = { ...project, handle }
@@ -274,10 +316,10 @@ export class ProjectDirectory {
   catalog(projects: Project[]) {
     const seen = new Set<string>()
     return projects.flatMap((project) => {
-      if (!project.path || !isAbsolutePath(project.path, platform)) {
+      if (!project.path || !isAbsolutePath(project.path, this.hostPlatform)) {
         throw new PreviewError('request_failed')
       }
-      const key = projectKey(project.path)
+      const key = projectKey(project.path, this.hostPlatform)
       if (seen.has(key)) throw new PreviewError('conflict')
       seen.add(key)
       return project.archivedAt == null ? [liveProject(this.track(project))] : []
@@ -291,8 +333,8 @@ export class ProjectDirectory {
   }
 
   revoke(targetPath: string): void {
-    if (!targetPath || !isAbsolutePath(targetPath, platform)) return
-    const key = projectKey(targetPath)
+    if (!targetPath || !isAbsolutePath(targetPath, this.hostPlatform)) return
+    const key = projectKey(targetPath, this.hostPlatform)
     const row = this.projects.get(key)
     if (row) {
       row.handle = undefined
@@ -318,14 +360,14 @@ export class ProjectDirectory {
       if (!project || typeof project !== 'object' || project.archivedAt == null) continue
       if (
         typeof project.path !== 'string' ||
-        !isAbsolutePath(project.path, platform) ||
+        !isAbsolutePath(project.path, this.hostPlatform) ||
         typeof project.name !== 'string' ||
         typeof project.missing !== 'boolean' ||
         !validNonNegInt(project.archivedAt)
       ) {
         throw new PreviewError('request_failed')
       }
-      const key = projectKey(project.path)
+      const key = projectKey(project.path, this.hostPlatform)
       if (nextKeys.has(key)) throw new PreviewError('conflict')
       nextKeys.add(key)
       this.revoke(project.path)
@@ -363,10 +405,47 @@ export class ProjectDirectory {
   }
 }
 
+interface BrowseTarget {
+  path: string
+  name: string
+}
+
+function sanitizeBrowseLabel(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback
+  const cleaned = value
+    .replace(BIDI_OR_CONTROL, ' ')
+    .replace(/[\ud800-\udfff]/gu, '\uFFFD')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const redacted = redactBrowseText(cleaned)
+  const chars = Array.from(redacted)
+  const bounded =
+    chars.length <= MAX_BROWSE_LABEL_CHARS
+      ? redacted
+      : chars.slice(0, MAX_BROWSE_LABEL_CHARS).join('')
+  return bounded || fallback
+}
+
+function validBrowseDirName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= PROJECT_NAME_MAX &&
+    value !== '.' &&
+    value !== '..' &&
+    !/[\\/]/u.test(value) &&
+    !/[\p{Cc}\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(value)
+  )
+}
+
 export class ProjectsService {
   // LiveServices serializes these requests. A newer host event may invalidate
   // an outstanding read, but can never confirm the write on its own.
   private reading?: { path: string; changed?: number | null; invalid?: boolean }
+  private readonly browseRoots = new Map<string, BrowseTarget>()
+  private readonly browseEntries = new Map<string, BrowseTarget>()
+  private browseCurrent?: BrowseTarget & { handle: string }
+  private browseParent?: BrowseTarget & { handle: string }
   private handling = false
   private subscribed = false
   private closed = false
@@ -377,7 +456,29 @@ export class ProjectsService {
   async close(): Promise<void> {
     this.closed = true
     this.subscribed = false
+    this.clearBrowse()
     this.ctx.projectDirectory?.clearArchived()
+  }
+
+  private get hostPlatform(): Platform {
+    return this.ctx.projectDirectory?.hostPlatform ?? platform
+  }
+
+  private get isRemote(): boolean {
+    return this.ctx.projectDirectory?.remote === true
+  }
+
+  private clearBrowse(): void {
+    this.browseRoots.clear()
+    this.browseEntries.clear()
+    this.browseCurrent = undefined
+    this.browseParent = undefined
+  }
+
+  private lookupBrowseHandle(handle: string): BrowseTarget | undefined {
+    if (this.browseCurrent?.handle === handle) return this.browseCurrent
+    if (this.browseParent?.handle === handle) return this.browseParent
+    return this.browseEntries.get(handle) ?? this.browseRoots.get(handle)
   }
 
   receive(event: HostEvent): void {
@@ -385,7 +486,7 @@ export class ProjectsService {
     this.eventSeq += 1
     this.ctx.projectDirectory?.revokeArchived(event.projects)
     if (this.reading) {
-      const current = activeProject(event.projects, this.reading.path)
+      const current = activeProject(event.projects, this.reading.path, this.hostPlatform)
       if (!current || !validPin(current.pinnedAt)) this.reading.invalid = true
       else this.reading.changed = current.pinnedAt
     }
@@ -398,14 +499,14 @@ export class ProjectsService {
     if (!validHandle(handle)) throw new PreviewError('invalid_request')
     const row = this.ctx.projectForPin(handle)
     if (!row || row.archivedAt != null) throw new PreviewError('project_unavailable')
-    return { handle, row, path: projectPath(row.path) }
+    return { handle, row, path: projectPath(row.path, this.hostPlatform) }
   }
 
   private async readPin(targetPath: string) {
     this.reading = { path: targetPath }
     try {
       const projects = await this.ctx.port.request('projects.list', undefined)
-      const current = activeProject(projects, targetPath)
+      const current = activeProject(projects, targetPath, this.hostPlatform)
       if (!current) throw new PreviewError('project_unavailable')
       if (!validPin(current.pinnedAt)) throw new PreviewError('request_failed')
       const { invalid, changed } = this.reading
@@ -429,7 +530,7 @@ export class ProjectsService {
     if (this.ctx.projectForPin(target.handle) !== target.row) {
       throw new PreviewError('conflict')
     }
-    const current = activeProject(projects, target.path)
+    const current = activeProject(projects, target.path, this.hostPlatform)
     if (!current) throw new PreviewError('project_unavailable')
     return current
   }
@@ -464,11 +565,11 @@ export class ProjectsService {
           !project ||
           typeof project !== 'object' ||
           typeof project.path !== 'string' ||
-          !isAbsolutePath(project.path, platform)
+          !isAbsolutePath(project.path, this.hostPlatform)
         ) {
           throw new PreviewError('request_failed')
         }
-        const key = projectKey(project.path)
+        const key = projectKey(project.path, this.hostPlatform)
         if (seen.has(key)) throw new PreviewError('conflict')
         seen.add(key)
         if (project.archivedAt != null) continue
@@ -478,7 +579,7 @@ export class ProjectsService {
       const archivedProjects = this.ctx.projectDirectory
         ? this.ctx.projectDirectory.syncArchived(rawProjects)
         : []
-      const noProject = projectNoProject(rawNoProject, activeByKey)
+      const noProject = projectNoProject(rawNoProject, activeByKey, this.hostPlatform)
       return { groups, projects, archivedProjects, noProject }
     }
     throw new PreviewError('conflict')
@@ -519,6 +620,12 @@ export class ProjectsService {
           return await this.handleArchive(raw)
         case 'unarchive':
           return await this.handleUnarchive(raw)
+        case 'browseRoots':
+          return await this.handleBrowseRoots(raw)
+        case 'browseDir':
+          return await this.handleBrowseDir(raw)
+        case 'chooseFolder':
+          return await this.handleChooseFolder(raw)
         default:
           throw new PreviewError('unsupported_op')
       }
@@ -534,7 +641,7 @@ export class ProjectsService {
       throw new PreviewError('invalid_request')
     const row = this.ctx.projectForPin(handle)
     if (!row || row.archivedAt != null) throw new PreviewError('project_unavailable')
-    const targetPath = projectPath(row.path)
+    const targetPath = projectPath(row.path, this.hostPlatform)
     const before = await this.readPin(targetPath)
     if (this.ctx.projectForPin(handle) !== row || before !== row.pinnedAt)
       throw new PreviewError('conflict')
@@ -581,7 +688,9 @@ export class ProjectsService {
       if (this.ctx.projectForPin(target.handle) !== target.row) {
         throw new PreviewError('conflict')
       }
-      const moved = snapshot.projects.find((entry) => sameProjectPath(entry.path, target.path))
+      const moved = snapshot.projects.find((entry) =>
+        sameProjectPath(entry.path, target.path, this.hostPlatform),
+      )
       if (!moved || moved.groupId !== group.id) {
         throw new PreviewError('conflict')
       }
@@ -669,7 +778,7 @@ export class ProjectsService {
       raw.beforeHandle === undefined || raw.beforeHandle === null
         ? null
         : this.authorize(raw.beforeHandle)
-    if (beforeTarget && sameProjectPath(beforeTarget.path, target.path)) {
+    if (beforeTarget && sameProjectPath(beforeTarget.path, target.path, this.hostPlatform)) {
       throw new PreviewError('invalid_request')
     }
     let groupId: string | null | undefined
@@ -707,7 +816,9 @@ export class ProjectsService {
     if (this.ctx.projectForPin(target.handle) !== target.row) {
       throw new PreviewError('conflict')
     }
-    const moved = snapshot.projects.find((entry) => sameProjectPath(entry.path, target.path))
+    const moved = snapshot.projects.find((entry) =>
+      sameProjectPath(entry.path, target.path, this.hostPlatform),
+    )
     if (!moved) throw new PreviewError('conflict')
     if (groupId !== undefined && (moved.groupId ?? null) !== groupId) {
       throw new PreviewError('conflict')
@@ -750,7 +861,7 @@ export class ProjectsService {
     if (
       !updated ||
       typeof updated !== 'object' ||
-      !sameProjectPath(updated.path, target.path) ||
+      !sameProjectPath(updated.path, target.path, this.hostPlatform) ||
       updated.archivedAt != null ||
       typeof updated.name !== 'string'
     ) {
@@ -760,7 +871,9 @@ export class ProjectsService {
     if (this.ctx.projectForPin(target.handle) !== target.row) {
       throw new PreviewError('conflict')
     }
-    const confirmed = snapshot.projects.find((entry) => sameProjectPath(entry.path, target.path))
+    const confirmed = snapshot.projects.find((entry) =>
+      sameProjectPath(entry.path, target.path, this.hostPlatform),
+    )
     if (!confirmed || confirmed.name !== updated.name) {
       throw new PreviewError('conflict')
     }
@@ -787,7 +900,9 @@ export class ProjectsService {
       if (this.ctx.projectForPin(target.handle) !== target.row) {
         throw new PreviewError('conflict')
       }
-      const confirmed = snapshot.projects.find((entry) => sameProjectPath(entry.path, target.path))
+      const confirmed = snapshot.projects.find((entry) =>
+        sameProjectPath(entry.path, target.path, this.hostPlatform),
+      )
       if (!confirmed || (confirmed.sessionSort ?? 'activity') !== sort) {
         throw new PreviewError('conflict')
       }
@@ -839,7 +954,7 @@ export class ProjectsService {
         resolved.push({ kind: 'noProject' })
       } else {
         const target = this.authorize(item)
-        const key = projectKey(target.path)
+        const key = projectKey(target.path, this.hostPlatform)
         if (seen.has(key)) throw new PreviewError('invalid_request')
         seen.add(key)
         resolved.push({ kind: 'project', ...target })
@@ -857,7 +972,7 @@ export class ProjectsService {
         if (this.ctx.projectForPin(entry.handle) !== entry.row) {
           throw new PreviewError('conflict')
         }
-        const current = activeProject(currentList, entry.path)
+        const current = activeProject(currentList, entry.path, this.hostPlatform)
         if (!current) throw new PreviewError('project_unavailable')
         if (current.pinnedAt == null) throw new PreviewError('conflict')
         order.push(current.path)
@@ -879,7 +994,7 @@ export class ProjectsService {
     if (
       !rescanned ||
       typeof rescanned !== 'object' ||
-      !sameProjectPath(rescanned.path, target.path) ||
+      !sameProjectPath(rescanned.path, target.path, this.hostPlatform) ||
       rescanned.archivedAt != null ||
       typeof rescanned.missing !== 'boolean'
     ) {
@@ -919,7 +1034,7 @@ export class ProjectsService {
       (s) =>
         s.archivedAt == null &&
         !s.scratch &&
-        folders.some((folder) => sameProjectPath(s.projectPath, folder)),
+        folders.some((folder) => sameProjectPath(s.projectPath, folder, this.hostPlatform)),
     )
     if (
       ownSessions.some(
@@ -951,7 +1066,7 @@ export class ProjectsService {
     if (
       !archived ||
       typeof archived !== 'object' ||
-      !sameProjectPath(archived.path, current.path) ||
+      !sameProjectPath(archived.path, current.path, this.hostPlatform) ||
       !validNonNegInt(archived.archivedAt)
     ) {
       throw new PreviewError('conflict')
@@ -959,8 +1074,10 @@ export class ProjectsService {
     dir.revoke(current.path)
     const snapshot = await this.readSnapshot()
     if (
-      snapshot.projects.some((p) => sameProjectPath(p.path, current.path)) ||
-      !snapshot.archivedProjects.some((p) => sameProjectPath(p.path, current.path))
+      snapshot.projects.some((p) => sameProjectPath(p.path, current.path, this.hostPlatform)) ||
+      !snapshot.archivedProjects.some((p) =>
+        sameProjectPath(p.path, current.path, this.hostPlatform),
+      )
     ) {
       throw new PreviewError('conflict')
     }
@@ -976,13 +1093,13 @@ export class ProjectsService {
     if (!validHandle(raw.handle)) throw new PreviewError('invalid_request')
     const entry = dir.forUnarchive(raw.handle)
     if (!entry) throw new PreviewError('project_unavailable')
-    const targetPath = projectPath(entry.path)
+    const targetPath = projectPath(entry.path, this.hostPlatform)
     const seqBefore = this.eventSeq
     const beforeList = await this.ctx.port.request('projects.list', undefined)
     if (this.closed) throw new PreviewError('operation_restricted')
     if (this.eventSeq !== seqBefore) throw new PreviewError('conflict')
     if (dir.forUnarchive(raw.handle) !== entry) throw new PreviewError('conflict')
-    const before = archivedProject(beforeList, targetPath)
+    const before = archivedProject(beforeList, targetPath, this.hostPlatform)
     if (!before || before.archivedAt !== entry.archivedAt) {
       throw new PreviewError('project_unavailable')
     }
@@ -990,20 +1107,177 @@ export class ProjectsService {
     if (
       !restored ||
       typeof restored !== 'object' ||
-      !sameProjectPath(restored.path, before.path) ||
+      !sameProjectPath(restored.path, before.path, this.hostPlatform) ||
       restored.archivedAt != null
     ) {
       throw new PreviewError('conflict')
     }
     const afterList = await this.ctx.port.request('projects.list', undefined)
     if (this.closed) throw new PreviewError('operation_restricted')
-    const confirmed = activeProject(afterList, before.path)
+    const confirmed = activeProject(afterList, before.path, this.hostPlatform)
     if (!confirmed) throw new PreviewError('conflict')
     const tracked = dir.track(confirmed)
     const snapshot = await this.readSnapshot()
-    if (!snapshot.projects.some((p) => sameProjectPath(p.path, confirmed.path))) {
+    if (
+      !snapshot.projects.some((p) => sameProjectPath(p.path, confirmed.path, this.hostPlatform))
+    ) {
       throw new PreviewError('conflict')
     }
     return { action: 'unarchive', project: liveProject(tracked), ...snapshot }
+  }
+
+  private async handleBrowseRoots(raw: Record<string, unknown>): Promise<unknown> {
+    if (!this.isRemote) throw new PreviewError('operation_restricted')
+    checkFields(raw, ['action'])
+    const response = await this.ctx.port.request('fs.roots', undefined)
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!response || typeof response !== 'object' || !Array.isArray(response.roots)) {
+      throw new PreviewError('request_failed')
+    }
+    this.clearBrowse()
+    const seen = new Map<string, string>()
+    const roots: Array<{ handle: string; label: string; path: string; kind: string }> = []
+    for (const entry of response.roots) {
+      if (roots.length >= MAX_BROWSE_ROOTS) break
+      if (!entry || typeof entry !== 'object') continue
+      let targetPath: string
+      try {
+        targetPath = projectPath(entry.path, this.hostPlatform)
+      } catch {
+        continue
+      }
+      const key = projectKey(targetPath, this.hostPlatform)
+      if (seen.has(key)) continue
+      const kind =
+        typeof entry.kind === 'string' && ALLOWED_ROOT_KINDS.has(entry.kind) ? entry.kind : 'root'
+      const label = sanitizeBrowseLabel(entry.label, targetPath)
+      const handle = randomUUID()
+      seen.set(key, handle)
+      this.browseRoots.set(handle, { path: targetPath, name: label })
+      roots.push({ handle, label, path: targetPath, kind })
+    }
+    let homeHandle: string | null = null
+    if (typeof response.home === 'string' && response.home.length > 0) {
+      try {
+        const homePath = projectPath(response.home, this.hostPlatform)
+        const key = projectKey(homePath, this.hostPlatform)
+        const existing = seen.get(key)
+        if (existing) {
+          homeHandle = existing
+        } else if (roots.length < MAX_BROWSE_ROOTS) {
+          const handle = randomUUID()
+          const label = sanitizeBrowseLabel('Home', homePath)
+          seen.set(key, handle)
+          this.browseRoots.set(handle, { path: homePath, name: label })
+          roots.unshift({ handle, label, path: homePath, kind: 'home' })
+          homeHandle = handle
+        }
+      } catch {
+        homeHandle = null
+      }
+    }
+    if (!homeHandle && roots.length > 0) {
+      homeHandle = roots[0]!.handle
+    }
+    return { action: 'browseRoots', roots, homeHandle }
+  }
+
+  private async handleBrowseDir(raw: Record<string, unknown>): Promise<unknown> {
+    if (!this.isRemote) throw new PreviewError('operation_restricted')
+    checkFields(raw, ['action', 'handle'])
+    if (!validHandle(raw.handle)) throw new PreviewError('invalid_request')
+    const target = this.lookupBrowseHandle(raw.handle)
+    if (!target) throw new PreviewError('project_unavailable')
+    const response = await this.ctx.port.request('fs.listDir', {
+      path: target.path,
+      includeHidden: false,
+      limit: MAX_BROWSE_DIRS,
+    })
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (!response || typeof response !== 'object' || !Array.isArray(response.entries)) {
+      throw new PreviewError('request_failed')
+    }
+    const currentPath = projectPath(response.path, this.hostPlatform)
+    let parent: { handle: string; path: string } | null = null
+    if (typeof response.parent === 'string' && response.parent.length > 0) {
+      try {
+        const parentPath = projectPath(response.parent, this.hostPlatform)
+        if (!sameProjectPath(parentPath, currentPath, this.hostPlatform)) {
+          const handle = randomUUID()
+          parent = { handle, path: parentPath }
+        }
+      } catch {
+        parent = null
+      }
+    }
+
+    const currentHandle = randomUUID()
+    const nextEntries = new Map<string, BrowseTarget>()
+    const seen = new Set<string>()
+    const entries: Array<{ handle: string; name: string; path: string }> = []
+    let truncated = response.truncated === true
+
+    for (const item of response.entries) {
+      if (!item || typeof item !== 'object') continue
+      // Only expose readable directories; never files or symlinks.
+      if (item.kind !== 'dir' || item.readable === false) continue
+      if (!validBrowseDirName(item.name)) continue
+      let entryPath: string
+      try {
+        entryPath = projectPath(item.path, this.hostPlatform)
+      } catch {
+        continue
+      }
+      const key = projectKey(entryPath, this.hostPlatform)
+      if (seen.has(key)) continue
+      if (entries.length >= MAX_BROWSE_DIRS) {
+        truncated = true
+        break
+      }
+      seen.add(key)
+      const handle = randomUUID()
+      nextEntries.set(handle, { path: entryPath, name: item.name })
+      entries.push({ handle, name: item.name, path: entryPath })
+    }
+
+    this.browseEntries.clear()
+    for (const [handle, entry] of nextEntries) {
+      this.browseEntries.set(handle, entry)
+    }
+    this.browseCurrent = { handle: currentHandle, path: currentPath, name: target.name }
+    this.browseParent = parent
+      ? { handle: parent.handle, path: parent.path, name: parent.path }
+      : undefined
+
+    return {
+      action: 'browseDir',
+      current: { handle: currentHandle, path: currentPath },
+      parent,
+      entries,
+      truncated,
+    }
+  }
+
+  private async handleChooseFolder(raw: Record<string, unknown>): Promise<unknown> {
+    if (!this.isRemote) throw new PreviewError('operation_restricted')
+    const dir = this.ctx.projectDirectory
+    if (!dir) throw new PreviewError('operation_restricted')
+    checkFields(raw, ['action', 'handle'])
+    if (!validHandle(raw.handle)) throw new PreviewError('invalid_request')
+    const target = this.lookupBrowseHandle(raw.handle)
+    if (!target) throw new PreviewError('project_unavailable')
+    const added = await this.ctx.port.request('projects.add', { path: target.path })
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (
+      !added ||
+      typeof added !== 'object' ||
+      added.archivedAt != null ||
+      !sameProjectPath(added.path, target.path, this.hostPlatform)
+    ) {
+      throw new PreviewError('conflict')
+    }
+    const tracked = dir.track(added)
+    this.clearBrowse()
+    return { action: 'chooseFolder', project: liveProject(tracked) }
   }
 }
