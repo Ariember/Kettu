@@ -909,6 +909,810 @@ export async function verifyLiveTerminal(TerminalService) {
   }
   assert(ptys.at(-1).stopped)
   await assert.rejects(send(1, create), { code: 'session_closed' })
+
+  await verifyLiveTerminalAgentFlow(TerminalService)
+}
+
+async function verifyLiveTerminalAgentFlow(TerminalService) {
+  const scratchRoot = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-term-agent-')))
+  const project = path.join(scratchRoot, 'repo')
+  const otherProject = path.join(scratchRoot, 'other')
+  await mkdir(project, { recursive: true })
+  await mkdir(otherProject, { recursive: true })
+
+  const frames = []
+  const ptys = []
+  const bindings = new Map([
+    [0, 'sess-a'],
+    [1, 'sess-b'],
+    [2, null],
+  ])
+  const rowWorkspaces = new Map([
+    [0, project],
+    [1, project],
+    [2, project],
+  ])
+  const terminalRows = new Map([
+    ['sess-a', 0],
+    ['sess-b', 1],
+  ])
+  const summaries = new Map([
+    ['sess-a', { id: 'sess-a', projectPath: project, archivedAt: null }],
+    ['sess-b', { id: 'sess-b', projectPath: project, archivedAt: null }],
+  ])
+  let allowedReply = new Map()
+  let replyHookEnabled = true
+  let rowHookEnabled = true
+  let nextPtyInit = null
+  let delaySummary = null
+  let notifyOutcome = true
+  let runCommandHook = null
+  let revokeCalls = []
+  let fakeNow = 10_000
+
+  class AgentTestService extends TerminalService {
+    now() {
+      return fakeNow
+    }
+
+    async loadPty() {
+      return (_file, _args, { cols, rows, cwd }) => {
+        const pty = {
+          pid: 0,
+          process: 'shell',
+          cols,
+          rows,
+          cwd,
+          input: [],
+          stopped: false,
+          paused: false,
+          onData(listener) {
+            this.data = listener
+            const init = nextPtyInit
+            nextPtyInit = null
+            if (init) init(this)
+            return { dispose() {} }
+          },
+          onExit(listener) {
+            this.exit = listener
+            return { dispose() {} }
+          },
+          write(text) {
+            this.input.push(text)
+          },
+          resize(width, height) {
+            this.cols = width
+            this.rows = height
+          },
+          kill() {
+            this.stopped = true
+          },
+          pause() {
+            this.paused = true
+          },
+          resume() {
+            this.paused = false
+          },
+        }
+        ptys.push(pty)
+        return pty
+      }
+    }
+  }
+
+  let service
+  const ctx = {
+    port: {
+      async request(method, params) {
+        if (method === 'sessions.summary') {
+          if (delaySummary) {
+            const wait = delaySummary
+            delaySummary = null
+            await wait
+          }
+          return { summary: summaries.get(params.sessionId) ?? null }
+        }
+        if (method === 'sessions.runCommand') {
+          if (runCommandHook) return await runCommandHook(params)
+          const answer = await service.agentCall({
+            kind: 'reply',
+            sessionId: params.sessionId,
+            agentId: 'codex',
+            folder: summaries.get(params.sessionId)?.projectPath ?? project,
+            command: params.command,
+            fromDevice: false,
+          })
+          if ('error' in answer) {
+            const err = new Error('reply_failed')
+            err.code = answer.error.code
+            throw err
+          }
+          return {
+            terminalId: answer.result.terminal.id,
+            notified: params.notify ? notifyOutcome : false,
+          }
+        }
+        if (method === 'terminals.revokeAccess') {
+          revokeCalls.push(params)
+          const answer = await service.agentCall({
+            kind: 'allow',
+            sessionId: params.sessionId,
+            terminalId: params.terminalId,
+            allowed: false,
+          })
+          if ('error' in answer) throw new Error('revoke_failed')
+          return undefined
+        }
+        assert.fail(`Unexpected host request: ${method}`)
+      },
+    },
+    project() {
+      assert.fail('TerminalService must use ctx.workspace, never ctx.project')
+    },
+    workspace(id, candidate) {
+      const expected = rowWorkspaces.get(id)
+      if (!expected || candidate !== expected) throw new Error('bad_workspace')
+      return expected
+    },
+    session(id) {
+      return bindings.get(id) ?? null
+    },
+    get terminalRow() {
+      return rowHookEnabled ? (sessionId) => terminalRows.get(sessionId) : undefined
+    },
+    get replyCommand() {
+      return replyHookEnabled
+        ? (id, anchor, command) => allowedReply.get(`${id}:${anchor}`) === command
+        : undefined
+    },
+    emit(id, data) {
+      frames.push({ id, ...data })
+    },
+  }
+
+  // Ensure ctx.session throws the real PreviewError semantics via draft check:
+  // row 2 returns null via live-terminal's PreviewError catch only if instanceof PreviewError,
+  // so test unstarted draft via a separate service check where session() throws PreviewError from handle().
+  service = new AgentTestService(ctx)
+  let token = 0
+  const send = (id, data) => service.handle(id, ++token, { project, ...data })
+
+  async function waitFor(predicate) {
+    for (let i = 0; i < 250; ++i) {
+      const frame = frames.find(predicate)
+      if (frame) return frame
+      await delay(10)
+    }
+    assert.fail('Missing expected terminal frame')
+  }
+
+  try {
+    // 1. UI must NEVER expose generic agentCall, script, allow, asking, or turnEnded actions.
+    for (const badAction of [
+      'agentCall',
+      'script',
+      'runProjectScript',
+      'allow',
+      'asking',
+      'turnEnded',
+    ]) {
+      await assert.rejects(send(0, { action: badAction }), { code: 'invalid_request' })
+    }
+
+    // 1b. Unstarted draft row (session === null) rejects runReply, takeOver, handBack, revokeAccess.
+    const draftTab = await send(2, { action: 'create', cols: 80, rows: 24 })
+    allowedReply.set('2:draft-msg', 'echo hi')
+    await assert.rejects(
+      send(2, {
+        action: 'runReply',
+        anchor: 'draft-msg',
+        command: 'echo hi',
+        notify: true,
+        confirmed: true,
+      }),
+      { code: 'session_not_started' },
+    )
+    for (const action of ['takeOver', 'handBack', 'revokeAccess']) {
+      await assert.rejects(send(2, { action, terminal: draftTab.tab.terminal }), {
+        code: 'session_not_started',
+      })
+    }
+    await send(2, { action: 'kill', terminal: draftTab.tab.terminal })
+
+    // 2. agentCall rejects when terminalRow callback is absent or unbound, spawning 0 PTYs.
+    const ptysBeforeBlocked = ptys.length
+    rowHookEnabled = false
+    const noHookAns = await service.agentCall({
+      kind: 'run',
+      sessionId: 'sess-a',
+      agentId: 'codex',
+      folder: project,
+      command: 'echo blocked',
+    })
+    assert('error' in noHookAns && noHookAns.error.code === 'not_found')
+    assert.equal(ptys.length, ptysBeforeBlocked)
+    rowHookEnabled = true
+
+    const unboundAns = await service.agentCall({
+      kind: 'list',
+      sessionId: 'sess-unknown',
+    })
+    assert('error' in unboundAns && unboundAns.error.code === 'not_found')
+
+    const wrongFolderAns = await service.agentCall({
+      kind: 'run',
+      sessionId: 'sess-a',
+      agentId: 'codex',
+      folder: otherProject,
+      command: 'echo blocked',
+    })
+    assert('error' in wrongFolderAns && wrongFolderAns.error.code === 'restricted')
+    assert.equal(ptys.length, ptysBeforeBlocked)
+
+    // 3. MCP run emits token=0 { action: 'opened' }, replays initial output without ack,
+    //    and streams subsequent output with flow-control ack.
+    frames.length = 0
+    nextPtyInit = (pty) => {
+      // Emit pre-attach boot banner synchronously during spawn.
+      pty.data('boot-replay-line\r\n')
+    }
+    const runAns = await service.agentCall({
+      kind: 'run',
+      sessionId: 'sess-a',
+      agentId: 'codex',
+      folder: project,
+      command: 'echo secret-cmd-never-in-tab-name',
+    })
+    assert('result' in runAns && runAns.result.kind === 'terminal')
+    const agentTermId = runAns.result.terminal.id
+    const agentPty = ptys.at(-1)
+
+    const openedFrame = frames.find((f) => f.action === 'opened' && f.tab?.terminal === agentTermId)
+    assert(openedFrame, 'Expected opened event for new MCP terminal')
+    assert.equal(openedFrame.id, 0)
+    assert.equal(openedFrame.project, project)
+    assert.equal(openedFrame.session, 'sess-a')
+    assert.equal(openedFrame.tab.opener, 'agent')
+    assert.equal(openedFrame.tab.agentAllowed, false)
+    assert.equal(openedFrame.tab.agentAsks, false)
+    assert.equal(openedFrame.tab.control, 'agent')
+    assert.equal(openedFrame.tab.waitingPassword, false)
+    assert(!openedFrame.tab.name.includes('secret-cmd-never-in-tab-name'))
+
+    // Initial replay reached xterm screen without requiring ack; subsequent burst exercises ack/resume.
+    const replayScreen = await waitFor(
+      (f) =>
+        f.action === 'screen' &&
+        f.terminal === agentTermId &&
+        f.lines?.includes('boot-replay-line'),
+    )
+    assert.equal(replayScreen.opener, 'agent')
+    assert.equal(replayScreen.control, 'agent')
+
+    agentPty.data('streamed-chunk\r\n' + 'flow\r\n'.repeat(18_000) + 'flow-tail\r\n')
+    await waitFor(
+      (f) => f.action === 'screen' && f.terminal === agentTermId && f.lines?.includes('flow-tail'),
+    )
+    assert.equal(agentPty.paused, false)
+
+    // 4. Exclusive agent control blocks UI input, allows Ctrl+C, and allows password typing.
+    const inputsBefore = agentPty.input.length
+    await assert.rejects(send(0, { action: 'input', terminal: agentTermId, text: 'rm -rf\r' }), {
+      code: 'operation_restricted',
+    })
+    assert.equal(agentPty.input.length, inputsBefore)
+    await send(0, { action: 'input', terminal: agentTermId, text: '\x03' })
+    assert.equal(agentPty.input.at(-1), '\x03')
+
+    // When waitingPassword is true during exclusive agent control, user password input is allowed.
+    if (process.platform === 'win32') {
+      frames.length = 0
+      agentPty.data('Password: ')
+      const pwFrame = await waitFor(
+        (f) => f.action === 'screen' && f.terminal === agentTermId && f.waitingPassword === true,
+      )
+      assert.equal(pwFrame.control, 'agent')
+      assert.equal(pwFrame.waitingPassword, true)
+      await send(0, { action: 'input', terminal: agentTermId, text: 's3cret\r' })
+      assert.equal(agentPty.input.at(-1), 's3cret\r')
+      agentPty.data('\r\n')
+      await waitFor(
+        (f) => f.action === 'screen' && f.terminal === agentTermId && f.waitingPassword === false,
+      )
+    }
+
+    // 5. takeOver -> UI input works, agent read returns held, agent input waits without deadlocking handBack.
+    const taken = await send(0, { action: 'takeOver', terminal: agentTermId })
+    assert.equal(taken.action, 'takeOver')
+    assert.equal(taken.session, 'sess-a')
+    assert.equal(taken.terminal, agentTermId)
+    assert.equal(taken.tab.control, 'you')
+
+    await send(0, { action: 'input', terminal: agentTermId, text: 'manual-fix\r' })
+    assert.equal(agentPty.input.at(-1), 'manual-fix\r')
+
+    const heldRead = await service.agentCall({
+      kind: 'read',
+      sessionId: 'sess-a',
+      terminalId: agentTermId,
+      lines: 20,
+    })
+    assert('result' in heldRead && heldRead.result.kind === 'held')
+
+    // Start an agent input call while user holds control, then handBack to unblock it (no deadlock!).
+    const blockedInputPromise = service.agentCall({
+      kind: 'input',
+      sessionId: 'sess-a',
+      terminalId: agentTermId,
+      text: 'resumed-by-agent',
+      enter: true,
+    })
+    await delay(30)
+    const handed = await send(0, { action: 'handBack', terminal: agentTermId })
+    assert.equal(handed.action, 'handBack')
+    assert.equal(handed.tab.control, 'agent')
+    const unblockedInput = await blockedInputPromise
+    assert('result' in unblockedInput && unblockedInput.result.kind === 'terminal')
+    assert.equal(agentPty.input.at(-1), 'resumed-by-agent\r')
+
+    // Double handBack while control is 'agent' fails with conflict (never simulates success).
+    await assert.rejects(send(0, { action: 'handBack', terminal: agentTermId }), {
+      code: 'conflict',
+    })
+
+    // 6. turnEnded releases control back to idle and restores UI input.
+    frames.length = 0
+    service.turnEnded('sess-a')
+    const idleScreen = await waitFor(
+      (f) => f.action === 'screen' && f.terminal === agentTermId && f.control === 'idle',
+    )
+    assert.equal(idleScreen.control, 'idle')
+    await assert.rejects(send(0, { action: 'takeOver', terminal: agentTermId }), {
+      code: 'conflict',
+    })
+    await send(0, { action: 'input', terminal: agentTermId, text: 'after-turn\r' })
+    assert.equal(agentPty.input.at(-1), 'after-turn\r')
+
+    // 7. User terminal permission flow: ask -> asking -> allow -> revokeAccess (round-trip, no deadlock).
+    const userCreated = await send(0, { action: 'create', cols: 80, rows: 24 })
+    const userTermId = userCreated.tab.terminal
+    assert.equal(userCreated.tab.opener, 'user')
+    assert.equal(userCreated.tab.agentAllowed, false)
+    assert.equal(userCreated.tab.agentAsks, false)
+    assert.equal(userCreated.tab.control, 'idle')
+    assert.equal(userCreated.tab.waitingPassword, false)
+
+    // Cross-session list/read on sess-b cannot see sess-a's terminals.
+    const listB = await service.agentCall({ kind: 'list', sessionId: 'sess-b' })
+    assert('result' in listB && listB.result.kind === 'list' && listB.result.terminals.length === 0)
+    const crossRead = await service.agentCall({
+      kind: 'read',
+      sessionId: 'sess-b',
+      terminalId: userTermId,
+      lines: 20,
+    })
+    assert('error' in crossRead && crossRead.error.code === 'not_found')
+
+    const askRead = await service.agentCall({
+      kind: 'read',
+      sessionId: 'sess-a',
+      terminalId: userTermId,
+      lines: 20,
+    })
+    assert('result' in askRead && askRead.result.kind === 'ask')
+
+    frames.length = 0
+    const askingAns = await service.agentCall({
+      kind: 'asking',
+      sessionId: 'sess-a',
+      terminalId: userTermId,
+      asking: true,
+    })
+    assert('result' in askingAns && askingAns.result.kind === 'terminal')
+    await waitFor((f) => f.action === 'screen' && f.terminal === userTermId && f.agentAsks === true)
+
+    const allowAns = await service.agentCall({
+      kind: 'allow',
+      sessionId: 'sess-a',
+      terminalId: userTermId,
+      allowed: true,
+    })
+    assert(
+      'result' in allowAns &&
+        allowAns.result.kind === 'terminal' &&
+        allowAns.result.terminal.usable === true,
+    )
+
+    const agentInputOnUser = await service.agentCall({
+      kind: 'input',
+      sessionId: 'sess-a',
+      terminalId: userTermId,
+      text: 'allowed-cmd',
+      enter: true,
+    })
+    assert('result' in agentInputOnUser && agentInputOnUser.result.kind === 'terminal')
+
+    // revokeAccess on an agent-opened tab is rejected.
+    await assert.rejects(send(0, { action: 'revokeAccess', terminal: agentTermId }), {
+      code: 'operation_restricted',
+    })
+
+    // revokeAccess on the user-opened tab calls terminals.revokeAccess -> allow(false) -> clears agentAllowed & control.
+    revokeCalls = []
+    const revoked = await send(0, { action: 'revokeAccess', terminal: userTermId })
+    assert.equal(revoked.action, 'revokeAccess')
+    assert.equal(revoked.terminal, userTermId)
+    assert.equal(revoked.tab.agentAllowed, false)
+    assert.equal(revoked.tab.agentAsks, false)
+    assert.equal(revoked.tab.control, 'idle')
+    assert.deepEqual(revokeCalls, [{ sessionId: 'sess-a', terminalId: userTermId }])
+
+    // Agent rename on user-named or unallowed tab asks unless asked:true.
+    const askRename = await service.agentCall({
+      kind: 'rename',
+      sessionId: 'sess-a',
+      terminalId: userTermId,
+      name: 'agent-label',
+      asked: false,
+    })
+    assert('result' in askRename && askRename.result.kind === 'ask')
+    const okRename = await service.agentCall({
+      kind: 'rename',
+      sessionId: 'sess-a',
+      terminalId: userTermId,
+      name: 'agent-label',
+      asked: true,
+    })
+    assert(
+      'result' in okRename &&
+        okRename.result.kind === 'terminal' &&
+        okRename.result.terminal.name === 'agent-label',
+    )
+
+    // 8. runReply + agentCall(reply) strict validation, single-use grant, multiline bracketed paste.
+    // Direct agentCall(reply) without an active confirmed runReply MUST be rejected.
+    const unsolicitedReply = await service.agentCall({
+      kind: 'reply',
+      sessionId: 'sess-a',
+      agentId: 'codex',
+      folder: project,
+      command: 'echo forged',
+      fromDevice: false,
+    })
+    assert('error' in unsolicitedReply && unsolicitedReply.error.code === 'restricted')
+
+    // Reject missing confirmed, bad notify, unsafe command, missing replyCommand, false replyCommand.
+    allowedReply.set('0:msg-1', 'echo hello')
+    for (const bad of [
+      {
+        action: 'runReply',
+        anchor: 'msg-1',
+        command: 'echo hello',
+        notify: true,
+        confirmed: false,
+      },
+      { action: 'runReply', anchor: 'msg-1', command: 'echo hello', notify: true },
+      {
+        action: 'runReply',
+        anchor: 'msg-1',
+        command: 'echo hello',
+        notify: 'yes',
+        confirmed: true,
+      },
+      {
+        action: 'runReply',
+        anchor: 'msg-1',
+        command: 'echo\u202ehello',
+        notify: true,
+        confirmed: true,
+      },
+      {
+        action: 'runReply',
+        anchor: 'msg-1',
+        command: 'echo\rhello',
+        notify: true,
+        confirmed: true,
+      },
+      {
+        action: 'runReply',
+        anchor: 'msg-1',
+        command: 'echo hello',
+        notify: true,
+        confirmed: true,
+        extra: 1,
+      },
+    ]) {
+      await assert.rejects(send(0, bad), { code: 'invalid_request' })
+    }
+    replyHookEnabled = false
+    await assert.rejects(
+      send(0, {
+        action: 'runReply',
+        anchor: 'msg-1',
+        command: 'echo hello',
+        notify: true,
+        confirmed: true,
+      }),
+      { code: 'operation_restricted' },
+    )
+    replyHookEnabled = true
+    await assert.rejects(
+      send(0, {
+        action: 'runReply',
+        anchor: 'msg-1',
+        command: 'echo tampered',
+        notify: true,
+        confirmed: true,
+      }),
+      { code: 'conflict' },
+    )
+
+    // Stale replyCommand changing while sessions.summary is awaiting rejects before sessions.runCommand!
+    let releaseReplySummary
+    delaySummary = new Promise((resolve) => {
+      releaseReplySummary = resolve
+    })
+    const staleReply = send(0, {
+      action: 'runReply',
+      anchor: 'msg-1',
+      command: 'echo hello',
+      notify: true,
+      confirmed: true,
+    })
+    allowedReply.delete('0:msg-1')
+    releaseReplySummary()
+    await assert.rejects(staleReply, { code: 'conflict' })
+
+    // fromDevice: true in agentCall(reply) is ALWAYS rejected even during active runReply.
+    allowedReply.set('0:msg-dev', 'echo from-dev')
+    runCommandHook = async (params) => {
+      const ans = await service.agentCall({
+        kind: 'reply',
+        sessionId: params.sessionId,
+        agentId: 'codex',
+        folder: project,
+        command: params.command,
+        fromDevice: true,
+      })
+      assert('error' in ans && ans.error.code === 'restricted')
+      throw new Error('rejected_remote')
+    }
+    await assert.rejects(
+      send(0, {
+        action: 'runReply',
+        anchor: 'msg-dev',
+        command: 'echo from-dev',
+        notify: true,
+        confirmed: true,
+      }),
+      { code: 'request_failed' },
+    )
+    runCommandHook = null
+
+    // Valid multiline runReply with CRLF + trailing newline + notify:false uses bracketed paste.
+    allowedReply.set('0:msg-multi', 'echo line-1\necho line-2')
+    nextPtyInit = (pty) => {
+      setTimeout(() => pty.data('$ \x1b[?2004h'), 5)
+    }
+    const multiReply = await send(0, {
+      action: 'runReply',
+      anchor: 'msg-multi',
+      command: 'echo line-1\r\necho line-2\r\n',
+      notify: false,
+      confirmed: true,
+    })
+    assert.equal(multiReply.action, 'runReply')
+    assert.equal(multiReply.project, project)
+    assert.equal(multiReply.session, 'sess-a')
+    assert.equal(multiReply.notified, false)
+    assert.equal(multiReply.tab.opener, 'reply')
+    assert.equal(multiReply.tab.control, 'idle')
+    const multiPty = ptys.at(-1)
+    assert(multiPty.input.some((chunk) => chunk === '\x1b[200~echo line-1\recho line-2\x1b[201~\r'))
+
+    // Single-line runReply with notify:true returns notified:true and allows immediate user typing.
+    allowedReply.set('0:msg-one', 'echo single')
+    nextPtyInit = (pty) => {
+      setTimeout(() => pty.data('$ '), 5)
+    }
+    notifyOutcome = true
+    const oneReply = await send(0, {
+      action: 'runReply',
+      anchor: 'msg-one',
+      command: 'echo single\n',
+      notify: true,
+      confirmed: true,
+    })
+    assert.equal(oneReply.notified, true)
+    assert.equal(oneReply.tab.opener, 'reply')
+    assert.equal(oneReply.tab.control, 'idle')
+    await send(0, { action: 'input', terminal: oneReply.tab.terminal, text: 'y\r' })
+
+    // 9. script call: rejects fromDevice:true, accepts trusted local fromDevice:false and emits opened.
+    const badScript = await service.agentCall({
+      kind: 'script',
+      sessionId: 'sess-a',
+      folder: project,
+      command: 'echo hi',
+      name: 'dev',
+      fromDevice: true,
+    })
+    assert('error' in badScript && badScript.error.code === 'restricted')
+
+    frames.length = 0
+    nextPtyInit = (pty) => {
+      setTimeout(() => pty.data('$ '), 5)
+    }
+    const okScript = await service.agentCall({
+      kind: 'script',
+      sessionId: 'sess-a',
+      folder: project,
+      command: 'echo script-ok',
+      name: 'dev',
+      fromDevice: false,
+    })
+    assert('result' in okScript && okScript.result.kind === 'terminal')
+    assert(
+      frames.some(
+        (f) =>
+          f.action === 'opened' &&
+          f.tab?.terminal === okScript.result.terminal.id &&
+          f.tab?.opener === 'user',
+      ),
+    )
+
+    // 10. wait reads output cleanly (never leaking prior password/takeover input);
+    //     stop(close: false) writes Ctrl+C; stop(close: true) removes tab.
+    fakeNow += 6_000
+    agentPty.data('wait-visible-output\r\n')
+    const readAns = await service.agentCall({
+      kind: 'read',
+      sessionId: 'sess-a',
+      terminalId: agentTermId,
+      lines: 20,
+    })
+    assert('result' in readAns && readAns.result.kind === 'output')
+    assert(readAns.result.output.includes('wait-visible-output'))
+    assert(!readAns.result.output.includes('s3cret'))
+
+    const waitPromise = service.agentCall({
+      kind: 'wait',
+      sessionId: 'sess-a',
+      terminalId: agentTermId,
+      lines: 20,
+    })
+    fakeNow += 3_500
+    const waitAns = await waitPromise
+    assert('result' in waitAns && waitAns.result.kind === 'output')
+    assert(waitAns.result.output.includes('wait-visible-output'))
+
+    // Idle completed agent terminal is reused on subsequent run without opening a second tab.
+    service.onTabInfo({
+      id: agentTermId,
+      projectPath: project,
+      sessionId: 'sess-a',
+      shell: 'shell',
+      title: 'shell',
+      name: null,
+      namedBy: null,
+      busy: true,
+      exitCode: null,
+      createdAt: 1,
+      owner: { agentId: 'codex', sessionId: 'sess-a' },
+      agentAllowed: false,
+      control: { kind: 'idle' },
+      waiting: null,
+      localUrl: null,
+    })
+    service.onTabInfo({
+      id: agentTermId,
+      projectPath: project,
+      sessionId: 'sess-a',
+      shell: 'shell',
+      title: 'shell',
+      name: null,
+      namedBy: null,
+      busy: false,
+      exitCode: null,
+      createdAt: 1,
+      owner: { agentId: 'codex', sessionId: 'sess-a' },
+      agentAllowed: false,
+      control: { kind: 'idle' },
+      waiting: null,
+      localUrl: null,
+    })
+    const ptysBeforeReuse = ptys.length
+    const reusedRun = await service.agentCall({
+      kind: 'run',
+      sessionId: 'sess-a',
+      agentId: 'codex',
+      folder: project,
+      command: 'echo reused-run',
+    })
+    assert('result' in reusedRun && reusedRun.result.kind === 'terminal')
+    assert.equal(reusedRun.result.terminal.id, agentTermId)
+    assert.equal(reusedRun.result.reused, true)
+    assert.equal(ptys.length, ptysBeforeReuse)
+
+    const stopInterrupt = await service.agentCall({
+      kind: 'stop',
+      sessionId: 'sess-a',
+      terminalId: agentTermId,
+      close: false,
+    })
+    assert('result' in stopInterrupt && stopInterrupt.result.kind === 'terminal')
+    assert.equal(agentPty.input.at(-1), '\x03')
+
+    frames.length = 0
+    const stopClose = await service.agentCall({
+      kind: 'stop',
+      sessionId: 'sess-a',
+      terminalId: agentTermId,
+      close: true,
+    })
+    assert('result' in stopClose && stopClose.result.kind === 'closed')
+    assert.equal(agentPty.stopped, true)
+    assert(frames.some((f) => f.action === 'removed' && f.terminal === agentTermId))
+
+    // 11. Session agent terminal limit (6) cannot be bypassed by concurrent runs, and LRU evicts exited/idle tabs.
+    const openedAgents = []
+    for (let i = 0; i < 6; i++) {
+      const res = await service.agentCall({
+        kind: 'run',
+        sessionId: 'sess-b',
+        agentId: 'codex',
+        folder: project,
+        command: `echo job-${i}`,
+      })
+      assert('result' in res && res.result.kind === 'terminal')
+      openedAgents.push({ id: res.result.terminal.id, pty: ptys.at(-1) })
+    }
+    // All 6 are active/non-idle: 7th MUST be rejected instead of bypassing MAX_SESSION_AGENT_TERMINALS.
+    const seventh = await service.agentCall({
+      kind: 'run',
+      sessionId: 'sess-b',
+      agentId: 'codex',
+      folder: project,
+      command: 'echo over-limit',
+    })
+    assert('error' in seventh && seventh.error.code === 'failed')
+
+    // Once the oldest agent tab exits, LRU evicts it cleanly and admits a new one.
+    openedAgents[0].pty.exit({ exitCode: 0 })
+    frames.length = 0
+    const afterEvict = await service.agentCall({
+      kind: 'run',
+      sessionId: 'sess-b',
+      agentId: 'codex',
+      folder: project,
+      command: 'echo after-evict',
+    })
+    assert('result' in afterEvict && afterEvict.result.kind === 'terminal')
+    assert(frames.some((f) => f.action === 'removed' && f.terminal === openedAgents[0].id))
+
+    // 12. session.removed during an in-flight reply aborts immediately without leaking PTY.
+    allowedReply.set('1:msg-abort', 'echo a\necho b')
+    const ptyCountBeforeAbort = ptys.length
+    const abortingReply = send(1, {
+      action: 'runReply',
+      anchor: 'msg-abort',
+      command: 'echo a\necho b',
+      notify: false,
+      confirmed: true,
+    })
+    await delay(25)
+    service.receive({ type: 'session.removed', sessionId: 'sess-b' })
+    await assert.rejects(abortingReply)
+    assert(ptys.length > ptyCountBeforeAbort)
+    assert.equal(ptys.at(-1).stopped, true)
+  } finally {
+    await service.close()
+    await rm(scratchRoot, { recursive: true, force: true })
+  }
+
+  // After close(), agentCall cleanly returns unavailable.
+  const closedAns = await service.agentCall({ kind: 'list', sessionId: 'sess-a' })
+  assert('error' in closedAns && closedAns.error.code === 'unavailable')
 }
 
 if (import.meta.main) {

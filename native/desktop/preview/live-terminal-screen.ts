@@ -67,6 +67,9 @@ export interface SearchParams {
   direction: 'current' | 'next' | 'prev'
 }
 
+export type TerminalOpener = 'user' | 'reply' | 'agent'
+export type TerminalControlKind = 'idle' | 'agent' | 'you' | 'asks'
+
 export interface TerminalTabSummary {
   terminal: string
   name: string
@@ -74,6 +77,11 @@ export interface TerminalTabSummary {
   busy: boolean
   cols: number
   rows: number
+  opener?: TerminalOpener
+  agentAllowed?: boolean
+  agentAsks?: boolean
+  control?: TerminalControlKind
+  waitingPassword?: boolean
 }
 
 export interface TerminalScreenFrame {
@@ -252,6 +260,37 @@ export function terminalSummary(
     busy: info.busy,
     cols: screen.cols,
     rows: screen.rows,
+  }
+}
+
+export function localTerminalSummary(
+  info: Pick<
+    TerminalInfo,
+    | 'id'
+    | 'name'
+    | 'shell'
+    | 'exitCode'
+    | 'busy'
+    | 'owner'
+    | 'agentAllowed'
+    | 'agentAsks'
+    | 'control'
+    | 'waiting'
+  >,
+  screen: Pick<Terminal, 'cols' | 'rows'>,
+): TerminalTabSummary {
+  const opener: TerminalOpener =
+    info.owner === null ? 'user' : info.owner.fromReply ? 'reply' : 'agent'
+  const rawControl = info.control?.kind
+  const control: TerminalControlKind =
+    rawControl === 'agent' || rawControl === 'you' || rawControl === 'asks' ? rawControl : 'idle'
+  return {
+    ...terminalSummary(info, screen),
+    opener,
+    agentAllowed: Boolean(info.agentAllowed),
+    agentAsks: Boolean(info.agentAsks),
+    control,
+    waitingPassword: info.waiting === 'password',
   }
 }
 
