@@ -1626,6 +1626,239 @@ export async function verifyLinkpreviewProjection(LiveClient) {
   await client.close()
 }
 
+export async function verifyTerminalRowAndReplyCommand(LiveClient) {
+  const F = '`'.repeat(3)
+
+  const completedMarkdown = [
+    'Run these checks:',
+    `${F}sh`,
+    'echo alpha',
+    'echo beta',
+    F,
+    '',
+    `${F}console`,
+    '$ npm test',
+    'PASS',
+    F,
+    '',
+    `${F}powershell`,
+    'Get-Location',
+    F,
+    '',
+    `${F}python`,
+    'print("not shell")',
+    F,
+  ].join('\n')
+
+  const makeEntries = () => [
+    {
+      kind: 'user',
+      id: 'u1',
+      content: [{ type: 'text', text: `${F}sh\necho from_user\n${F}` }],
+    },
+    {
+      kind: 'agent',
+      id: 'a-done',
+      markdown: completedMarkdown,
+      attachments: [],
+      streaming: false,
+    },
+    {
+      kind: 'agent',
+      id: 'a-stream',
+      markdown: `${F}sh\necho streaming_cmd\n${F}`,
+      attachments: [],
+      streaming: true,
+    },
+    {
+      kind: 'notice',
+      id: 'n1',
+      title: 'Notice',
+      description: `${F}sh\necho from_notice\n${F}`,
+      dismissed: false,
+    },
+  ]
+
+  function makeScenario(project) {
+    const folder = { name: 'repo', path: project, missing: false }
+    const sess1 = {
+      id: 'sess-term-1',
+      agentId: 'codex',
+      projectPath: project,
+      title: 'Primary',
+      createdAt: 1,
+      updatedAt: 2,
+      permissionCount: 0,
+      status: 'ready',
+      origin: 'user',
+    }
+    const sess2 = {
+      ...sess1,
+      id: 'sess-term-2',
+      title: 'Secondary',
+    }
+    const port = {
+      async request(method, params) {
+        switch (method) {
+          case 'projects.list':
+            return [folder]
+          case 'sessions.list':
+            return [sess1, sess2]
+          case 'sessions.open':
+            return {
+              session: {
+                ...(params.sessionId === sess1.id ? sess1 : sess2),
+                config: [],
+                queue: [],
+                queuePaused: false,
+                usage: null,
+              },
+              entries: makeEntries(),
+              older: null,
+              plan: null,
+              seq: 1,
+            }
+          case 'sessions.watch':
+          case 'sessions.unwatch':
+          case 'sessions.show':
+            return
+          default:
+            throw new Error(`Unexpected host method: ${method}`)
+        }
+      },
+    }
+    return { sess1, sess2, port }
+  }
+
+  // 1. Local Linux client: verifies terminalRow lifecycle and strict replyCommand rules.
+  {
+    const { sess1, sess2, port } = makeScenario('/tmp/term-reply-project')
+    const frames = []
+    const client = new LiveClient(port, (frame) => frames.push(frame), undefined, 'linux')
+    await client.start()
+
+    // Unopened catalog sessions must not resolve terminalRow.
+    assert.equal(client.services.bindings.terminalRow(sess1.id), undefined)
+    assert.equal(client.services.bindings.terminalRow('unknown-session'), undefined)
+
+    // Open sess1 on row 0 (falsy row id 0 must be preserved).
+    client.processLine(JSON.stringify({ v: 1, op: 'open', id: 0, epoch: 1, session: sess1.id }))
+    await client.drain()
+    const thread = frames.find((f) => f.op === 'thread' && f.id === 0)
+    assert.ok(thread)
+    assert.equal(client.services.bindings.terminalRow(sess1.id), 0)
+    assert.equal(client.services.bindings.terminalRow(sess2.id), undefined)
+
+    const userMsg = thread.messages.find((m) => m.kind === 'user')
+    const doneMsg = thread.messages.find(
+      (m) => m.kind === 'assistant' && m.text.includes('echo alpha'),
+    )
+    const streamMsg = thread.messages.find(
+      (m) => m.kind === 'assistant' && m.text.includes('echo streaming_cmd'),
+    )
+    const noticeMsg = thread.messages.find(
+      (m) => m.kind === 'assistant' && m.text.includes('echo from_notice'),
+    )
+    assert.ok(userMsg?.anchor)
+    assert.ok(doneMsg?.anchor)
+    assert.ok(streamMsg?.anchor)
+    assert.ok(noticeMsg?.anchor)
+
+    const { replyCommand } = client.services.bindings
+    // Exact full shell and transcript commands on completed assistant message succeed.
+    assert.equal(replyCommand(0, doneMsg.anchor, 'echo alpha\necho beta'), true)
+    assert.equal(replyCommand(0, doneMsg.anchor, 'npm test'), true)
+    // Substring, wrong language, Windows-only tag on linux, user msg, streaming msg, and notice fail.
+    assert.equal(replyCommand(0, doneMsg.anchor, 'echo alpha'), false)
+    assert.equal(replyCommand(0, doneMsg.anchor, 'Get-Location'), false)
+    assert.equal(replyCommand(0, doneMsg.anchor, 'print("not shell")'), false)
+    assert.equal(replyCommand(0, userMsg.anchor, 'echo from_user'), false)
+    assert.equal(replyCommand(0, streamMsg.anchor, 'echo streaming_cmd'), false)
+    assert.equal(replyCommand(0, noticeMsg.anchor, 'echo from_notice'), false)
+    assert.equal(replyCommand(1, doneMsg.anchor, 'echo alpha\necho beta'), false)
+
+    // Unpainted live mutation invalidates replyCommand until flushed/painted.
+    client.receive({
+      type: 'session.patches',
+      batch: {
+        sessionId: sess1.id,
+        seq: 2,
+        patches: [{ op: 'entry.appendText', id: 'a-done', text: '\nExtra text' }],
+      },
+    })
+    // Immediately after patch (before 16ms debounce flush), painted text != current entry text.
+    assert.equal(replyCommand(0, doneMsg.anchor, 'echo alpha\necho beta'), false)
+
+    // Detach immediately clears terminalRow and replyCommand.
+    client.processLine(JSON.stringify({ v: 1, op: 'detach', id: 0, epoch: 1 }))
+    await client.drain()
+    assert.equal(client.services.bindings.terminalRow(sess1.id), undefined)
+    assert.equal(replyCommand(0, doneMsg.anchor, 'echo alpha\necho beta'), false)
+
+    // Re-open sess1 on its bound row 0, then session.removed clears terminalRow.
+    client.processLine(JSON.stringify({ v: 1, op: 'open', id: 0, epoch: 2, session: sess1.id }))
+    await client.drain()
+    assert.equal(client.services.bindings.terminalRow(sess1.id), 0)
+    client.receive({ type: 'session.removed', sessionId: sess1.id })
+    assert.equal(client.services.bindings.terminalRow(sess1.id), undefined)
+    assert.equal(replyCommand(0, doneMsg.anchor, 'echo alpha\necho beta'), false)
+
+    // Open sess2 on row 2, then archiving via session.summary clears terminalRow.
+    client.processLine(JSON.stringify({ v: 1, op: 'open', id: 2, epoch: 1, session: sess2.id }))
+    await client.drain()
+    assert.equal(client.services.bindings.terminalRow(sess2.id), 2)
+    client.receive({ type: 'session.summary', summary: { ...sess2, archivedAt: 10 } })
+    assert.equal(client.services.bindings.terminalRow(sess2.id), undefined)
+
+    await client.close()
+  }
+
+  // 2. Local Windows client accepts powershell/pwsh/cmd tags; remote client rejects both hooks.
+  {
+    const { sess1, port } = makeScenario('C:\\term-reply-project')
+    const frames = []
+    const winClient = new LiveClient(port, (frame) => frames.push(frame), undefined, 'win32')
+    await winClient.start()
+    winClient.processLine(JSON.stringify({ v: 1, op: 'open', id: 0, epoch: 1, session: sess1.id }))
+    await winClient.drain()
+    const thread = frames.find((f) => f.op === 'thread' && f.id === 0)
+    const doneMsg = thread.messages.find(
+      (m) => m.kind === 'assistant' && m.text.includes('Get-Location'),
+    )
+    assert.equal(winClient.services.bindings.replyCommand(0, doneMsg.anchor, 'Get-Location'), true)
+    await winClient.close()
+    assert.equal(winClient.services.bindings.terminalRow(sess1.id), undefined)
+    assert.equal(winClient.services.bindings.replyCommand(0, doneMsg.anchor, 'Get-Location'), false)
+  }
+
+  {
+    const { sess1, port } = makeScenario('C:\\term-reply-project')
+    const frames = []
+    const remoteClient = new LiveClient(
+      port,
+      (frame) => frames.push(frame),
+      undefined,
+      'win32',
+      true,
+    )
+    await remoteClient.start()
+    remoteClient.processLine(
+      JSON.stringify({ v: 1, op: 'open', id: 0, epoch: 1, session: sess1.id }),
+    )
+    await remoteClient.drain()
+    const thread = frames.find((f) => f.op === 'thread' && f.id === 0)
+    const doneMsg = thread.messages.find(
+      (m) => m.kind === 'assistant' && m.text.includes('echo alpha'),
+    )
+    assert.equal(remoteClient.services.bindings.terminalRow(sess1.id), undefined)
+    assert.equal(
+      remoteClient.services.bindings.replyCommand(0, doneMsg.anchor, 'echo alpha\necho beta'),
+      false,
+    )
+    await remoteClient.close()
+  }
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
   const options = {
@@ -1643,5 +1876,6 @@ if (import.meta.main) {
   await verifyWorkspaceLexicalBoundaries(wf.sessionWorkspaceFolder)
   await verifyCacheDropProjection(module.LiveClient, protocol.displayCacheDrop)
   await verifyLinkpreviewProjection(module.LiveClient)
+  await verifyTerminalRowAndReplyCommand(module.LiveClient)
   console.log('Live client checks passed.')
 }

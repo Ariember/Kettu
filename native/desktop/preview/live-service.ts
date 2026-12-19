@@ -24,12 +24,18 @@ import {
   LiveDesktopCalls,
   type DesktopCallHost,
 } from './live-desktop-calls'
+import { LiveDeviceHost } from './live-device-host'
 import { answerUnboundMarketCall, LiveMarketCalls, type MarketCallHost } from './live-market-calls'
 import { LiveNative } from './live-native'
 import { answerUnboundRemoteCall, LiveRemoteCalls, type RemoteCallHost } from './live-remote-calls'
 import { RemoteHub } from './live-remote-hub'
 import { LiveSettings } from './live-settings'
 import { LiveSsh } from './live-ssh'
+import {
+  answerUnboundTerminalCall,
+  LiveTerminalBinding,
+  type TerminalCallHost,
+} from './live-terminal-binding'
 import type { DesktopRuntime } from './live-services'
 import { AdapterPort } from './adapter-port'
 import type { HostRequester } from './replica'
@@ -100,12 +106,14 @@ export function answerDesktopCall(
   host: DesktopCallHost &
     Partial<CredentialCallHost> &
     Partial<RemoteCallHost> &
-    Partial<MarketCallHost>,
+    Partial<MarketCallHost> &
+    Partial<TerminalCallHost>,
   message: HostToMain,
 ): void {
   if (answerUnboundCredentialCall(host, message)) return
   if (answerUnboundRemoteCall(host, message)) return
   if (answerUnboundMarketCall(host, message)) return
+  if (answerUnboundTerminalCall(host, message)) return
   answerUnboundDesktopCall(host, message)
 }
 
@@ -125,6 +133,8 @@ export async function startLiveService(
   let remoteHub: RemoteHub | undefined
   let remoteCalls: LiveRemoteCalls | undefined
   let marketCalls: LiveMarketCalls | undefined
+  let terminalBinding: LiveTerminalBinding | undefined
+  let deviceHost: LiveDeviceHost | undefined
   let native: LiveNative | undefined
   let ssh: LiveSsh | undefined
   let closing: Promise<void> | undefined
@@ -151,6 +161,8 @@ export async function startLiveService(
         run(() => credentials?.close() ?? Promise.resolve()),
         run(() => marketCalls?.close() ?? Promise.resolve()),
         run(() => remoteCalls?.close() ?? Promise.resolve()),
+        run(() => terminalBinding?.close() ?? Promise.resolve()),
+        run(() => deviceHost?.close() ?? Promise.resolve()),
       ])
       await run(() => remoteHub?.close() ?? Promise.resolve())
       await run(() => host?.shutdown() ?? Promise.resolve())
@@ -197,6 +209,8 @@ export async function startLiveService(
     remoteHub = new RemoteHub(profile.dir)
     remoteCalls = new LiveRemoteCalls(remoteHub)
     marketCalls = new LiveMarketCalls()
+    terminalBinding = new LiveTerminalBinding()
+    deviceHost = new LiveDeviceHost(profile.dir, () => settings.locale())
     native = new LiveNative(profile.dir, settings)
     const worker = (name: string, workerData: unknown): Worker => {
       const thread = new Worker(bundle(name), { workerData, stdout: true, stderr: true })
@@ -231,6 +245,8 @@ export async function startLiveService(
         if (native?.handleEvent(host, message)) return
         if (remoteCalls?.handle(host, message)) return
         if (marketCalls?.handle(host, message)) return
+        if (terminalBinding?.handle(host, message)) return
+        if (deviceHost?.handle(host, message)) return
         desktopCalls?.handle(host, message)
       },
     })
@@ -275,6 +291,8 @@ export async function startLiveService(
         agentsReady,
         remoteHub,
         marketCalls,
+        terminalBinding,
+        deviceHost,
         hostingHost,
         native,
         ...(ssh ? { ssh } : {}),

@@ -52,6 +52,7 @@ const DISALLOWED_REMOTE_SERVICES = [
   'ssh',
   'sharing',
   'providerBridge',
+  'devices',
 ]
 
 function makeBindings(overrides = {}) {
@@ -77,6 +78,9 @@ function makeBindings(overrides = {}) {
 export async function verifyLiveServicesIsolation(LiveServices) {
   // 1. Remote mode ignores any local DesktopRuntime and rejects every non-whitelisted service.
   let bindAccountCalls = 0
+  let bindTerminalCalls = 0
+  let deviceHostRequests = 0
+  let deviceHostCloses = 0
   let restoreSubCalls = 0
   let externalHubClosed = 0
   const fakeRuntime = {
@@ -100,6 +104,21 @@ export async function verifyLiveServicesIsolation(LiveServices) {
         bindAccountCalls += 1
       },
     },
+    terminalBinding: {
+      bind() {
+        bindTerminalCalls += 1
+        return () => {}
+      },
+    },
+    deviceHost: {
+      async request() {
+        deviceHostRequests += 1
+        throw new Error('remote mode must never call local deviceHost')
+      },
+      async close() {
+        deviceHostCloses += 1
+      },
+    },
   }
 
   const remoteFrames = []
@@ -119,6 +138,7 @@ export async function verifyLiveServicesIsolation(LiveServices) {
   )
 
   assert.equal(bindAccountCalls, 0, 'remote mode must not bind local marketCalls account callback')
+  assert.equal(bindTerminalCalls, 0, 'remote mode must not bind local terminalBinding')
   assert.equal(restoreSubCalls, 0, 'remote mode must not subscribe to local settings restore hook')
   let PreviewError
   assert.throws(
@@ -154,6 +174,8 @@ export async function verifyLiveServicesIsolation(LiveServices) {
   assert.equal(remoteDenied.instances.size, 0)
   await remoteDenied.close()
   assert.equal(externalHubClosed, 0)
+  assert.equal(deviceHostRequests, 0)
+  assert.equal(deviceHostCloses, 0)
 
   // 2. Remote FilesService never reads local disk bytes even when a matching PNG exists locally,
   //    while text reads and Git/Search/Review/Options/Sessions/Projects route strictly via port.
@@ -509,6 +531,21 @@ export async function verifyLiveServicesIsolation(LiveServices) {
     'sharing must require local runtime.native',
   )
 
+  // Local mode without runtime.deviceHost must reject devices immediately.
+  localServices.process({
+    op: 'service',
+    id: 0,
+    service: 'devices',
+    token: 5,
+    data: { action: 'list' },
+  })
+  await localServices.drain()
+  assert.equal(
+    localFrames.find((frame) => frame.token === 5)?.error,
+    'operation_restricted',
+    'devices must require local runtime.deviceHost',
+  )
+
   // providerBridge install and cancel use separate lanes, and close() must never block
   // waiting for in-flight providerBridge or sharing downloads to finish on their own.
   const nativeOrder = []
@@ -814,16 +851,282 @@ export async function verifyLiveServicesIsolation(LiveServices) {
   assert.throws(() => localServices.ensureRemoteHub(), /operation_restricted/)
 }
 
+export async function verifyLocalTerminalBindingIntegration(LiveServices, LiveTerminalBinding) {
+  // 5. Local terminalBinding lazily shares one TerminalService instance across host:terminal-call,
+  //    host:terminal-turn-ended and UI requests, never deadlocks on re-entrant runReply ->
+  //    sessions.runCommand -> host:terminal-call, and settles pending calls cleanly on close().
+  const terminalBinding = new LiveTerminalBinding()
+  const hostAnswers = []
+  const fakeHost = {
+    terminalResult(callId, answer) {
+      hostAnswers.push([callId, answer])
+    },
+  }
+  const events = []
+  const frames = []
+  let terminalCreations = 0
+  let terminalCloses = 0
+  let waitGate = null
+
+  const localServices = new LiveServices(
+    makeBindings({
+      port: {
+        async request(method, params) {
+          if (method === 'sessions.runCommand') {
+            events.push(`port:${method}:${params.sessionId}`)
+            // Simulate AgentHost synchronously emitting host:terminal-call while
+            // TerminalService.handle('runReply') is still running on the terminal:0 lane.
+            let resolveCall
+            const replyPromise = new Promise((resolve) => {
+              resolveCall = resolve
+            })
+            terminalBinding.handle(
+              {
+                terminalResult(_callId, answer) {
+                  resolveCall(answer)
+                },
+              },
+              {
+                type: 'host:terminal-call',
+                callId: 101,
+                call: {
+                  kind: 'reply',
+                  sessionId: params.sessionId,
+                  agentId: 'codex',
+                  folder: '/tmp/ws',
+                  command: params.command,
+                  fromDevice: false,
+                },
+              },
+            )
+            const answer = await replyPromise
+            if ('error' in answer) throw new Error(answer.error.code)
+            return { terminalId: answer.result.terminal.id, notified: params.notify }
+          }
+          throw new Error(`unexpected port method: ${method}`)
+        },
+      },
+      terminalRow: (sessionId) => (sessionId === 'sess-live' ? 0 : undefined),
+      replyCommand: () => true,
+    }),
+    (frame) => frames.push(frame),
+    {
+      profile: path.join(tmpdir(), 'kettu-local-terminal-binding'),
+      settings: { locale: () => 'en', cloud: () => false },
+      agentsReady: async () => {},
+      terminalBinding,
+    },
+  )
+
+  // Construction is completely lazy: no TerminalService created yet.
+  assert.equal(localServices.instances.size, 0)
+  terminalBinding.handle(fakeHost, {
+    type: 'host:terminal-turn-ended',
+    sessionId: 'sess-live',
+  })
+  assert.equal(localServices.instances.size, 0)
+
+  const origCreate = localServices.create.bind(localServices)
+  localServices.create = (name) => {
+    if (name === 'terminal') {
+      terminalCreations += 1
+      return {
+        async handle(_id, _token, data) {
+          events.push(`ui:${data.action}`)
+          if (data.action === 'runReply') {
+            const res = await localServices.bindings.port.request('sessions.runCommand', {
+              sessionId: 'sess-live',
+              command: data.command,
+              notify: true,
+            })
+            return { action: 'runReply', terminal: res.terminalId, notified: res.notified }
+          }
+          return { action: data.action }
+        },
+        async agentCall(call) {
+          events.push(`agent:${call.kind}:${call.sessionId}`)
+          if (call.kind === 'wait' && waitGate) return waitGate.promise
+          return {
+            result: {
+              kind: 'terminal',
+              terminal: {
+                id: 'term-1',
+                title: 'sh',
+                name: null,
+                namedBy: null,
+                busy: false,
+                exitCode: null,
+                password: false,
+                opener: 'reply',
+                usable: true,
+              },
+            },
+          }
+        },
+        turnEnded(sessionId) {
+          events.push(`turnEnded:${sessionId}`)
+        },
+        async close() {
+          terminalCloses += 1
+        },
+      }
+    }
+    return origCreate(name)
+  }
+
+  // Re-entrant runReply must complete without deadlocking on the terminal:0 lane.
+  localServices.process({
+    op: 'service',
+    id: 0,
+    service: 'terminal',
+    token: 1,
+    data: { action: 'runReply', command: 'echo ok', notify: true, confirmed: true },
+  })
+  await localServices.drain()
+  assert.equal(terminalCreations, 1)
+  assert.deepEqual(events, [
+    'ui:runReply',
+    'port:sessions.runCommand:sess-live',
+    'agent:reply:sess-live',
+  ])
+  assert.equal(frames[0]?.error, undefined)
+  assert.equal(frames[0]?.data?.terminal, 'term-1')
+
+  // turn-ended now routes to the same instantiated TerminalService.
+  terminalBinding.handle(fakeHost, { type: 'host:terminal-turn-ended', sessionId: 'sess-live' })
+  assert.equal(events.at(-1), 'turnEnded:sess-live')
+  assert.equal(terminalCreations, 1)
+
+  // In-flight host:terminal-call settles immediately on LiveServices.close() without hanging.
+  waitGate = Promise.withResolvers()
+  terminalBinding.handle(fakeHost, {
+    type: 'host:terminal-call',
+    callId: 202,
+    call: { kind: 'wait', sessionId: 'sess-live', terminalId: 'term-1', lines: 50 },
+  })
+  await setImmediate()
+  assert.equal(hostAnswers.length, 0)
+  await localServices.close()
+  assert.equal(terminalCloses, 1)
+  assert.equal(hostAnswers.length, 1)
+  assert.equal(hostAnswers[0][0], 202)
+  assert.equal(hostAnswers[0][1].error.code, 'unavailable')
+
+  // Late resolution after close must not double-answer.
+  waitGate.resolve({ result: { kind: 'list', terminals: [] } })
+  await setImmediate()
+  assert.equal(hostAnswers.length, 1)
+  await terminalBinding.close()
+
+  // Remote context strips terminalRow and replyCommand even if provided in bindings,
+  // and keeps FilesService allowLocalFileActions disabled while local-with-runtime enables it.
+  const remoteBindings = makeBindings({
+    terminalRow: () => 0,
+    replyCommand: () => true,
+  })
+  const remoteSvc = new LiveServices(remoteBindings, () => {}, undefined, true)
+  const remoteFiles = remoteSvc.create('files')
+  assert.equal(remoteFiles.ctx.terminalRow, undefined)
+  assert.equal(remoteFiles.ctx.replyCommand, undefined)
+  assert.equal(remoteFiles.allowLocalFileActions, false)
+  await remoteSvc.close()
+
+  const localNoRuntimeSvc = new LiveServices(makeBindings(), () => {})
+  const localNoRuntimeFiles = localNoRuntimeSvc.create('files')
+  assert.equal(localNoRuntimeFiles.allowLocalFileActions, false)
+  await localNoRuntimeSvc.close()
+
+  const localWithRuntimeSvc = new LiveServices(makeBindings(), () => {}, {
+    profile: path.join(tmpdir(), 'kettu-local-files-actions'),
+    settings: { locale: () => 'en', cloud: () => false },
+    agentsReady: async () => {},
+  })
+  const localWithRuntimeFiles = localWithRuntimeSvc.create('files')
+  assert.equal(localWithRuntimeFiles.allowLocalFileActions, true)
+  await localWithRuntimeSvc.close()
+
+  // Local devices registration: lazy instantiation, serialized per-service lane,
+  // and clean DevicesService close without closing the externally owned deviceHost.
+  let localDeviceHostCloses = 0
+  let localDevicesCreated = 0
+  let localDevicesClosed = 0
+  const deviceOrder = []
+  const deviceFrames = []
+  const fakeDeviceHost = {
+    async request(method) {
+      deviceOrder.push(`host:${method}`)
+      return {}
+    },
+    async close() {
+      localDeviceHostCloses += 1
+    },
+  }
+  const localWithDevices = new LiveServices(makeBindings(), (frame) => deviceFrames.push(frame), {
+    profile: path.join(tmpdir(), 'kettu-local-devices'),
+    settings: { locale: () => 'en', cloud: () => false },
+    agentsReady: async () => {},
+    deviceHost: fakeDeviceHost,
+  })
+  assert.equal(localWithDevices.instances.size, 0)
+  const origDeviceCreate = localWithDevices.create.bind(localWithDevices)
+  localWithDevices.create = (name) => {
+    if (name === 'devices') {
+      localDevicesCreated += 1
+      return {
+        async handle(_id, token, data) {
+          deviceOrder.push(`devices:${data.action}:${token}`)
+          return { action: data.action }
+        },
+        async close() {
+          localDevicesClosed += 1
+          deviceOrder.push('close:devices')
+        },
+      }
+    }
+    return origDeviceCreate(name)
+  }
+  localWithDevices.process({
+    op: 'service',
+    id: 0,
+    service: 'devices',
+    token: 70,
+    data: { action: 'list' },
+  })
+  localWithDevices.process({
+    op: 'service',
+    id: 1,
+    service: 'devices',
+    token: 71,
+    data: { action: 'capture', deviceId: 'dev-1', revision: 1 },
+  })
+  await localWithDevices.drain()
+  assert.equal(localDevicesCreated, 1)
+  assert.deepEqual(deviceOrder, ['devices:list:70', 'devices:capture:71'])
+  assert.equal(deviceFrames.find((f) => f.token === 70)?.data?.action, 'list')
+  assert.equal(deviceFrames.find((f) => f.token === 71)?.data?.action, 'capture')
+  await localWithDevices.close()
+  assert.equal(localDevicesClosed, 1)
+  assert.equal(
+    localDeviceHostCloses,
+    0,
+    'externally owned deviceHost must be closed by live-service',
+  )
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
   const opts = {
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
   }
-  const { module: servicesMod } = await runnerImport(
-    path.join(import.meta.dirname, 'live-services.ts'),
-    opts,
-  )
+  const [{ module: servicesMod }, { module: bindingMod }] = await Promise.all([
+    runnerImport(path.join(import.meta.dirname, 'live-services.ts'), opts),
+    runnerImport(path.join(import.meta.dirname, 'live-terminal-binding.ts'), opts),
+  ])
   await verifyLiveServicesIsolation(servicesMod.LiveServices)
+  await verifyLocalTerminalBindingIntegration(
+    servicesMod.LiveServices,
+    bindingMod.LiveTerminalBinding,
+  )
   console.log('Live services isolation checks passed.')
 }

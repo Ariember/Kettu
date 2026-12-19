@@ -64,6 +64,7 @@ const services = [
   'ssh',
   'sharing',
   'providerBridge',
+  'devices',
 ] as const
 export type ServiceName = (typeof services)[number]
 

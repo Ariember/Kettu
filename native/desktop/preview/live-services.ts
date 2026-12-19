@@ -11,6 +11,8 @@ import { ArtifactsService } from './live-artifacts'
 import { BoardService } from './live-board'
 import { BotsService } from './live-bots'
 import { CommandsService } from './live-commands'
+import type { LiveDeviceHost } from './live-device-host'
+import { DevicesService } from './live-devices'
 import { DraftsService, purgeDraftsStore } from './live-drafts'
 import { FilesService } from './live-files'
 import { GitService } from './live-git'
@@ -44,6 +46,7 @@ import { SideagentsService } from './live-sideagents'
 import { SshService, type LiveSsh } from './live-ssh'
 import { TasksService } from './live-tasks'
 import { TerminalService } from './live-terminal'
+import type { LiveTerminalBinding, TerminalAgentService } from './live-terminal-binding'
 import { TurnundoService } from './live-turnundo'
 import { UsageService } from './live-usage'
 import { WorkflowsService } from './live-workflows'
@@ -57,6 +60,8 @@ export interface DesktopRuntime {
   agentsReady(): Promise<void>
   remoteHub?: RemoteHub
   marketCalls?: LiveMarketCalls
+  terminalBinding?: LiveTerminalBinding
+  deviceHost?: LiveDeviceHost
   hostingHost?: Pick<AgentHost, 'connect'>
   native?: LiveNative
   ssh?: LiveSsh
@@ -80,6 +85,8 @@ interface Bindings {
   paintedLinkMatch?(id: number, matchText: (text: string) => boolean): boolean
   turnTools?(id: number, anchor: string): { sessionId: string; toolIds: string[] } | undefined
   rewindTarget?(id: number, anchor: string): { sessionId: string; entry: ThreadEntry } | undefined
+  terminalRow?(sessionId: string): number | undefined
+  replyCommand?(id: number, anchor: string, command: string): boolean
 }
 
 export interface ServiceContext extends Bindings {
@@ -93,6 +100,11 @@ interface Service {
   handle(id: number, token: number, data: unknown): Promise<unknown>
   receive?(event: HostEvent): void
   close?(): Promise<void>
+}
+
+function isTerminalAgentService(service: Service): service is Service & TerminalAgentService {
+  const candidate = service as Partial<TerminalAgentService>
+  return typeof candidate.agentCall === 'function' && typeof candidate.turnEnded === 'function'
 }
 
 const REMOTE_SERVICES: ReadonlySet<ServiceName> = new Set([
@@ -119,6 +131,7 @@ export class LiveServices {
   private readonly instances = new Map<ServiceName, Service>()
   private readonly pending = new Map<string, Promise<void>>()
   private readonly unsubRestore?: () => void
+  private unbindTerminal?: () => void
   private unbindRelayAccount?: () => void
   private unsubCloudDisable?: () => void
   private boundRelayHub?: RemoteHub
@@ -143,6 +156,10 @@ export class LiveServices {
       this.purgeDraftsOnDisable(localRuntime.profile),
     )
     localRuntime?.marketCalls?.bindAccount(() => this.ensureAccount())
+    this.unbindTerminal = localRuntime?.terminalBinding?.bind({
+      get: () => this.ensureLocalTerminal(),
+      peek: () => this.peekLocalTerminal(),
+    })
   }
 
   private purgeDraftsOnDisable(profile: string): Promise<void> {
@@ -180,6 +197,22 @@ export class LiveServices {
     return instance as AccountService
   }
 
+  private ensureLocalTerminal(): TerminalAgentService | null {
+    if (this.closing || this.remote || !this.runtime) return null
+    let instance = this.instances.get('terminal')
+    if (!instance) {
+      instance = this.create('terminal')
+      this.instances.set('terminal', instance)
+    }
+    return isTerminalAgentService(instance) ? instance : null
+  }
+
+  private peekLocalTerminal(): TerminalAgentService | null {
+    if (this.closing || this.remote || !this.runtime) return null
+    const instance = this.instances.get('terminal')
+    return instance && isTerminalAgentService(instance) ? instance : null
+  }
+
   private ensureRemoteHub(): RemoteHub {
     const runtime = this.runtime
     if (this.closing || this.remote || !runtime) {
@@ -213,6 +246,7 @@ export class LiveServices {
     const runtime = this.runtime
     const context: ServiceContext = {
       ...this.bindings,
+      ...(this.remote ? { terminalRow: undefined, replyCommand: undefined } : {}),
       get profile() {
         if (!runtime) throw new PreviewError('operation_restricted')
         return runtime.profile
@@ -227,7 +261,11 @@ export class LiveServices {
       case 'files':
         return new FilesService(
           context,
-          this.remote ? { readBytes: async () => ({ kind: 'unavailable' }) } : undefined,
+          this.remote
+            ? { readBytes: async () => ({ kind: 'unavailable' }) }
+            : runtime
+              ? { allowLocalFileActions: true }
+              : undefined,
         )
       case 'git':
         return new GitService(context)
@@ -302,7 +340,7 @@ export class LiveServices {
         return new SettingsService(context, runtime.settings, runtime.agentsReady)
       case 'account':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new AccountService(context)
+        return new AccountService(context, runtime)
       case 'hosts':
         if (!runtime) throw new PreviewError('operation_restricted')
         return new HostsService(context, this.ensureRemoteHub())
@@ -327,6 +365,9 @@ export class LiveServices {
       case 'providerBridge':
         if (this.remote || !runtime?.native) throw new PreviewError('operation_restricted')
         return new ProviderBridgeService(context, runtime.native)
+      case 'devices':
+        if (this.remote || !runtime?.deviceHost) throw new PreviewError('operation_restricted')
+        return new DevicesService(context, runtime.deviceHost)
     }
   }
 
@@ -417,6 +458,9 @@ export class LiveServices {
 
   private async closeOnce(): Promise<void> {
     this.closing = true
+    const unbindTerminal = this.unbindTerminal
+    this.unbindTerminal = undefined
+    unbindTerminal?.()
     this.unsubRestore?.()
     const unsubCloud = this.unsubCloudDisable
     this.unsubCloudDisable = undefined
@@ -452,7 +496,7 @@ export class LiveServices {
       await runClose(hosting.close?.bind(hosting))
     }
     const early: Service[] = []
-    for (const name of ['account', 'hosts', 'remote', 'rd'] as const) {
+    for (const name of ['account', 'hosts', 'remote', 'rd', 'terminal', 'devices'] as const) {
       const instance = this.instances.get(name)
       if (instance) {
         this.instances.delete(name)

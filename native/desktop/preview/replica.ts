@@ -1,6 +1,7 @@
 import { clearTimeout, setTimeout } from 'node:timers'
 import type { AgentStatus, HostMethod, HostParams, HostResult } from '@shared/agent-host'
 import { harnessOf, isAgentId, isFullAccessMode } from '@shared/agents'
+import type { Platform } from '@shared/platform'
 import {
   applyPatches,
   coalescePatches,
@@ -42,6 +43,7 @@ import {
 } from './protocol'
 import { modeLabel } from './live-agents'
 import { projectInterruption } from './live-recovery'
+import { hasReplyCommandInMarkdown } from './live-terminal-binding'
 import { NO_RECORDS, RecordReads, type WireRecords } from './records'
 import { canReadSession, SideChannel, type SideRequest } from './side'
 import { PreviewPlan } from './usage'
@@ -297,6 +299,37 @@ export class ReplicaManager {
     return entry?.kind === 'agent' && !entry.streaming && entry.markdown.length > 0
       ? entryId
       : undefined
+  }
+
+  /**
+   * Verifies that `command` matches a complete runnable shell code block in the currently visible,
+   * synced, non-streaming, unique assistant agent message identified by `anchor`. Rejects user
+   * messages, notices, streaming or unsynced replies, non-shell fences, and partial substrings.
+   */
+  hasReplyCommand(
+    id: number,
+    sessionId: string,
+    anchor: string,
+    command: string,
+    platform: Platform,
+  ): boolean {
+    if (!/^[a-f0-9]{64}$/.test(anchor) || typeof command !== 'string') return false
+    const active = this.liveSlot(id, sessionId)
+    if (!active) return false
+    const entryId = this.forkReplyEntry(id, sessionId, anchor)
+    if (!entryId) return false
+    const entry = active.state.byId[entryId]
+    if (!entry || entry.kind !== 'agent' || entry.streaming || entry.markdown.length === 0) {
+      return false
+    }
+    let painted: WireMessage | undefined
+    for (const message of active.lastSent.messages) {
+      if (message.anchor !== anchor) continue
+      if (painted !== undefined || message.kind !== 'assistant') return false
+      painted = message
+    }
+    if (!painted || painted.kind !== 'assistant' || painted.text !== entry.markdown) return false
+    return hasReplyCommandInMarkdown(entry.markdown, command, platform)
   }
 
   private liveSlot(

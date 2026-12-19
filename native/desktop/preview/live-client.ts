@@ -1,6 +1,7 @@
 import { realpath, stat } from 'node:fs/promises'
 import { platform as localPlatform } from 'node:process'
 import type { AgentStatus, HostEvent, SessionSummary } from '@shared/agent-host'
+import { harnessOf } from '@shared/agents'
 import type { Platform } from '@shared/platform'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
 import { sendLiveMessage } from './live-attachments'
@@ -193,6 +194,35 @@ export class LiveClient {
         rewindTarget: (id, anchor) => {
           const sessionId = this.boundSession(id)
           return sessionId ? this.replicas.rewindTarget(id, sessionId, anchor) : undefined
+        },
+        terminalRow: (sessionId) => {
+          if (this.remote || this.closing || typeof sessionId !== 'string' || !sessionId) {
+            return undefined
+          }
+          if (!this.sessions.has(sessionId)) return undefined
+          const summary = this.sessions.get(sessionId)
+          if (
+            !summary ||
+            summary.archivedAt != null ||
+            harnessOf(summary.agentId) === 'fake-agent'
+          ) {
+            return undefined
+          }
+          let matched: number | undefined
+          for (const [rowId, key] of this.bindings) {
+            if (key !== sessionId) continue
+            if (this.boundSession(rowId) !== sessionId) continue
+            if (this.replicas.sessionIdOf(rowId) !== sessionId) continue
+            if (matched !== undefined) return undefined
+            matched = rowId
+          }
+          return matched
+        },
+        replyCommand: (id, anchor, command) => {
+          if (this.remote || this.closing) return false
+          const sessionId = this.boundSession(id)
+          if (!sessionId || typeof anchor !== 'string' || typeof command !== 'string') return false
+          return this.replicas.hasReplyCommand(id, sessionId, anchor, command, this.hostPlatform)
         },
       },
       emit,
